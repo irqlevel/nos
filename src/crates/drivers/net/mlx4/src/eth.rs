@@ -34,6 +34,12 @@ const EQE: usize = 32;
 const CQE: usize = 32;
 const TXBB: usize = 64;
 const RX_STRIDE: usize = 16;
+/// Doorbell records, one per 64-byte cache line (4.4).
+const DB_STRIDE: usize = 64;
+const RX_CQ_DB: usize = 0;
+const TX_CQ_DB: usize = RX_CQ_DB + DB_STRIDE;
+const RX_QP_DB: usize = TX_CQ_DB + DB_STRIDE;
+const TX_QP_DB: usize = RX_QP_DB + DB_STRIDE;
 /// One receive buffer per descriptor, one bounce buffer per TXBB (5.6).
 const BUF: usize = 2048;
 /// TXBBs the device may prefetch past the producer (5.7).
@@ -655,8 +661,8 @@ fn port_up(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, s: &Setup, p: &PortI
 
     // 4.4: the doorbell records: RX CQ, TX CQ, RX QP, TX QP (unused).
     let db = hca.lend(pci, "doorbell records", PAGE)?;
-    let rx_cq = cq(hca, pci, sh, rx_cqn, RX_ENTRIES, db.slice(0, 8))?;
-    let tx_cq = cq(hca, pci, sh, tx_cqn, TX_TXBBS, db.slice(8, 8))?;
+    let rx_cq = cq(hca, pci, sh, rx_cqn, RX_ENTRIES, db.slice(RX_CQ_DB, 8))?;
+    let tx_cq = cq(hca, pci, sh, tx_cqn, TX_TXBBS, db.slice(TX_CQ_DB, 8))?;
 
     // 4.8.2: RX QP buffer: one dummy TXBB, owner bit set, then the RQ.
     let rxq = hca.lend(pci, "RX QP", TXBB + RX_ENTRIES as usize * RX_STRIDE)?;
@@ -677,12 +683,12 @@ fn port_up(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, s: &Setup, p: &PortI
         sq_size_stride: 0x02,
         cqn_send: rx_cqn,
         cqn_recv: rx_cqn,
-        db: db.dev + 16,
+        db: db.dev + RX_QP_DB as u64,
         mtt: rx_mtt,
         rx: true,
     };
     qp(hca, pci, sh, p.num, &rx)?;
-    let rx_db = db.slice(16, 4);
+    let rx_db = db.slice(RX_QP_DB, 4);
     wmb();
     rx_db.set_be32(0, RX_ENTRIES & 0xffff);
 
@@ -701,7 +707,7 @@ fn port_up(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, s: &Setup, p: &PortI
         sq_size_stride: ((fw::log2(u64::from(TX_TXBBS)) << 3) | 2) as u8,
         cqn_send: tx_cqn,
         cqn_recv: tx_cqn,
-        db: db.dev + 24,
+        db: db.dev + TX_QP_DB as u64,
         mtt: tx_mtt,
         rx: false,
     };
