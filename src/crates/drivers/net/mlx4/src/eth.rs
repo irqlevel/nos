@@ -1188,13 +1188,16 @@ impl TxPort {
                 );
                 self.tx_broken = true;
             }
-            if steps >= TX_TXBBS as u16 {
+            let in_flight = self.tx_prod.wrapping_sub(self.tx_done);
+            if steps >= TX_TXBBS as u16 || u32::from(steps) >= in_flight {
                 say!(
-                    "mlx4: port {} tx completion outside the ring: wqe {} done {}, {} steps",
+                    "mlx4: port {} tx completion outside the ring or past the producer: wqe {} prod {} done {}, {} steps, {} in flight",
                     self.num,
                     wqe_index,
+                    self.tx_prod,
                     self.tx_done,
-                    steps
+                    steps,
+                    in_flight
                 );
                 self.tx_broken = true;
                 self.tx_cq.pop();
