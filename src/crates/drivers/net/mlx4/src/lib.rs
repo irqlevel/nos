@@ -39,7 +39,7 @@ use core::fmt::Write;
 use eth::{RxPort, TxPort};
 use kcore::cmd::{Command, Output};
 use kcore::once::OnceBox;
-use kcore::sync::Mutex;
+use kcore::sync::{Mutex, SpinLock};
 use kcore::{pci as kernel_pci, softirq, timer};
 use net::{Frame, NetDriver, RxQueue, TxQueue};
 
@@ -56,6 +56,30 @@ struct HcaState {
     hca: fw::Hca,
     pci: PciIo,
     ports: Vec<(u8, u32, u32)>,
+    events: Option<&'static HcaEvents>,
+    event_timer: Option<timer::Timer>,
+}
+
+struct EventState {
+    ethernet: eth::Eth,
+    pci: PciIo,
+}
+
+struct HcaEvents {
+    state: SpinLock<EventState>,
+}
+
+impl HcaEvents {
+    fn new(ethernet: eth::Eth, pci: PciIo) -> Option<&'static Self> {
+        let state = SpinLock::new(EventState { ethernet, pci })?;
+        Some(Box::leak(Box::new(Self { state })))
+    }
+
+    fn poll(&'static self) {
+        let mut state = self.state.lock();
+        let EventState { ethernet, pci } = &mut *state;
+        ethernet.poll(pci);
+    }
 }
 
 static HCAS: OnceBox<Mutex<Vec<HcaState>>> = OnceBox::new();
@@ -84,7 +108,7 @@ fn dump(args: &str, out: &mut Output) {
         let _ = writeln!(out, "mlxdump: no card {}", n);
         return;
     };
-    let HcaState { hca, pci, ports } = state;
+    let HcaState { hca, pci, ports, .. } = state;
     for &(port, rx_qpn, tx_qpn) in ports.iter() {
         for (kind, qpn) in [("rx", rx_qpn), ("tx", tx_qpn)] {
             match hca.hcr.with_out(pci, hcr::QUERY_QP, 0, qpn) {
@@ -253,7 +277,24 @@ fn init_device(dev: &kernel_pci::PciDevice) {
     match hcas() {
         Some(states) => {
             let mut states = states.lock();
-            states.push(HcaState { hca, pci, ports: qpns });
+            let events = match HcaEvents::new(ethernet, pci.clone()) {
+                Some(events) => Some(events),
+                None => {
+                    kcore::klog!(0, "mlx4: cannot retain the event queue");
+                    None
+                }
+            };
+            let mut event_timer = None;
+            if let Some(events) = events {
+                event_timer = match timer::Timer::start_for(kcore::time::Duration::from_millis(1), events, HcaEvents::poll) {
+                    Some(timer) => Some(timer),
+                    None => {
+                        kcore::klog!(0, "mlx4: cannot start the event poll");
+                        None
+                    }
+                };
+            }
+            states.push(HcaState { hca, pci, ports: qpns, events, event_timer });
             if states.len() == 1 {
                 if let Ok(cmd) = Command::register("mlxdump", DUMP_HELP, dump) {
                     core::mem::forget(cmd);
@@ -262,7 +303,7 @@ fn init_device(dev: &kernel_pci::PciDevice) {
         }
         None => {
             kcore::klog!(0, "mlx4: cannot retain the HCA state; leaving it running");
-            core::mem::forget((hca, pci));
+            core::mem::forget((hca, pci, ethernet));
         }
     }
 }
@@ -270,6 +311,10 @@ fn init_device(dev: &kernel_pci::PciDevice) {
 pub fn shutdown() {
     if let Some(states) = HCAS.get() {
         for state in states.lock().iter_mut() {
+            drop(state.event_timer.take());
+            if let Some(events) = state.events {
+                let _events = events.state.lock();
+            }
             fw::quiesce(&mut state.hca, &mut state.pci);
         }
     }

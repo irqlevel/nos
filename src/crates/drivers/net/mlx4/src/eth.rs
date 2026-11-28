@@ -146,6 +146,7 @@ impl Eq {
                     };
                     match (up, ports.iter_mut().find(|p| p.num == num)) {
                         (Some(up), Some(p)) => p.set_link(up),
+                        (Some(up), None) => say!("  event: port {num} link {}", if up { "up" } else { "down" }),
                         _ => trace!("  event: port {num} change, subtype {sub:#04x}"),
                     }
                 }
