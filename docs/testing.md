@@ -1230,13 +1230,20 @@ single-sender run reached 9.9 Gbit/s with one doorbell per batch. IPC/TLS bulk
 echo reached 7--10 MB/s in the two directions, with every answer checked.
 Linux-to-Linux load on the same VLAN passed 20 seconds with zero TX errors.
 
-Those are not a claim of sustained 10G. Long full-speed and paced runs still
-produce a TX error CQE (`0x02`, vendor `0x6d`) and the QP enters the firmware
-error state. `mlxdump [n]` reads the live QP contexts after such a failure;
-the first error is logged with its WQE, and consumer handling advances to the
-CQE's index rather than assuming one WQE per CQE. The cause of that error is
-still open, so NBS must not be offered on this driver as production storage
-networking yet.
+Long full-speed and paced runs used to produce a TX error CQE (`0x02`, vendor
+`0x6d`) and put the QP into the firmware error state. The byte-wise volatile
+publication of `owner_opcode` and the doorbell records was the cause:
+`Mem::set_be16` and `Mem::set_be32` now each do one aligned volatile store.
+With that change, 30-second full-speed runs in all three directions sent
+23.9--24.0 million frames with zero TX errors and live ping afterwards; the
+receivers on `.95` and `.167` delivered 97--98% of them (9.4 Gbit/s). A
+30-second 100k-pps run and a four-sender run had no TX errors either, and the
+three-direction TCP/TLS bulk ring answered 32/32 on every hop.
+
+The `.149` receiver delivered only 884,369 of 2,999,967 paced frames and
+7.4 million of 21.0 million full-speed frames, so its RX bottleneck is still
+open. NBS also needs a longer TCP/storage soak before this driver is offered
+as production storage networking.
 
 ### `netload-test.py` -- the receive path, the frame pool, a module on both
 
