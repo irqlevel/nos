@@ -89,7 +89,7 @@ fn dump(args: &str, out: &mut Output) {
         for (kind, qpn) in [("rx", rx_qpn), ("tx", tx_qpn)] {
             match hca.hcr.with_out(pci, hcr::QUERY_QP, 0, qpn) {
                 Ok(()) => {
-                    let context = hca.hcr.outbox.be32(0);
+                    let context = hca.hcr.outbox.be32(0x08);
                     let _ = writeln!(out, "port {} {} qpn {:#x}: context {:#010x}; full mailbox in dmesg",
                         port, kind, qpn, context);
                     eth::dump_qp_mailbox(&hca.hcr.outbox);
