@@ -1245,10 +1245,21 @@ TCP/TLS bulk ring answered 32/32 on every hop. A `ptr::copy` payload
 experiment then cut full-speed TX to 1.1 million frames in 30 seconds; scalar
 volatile copies restored 23.9 million and were kept instead.
 
-The `.149` receiver still has a bottleneck in the paced and four-sender
-modes: 885,171 of 2,999,914 and 5.84 million of 20.34 million frames arrived,
-respectively, although its single-sender full-speed receive was above 97%.
-NBS also needs a longer TCP/storage soak before this driver is offered as
+On 2026-11-29 the shared asynchronous/completion EQ started using MSI-X entry
+0. The table is probed and masked after the firmware reset, and its handler is
+registered before `SW2HW_EQ`. The EQ and RX CQ are armed with `REQ_NOT`; an
+interrupt masks entry 0 and raises the receive softirq. A per-port busy mask
+keeps it masked while budget-exhausted passes requeue themselves, and the 10
+ms timer remains only a fallback. Ping between two IRQ-driven nodes printed 0
+ms instead of 9--19 ms. Thirty-second single-sender runs in both directions
+sent 23.6--23.9 million frames and delivered 23.3--23.6 million (9.4--9.5
+Gbit/s), with zero failed sends. The three-direction TCP/TLS bulk ring answered
+32/32 on every hop and reached 9--14 MB/s.
+
+Paced and four-sender delivery remains uneven: one 100k-pps run delivered
+1.27 million of 3.0 million frames, and four senders to `.149` delivered 9.92
+million of 20.79 million, although single-sender full-speed delivery was above
+97%. NBS also needs a longer TCP/storage soak before this driver is offered as
 production storage networking.
 
 ### `netload-test.py` -- the receive path, the frame pool, a module on both

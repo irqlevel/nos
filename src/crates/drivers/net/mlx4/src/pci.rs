@@ -119,6 +119,16 @@ impl PciIo {
         Ok(())
     }
 
+    pub fn mem_write64(&mut self, bar: u8, offset: u64, value: u64) -> Result<()> {
+        let offset = usize::try_from(offset).map_err(|_| Error)?;
+        let region_len = self.region_len(bar)?;
+        if offset.checked_add(8).is_none_or(|end| end > region_len) {
+            return Err(Error);
+        }
+        self.region(bar)?.write64(offset, value);
+        Ok(())
+    }
+
     pub fn get_attributes(&mut self) -> Result<u64> {
         Ok(u64::from(self.shared.dev.read_config16(COMMAND)))
     }

@@ -32,12 +32,15 @@ mod sent;
 mod time;
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use eth::{RxPort, TxPort};
 use kcore::cmd::{Command, Output};
+use kcore::msix;
 use kcore::once::OnceBox;
 use kcore::sync::{Mutex, SpinLock};
 use kcore::{pci as kernel_pci, softirq, timer};
@@ -45,40 +48,102 @@ use net::{Frame, NetDriver, RxQueue, TxQueue};
 
 use crate::pci::PciIo;
 
-const DUMP_HELP: &str = "mlxdump [n] - QUERY_QP of the nth mlx4";
+const DUMP_HELP: &str = "mlxdump [n] - dump the nth mlx4's EQ, CQs and QPs";
 const _: () = assert!(DUMP_HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it short");
 
 const VENDOR: u16 = 0x15b3;
 const DEVICES: [u16; 2] = [0x1003, 0x1007];
+const PCI_CAP_MSIX: u8 = 0x11;
 const RX_BUDGET: usize = 64;
 
 struct HcaState {
     hca: fw::Hca,
     pci: PciIo,
-    ports: Vec<(u8, u32, u32)>,
+    eqn: u32,
+    ports: Vec<(u8, u32, u32, u32, u32)>,
     events: Option<&'static HcaEvents>,
     event_timer: Option<timer::Timer>,
+    irq: Option<msix::MsixInterrupt>,
 }
 
 struct EventState {
-    ethernet: eth::Eth,
+    ethernet: Option<eth::Eth>,
     pci: PciIo,
 }
 
+/// One shared EQ's interrupt and the RX polling state. Entry 0 is masked by
+/// the handler and unmasked only when no port has another full RX budget.
 struct HcaEvents {
     state: SpinLock<EventState>,
+    msix: Option<Arc<msix::MsixTable>>,
+    busy: AtomicU32,
+    irqs: AtomicU64,
+    irq_enabled: AtomicBool,
 }
 
 impl HcaEvents {
-    fn new(ethernet: eth::Eth, pci: PciIo) -> Option<&'static Self> {
-        let state = SpinLock::new(EventState { ethernet, pci })?;
-        Some(Box::leak(Box::new(Self { state })))
+    fn new(pci: PciIo, msix: Option<Arc<msix::MsixTable>>)
+        -> (Option<&'static Self>, Option<msix::MsixInterrupt>)
+    {
+        let state = match SpinLock::new(EventState { ethernet: None, pci }) {
+            Some(state) => state,
+            None => return (None, None),
+        };
+        let events = Box::leak(Box::new(Self {
+            state,
+            msix: msix.clone(),
+            busy: AtomicU32::new(0),
+            irqs: AtomicU64::new(0),
+            irq_enabled: AtomicBool::new(false),
+        }));
+        let irq = msix.as_ref().and_then(|table| msix::MsixInterrupt::register_for(table, 0, events, Self::interrupt));
+        events.irq_enabled.store(irq.is_some(), Ordering::Release);
+        if msix.is_some() && irq.is_none() {
+            kcore::klog!(0, "mlx4: cannot register the MSI-X handler; timer polling remains");
+        }
+        (Some(events), irq)
     }
 
-    fn poll(&'static self) {
+    fn start(&self, ethernet: eth::Eth) {
         let mut state = self.state.lock();
-        let EventState { ethernet, pci } = &mut *state;
-        ethernet.poll(pci);
+        let EventState { ethernet: current, pci } = &mut *state;
+        current.insert(ethernet).arm(pci);
+    }
+
+    fn interrupt(&'static self) {
+        self.irqs.fetch_add(1, Ordering::Relaxed);
+        if let Some(table) = &self.msix {
+            table.mask(0);
+        }
+        softirq::raise(softirq::TYPE_NET_RX);
+    }
+
+    fn unmask(&self) {
+        if self.irq_enabled.load(Ordering::Acquire) && self.busy.load(Ordering::Acquire) == 0 {
+            if let Some(table) = &self.msix {
+                table.unmask(0);
+            }
+        }
+    }
+
+    fn poll(&self) {
+        {
+            let mut state = self.state.lock();
+            let EventState { ethernet, pci } = &mut *state;
+            if let Some(ethernet) = ethernet {
+                ethernet.poll(pci);
+            }
+        }
+        self.unmask();
+    }
+
+    fn finish_rx(&self, port_bit: u32, more: bool) {
+        if more {
+            self.busy.fetch_or(port_bit, Ordering::AcqRel);
+        } else {
+            self.busy.fetch_and(!port_bit, Ordering::AcqRel);
+        }
+        Self::poll(self);
     }
 }
 
@@ -108,9 +173,39 @@ fn dump(args: &str, out: &mut Output) {
         let _ = writeln!(out, "mlxdump: no card {}", n);
         return;
     };
-    let HcaState { hca, pci, ports, .. } = state;
-    for &(port, rx_qpn, tx_qpn) in ports.iter() {
-        for (kind, qpn) in [("rx", rx_qpn), ("tx", tx_qpn)] {
+    if let Some(events) = state.events {
+        let dev = state.pci.device();
+        let control = dev.find_capability(PCI_CAP_MSIX).map_or(0, |cap| dev.read_config16(u16::from(cap) + 2));
+        let _ = writeln!(out, "events: irq {}, busy {:#x}, enabled {}, MSI-X control {:#06x}",
+            events.irqs.load(Ordering::Relaxed), events.busy.load(Ordering::Relaxed),
+            events.irq_enabled.load(Ordering::Relaxed), control);
+    }
+    let HcaState { eqn, hca, pci, ports, .. } = state;
+    match hca.hcr.with_out(pci, hcr::QUERY_EQ, 0, *eqn) {
+        Ok(()) => {
+            let flags = hca.hcr.outbox.be32(0);
+            let intr = hca.hcr.outbox.u8(0x0d);
+            let _ = writeln!(out, "eq {:#x}: flags {:#010x}, intr {}; full mailbox in dmesg", eqn, flags, intr);
+            eth::dump_qp_mailbox(&hca.hcr.outbox);
+        }
+        Err(e) => {
+            let _ = writeln!(out, "eq {:#x}: QUERY_EQ: {}", eqn, e);
+        }
+    }
+    for &(port, rx_qpn, tx_qpn, rx_cqn, tx_cqn) in ports.iter() {
+        for (kind, qpn, cqn) in [("rx", rx_qpn, rx_cqn), ("tx", tx_qpn, tx_cqn)] {
+            match hca.hcr.with_out(pci, hcr::QUERY_CQ, 0, cqn) {
+                Ok(()) => {
+                    let context = hca.hcr.outbox.be32(0x0c);
+                    let comp_eqn = hca.hcr.outbox.u8(0x17);
+                    let _ = writeln!(out, "port {} {} cqn {:#x}: context {:#010x}, eq {:#x}; full mailbox in dmesg",
+                        port, kind, cqn, context, comp_eqn);
+                    eth::dump_qp_mailbox(&hca.hcr.outbox);
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "port {} {} cqn {:#x}: QUERY_CQ: {}", port, kind, cqn, e);
+                }
+            }
             match hca.hcr.with_out(pci, hcr::QUERY_QP, 0, qpn) {
                 Ok(()) => {
                     let context = hca.hcr.outbox.be32(0x08);
@@ -130,6 +225,8 @@ fn dump(args: &str, out: &mut Output) {
 struct Mlx4Device {
     name: [u8; net::device::ETH_NAME_MAX],
     name_len: usize,
+    events: Option<&'static HcaEvents>,
+    port_bit: u32,
 }
 
 impl Mlx4Device {
@@ -191,10 +288,14 @@ impl NetDriver for Mlx4Device {
             rx.pop_rx();
             queue.enqueue(frame);
         }
-        /* The periodic timer's shortest period is the 10 ms tick. Do not
-         * leave completions waiting for it after a budget-limited pass. */
-        if rounds == RX_BUDGET && rx.peek_rx().is_some() {
+        let more = rounds == RX_BUDGET && rx.peek_rx().is_some();
+        if more {
             softirq::raise(softirq::TYPE_NET_RX);
+        } else {
+            rx.arm();
+        }
+        if let Some(events) = self.events {
+            events.finish_rx(self.port_bit, more);
         }
     }
 }
@@ -231,23 +332,40 @@ fn init_device(dev: &kernel_pci::PciDevice) {
             return;
         }
     };
-    let mut ethernet = match eth::open(&mut hca, &mut pci, &setup) {
+    let msix = msix::MsixTable::new(dev).and_then(|table| {
+        if table.is_ready() && table.table_size() > 1 {
+            Some(Arc::new(table))
+        } else {
+            None
+        }
+    });
+    let (events, irq) = HcaEvents::new(pci.clone(), msix);
+    // One EQ carries asynchronous and completion events, so it uses MSI-X entry 0.
+    let intr = 0;
+    let mut ethernet = match eth::open(&mut hca, &mut pci, &setup, intr) {
         Ok(ethernet) => ethernet,
         Err(_) => {
             kcore::klog!(0, "mlx4: Ethernet bring-up failed");
+            drop(irq);
             fw::close(hca, &mut pci);
             return;
         }
     };
     ethernet.wait_link(&mut hca, &mut pci, 5000);
 
+    let eqn = ethernet.eqn();
+    let ports = core::mem::take(&mut ethernet.ports);
+    if let Some(events) = events {
+        events.start(ethernet);
+    }
     let mut registered = 0;
     let mut qpns = Vec::new();
-    for port in core::mem::take(&mut ethernet.ports) {
+    for port in ports {
         let mac = port.mac();
         let port_number = port.num();
         let (rx_qpn, tx_qpn) = port.qpns();
-        qpns.push((port_number, rx_qpn, tx_qpn));
+        let (rx_cqn, tx_cqn) = port.cqns();
+        qpns.push((port_number, rx_qpn, tx_qpn, rx_cqn, tx_cqn));
         let (rx, tx) = port.into_halves(pci.clone());
         let mut name = [0u8; net::device::ETH_NAME_MAX];
         let name_len = match net::free_eth_name(&mut name) {
@@ -257,7 +375,12 @@ fn init_device(dev: &kernel_pci::PciDevice) {
                 continue;
             }
         };
-        let dev: &'static Mlx4Device = Box::leak(Box::new(Mlx4Device { name, name_len }));
+        let dev: &'static Mlx4Device = Box::leak(Box::new(Mlx4Device {
+            name,
+            name_len,
+            events,
+            port_bit: 1u32 << (port_number - 1),
+        }));
         if net::register(dev.name(), mac, dev, tx, rx).is_none() {
             kcore::klog!(0, "mlx4: cannot register port {}", port_number);
             continue;
@@ -271,19 +394,13 @@ fn init_device(dev: &kernel_pci::PciDevice) {
     }
 
     if registered == 0 {
+        drop(irq);
         fw::close(hca, &mut pci);
         return;
     }
     match hcas() {
         Some(states) => {
             let mut states = states.lock();
-            let events = match HcaEvents::new(ethernet, pci.clone()) {
-                Some(events) => Some(events),
-                None => {
-                    kcore::klog!(0, "mlx4: cannot retain the event queue");
-                    None
-                }
-            };
             let mut event_timer = None;
             if let Some(events) = events {
                 event_timer = match timer::Timer::start_for(kcore::time::Duration::from_millis(1), events, HcaEvents::poll) {
@@ -294,7 +411,7 @@ fn init_device(dev: &kernel_pci::PciDevice) {
                     }
                 };
             }
-            states.push(HcaState { hca, pci, ports: qpns, events, event_timer });
+            states.push(HcaState { hca, pci, eqn, ports: qpns, events, event_timer, irq });
             if states.len() == 1 {
                 if let Ok(cmd) = Command::register("mlxdump", DUMP_HELP, dump) {
                     core::mem::forget(cmd);
@@ -303,7 +420,7 @@ fn init_device(dev: &kernel_pci::PciDevice) {
         }
         None => {
             kcore::klog!(0, "mlx4: cannot retain the HCA state; leaving it running");
-            core::mem::forget((hca, pci, ethernet));
+            core::mem::forget((hca, pci, events, irq));
         }
     }
 }
@@ -312,6 +429,10 @@ pub fn shutdown() {
     if let Some(states) = HCAS.get() {
         for state in states.lock().iter_mut() {
             drop(state.event_timer.take());
+            if let Some(events) = state.events {
+                events.irq_enabled.store(false, Ordering::Release);
+            }
+            drop(state.irq.take());
             if let Some(events) = state.events {
                 let _events = events.state.lock();
             }

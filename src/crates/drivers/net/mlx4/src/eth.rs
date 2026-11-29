@@ -48,12 +48,13 @@ const HEADROOM: u32 = 33;
 const PORT_MTU: u16 = 1526;
 /// Shortest frame sent; the device would pad, padding here is harmless (5.7).
 const MIN_FRAME: usize = 60;
-/// Events mapped to the EQ: CQ error, WQ catastrophic, local catastrophic,
-/// port change, WQ invalid request, WQ access error; not command completion (4.6).
-const EVENT_MASK: u64 = 1 << 0x04 | 1 << 0x05 | 1 << 0x08 | 1 << 0x09 | 1 << 0x10 | 1 << 0x11;
+/// Events mapped to the EQ: completion, CQ error, WQ catastrophic, local
+/// catastrophic, port change, WQ invalid request, WQ access error (4.6).
+const EVENT_MASK: u64 = 1 << 0x00 | 1 << 0x04 | 1 << 0x05 | 1 << 0x08 | 1 << 0x09 | 1 << 0x10 | 1 << 0x11;
 /// CQE opcode of an error completion, and the send opcode (4.7, 5.7).
 const CQE_ERROR: u8 = 0x1e;
 const OP_SEND: u32 = 0x0a;
+const CQ_REQ_NOT: u32 = 2 << 24;
 /// Largest frame the SNP hands over: MTU 1500 + the 14-byte header (5.9).
 pub const MAX_FRAME: usize = 1514;
 /// Sent buffers waiting for `GetStatus` to hand them back, plus frames in
@@ -112,7 +113,7 @@ impl Mtt {
     }
 }
 
-/// The event queue (4.6), polled.
+/// The event queue (4.6), interrupt-driven and polled.
 struct Eq {
     eqn: u32,
     /// PCI I/O's `BarIndex` for the UAR BAR (`Hca::uar_bar`).
@@ -128,6 +129,7 @@ impl Eq {
     /// every 0x80 entries (4.6). Port changes update the port's link state.
     fn poll(&mut self, pci: &mut PciIo, ports: &mut [Port]) {
         let mut n = 0;
+        let mut completion = false;
         loop {
             let e = self.mem.slice((self.ci % EQ_ENTRIES) as usize * EQE, EQE);
             if u32::from(e.u8(0x1f) >> 7) != (self.ci / EQ_ENTRIES) & 1 {
@@ -137,6 +139,7 @@ impl Eq {
             let (kind, sub) = (e.u8(0x01), e.u8(0x03));
             let obj = e.be32(0x04) & 0xff_ffff;
             match kind {
+                0x00 => completion = true,
                 0x09 => {
                     let num = (e.be32(0x0c) >> 28) as u8;
                     let up = match sub {
@@ -161,18 +164,27 @@ impl Eq {
             self.ci = self.ci.wrapping_add(1);
             n += 1;
             if n % 0x80 == 0 {
-                self.doorbell(pci);
+                self.doorbell(pci, false);
             }
         }
-        if n % 0x80 != 0 {
-            self.doorbell(pci);
+        self.doorbell(pci, true);
+        if completion {
+            kcore::softirq::raise(kcore::softirq::TYPE_NET_RX);
         }
     }
 
-    /// Consumer index, not re-armed (4.6), in UAR page eqn / 4 (1.4).
-    fn doorbell(&self, pci: &mut PciIo) {
+    fn arm(&self, pci: &mut PciIo) {
+        self.doorbell(pci, true);
+    }
+
+    /// Consumer index and whether to request an interrupt (4.6), in UAR page eqn / 4 (1.4).
+    fn doorbell(&self, pci: &mut PciIo, req_not: bool) {
         let off = u64::from(self.eqn / 4) * PAGE as u64 + 0x800 + 8 * u64::from(self.eqn % 4);
-        let _ = pci.mem_write32(self.bar, off, (self.ci & 0xff_ffff).to_be());
+        let value = (self.ci & 0xff_ffff) | u32::from(req_not) << 31;
+        if pci.mem_write32(self.bar, off, value.to_be()).is_err() {
+            say!("  EQ {:#x}: doorbell write failed", self.eqn);
+        }
+        wmb();
     }
 }
 
@@ -182,6 +194,10 @@ struct Cq {
     mem: Mem,
     db: Mem,
     ci: u32,
+    uar: u32,
+    uar_bar: u8,
+    cqn: u32,
+    arm_sn: u32,
 }
 
 impl Cq {
@@ -199,6 +215,21 @@ impl Cq {
     fn pop(&mut self) {
         self.ci = self.ci.wrapping_add(1);
         self.db.set_be32(0, self.ci & 0xff_ffff);
+    }
+
+    fn arm(&mut self, pci: &mut PciIo) {
+        self.arm_sn = self.arm_sn.wrapping_add(1);
+        let sn = self.arm_sn & 3;
+        let ci = self.ci & 0xff_ffff;
+        self.db.set_be32(4, (sn << 28) | CQ_REQ_NOT | ci);
+        wmb();
+        let off = u64::from(self.uar) * PAGE as u64 + 0x20;
+        let first = ((sn << 28) | CQ_REQ_NOT | self.cqn).to_be();
+        let second = ci.to_be();
+        let value = u64::from(first) | u64::from(second) << 32;
+        if pci.mem_write64(self.uar_bar, off, value).is_err() {
+            say!("  CQ {:#x}: arm write failed", self.cqn);
+        }
     }
 }
 
@@ -275,11 +306,11 @@ pub struct Eth {
 
 /// Create the shared objects and bring up every Ethernet port (6.1 steps
 /// 15–27). No port at all is `Ok` with an empty list.
-pub fn open(hca: &mut Hca, pci: &mut PciIo, s: &Setup) -> Result<Eth, Fail> {
+pub fn open(hca: &mut Hca, pci: &mut PciIo, s: &Setup, intr: u8) -> Result<Eth, Fail> {
     if !s.rev3 {
         return Err(fail!("data path: needs command interface revision 3 (5.5)"));
     }
-    let sh = shared(hca, pci, s)?;
+    let sh = shared(hca, pci, s, intr)?;
     let mut eth = Eth {
         sh,
         ports: Vec::new(),
@@ -298,9 +329,17 @@ pub fn open(hca: &mut Hca, pci: &mut PciIo, s: &Setup) -> Result<Eth, Fail> {
 }
 
 impl Eth {
-    /// Poll the EQ: port changes and errors (6.3).
+    pub fn arm(&mut self, pci: &mut PciIo) {
+        self.sh.eq.arm(pci);
+    }
+
+    /// Poll the EQ: completions, port changes and errors (6.3).
     pub fn poll(&mut self, pci: &mut PciIo) {
         self.sh.eq.poll(pci, &mut self.ports);
+    }
+
+    pub fn eqn(&self) -> u32 {
+        self.sh.eq.eqn
     }
 
     /// Port changes arrive as events (MAP_EQ worked); otherwise the caller
@@ -544,7 +583,7 @@ fn is_ethernet(hca: &mut Hca, pci: &mut PciIo, s: &Setup, p: &PortInfo) -> Resul
 }
 
 /// 6.1 steps 15–18: object numbers, EQ, special QPs, memory region.
-fn shared(hca: &mut Hca, pci: &mut PciIo, s: &Setup) -> Result<Shared, Fail> {
+fn shared(hca: &mut Hca, pci: &mut PciIo, s: &Setup, intr: u8) -> Result<Shared, Fail> {
     let (cap, t) = (&s.cap, &s.prof.t);
     if cap.entry[fw::MTT] != 8 {
         return Err(fail!("MTT entry size {} is not 8 bytes (4.2); stopping", cap.entry[fw::MTT]));
@@ -566,7 +605,7 @@ fn shared(hca: &mut Hca, pci: &mut PciIo, s: &Setup) -> Result<Shared, Fail> {
         return Err(fail!("queues of {RX_ENTRIES} entries exceed the device's limits; stopping"));
     }
     let mut mtt = Mtt { mem: hca.mtt_mem(), entry: 8, next: s.prof.first_free_mtt, end: t[fw::MTT].count };
-    trace!("  objects: PD {pd:#x}, UAR page {uar:#x}, EQ {eqn:#x}, first MTT {}", mtt.next);
+    trace!("  objects: PD {pd:#x}, UAR page {uar:#x}, EQ {eqn:#x}, intr {intr}, first MTT {}", mtt.next);
 
     // 4.6: the EQ, every entry hardware-owned for the first pass.
     let mem = hca.lend(pci, "EQ", EQ_ENTRIES as usize * EQE)?;
@@ -578,6 +617,7 @@ fn shared(hca: &mut Hca, pci: &mut PciIo, s: &Setup) -> Result<Shared, Fail> {
     m.zero();
     m.set_be32(0x00, 0x0000_0900);
     m.set_u8(0x0c, fw::log2(u64::from(EQ_ENTRIES)) as u8);
+    m.set_u8(0x0d, intr);
     set_mtt(m, 0x1b, 0x1c, off);
     let r = hca.hcr.with_in(pci, hcr::SW2HW_EQ, 0, eqn);
     hca.cmd(r)?;
@@ -779,7 +819,7 @@ fn cq(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, cqn: u32, n: u32, db: Mem
     for i in 0..n as usize {
         mem.set_u8(i * CQE + 0x1f, mem.u8(i * CQE + 0x1f) | 0x80);
     }
-    Ok(Cq { n, mem, db, ci: 0 })
+    Ok(Cq { n, mem, db, ci: 0, uar: sh.uar, uar_bar: hca.uar_bar, cqn, arm_sn: 0 })
 }
 
 /// The context values that differ between the two QPs (4.8.4).
@@ -919,6 +959,10 @@ impl Port {
 
     pub fn qpns(&self) -> (u32, u32) {
         (self.rx_qpn, self.tx_qpn)
+    }
+
+    pub fn cqns(&self) -> (u32, u32) {
+        (self.rx_cq.cqn, self.tx_cq.cqn)
     }
 
     pub fn link_up(&self) -> bool {
@@ -1071,13 +1115,15 @@ impl Port {
 
 impl Port {
     pub fn into_halves(self, pci: PciIo) -> (RxPort, TxPort) {
-        let rx = RxPort {
+        let mut rx = RxPort {
             num: self.num,
             rx_cq: self.rx_cq,
             rx_db: self.rx_db,
             rx_bufs: self.rx_bufs,
             rx_prod: self.rx_prod,
+            pci: pci.clone(),
         };
+        rx.arm();
         let tx = TxPort {
             num: self.num,
             uar: self.uar,
@@ -1103,9 +1149,14 @@ pub struct RxPort {
     rx_db: Mem,
     rx_bufs: Mem,
     rx_prod: u32,
+    pci: PciIo,
 }
 
 impl RxPort {
+    pub fn arm(&mut self) {
+        self.rx_cq.arm(&mut self.pci);
+    }
+
     pub fn peek_rx(&mut self) -> Option<(Mem, usize)> {
         loop {
             let e = self.rx_cq.peek()?;
