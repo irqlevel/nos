@@ -769,8 +769,9 @@ heapbench: 200 ms a run, on 1 CPU and on 4
 CPUs: both pinned ends of `tls::pinned` -- a server and a client, each with
 a key made for the run -- in one kernel, over a pipe in memory, so that
 nothing is measured but the handshake, the crypto and the sessions' own
-work. ipcnet's links between hosts are such sessions, and the kernel has no
-SSE: which suite is cheapest is this command's to say.
+work. ipcnet's links between hosts are such sessions; ChaCha20-Poly1305 runs
+on the crypto crate's assembly in the kernel's SIMD sections, and the command
+shows which suite is cheapest on this machine.
 
 ```
 $ insmod /tlsbench.ko
@@ -789,6 +790,27 @@ the two agreed on is checked to be the one asked for (`Session::suite`).
 `tests/tlsbench.py [--arch ...] [--mb N] [--cpus N]` boots nos with it and
 prints what it said; the numbers above are the AX41's, under KVM
 (docs/tls.md, "What it costs").
+
+Two hosts can also be measured over TCP, with and without TLS. Start the
+server first, then the client; `ipcnet id` prints the fingerprint each side
+pins the other by:
+
+```
+server$ tlsbench listen mb=64 peer=<client fingerprint>
+client$ tlsbench connect=10.77.0.95 mb=64 peer=<server fingerprint>
+server$ tlsbench raw listen mb=64
+client$ tlsbench raw connect=10.77.0.95 mb=64
+```
+
+The default NIC is `eth3`, the port `39241`; `nic=` and `port=` change them.
+TLS reads `/etc/ipc/tls/identity.pem` unless `id=` names another PEM holding a
+private key and a certificate. Both ends use bulk TCP buffers and the same
+20-ms RTO floor as ipcnet; `rto=20..200` changes that floor for a diagnostic
+run. The client sends the requested amount, the server
+sends it back, and each side checks every received byte and prints its own
+send and receive rates. `raw` measures exactly the same stream without a TLS
+session around it, separating TCP from the pinned session and from ipcnet's
+message framing.
 
 ## ipcnet
 

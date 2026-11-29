@@ -55,6 +55,7 @@ const VENDOR: u16 = 0x15b3;
 const DEVICES: [u16; 2] = [0x1003, 0x1007];
 const PCI_CAP_MSIX: u8 = 0x11;
 const RX_BUDGET: usize = 64;
+const POLL_MS: u64 = 1;
 
 struct HcaState {
     hca: fw::Hca,
@@ -239,6 +240,15 @@ impl Mlx4Device {
          * with no new frame to call it, so poll both directions. */
         softirq::raise_mask((1 << softirq::TYPE_NET_RX) | (1 << softirq::TYPE_NET_TX));
     }
+
+    fn poll_task(dev: &'static Mlx4Device) {
+        /* A task's sleep reaches the local timer: Timer's 10 ms tick made
+         * small bursts wait milliseconds for their next completion. */
+        while !kcore::task::stopping() {
+            Self::wake_queues(dev);
+            kcore::task::sleep(kcore::time::Duration::from_millis(POLL_MS));
+        }
+    }
 }
 
 impl NetDriver for Mlx4Device {
@@ -385,9 +395,12 @@ fn init_device(dev: &kernel_pci::PciDevice) {
             kcore::klog!(0, "mlx4: cannot register port {}", port_number);
             continue;
         }
-        match timer::Timer::start_for(kcore::time::Duration::from_millis(1), dev, Mlx4Device::wake_queues) {
-            Some(timer) => timer.leak(),
-            None => kcore::klog!(0, "mlx4: {}: cannot start the receive poll", dev.name()),
+        match kcore::task::spawn_for("mlx4/poll", dev, Mlx4Device::poll_task) {
+            Some(task) => core::mem::forget(task),
+            None => match timer::Timer::start_for(kcore::time::Duration::from_millis(POLL_MS), dev, Mlx4Device::wake_queues) {
+                Some(timer) => timer.leak(),
+                None => kcore::klog!(0, "mlx4: {}: cannot start the receive poll", dev.name()),
+            },
         }
         registered += 1;
         kcore::klog!(0, "mlx4: port {} registered as {}", port_number, dev.name());

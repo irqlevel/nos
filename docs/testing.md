@@ -1132,6 +1132,8 @@ on each, a `Cluster` name, and `ipc ping` is what goes between them:
   end that dialed and at the end that accepted (the accepting end's once
   kept the 200 every connection starts with, and waited out each of its
   losses ten times as long);
+- `tlsbench` over the same two kernels' TCP: one megabyte each way through
+  raw TCP and through a pinned TLS session, every received byte checked;
 - a name nobody has there bounced back (`Gone`), and messages past the
   echo's mailbox (`Full`), every other one answered whole;
 - under 5% loss and a jittered delay, every message and every megabyte

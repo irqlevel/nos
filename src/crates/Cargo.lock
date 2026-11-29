@@ -870,8 +870,10 @@ dependencies = [
  "crypto",
  "kcore",
  "kmod",
+ "netwire",
  "tls",
  "web",
+ "zeroize",
 ]
 
 [[package]]

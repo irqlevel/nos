@@ -1,10 +1,12 @@
 #![no_std]
 
-//! tlsbench: what TLS 1.3 costs this machine's CPUs. Both pinned ends of
-//! `tls::pinned` -- a server and a client, each with a key of its own made
-//! for the run -- in one kernel, over a pipe in memory: nothing measured but
-//! the handshake, the crypto and the session's own work. ipcnet's links
-//! between hosts are such sessions (plans/ipc.md, I4). ChaCha20-Poly1305
+//! tlsbench: what TLS 1.3 costs this machine's CPUs, locally and over TCP.
+//! The local run has both pinned ends of `tls::pinned` -- a server and a
+//! client, each with a key of its own made for the run -- in one kernel,
+//! over a pipe in memory: nothing measured but the handshake, the crypto
+//! and the session's own work. The network run compares the same session
+//! between hosts with raw TCP. ipcnet's links are such sessions too
+//! (plans/ipc.md, I4). ChaCha20-Poly1305
 //! runs on CRYPTOGAMS' assembly in the kernel's SIMD sections (the crypto
 //! crate), the AES-GCM suites on RustCrypto's portable code; which is
 //! cheapest here is this command's to say -- and, last, what the cipher
@@ -21,6 +23,13 @@
 //! each way -- the sender encrypting in one task, the receiver decrypting in
 //! another, as two hosts would, each on a CPU of its own where there are
 //! two. The suite the two agreed on is checked to be the one asked for.
+//!
+//! Two hosts can be compared over TCP, with and without TLS:
+//!
+//!     tlsbench listen peer=<client fingerprint>
+//!     tlsbench connect=10.77.0.95 peer=<server fingerprint>
+//!     tlsbench raw listen
+//!     tlsbench raw connect=10.77.0.95
 
 extern crate alloc;
 
@@ -38,7 +47,9 @@ use kcore::sync::{Event, Mutex};
 use kcore::time::{boot_time_ns, Duration};
 use tls::pinned::{Client, Fingerprint, Flush, Read, Recv, Server, Socket, Suite, HANDSHAKE_MS};
 
-const HELP: &str = "tlsbench [mb=16] [suite=aes128|aes256|chacha] - time TLS 1.3 here, both pinned ends over memory";
+mod network;
+
+const HELP: &str = "tlsbench [mb=N] [suite=...] | [raw] listen|connect=IP [id=PEM] [peer=FP] [nic=eth3]";
 const _: () = assert!(HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it short");
 
 const MB: u64 = 1 << 20;
@@ -186,20 +197,35 @@ fn serve((server, end, total, seen): (Arc<Server>, End, u64, Arc<Seen>)) {
     let _ = s.close(WAIT_MS);
 }
 
+trait BenchWrite {
+    fn write_chunk(&mut self, data: &[u8], max_pending: usize) -> bool;
+    fn flush_chunk(&mut self, wait_ms: u64) -> Flush;
+}
+
+impl<S: Socket, E: tls::pinned::End> BenchWrite for tls::pinned::Session<S, E> {
+    fn write_chunk(&mut self, data: &[u8], max_pending: usize) -> bool {
+        tls::pinned::Session::write(self, data, max_pending)
+    }
+
+    fn flush_chunk(&mut self, wait_ms: u64) -> Flush {
+        tls::pinned::Session::flush(self, wait_ms)
+    }
+}
+
 /// `total` bytes through the session `s`, a chunk at a time, all of it out.
-fn send_all<E: tls::pinned::End>(s: &mut tls::pinned::Session<End, E>, total: u64) -> bool {
+fn send_all<W: BenchWrite>(s: &mut W, total: u64) -> bool {
     let chunk = [0x5Au8; CHUNK];
     let mut sent = 0u64;
     while sent < total {
         let n = CHUNK.min((total - sent) as usize);
-        while !s.write(&chunk[..n], MAX_PENDING) {
-            if s.flush(WAIT_MS) == Flush::Failed {
+        while !s.write_chunk(&chunk[..n], MAX_PENDING) {
+            if s.flush_chunk(WAIT_MS) == Flush::Failed {
                 return false;
             }
         }
         sent += n as u64;
     }
-    s.flush(WAIT_MS) == Flush::Done
+    s.flush_chunk(WAIT_MS) == Flush::Done
 }
 
 /// The two ends' keys, made for the run.
@@ -359,6 +385,9 @@ fn aead_alone(mb: u64, size: usize, aad: &[u8], what: &str, out: &mut Output) ->
 }
 
 fn run(args: &str, out: &mut Output) -> Result<(), String> {
+    if args.split_whitespace().any(|word| word == "listen" || word.starts_with("connect=")) {
+        return network::run(args, out);
+    }
     let mut mb = DEFAULT_MB;
     let mut suites: Vec<Suite> = Suite::ALL.to_vec();
     for word in args.split_whitespace() {
