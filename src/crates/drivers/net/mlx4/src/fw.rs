@@ -110,7 +110,7 @@ pub fn quiesce(hca: &mut Hca, pci: &mut PciIo) {
 
 /// Take the ownership semaphore (1.5), with INTx off first (1.7).
 fn claim(pci: &mut PciIo) -> Result<(), Fail> {
-    // 1.7: a polling driver: INTx disabled, no MSI.
+    // 1.7: the command interface is polled; INTx is disabled. MSI-X is set up after the reset below.
     if let Ok(cmd) = pci.read_config16(0x04) {
         let _ = pci.write_config16(0x04, cmd | (1 << 10));
     }
