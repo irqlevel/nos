@@ -102,17 +102,22 @@ def make_key(tmp, name):
 
 
 def rootfs(tmp, arch, name, key, peers):
-    """A root for host `name`: ipcnet.ko, the key and certificate `key` as
-    its own, and hosts.toml naming `peers` -- (name, address, fingerprint)
-    each."""
+    """A root for host `name`: ipcnet.ko and tlsbench.ko, the key and
+    certificate `key` as its own, and hosts.toml naming `peers` -- (name,
+    address, fingerprint) each."""
     rootdir = os.path.join(tmp, "root-" + name)
     os.makedirs(os.path.join(rootdir, "etc", "ipc", "tls"))
-    ko = os.path.join(ROOT, "out", arch, "modules", "ipcnet.ko")
-    if not os.path.exists(ko):
-        sys.exit("no %s -- build the tree first" % ko)
-    shutil.copy(ko, rootdir)
+    for module in ("ipcnet", "tlsbench"):
+        ko = os.path.join(ROOT, "out", arch, "modules", module + ".ko")
+        if not os.path.exists(ko):
+            sys.exit("no %s -- build the tree first" % ko)
+        shutil.copy(ko, rootdir)
     shutil.copy(key[0], os.path.join(rootdir, "etc", "ipc", "tls", "key.pem"))
     shutil.copy(key[1], os.path.join(rootdir, "etc", "ipc", "tls", "cert.pem"))
+    with open(os.path.join(rootdir, "etc", "ipc", "tls", "identity.pem"), "wb") as identity:
+        for path in key[:2]:
+            with open(path, "rb") as part:
+                identity.write(part.read())
     entries = ",\n  ".join('"%s %s %s"' % p for p in peers)
     with open(os.path.join(rootdir, "etc", "ipc", "hosts.toml"), "w") as f:
         f.write('# ipc-test.py\nname = "%s"\ncluster = "%s"\npeers = [\n  %s,\n]\n' % (name, CLUSTER, entries))
@@ -314,6 +319,22 @@ def main():
         out = b.run("tcpstat")
         check("and b's, a's among them, which b accepted", links(out) and all("floor=20" in l for l in links(out)),
               out)
+
+        # -- the network benchmark, with and without the pinned session --
+        for name, sh in (("a", a), ("b", b)):
+            check("tlsbench loads on %s" % name, "loaded" in sh.run("insmod /tlsbench.ko"))
+        for raw in (True, False):
+            mode = "raw " if raw else ""
+            pin_server = "" if raw else " peer=" + fp("a")
+            pin_client = "" if raw else " peer=" + fp("b")
+            t, box = in_thread(lambda: b.run("tlsbench %slisten mb=1 nic=eth0%s" % (mode, pin_server)))
+            time.sleep(1)
+            client = a.run("tlsbench %sconnect=%s mb=1 nic=eth0%s" % (mode, ip(1), pin_client))
+            t.join()
+            server = box["r"]
+            what = "raw TCP" if raw else "pinned TLS"
+            check("tlsbench: %s both ways, every byte checked" % what,
+                  "client sent 1 MB" in client and "server received 1 MB" in server, client + "\n" + server)
 
         # -- bounces --
         r = ping(a, "nobody@b", "count=3")

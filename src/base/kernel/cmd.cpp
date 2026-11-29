@@ -1472,7 +1472,7 @@ static void cmd_sched(const char* args, stdlib::Printer& con)
 static void cmd_profile(const char* args, stdlib::Printer& con)
 {
     static const ulong DEFAULT_MS = 1000;
-    static const ulong MAX_MS = 2000;
+    static const ulong MAX_MS = 30000;
 
     const char* end;
     const char* tok = stdlib::next_token(args, end);

@@ -12,8 +12,11 @@ kmod = { path = "../../../base/kmod" }
 kcore = { path = "../../../base/kcore" }
 # Both pinned ends, server and client, as ipcnet's links will be.
 tls = { path = "../../../layers/tls", features = ["pinned"] }
-# The two ends' keys and certificates, made at each run.
+# Keys and certificates for the local ends and the network benchmark.
 web = { path = "../../../common/net/web" }
+# A peer's address and the identity read for a network run.
+netwire = { path = "../../../common/net/netwire" }
+zeroize = { version = "1", default-features = false }
 # The cipher alone: the crypto crate's ChaCha20-Poly1305, which the suites
 # run on, and RustCrypto's, which they ran on before it.
 crypto = { path = "../../../base/crypto" }

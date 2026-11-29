@@ -518,7 +518,7 @@ enum Turn {
     NeedRead,
     /// The session is up, with nothing of the client's left to process.
     Ready,
-    Data,
+    Data(usize),
     /// The client's close_notify: it says no more, and the session can
     /// still be written to and closed (TLS 1.3, RFC 8446 6.1).
     PeerClosed,
@@ -759,29 +759,41 @@ impl<S: Socket, E: End> Session<S, E> {
     }
 
     /// One turn of the state machine: `app_out`, when given, encrypted once
-    /// the session can, and taken.
-    fn turn(&mut self, app_out: &mut Option<&[u8]>) -> Turn {
+    /// the session can, and taken. Plaintext goes straight to `read_out` as
+    /// far as it fits; only the rest waits in `plain` for the next read.
+    fn turn(&mut self, app_out: &mut Option<&[u8]>, mut read_out: Option<&mut [u8]>) -> Turn {
         let Self { conn, incoming, used, pending, plain, .. } = self;
         let UnbufferedStatus { mut discard, state } = conn.process(&mut incoming[..*used]);
         let turn = match state {
             Err(e) => Turn::Failed(e),
             Ok(ConnectionState::ReadTraffic(mut traffic)) => {
-                let mut turn = Turn::Data;
+                let mut taken = 0;
+                let mut turn = Turn::Data(0);
                 while let Some(record) = traffic.next_record() {
                     match record {
                         Ok(record) => {
                             discard += record.discard;
-                            if plain.try_reserve(record.payload.len()).is_err() {
+                            let direct = read_out.as_ref().map_or(0, |out| out.len() - taken).min(record.payload.len());
+                            if direct != 0 {
+                                let out = read_out.as_deref_mut().expect("a direct read has an output");
+                                out[taken..taken + direct].copy_from_slice(&record.payload[..direct]);
+                                taken += direct;
+                            }
+                            let rest = &record.payload[direct..];
+                            if plain.try_reserve(rest.len()).is_err() {
                                 turn = Turn::NoMemory;
                                 break;
                             }
-                            plain.extend_from_slice(record.payload);
+                            plain.extend_from_slice(rest);
                         }
                         Err(e) => {
                             turn = Turn::Failed(e);
                             break;
                         }
                     }
+                }
+                if matches!(turn, Turn::Data(_)) {
+                    turn = Turn::Data(taken);
                 }
                 turn
             }
@@ -865,7 +877,7 @@ impl<S: Socket, E: End> Session<S, E> {
                     None => return Err(Refused::Io),
                 }
             }
-            match self.turn(&mut None) {
+            match self.turn(&mut None, None) {
                 Turn::Ready => return self.admitted(),
                 Turn::NeedRead => {
                     let wait = left_ms(until);
@@ -878,7 +890,7 @@ impl<S: Socket, E: End> Session<S, E> {
                         Recv::Failed => return Err(Refused::Io),
                     }
                 }
-                Turn::Progress | Turn::Data => {}
+                Turn::Progress | Turn::Data(_) => {}
                 /* A client with nothing to say sends its Finished and its
                  * close_notify in one flight, and rustls says it closed
                  * before it says the session is up: a handshake done, a
@@ -955,8 +967,9 @@ impl<S: Socket, E: End> Session<S, E> {
             if self.failed {
                 return Read::Failed;
             }
-            match self.turn(&mut None) {
-                Turn::Data | Turn::Progress => {}
+            match self.turn(&mut None, Some(buf)) {
+                Turn::Data(n) if n != 0 => return Read::Data(n),
+                Turn::Data(_) | Turn::Progress => {}
                 Turn::Ready | Turn::NeedRead => {
                     let wait = left_ms(until);
                     if wait == 0 {
@@ -1015,9 +1028,9 @@ impl<S: Socket, E: End> Session<S, E> {
         let mut out = Some(data);
         let mut why = Failure::Stuck;
         for _ in 0..MAX_TURNS {
-            match self.turn(&mut out) {
+            match self.turn(&mut out, None) {
                 Turn::Ready if out.is_none() => return true,
-                Turn::Ready | Turn::Progress | Turn::Data => {}
+                Turn::Ready | Turn::Progress | Turn::Data(_) => {}
                 /* What it said before is in `plain`, still to be read; from
                  * here on it says nothing more */
                 Turn::PeerClosed => self.closed = true,

@@ -20,7 +20,9 @@ Profiler::Profiler()
     {
         cpu_[i].records = nullptr;
         cpu_[i].count = 0;
+        cpu_[i].seen = 0;
         cpu_[i].dropped = 0;
+        cpu_[i].random = 0;
         cpu_[i].pmu_armed = false;
     }
 }
@@ -77,10 +79,14 @@ bool Profiler::start()
         return false;
     }
 
+    static const ulong SEED_MIX = 0x9E3779B97F4A7C15UL;
+    ulong seed = hal::read_cycle_counter();
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
         cpu_[i].count = 0;
+        cpu_[i].seen = 0;
         cpu_[i].dropped = 0;
+        cpu_[i].random = seed + (i + 1) * SEED_MIX;
     }
 
     /* Asked once, on the CPU running the shell: the answer is a property of
@@ -101,11 +107,13 @@ void Profiler::finish()
 void Profiler::stop()
 {
     active_ = false;
+    CpuTable::get_instance().synchronize("profiler stop");
 
     /* Each CPU disarms its own counter on its next tick -- the control
        registers are per CPU and cannot be written from here. Until then it
        keeps overflowing, and sample() drops what arrives because Active is
-       already false. */
+       already false. synchronize() above has waited out a sampler that had
+       already entered, so report() cannot race a reservoir replacement. */
 }
 
 void Profiler::tick(Context* ctx)
@@ -153,13 +161,30 @@ void Profiler::sample(Context* ctx)
     if (cpu.records == nullptr)
         return;
 
-    if (cpu.count >= SAMPLES_PER_CPU)
+    static const ulong RANDOM_MUL = 6364136223846793005UL;
+    static const ulong RANDOM_ADD = 1442695040888963407UL;
+
+    /* A full buffer is a reservoir, not the end of the window: the n-th
+       sample replaces a random retained one with probability CAP/n, so the
+       samples left are a uniform view of the whole run at the same memory
+       cost. The filter is applied only when the report is read. */
+    if (cpu.seen != (ulong)-1)
+        cpu.seen++;
+    ulong slot;
+    if (cpu.seen <= SAMPLES_PER_CPU)
+        slot = cpu.seen - 1;
+    else
     {
+        /* Past capacity every sample displaces an old one or is not kept
+           itself: one sample no longer represented either way. */
         cpu.dropped++;
-        return;
+        cpu.random = cpu.random * RANDOM_MUL + RANDOM_ADD;
+        slot = cpu.random % cpu.seen;
+        if (slot >= SAMPLES_PER_CPU)
+            return;
     }
 
-    Record& record = cpu.records[cpu.count];
+    Record& record = cpu.records[slot];
 
     Task* task = Task::try_get_current_task();
     record.pid = (task != nullptr) ? task->pid_ : 0;
@@ -171,7 +196,8 @@ void Profiler::sample(Context* ctx)
     record.depth = 1 + StackTrace::capture_from_sp(ctx->get_frame_pointer(),
         ctx->get_orig_rsp(), &record.frame[1], MAX_DEPTH - 1);
 
-    cpu.count++;
+    if (slot == cpu.count)
+        cpu.count++;
 }
 
 static const char* symbol_name(const char* name)
@@ -221,6 +247,8 @@ void Profiler::report(stdlib::Printer& printer, ulong pid_filter, ulong chain_li
 
     ulong chain_count = 0;
     ulong total = 0;
+    ulong offered = 0;
+    ulong stored = 0;
     ulong dropped = 0;
     ulong cpus = 0;
     ulong unfolded = 0;
@@ -236,6 +264,8 @@ void Profiler::report(stdlib::Printer& printer, ulong pid_filter, ulong chain_li
         if (cpu.count != 0)
             cpus++;
 
+        offered += cpu.seen;
+        stored += cpu.count;
         dropped += cpu.dropped;
 
         for (ulong s = 0; s < cpu.count; s++)
@@ -322,6 +352,9 @@ void Profiler::report(stdlib::Printer& printer, ulong pid_filter, ulong chain_li
        with interrupts off appears ever. */
     printer.printf("%lu samples on %lu cpus, %lu dropped, source %s\n",
         total, cpus, dropped, use_pmu_ ? hal::pmu_name() : "tick");
+    if (offered > stored)
+        printer.printf("full window: %lu samples offered, a uniform reservoir of up to %lu kept per cpu\n",
+            offered, (ulong)SAMPLES_PER_CPU);
 
     if (total == 0)
     {

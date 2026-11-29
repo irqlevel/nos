@@ -8,10 +8,11 @@ console is a network socket.
 ```
 > profile                    # 1000 ms, every task, the 8 hottest chains
 > profile 2000 all 3         # 2 s, every task, 3 chains -- fits one screen
+> profile 30000 all 3        # 30 s, the longest window
 > profile 500 12             # 500 ms, only pid 12
 ```
 
-The window is 1–2000 ms. `all` is how a chain count is given without a pid
+The window is 1–30000 ms. `all` is how a chain count is given without a pid
 filter: on a console with no scrollback the third argument is the one that
 matters, and it should not require inventing a pid.
 
@@ -41,7 +42,13 @@ already off — so there is no lock anywhere on this path and nothing to
 contend for. An NMI cannot be nested by another NMI on the same CPU, so that
 holds for the counter path too. Buffers hold 1024 samples per CPU (one
 second at the counter rate, ten at the tick rate) and are allocated only for
-the CPUs that are actually running. They are kept for the life of the kernel
+the CPUs that are actually running. Once a buffer is full, each new sample
+replaces a random retained one with probability `1024 / seen`: a uniform
+reservoir represents the whole window, including activity after the first
+second, without growing memory with the requested duration. The report says
+how many samples were offered when this has happened; percentages are
+estimates from the retained samples rather than an exact census. They are
+kept for the life of the kernel
 rather than freed on stop: a CPU can be inside `sample()` having already
 passed the active check when another CPU stops the run, and freeing
 underneath it would be a use-after-free for the sake of reclaiming a
@@ -114,9 +121,11 @@ CPU then arms **its own** counter on its next tick — the control registers
 are per CPU and cannot be written from anywhere else. Once armed, that CPU's
 tick stops sampling, so nothing is counted twice.
 
-`Stop()` just clears the flag. Each CPU disarms its own counter on its next
-tick; until then it keeps overflowing and `sample()` drops what arrives. An
-overflow in flight when the counter is disarmed is still this profiler's, so
+`Stop()` clears the flag and waits out any sampler already entered on another
+CPU before the report reads (and a reservoir may replace) its records. Each
+CPU disarms its own counter on its next tick; until then it keeps overflowing
+and `sample()` drops what arrives. An overflow in flight when the counter is
+disarmed is still this profiler's, so
 the "armed" flag is set *before* the counter and cleared *after* it —
 load-bearing on AMD without PerfMonV2, where the overflow is recognised by
 the sign bit of a counter that keeps whatever value it stopped at, and where
@@ -155,9 +164,9 @@ backtrace prints, so the two read alike, and the offset points just past the
 call that led there.
 
 Limits are reported rather than hidden: the header carries the total, the
-number of CPUs that contributed, and how many samples were dropped because a
-per-CPU buffer filled; a line is printed if more distinct chains were seen
-than the 128 the table holds.
+number of CPUs that contributed, and how many samples the reservoir did not
+retain; a following line gives the total offered over the full window. A line
+is printed if more distinct chains were seen than the 128 the table holds.
 
 Two empty-report cases are worth knowing:
 
