@@ -82,9 +82,10 @@ private:
     Profiler(const Profiler& other) = delete;
     Profiler& operator=(const Profiler& other) = delete;
 
-    /* One second per CPU at the counter rate, ten at the tick rate. Buffers
-       are allocated for the CPUs that are actually running, so the cost is
-       the machine's real width rather than MAX_CPUS. */
+    /* One second per CPU at the counter rate, ten at the tick rate, before
+       the reservoir starts replacing old samples. Buffers are allocated for
+       the CPUs that are actually running, so the cost is the machine's real
+       width rather than MAX_CPUS. */
     static const ulong SAMPLES_PER_CPU = 1024;
 
     /* How many distinct call chains a report can hold, and how many it
@@ -106,7 +107,9 @@ private:
     {
         Record* records;
         ulong count;
+        ulong seen;
         ulong dropped;
+        ulong random;
 
         /* Written only by its own CPU, from its own tick. */
         bool pmu_armed;
