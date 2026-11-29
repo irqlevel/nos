@@ -1250,8 +1250,9 @@ On 2026-11-29 the shared asynchronous/completion EQ started using MSI-X entry
 registered before `SW2HW_EQ`. The EQ and RX CQ are armed with `REQ_NOT`; an
 interrupt masks entry 0 and raises the receive softirq. A per-port busy mask
 keeps it masked while budget-exhausted passes requeue themselves, and the 10
-ms timer remains only a fallback. Ping between two IRQ-driven nodes printed 0
-ms instead of 9--19 ms. Thirty-second single-sender runs in both directions
+ms timer remains only a fallback. With per-exchange ping events, two
+concurrent ping runs answered 5/5 each with RTTs of 0.026--0.129 ms instead of
+9--19 ms. Thirty-second single-sender runs in both directions
 sent 23.6--23.9 million frames and delivered 23.3--23.6 million (9.4--9.5
 Gbit/s), with zero failed sends. The three-direction TCP/TLS bulk ring answered
 32/32 on every hop and reached 9--14 MB/s.
