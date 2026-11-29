@@ -73,7 +73,9 @@ impl Mem {
 
     fn at<T>(&self, off: usize) -> *mut T {
         assert!(off.checked_add(core::mem::size_of::<T>()).is_some_and(|end| end <= self.len));
-        unsafe { self.host.as_ptr().add(off).cast() }
+        let ptr = unsafe { self.host.as_ptr().add(off).cast::<T>() };
+        assert!((ptr as usize) % core::mem::align_of::<T>() == 0);
+        ptr
     }
 
     pub fn u8(&self, off: usize) -> u8 {
@@ -97,11 +99,11 @@ impl Mem {
     }
 
     pub fn set_be16(&self, off: usize, v: u16) {
-        self.write(off, &v.to_be_bytes());
+        unsafe { self.at::<u16>(off).write_volatile(v.to_be()) }
     }
 
     pub fn set_be32(&self, off: usize, v: u32) {
-        self.write(off, &v.to_be_bytes());
+        unsafe { self.at::<u32>(off).write_volatile(v.to_be()) }
     }
 
     pub fn set_be64(&self, off: usize, v: u64) {

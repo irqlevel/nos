@@ -1219,7 +1219,7 @@ On 2026-11-28, firmware 2.42.5000 brought up both ports at 10G; static /31
 IPv4, ARP, ICMP to the gateway, a peer host and the internet, and root SSH
 logins through the first port passed. The firmware refused the TX QP's FPP bit
 at INIT2RTR despite advertising PORT_REMAP; the driver retries that transition
-without it. Reboot and link recovery remain to be exercised.
+without it. Link recovery remains to be exercised.
 
 On the same day's three-server VLAN 3515 stand, private IPv4 on the second
 port (`eth3`) and three-way `ipcnet` passed. The 10 ms timer originally capped
@@ -1230,13 +1230,26 @@ single-sender run reached 9.9 Gbit/s with one doorbell per batch. IPC/TLS bulk
 echo reached 7--10 MB/s in the two directions, with every answer checked.
 Linux-to-Linux load on the same VLAN passed 20 seconds with zero TX errors.
 
-Those are not a claim of sustained 10G. Long full-speed and paced runs still
-produce a TX error CQE (`0x02`, vendor `0x6d`) and the QP enters the firmware
-error state. `mlxdump [n]` reads the live QP contexts after such a failure;
-the first error is logged with its WQE, and consumer handling advances to the
-CQE's index rather than assuming one WQE per CQE. The cause of that error is
-still open, so NBS must not be offered on this driver as production storage
-networking yet.
+Long full-speed and paced runs used to produce a TX error CQE (`0x02`, vendor
+`0x6d`) and put the QP into the firmware error state. The byte-wise volatile
+publication of `owner_opcode` and the doorbell records was the cause:
+`Mem::set_be16` and `Mem::set_be32` now each do one aligned volatile store.
+Doorbell records occupy separate 64-byte cache lines, EQ events are polled
+after boot, and `mlxdump` reads the QP context from mailbox offset `0x08`.
+
+With those changes, 30-second full-speed runs in all three directions sent
+23.5--24.0 million frames with zero TX errors and live ping afterwards; every
+receiver delivered 97--99% of them (about 9.4 Gbit/s). A 30-second 100k-pps
+run and a four-sender run had no TX errors either, and the three-direction
+TCP/TLS bulk ring answered 32/32 on every hop. A `ptr::copy` payload
+experiment then cut full-speed TX to 1.1 million frames in 30 seconds; scalar
+volatile copies restored 23.9 million and were kept instead.
+
+The `.149` receiver still has a bottleneck in the paced and four-sender
+modes: 885,171 of 2,999,914 and 5.84 million of 20.34 million frames arrived,
+respectively, although its single-sender full-speed receive was above 97%.
+NBS also needs a longer TCP/storage soak before this driver is offered as
+production storage networking.
 
 ### `netload-test.py` -- the receive path, the frame pool, a module on both
 
