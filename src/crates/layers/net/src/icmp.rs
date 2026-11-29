@@ -5,10 +5,11 @@
 //! a broadcast, or to somebody else's address, is what turns a host into an
 //! amplifier for someone else's flood.
 
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::nic::Nic;
-use kcore::sync::SpinLock;
+use kcore::sync::{Event, SpinLock};
 use kcore::time;
 use kcore::klog;
 
@@ -25,19 +26,30 @@ const MAX_FRAME: usize = 1514;
 /// Per-subsystem trace level (kernel/trace.h: ICMP_LL)
 const ICMP_LL: u32 = 5;
 
+const MAX_EXCHANGES: usize = 16;
+
 #[derive(Clone, Copy)]
 struct Reply {
     valid: bool,
-    id: u16,
-    seq: u16,
     at_ns: u64,
     /// When the request this would answer went out
     sent_ns: u64,
 }
 
-pub struct Icmp {
-    /// The one echo exchange in flight: what was sent, and what came back
+struct Waiter {
+    id: u16,
+    seq: u16,
+    event: Event,
     reply: SpinLock<Reply>,
+}
+
+pub struct EchoExchange<'a> {
+    owner: &'a Icmp,
+    waiter: Arc<Waiter>,
+}
+
+pub struct Icmp {
+    waiters: SpinLock<[Option<Arc<Waiter>>; MAX_EXCHANGES]>,
 
     echo_req_rx: AtomicU64,
     echo_reply_tx: AtomicU64,
@@ -64,8 +76,7 @@ pub struct Stats {
 impl Icmp {
     pub fn new() -> Option<Icmp> {
         Some(Icmp {
-            reply: SpinLock::new(
-                Reply { valid: false, id: 0, seq: 0, at_ns: 0, sent_ns: 0 })?,
+            waiters: SpinLock::new(core::array::from_fn(|_| None))?,
             echo_req_rx: AtomicU64::new(0),
             echo_reply_tx: AtomicU64::new(0),
             echo_reply_tx_fail: AtomicU64::new(0),
@@ -112,11 +123,18 @@ impl Icmp {
             (icmp::ECHO_REQUEST, 0) => self.answer_echo(nic, frame, packet, msg),
             (icmp::ECHO_REPLY, 0) => {
                 self.echo_reply_rx.fetch_add(1, Ordering::Relaxed);
-                let mut reply = self.reply.lock();
-                reply.valid = true;
-                reply.id = icmp::id(msg);
-                reply.seq = icmp::seq(msg);
-                reply.at_ns = time::boot_time_ns();
+                let waiter = {
+                    let waiters = self.waiters.lock();
+                    waiters.iter().flatten().find(|w| w.id == icmp::id(msg) && w.seq == icmp::seq(msg)).cloned()
+                };
+                if let Some(waiter) = waiter {
+                    {
+                        let mut reply = waiter.reply.lock();
+                        reply.valid = true;
+                        reply.at_ns = time::boot_time_ns();
+                    }
+                    waiter.event.signal();
+                }
             }
             (icmp::DEST_UNREACH, code) => {
                 self.rx_other.fetch_add(1, Ordering::Relaxed);
@@ -199,13 +217,13 @@ impl Icmp {
 
     /// An echo request to `dst`, with the payload `ping` expects back.
     pub fn send_echo_request(&self, nic: &Nic, arp: &ArpTable, dst: u32, id: u16, seq: u16)
-        -> bool
+        -> Option<EchoExchange<'_>>
     {
         /* Off-subnet destinations are reached through the gateway; one
          * nothing answers for is not pinged at all. */
         let dst_mac = match arp.destination(nic, dst) {
             Some(mac) => mac,
-            None => return false,
+            None => return None,
         };
 
         let msg_len = ICMP_HDR_LEN + PAYLOAD_LEN;
@@ -221,38 +239,69 @@ impl Icmp {
         }
         icmp::write(&mut frame[at..], icmp::ECHO_REQUEST, 0, id, seq, msg_len);
 
+        let waiter = Arc::new(Waiter {
+            id,
+            seq,
+            event: Event::new()?,
+            reply: SpinLock::new(Reply { valid: false, at_ns: 0, sent_ns: 0 })?,
+        });
         {
-            let mut reply = self.reply.lock();
-            reply.valid = false;
+            let registered = waiter.clone();
+            let mut waiters = self.waiters.lock();
+            let slot = waiters.iter_mut().find(|slot| slot.is_none())?;
+            *slot = Some(registered);
+        }
+        let exchange = EchoExchange { owner: self, waiter };
+        {
+            let mut reply = exchange.waiter.reply.lock();
             reply.sent_ns = time::boot_time_ns();
         }
 
-        let ok = nic.send_raw(&frame[..frame_len]);
-        if ok {
+        if nic.send_raw(&frame[..frame_len]) {
             self.echo_req_tx.fetch_add(1, Ordering::Relaxed);
+            Some(exchange)
+        } else {
+            None
         }
-        ok
     }
+}
 
-    /// The round trip of the reply to (id, seq), or None once the timeout
-    /// passes with none.
-    pub fn wait_reply(&self, id: u16, seq: u16, timeout_ms: u64) -> Option<u64> {
+impl EchoExchange<'_> {
+    /// The round trip of this exchange, or None once the timeout passes.
+    pub fn wait_reply(self, timeout_ms: u64) -> Option<u64> {
         let deadline = time::boot_time_ns() + timeout_ms * kcore::consts::NS_PER_MS;
-
-        while time::boot_time_ns() < deadline {
+        loop {
             {
-                let mut reply = self.reply.lock();
-                if reply.valid && reply.id == id && reply.seq == seq {
+                let mut reply = self.waiter.reply.lock();
+                if reply.valid {
                     reply.valid = false;
                     return Some(reply.at_ns.saturating_sub(reply.sent_ns));
                 }
             }
-            kcore::task::sleep_ms(10);
+            let now = time::boot_time_ns();
+            if now >= deadline {
+                return None;
+            }
+            kcore::softirq::raise(kcore::softirq::TYPE_NET_RX);
+            self.waiter.event.wait_for(time::Duration::from_nanos(deadline - now));
         }
-
-        None
     }
+}
 
+impl Drop for EchoExchange<'_> {
+    fn drop(&mut self) {
+        let removed = {
+            let mut waiters = self.owner.waiters.lock();
+            waiters
+                .iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|waiter| Arc::ptr_eq(waiter, &self.waiter)))
+                .and_then(|slot| slot.take())
+        };
+        drop(removed);
+    }
+}
+
+impl Icmp {
     pub fn stats(&self) -> Stats {
         Stats {
             echo_req_rx: self.echo_req_rx.load(Ordering::Relaxed),

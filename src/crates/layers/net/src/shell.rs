@@ -326,14 +326,20 @@ pub fn ping(args: &str, out: &mut Output) {
     let mut received = 0;
 
     for seq in 0..ROUNDS {
-        if !icmp.send_echo_request(&dev.as_nic(), arp, dst, id, seq) {
-            let _ = writeln!(out, "send failed seq={}", seq);
-        } else if let Some(rtt_ns) = icmp.wait_reply(id, seq, TIMEOUT_MS) {
-            let _ = writeln!(out, "reply from {}: seq={} time={} ms",
-                host, seq, rtt_ns / 1_000_000);
-            received += 1;
-        } else {
-            let _ = writeln!(out, "request timeout seq={}", seq);
+        match icmp.send_echo_request(&dev.as_nic(), arp, dst, id, seq) {
+            None => {
+                let _ = writeln!(out, "send failed seq={}", seq);
+            }
+            Some(exchange) => match exchange.wait_reply(TIMEOUT_MS) {
+                Some(rtt_ns) => {
+                    let _ = writeln!(out, "reply from {}: seq={} time={}.{:03} ms",
+                        host, seq, rtt_ns / 1_000_000, (rtt_ns % 1_000_000) / 1_000);
+                    received += 1;
+                }
+                None => {
+                    let _ = writeln!(out, "request timeout seq={}", seq);
+                }
+            },
         }
 
         if seq + 1 < ROUNDS {
