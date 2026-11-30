@@ -2440,7 +2440,40 @@ fn written(s: &State, piece: usize) -> Vec<u8> {
     }
 }
 
+/// A late attach after a writer's detach: refused by the token the detach
+/// released, not left to chance in the random command streams.
+fn detach_releases_token() -> Result<(), String> {
+    let commands = [
+        Command::Init { cluster: [7; 16], name: String::from("nbs"), host: String::from("a"), member: 1 },
+        Command::Add { host: String::from("b"), member: 2 },
+        Command::Add { host: String::from("c"), member: 3 },
+        Command::DeviceAdd { host: String::from("a"), ident: String::from("disk:a0"), slots: 8 },
+        Command::DeviceAdd { host: String::from("b"), ident: String::from("disk:b0"), slots: 8 },
+        Command::DeviceAdd { host: String::from("c"), ident: String::from("disk:c0"), slots: 8 },
+        Command::VolumeCreate { name: String::from("v"), size_mib: 1, host: String::from("a") },
+        Command::Attach { name: String::from("v"), host: String::from("a"), writable: true, force: false, token: 42,
+                          expect: 0 },
+        Command::Detach { name: String::from("v"), host: String::from("a"), generation: 1, token: 0 },
+        Command::Attach { name: String::from("v"), host: String::from("a"), writable: true, force: false, token: 42,
+                          expect: 0 },
+    ];
+    let mut s = State::new();
+    let mut m = Model { next_device: 1, next_volume: 1, next_generation: 1, ..Model::default() };
+    for (i, cmd) in commands.iter().enumerate() {
+        let got = s.apply_command(i as u64 + 1, cmd);
+        let (want, _) = m.apply(Some(cmd));
+        if got != want {
+            return Err(format!("detach token step {}: {:?} answered {:?}, the model {:?}", i + 1, cmd, got, want));
+        }
+        if i + 1 == commands.len() && want != Answer::Refused(Refusal::Stale) {
+            return Err(String::from("detach token scenario does not ask a stale attach"));
+        }
+    }
+    Ok(())
+}
+
 pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
+    detach_releases_token()?;
     let mut r = Rng::new(mix(seed, 0x6e62_7366));
     let mut fresh = 0x1000;
     let mut s = State::new();

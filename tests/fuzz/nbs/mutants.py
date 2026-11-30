@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The nbs fuzzer's mutants: one rule of NBS's metadata
-(src/crates/common/storage/nbsmeta), of its chunk server's engine
+(src/crates/common/storage/nbsmeta), of the digest checks it shares
+(src/crates/common/cluster/rsmkit), of its chunk server's engine
 (src/crates/common/storage/nbscs), of their wire (nbswire) or of the client
 (nbsclient) taken out at a time, and the gate
 (`nbs-fuzz gate`) must fail -- a rule the gate does not catch the loss of is
@@ -66,7 +67,7 @@ MUTANTS = [
      'if v.writer.is_some() || !v.readers.is_empty() {\n                return Err(Refusal::Attached);',
      'if false {\n                return Err(Refusal::Attached);'),
     ('divergence_said', "a digest not the member's own said",
-     'nbsmeta/src/snapshot.rs',
+     '../cluster/rsmkit/src/lib.rs',
      '            Some((_, mine)) => {\n                if self.diverged.is_none() {',
      '            Some((_, mine)) => {\n                if false && self.diverged.is_none() {'),
     ('free_list_checked', "a snapshot's free list held to its chunks",
@@ -278,8 +279,8 @@ MUTANTS = [
     # The writer's own (N8): caught by the cluster target
     ('attach_token', "a writer's attach asked again answered with the generation it gave",
      'nbsmeta/src/storage.rs',
-     '            if let Some(w) = v.writer.as_ref().filter(|w| token != 0 && w.token == token && w.host == host) {\n                return Ok((w.generation, false));\n            }\n            if !force {',
-     '            if !force {'),
+     '            if let Some(w) = v.writer.as_ref().filter(|w| token != 0 && w.token == token && w.host == host) {\n                return Ok((w.generation, false));\n            }\n',
+     ''),
     ('down_by_writer', "a replica taken out only by the volume's writer now",
      'nbsmeta/src/storage.rs',
      'if v.writer.as_ref().is_none_or(|w| w.generation != generation) {',
@@ -396,8 +397,8 @@ MUTANTS = [
      '        let known = r.known;'),
     ('write_marked_at_mark', "a write's count of the joins of its set begun taken as it is marked",
      'nbscs/src/store.rs',
-     '            dev.fail();\n            return Err(Error::Io);\n        }\n        Ok(joins)\n',
-     '            dev.fail();\n            return Err(Error::Io);\n        }\n        Ok(joins.max(self.joins_begun(c.epoch.set)))\n'),
+     '        Ok(joins)\n',
+     '        Ok(joins.max(self.joins_begun(c.epoch.set)))\n'),
     ('joiner_fences', "a joiner fenced at its set's volumes' newest generations before its join begins",
      'nbswire/src/copy.rs',
      '        if store.fence_of(volume) >= generation {\n            continue;\n        }',
