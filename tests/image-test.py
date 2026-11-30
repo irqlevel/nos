@@ -583,7 +583,9 @@ grep -E '^(BootOrder|BootNext|Boot0001|Boot006B)' efi-off
 command -v ip > /dev/null ||
     { echo "no ip here (iproute2): a builder image older than the Dockerfile -- docker build -t nos-builder ."; exit 1; }
 here_dev=$(ip -4 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
-echo "here: ip=$(ip -4 -o addr show dev "$here_dev" scope global | awk '{ print $4; exit }') gw=$(ip -4 route show default | sed -n 's/.* via \([0-9.]*\).*/\1/p' | head -n 1)"
+here_mode=static
+[ -z "$(ip -4 route show dev "$here_dev" proto dhcp)" ] || here_mode=dhcp
+echo "here: ip=$(ip -4 -o addr show dev "$here_dev" scope global | awk '{ print $4; exit }') gw=$(ip -4 route show default | sed -n 's/.* via \([0-9.]*\).*/\1/p' | head -n 1) mode=$here_mode"
 disk_install network > disk-network.out 2>&1 || { cat disk-network.out; exit 1; }
 cat disk-network.out
 disk_install update --network-here > disk-here.out 2>&1 || { cat disk-here.out; exit 1; }
@@ -1048,15 +1050,17 @@ def run_disk(tmp, linux, key, want):
     nettoml3 = linux.read("disk-nettoml3.out")
     got = nettoml_values(nettoml3)
     said = dict(word.split("=", 1) for word in here[0][len("here: "):].split()) if len(here) == 1 else {}
-    check("update --network-here writes the address, gateway and DNS server this Linux has to /etc/net.toml",
-          said != {} and got.get("ip") == said.get("ip") and got.get("gw") == said.get("gw") and "dns" in got,
-          here + [nettoml3])
+    static = said.get("mode") == "static" and got.get("ip") == said.get("ip") and got.get("gw") == said.get("gw")
+    dhcp = said.get("mode") == "dhcp" and got.get("dhcp") == "true" and "ip" not in got and "gw" not in got
+    check("update --network-here preserves this Linux's static address or DHCP, and its DNS server",
+          said != {} and (static or dhcp) and "dns" in got, here + [nettoml3])
     check("and leaves the kernel parameters as they were",
           "nos_cmdline=udpshell=9000" in linux.read("disk-grubenv3.out").splitlines(), linux.read("disk-grubenv3.out"))
     network = linux.read("disk-network.out")
     words = network.strip().splitlines()[-1].split() if network.strip() else []
-    check("network says the same, as the dialog offers it",
-          words == ["ip=%s" % got.get("ip"), "gw=%s" % got.get("gw"), "dns=%s" % got.get("dns")], network + nettoml3)
+    check("network says the same current address, as the dialog offers it",
+          said != {} and words == ["ip=%s" % said.get("ip"), "gw=%s" % said.get("gw"), "dns=%s" % got.get("dns")],
+          network + nettoml3)
     refused = [line for line in out.splitlines() if line.startswith("network refused: ")]
     check("nos-install refuses what the kernel would refuse of a network, and ip= in --cmdline, before writing",
           len(refused) == 8 and not any(line.startswith("network refused: no,") for line in refused) and
