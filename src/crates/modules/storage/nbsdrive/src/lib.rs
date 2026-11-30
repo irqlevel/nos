@@ -341,11 +341,12 @@ impl Drive {
         Some(Done { tag, ok, data })
     }
 
-    /// One turn of the session: what comes in the next `wait_ns` -- and
-    /// whatever else is there then -- fed to it, and its time kept.
+    /// One turn of the session: what comes in the next `wait_ns`, at most
+    /// `TURN_NS` -- and whatever else is there then -- fed to it, and its
+    /// time kept.
     pub fn turn(&mut self, wait_ns: u64) {
         let mut out = Vec::new();
-        if let Some(m) = self.mb.recv(Duration::from_nanos(wait_ns)) {
+        if let Some(m) = self.mb.recv(Duration::from_nanos(wait_ns.min(TURN_NS))) {
             self.feed(&m, &mut out);
             while let Some(m) = self.mb.try_recv() {
                 self.feed(&m, &mut out);

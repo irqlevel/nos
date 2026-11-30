@@ -82,6 +82,13 @@ struct Window
 ulong read_window(const TraceRing& ring, u64 from, ulong want, const Select& select, u32 cpu,
     TraceRing::Record* out, u64& complete_from);
 
+/* Up to `want` records that `select` keeps of ring indices [from, to), oldest
+   first. `next` is the first raw index not read, `kept` how many `out` holds.
+   False when the ring no longer holds a record of the range, or the range is
+   invalid: a caller paging a fixed snapshot must say so, not skip it. */
+bool read_page(const TraceRing& ring, u64 from, u64 to, ulong want, const Select& select, u32 cpu,
+    TraceRing::Record* out, u64& next, ulong& kept);
+
 /* The next record of `windows` (`count` of them) by cycle count, oldest
    first, the first window's of two as old: false when they are spent. */
 bool merge_next(Window* windows, ulong count, const TraceRing::Record*& out);

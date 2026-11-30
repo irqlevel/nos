@@ -14,6 +14,19 @@
 #include <hal/irqchip.h>
 #include <mm/new.h>
 
+static const u32 FILE_OPEN_WRITE = 1;
+static const u32 FILE_OPEN_CREATE = 2;
+static const u32 FILE_OPEN_EXCLUSIVE = 8;
+
+extern "C" {
+ulong kernel_file_open_flags(ulong owner, const char* path, ulong path_len, u32 flags);
+long kernel_file_pwrite_grow(ulong file, u64 offset, const void* data, ulong len);
+int kernel_file_fsync(ulong file);
+void kernel_file_close(ulong file);
+int kernel_file_remove(const char* path, ulong path_len);
+int kernel_dir_create(const char* path, ulong path_len);
+}
+
 namespace kernel
 {
 namespace tp
@@ -1284,6 +1297,7 @@ u64 cleared_at[MAX_CPUS] = {};
 /* What `trace show` prints at most, and by default. */
 const ulong SHOW_MAX = 4096;
 const ulong SHOW_DEFAULT = 50;
+const ulong TRACE_PATH_MAX = 256;
 
 /* Every command's: making and freeing rings, reading them, clearing. Task
    context only; emit() never takes it. A function's static: the link refuses
@@ -1292,6 +1306,35 @@ Mutex& control()
 {
     static Mutex m;
     return m;
+}
+
+/* One paged dump: fixed ring heads, and the next raw index of each CPU. The
+   selection and clock are kept with it, so later pages cannot change either. */
+struct DumpCursor
+{
+    u64 id;
+    u64 epoch;
+    ulong only;
+    ulong page_len;
+    Select select;
+    u64 next[MAX_CPUS];
+    u64 end[MAX_CPUS];
+    u64 complete[MAX_CPUS];
+    u64 now_cycles;
+    ulong now_ns;
+};
+
+DumpCursor paged_dump = {};
+bool paged_dump_active = false;
+bool paged_dump_busy = false;
+u64 dump_serial = 0;
+u64 rings_epoch = 0;
+
+/* Under control(). */
+void forget_paged_dump()
+{
+    paged_dump_active = false;
+    paged_dump_busy = false;
 }
 
 bool valid_ring_kib(ulong kib)
@@ -1324,6 +1367,8 @@ void swap_rings(TraceRing* fresh[MAX_CPUS], RingSet* set)
         cleared_at[i] = 0;
     }
     RingSet* old = ring_set;
+    rings_epoch++;
+    forget_paged_dump();
     ring_set = set;
     /* The new pointers seen by every CPU before the interrupt that tells
        this one it is out of any write into an old ring. */
@@ -1750,6 +1795,416 @@ void dump_record(stdlib::Printer& con, const TraceRing::Record& r, ulong ns)
     con.printf("}}\n");
 }
 
+class FilePrinter final : public stdlib::Printer
+{
+public:
+    FilePrinter()
+        : file_(0)
+        , offset_(0)
+        , used_(0)
+        , failed_(false)
+    {
+    }
+
+    bool open(const char* path)
+    {
+        if (file_ != 0)
+            return false;
+        if (stdlib::str_len(path) >= 6 && stdlib::mem_cmp(path, "/logs/", 6) == 0
+            && kernel_dir_create("/logs", 5) != 0)
+        {
+            failed_ = true;
+            return false;
+        }
+        const u32 flags = FILE_OPEN_WRITE | FILE_OPEN_CREATE | FILE_OPEN_EXCLUSIVE;
+        file_ = kernel_file_open_flags(0, path, stdlib::str_len(path), flags);
+        failed_ = file_ == 0;
+        return !failed_;
+    }
+
+    PRINTF_FORMAT(2, 3) void printf(const char* fmt, ...) override
+    {
+        va_list args;
+        va_start(args, fmt);
+        v_printf(fmt, args);
+        va_end(args);
+    }
+
+    PRINTF_FORMAT(2, 0) void v_printf(const char* fmt, va_list args) override
+    {
+        char text[256];
+        const int len = stdlib::vsn_printf(text, sizeof(text), fmt, args);
+        if (len < 0)
+        {
+            failed_ = true;
+            return;
+        }
+        append(text, (ulong)len);
+    }
+
+    void print_string(const char* s) override
+    {
+        append(s, stdlib::str_len(s));
+    }
+
+    void write(const char* buf, size_t len) override
+    {
+        append(buf, len);
+    }
+
+    void backspace() override
+    {
+    }
+
+    bool good() const
+    {
+        return file_ != 0 && !failed_;
+    }
+
+    ulong bytes() const
+    {
+        return (ulong)offset_;
+    }
+
+    bool finish()
+    {
+        if (file_ == 0)
+            return false;
+        flush();
+        if (!failed_ && kernel_file_fsync(file_) != 0)
+            failed_ = true;
+        kernel_file_close(file_);
+        file_ = 0;
+        return !failed_;
+    }
+
+private:
+    void append(const char* data, ulong len)
+    {
+        while (len != 0 && !failed_)
+        {
+            if (used_ == sizeof(buffer_))
+                flush();
+            if (failed_)
+                break;
+            const ulong room = sizeof(buffer_) - used_;
+            const ulong n = (len < room) ? len : room;
+            stdlib::mem_cpy(buffer_ + used_, data, n);
+            used_ += n;
+            data += n;
+            len -= n;
+        }
+    }
+
+    void flush()
+    {
+        if (used_ == 0 || failed_)
+            return;
+        if (offset_ > ~(u64)0 - used_)
+        {
+            failed_ = true;
+            return;
+        }
+        const long wrote = kernel_file_pwrite_grow(file_, offset_, buffer_, used_);
+        if (wrote != (long)used_)
+        {
+            failed_ = true;
+            return;
+        }
+        offset_ += used_;
+        used_ = 0;
+    }
+
+    ulong file_;
+    u64 offset_;
+    ulong used_;
+    bool failed_;
+    char buffer_[4096];
+};
+
+void dump_window(stdlib::Printer& con, ulong records, u64 start, ulong limit_cpu, u64 now_cycles,
+    ulong now_ns, bool paging, u64 cursor, bool more)
+{
+    con.printf("{\"window\":{\"records\":%lu,\"complete_from\":", records);
+    if (start == COMPLETE_NEVER)
+        con.printf("null,\"cpu\":%lu", limit_cpu);
+    else if (start == 0)
+        con.printf("0,\"cpu\":null");
+    else
+        con.printf("%lu,\"cpu\":%lu", record_ns(start, now_cycles, now_ns), limit_cpu);
+    if (paging)
+    {
+        if (more)
+            con.printf(",\"cursor\":%lu,\"more\":true", cursor);
+        else
+            con.printf(",\"cursor\":null,\"more\":false");
+    }
+    con.printf("}}\n");
+}
+
+struct DumpPage
+{
+    ulong records;
+    bool more;
+    u64 id;
+    u64 now_cycles;
+    ulong now_ns;
+    bool raw_left[MAX_CPUS];
+};
+
+bool snapshot_cursor(DumpCursor& cursor, ulong only, const Select& select, stdlib::Printer& con)
+{
+    now_point(cursor.now_cycles, cursor.now_ns);
+    stdlib::AutoLock lock(control());
+    cursor.only = only;
+    cursor.select = select;
+    cursor.epoch = rings_epoch;
+    for (ulong cpu = 0; cpu < MAX_CPUS; cpu++)
+    {
+        TraceRing* ring = __atomic_load_n(&rings[cpu], __ATOMIC_ACQUIRE);
+        if (ring == nullptr || (only != MAX_CPUS && cpu != only))
+            continue;
+        const u64 head = ring->head();
+        const u64 cleared = cleared_at[cpu];
+        if (head <= cleared)
+            continue;
+        const u64 cap = ring->capacity();
+        const u64 oldest = (head > cap) ? head - cap : 0;
+        const u64 start = (cleared > oldest) ? cleared : oldest;
+        cursor.next[cpu] = start;
+        cursor.end[cpu] = head;
+        if (start == cleared)
+            continue;
+        TraceRing::Record first;
+        if (!ring->read(start, first))
+        {
+            con.printf("trace: cpu %lu's ring moved while its snapshot was made; try again\n", cpu);
+            return false;
+        }
+        cursor.complete[cpu] = first.cycles;
+    }
+    return true;
+}
+
+DumpCursor* new_cursor(ulong only, const Select& select, ulong page_len, bool external, u64& id,
+    stdlib::Printer& con)
+{
+    id = 0;
+    auto fresh = static_cast<DumpCursor*>(mm::alloc(sizeof(DumpCursor), TAG));
+    if (fresh == nullptr)
+    {
+        con.printf("trace: no memory for a dump cursor\n");
+        return nullptr;
+    }
+    *fresh = {};
+    fresh->page_len = page_len;
+    if (!snapshot_cursor(*fresh, only, select, con))
+    {
+        mm::free(fresh);
+        return nullptr;
+    }
+    if (!external)
+        return fresh;
+
+    stdlib::AutoLock lock(control());
+    if (fresh->epoch != rings_epoch)
+    {
+        con.printf("trace: the rings changed while the snapshot was made; try again\n");
+        mm::free(fresh);
+        return nullptr;
+    }
+    dump_serial++;
+    if (dump_serial == 0)
+        dump_serial = 1;
+    fresh->id = dump_serial;
+    id = fresh->id;
+    paged_dump = *fresh;
+    paged_dump_active = true;
+    paged_dump_busy = false;
+    mm::free(fresh);
+    return &paged_dump;
+}
+
+bool valid_page_cursor(DumpCursor& cursor, bool external, u64 expected, stdlib::Printer& con)
+{
+    if (!external)
+        return true;
+    if (paged_dump_active && &cursor == &paged_dump && cursor.id == expected)
+        return true;
+    con.printf("trace: no active dump cursor %lu; start another paged dump\n", expected);
+    return false;
+}
+
+void rewind_page(DumpCursor& cursor, const u64 before[MAX_CPUS])
+{
+    for (ulong cpu = 0; cpu < MAX_CPUS; cpu++)
+        cursor.next[cpu] = before[cpu];
+}
+
+bool collect_page(DumpCursor& cursor, ulong take, bool external, u64 expected, Window windows[MAX_CPUS],
+    u64 before[MAX_CPUS], ulong& total, bool& lost, DumpPage& page, stdlib::Printer& con)
+{
+    total = 0;
+    lost = false;
+    stdlib::AutoLock lock(control());
+    if (!valid_page_cursor(cursor, external, expected, con))
+        return false;
+    if (external && paged_dump_busy)
+    {
+        con.printf("trace: dump cursor %lu is already being read\n", expected);
+        return false;
+    }
+    if (cursor.epoch != rings_epoch)
+    {
+        con.printf("trace: dump cursor %lu is stale: the rings were cleared or made again\n", expected);
+        lost = true;
+        return false;
+    }
+
+    page.id = cursor.id;
+    page.now_cycles = cursor.now_cycles;
+    page.now_ns = cursor.now_ns;
+    for (ulong cpu = 0; cpu < MAX_CPUS; cpu++)
+    {
+        windows[cpu] = {};
+        windows[cpu].complete_from = cursor.complete[cpu];
+        before[cpu] = cursor.next[cpu];
+        page.raw_left[cpu] = cursor.next[cpu] != cursor.end[cpu];
+    }
+    if (take == 0)
+        return true;
+
+    for (ulong cpu = 0; cpu < MAX_CPUS; cpu++)
+    {
+        if (cursor.next[cpu] == cursor.end[cpu])
+            continue;
+        TraceRing* ring = __atomic_load_n(&rings[cpu], __ATOMIC_ACQUIRE);
+        if (ring == nullptr)
+        {
+            con.printf("trace: cpu %lu's ring is gone before the dump finished\n", cpu);
+            rewind_page(cursor, before);
+            lost = true;
+            return false;
+        }
+        auto records = static_cast<TraceRing::Record*>(mm::alloc(take * sizeof(TraceRing::Record), TAG));
+        if (records == nullptr)
+        {
+            con.printf("trace: no memory to read cpu %lu for the next page\n", cpu);
+            rewind_page(cursor, before);
+            return false;
+        }
+        windows[cpu].records = records;
+        u64 next;
+        ulong kept;
+        if (!read_page(*ring, cursor.next[cpu], cursor.end[cpu], take, cursor.select, (u32)cpu,
+                records, next, kept))
+        {
+            con.printf("trace: cpu %lu was overwritten before the dump reached index %lu; start another dump\n",
+                cpu, next);
+            rewind_page(cursor, before);
+            lost = true;
+            return false;
+        }
+        cursor.next[cpu] = next;
+        page.raw_left[cpu] = next != cursor.end[cpu];
+        windows[cpu].count = kept;
+        total += kept;
+    }
+    if (external)
+        paged_dump_busy = true;
+    return true;
+}
+
+bool dump_page(DumpCursor& cursor, ulong take, bool header, bool emit, bool external, bool close_when_done,
+    u64 expected, stdlib::Printer& out, FilePrinter* file, DumpPage& page, stdlib::Printer& con)
+{
+    Window windows[MAX_CPUS] = {};
+    u64 before[MAX_CPUS];
+    ulong total;
+    bool lost;
+    if (!collect_page(cursor, take, external, expected, windows, before, total, lost, page, con))
+    {
+        release_windows(windows);
+        if (external && lost)
+        {
+            stdlib::AutoLock lock(control());
+            if (paged_dump_active && paged_dump.id == expected)
+                forget_paged_dump();
+        }
+        return false;
+    }
+
+    page.records = (total < take) ? total : take;
+    page.more = total > take;
+    for (ulong cpu = 0; cpu < MAX_CPUS && !page.more; cpu++)
+        page.more = page.raw_left[cpu];
+
+    if (header)
+    {
+        ulong limit_cpu;
+        const u64 start = window_start(windows, MAX_CPUS, limit_cpu);
+        dump_window(out, page.records, start, limit_cpu, page.now_cycles, page.now_ns,
+            external, page.id, page.more);
+    }
+    ulong taken = 0;
+    const TraceRing::Record* r;
+    while (taken < page.records && merge_next(windows, MAX_CPUS, r))
+    {
+        if (emit)
+            dump_record(out, *r, record_ns(r->cycles, page.now_cycles, page.now_ns));
+        taken++;
+        if (file != nullptr && !file->good())
+            break;
+    }
+    const bool merged_all = taken == page.records;
+    if (!merged_all)
+        con.printf("trace: a page merge ended before its record count; the page was not committed\n");
+    const bool commit = (file == nullptr || file->good()) && merged_all;
+
+    bool valid = true;
+    {
+        stdlib::AutoLock lock(control());
+        valid = valid_page_cursor(cursor, external, expected, con);
+        if (valid)
+        {
+            if (!commit)
+                rewind_page(cursor, before);
+            else
+            {
+                for (ulong cpu = 0; cpu < MAX_CPUS; cpu++)
+                {
+                    Window& w = windows[cpu];
+                    if (w.next < w.count)
+                        cursor.next[cpu] = w.records[w.next].index;
+                }
+            }
+            if (external && take != 0)
+                paged_dump_busy = false;
+            if (external && close_when_done && commit && !page.more)
+                forget_paged_dump();
+        }
+    }
+    release_windows(windows);
+    return valid && commit;
+}
+
+bool skip_dump_records(DumpCursor& cursor, ulong left, bool external, u64 expected,
+    stdlib::Printer& con, ulong& skipped)
+{
+    skipped = 0;
+    while (skipped < left)
+    {
+        const ulong take = (left - skipped < SHOW_MAX) ? left - skipped : SHOW_MAX;
+        DumpPage page;
+        if (!dump_page(cursor, take, false, false, external, false, expected, con, nullptr, page, con))
+            return false;
+        skipped += page.records;
+        if (page.records == 0 || !page.more)
+            break;
+    }
+    return true;
+}
+
 void dump(stdlib::Printer& con, ulong count, ulong only, const Select& select)
 {
     Window windows[MAX_CPUS];
@@ -1776,13 +2231,7 @@ void dump(stdlib::Printer& con, ulong count, ulong only, const Select& select)
     ulong skip = (total > count) ? total - count : 0;
     ulong limit_cpu;
     u64 start = window_start(windows, MAX_CPUS, limit_cpu);
-    con.printf("{\"window\":{\"records\":%lu,\"complete_from\":", total - skip);
-    if (start == COMPLETE_NEVER)
-        con.printf("null,\"cpu\":%lu}}\n", limit_cpu);
-    else if (start == 0)
-        con.printf("0,\"cpu\":null}}\n");
-    else
-        con.printf("%lu,\"cpu\":%lu}}\n", record_ns(start, now_cycles, now_ns), limit_cpu);
+    dump_window(con, total - skip, start, limit_cpu, now_cycles, now_ns, false, 0, false);
 
     const TraceRing::Record* r;
     ulong taken = 0;
@@ -2314,20 +2763,37 @@ struct Left
 {
     ulong dropped;  /* words past WORDS_MAX */
     ulong cut;      /* words longer than WORD_LEN - 1 */
+    bool bad_file;
 };
 
 /* The words of a line, WORDS_MAX of them at most, each cut to WORD_LEN - 1;
    what did not fit is counted into left, for whole() to refuse the line
    by. They used to be dropped and cut without a word: `trace on` of
    seventeen events turned on sixteen. */
-ulong split(const char* args, char words[WORDS_MAX][WORD_LEN], Left& left)
+ulong split(const char* args, char words[WORDS_MAX][WORD_LEN], Left& left, char* file_word = nullptr)
 {
     ulong n = 0;
     ulong dropped = 0;
     ulong cut = 0;
+    bool bad_file = false;
+    if (file_word != nullptr)
+        file_word[0] = '\0';
     const char* end;
     for (const char* tok = stdlib::next_token(args, end); tok; tok = stdlib::next_token(end, end))
     {
+        const ulong token_len = (ulong)(end - tok);
+        if (file_word != nullptr && n > 0 && stdlib::str_cmp(words[0], "dump") == 0 && token_len >= 5
+            && stdlib::mem_cmp(tok, "file=", 5) == 0)
+        {
+            if (file_word[0] != '\0' || token_len == 5 || token_len - 5 >= TRACE_PATH_MAX)
+                bad_file = true;
+            else
+            {
+                stdlib::mem_cpy(file_word, tok, token_len);
+                file_word[token_len] = '\0';
+            }
+            continue;
+        }
         char token[WORDS_MAX * WORD_LEN];
         if ((ulong)(end - tok) >= sizeof(token))
             cut++;
@@ -2363,6 +2829,7 @@ ulong split(const char* args, char words[WORDS_MAX][WORD_LEN], Left& left)
     }
     left.dropped = dropped;
     left.cut = cut;
+    left.bad_file = bad_file;
     return n;
 }
 
@@ -2371,6 +2838,11 @@ ulong split(const char* args, char words[WORDS_MAX][WORD_LEN], Left& left)
    that did part of what was typed. */
 bool whole(const Left& left, stdlib::Printer& con)
 {
+    if (left.bad_file)
+    {
+        con.printf("trace: dump takes one file=/absolute/path, of at most %lu path characters\n", TRACE_PATH_MAX - 1);
+        return false;
+    }
     if (left.dropped == 0 && left.cut == 0)
         return true;
 
@@ -2549,12 +3021,22 @@ void boot_on(const char* list)
 }
 
 /* show's, dump's and latency's arguments: [n] [cpu=N] [event|group|all...]
-   [field=value...]. */
+   [field=value...]. dump also takes offset=/len=/cursor= and a file= word
+   split() kept whole. */
 struct WindowArgs
 {
     ulong count;
     ulong only;
     Select select;
+    bool count_set;
+    bool selection_set;
+    bool offset_set;
+    bool len_set;
+    bool cursor_set;
+    ulong offset;
+    ulong length;
+    ulong cursor;
+    char file[TRACE_PATH_MAX];
 };
 
 /* A number as a field filter takes one: decimal, or hex after 0x. */
@@ -2665,13 +3147,36 @@ bool field_filter(const char* name, const char* value, Select& select, stdlib::P
    that is none of n (1 up; SHOW_MAX at most, more taken as it), cpu=N of a
    running CPU, or what `trace on` takes: a word that names nothing is a
    mistake to say, not a filter that silently matches nothing. */
-bool window_args(char words[WORDS_MAX][WORD_LEN], ulong n, WindowArgs& out, stdlib::Printer& con)
+bool window_args(char words[WORDS_MAX][WORD_LEN], ulong n, WindowArgs& out, bool dump,
+    const char* file_word, stdlib::Printer& con)
 {
     const ulong CPU_PREFIX_LEN = 4;
+    const ulong OFFSET_PREFIX_LEN = 7;
+    const ulong LEN_PREFIX_LEN = 4;
+    const ulong CURSOR_PREFIX_LEN = 7;
     out.count = SHOW_DEFAULT;
     out.only = MAX_CPUS;
     out.select.mask = 0;
     out.select.filter_count = 0;
+    out.count_set = false;
+    out.selection_set = false;
+    out.offset_set = false;
+    out.len_set = false;
+    out.cursor_set = false;
+    out.offset = 0;
+    out.length = SHOW_MAX;
+    out.cursor = 0;
+    out.file[0] = '\0';
+    if (dump && file_word[0] != '\0')
+    {
+        const ulong len = stdlib::str_len(file_word + 5);
+        if (file_word[5] != '/' || len >= sizeof(out.file))
+        {
+            con.printf("trace: file= takes an absolute path of at most %lu characters\n", sizeof(out.file) - 1);
+            return false;
+        }
+        stdlib::mem_cpy(out.file, file_word + 5, len + 1);
+    }
     /* The words that are field filters, resolved once the events are known */
     ulong filters[FIELD_FILTERS_MAX] = {};
     ulong filter_words = 0;
@@ -2687,6 +3192,36 @@ bool window_args(char words[WORDS_MAX][WORD_LEN], ulong n, WindowArgs& out, stdl
                 return false;
             }
             out.only = value;
+            out.selection_set = true;
+        }
+        else if (dump && stdlib::mem_cmp(words[w], "offset=", OFFSET_PREFIX_LEN) == 0)
+        {
+            if (out.offset_set || !stdlib::parse_ulong(words[w] + OFFSET_PREFIX_LEN, out.offset))
+            {
+                con.printf("trace: offset= takes one non-negative record index\n");
+                return false;
+            }
+            out.offset_set = true;
+        }
+        else if (dump && stdlib::mem_cmp(words[w], "len=", LEN_PREFIX_LEN) == 0)
+        {
+            if (out.len_set || !stdlib::parse_ulong(words[w] + LEN_PREFIX_LEN, out.length)
+                || out.length > SHOW_MAX)
+            {
+                con.printf("trace: len= takes one length of 0 to %lu records\n", SHOW_MAX);
+                return false;
+            }
+            out.len_set = true;
+        }
+        else if (dump && stdlib::mem_cmp(words[w], "cursor=", CURSOR_PREFIX_LEN) == 0)
+        {
+            if (out.cursor_set || !stdlib::parse_ulong(words[w] + CURSOR_PREFIX_LEN, out.cursor)
+                || out.cursor == 0)
+            {
+                con.printf("trace: cursor= takes one nonzero cursor id\n");
+                return false;
+            }
+            out.cursor_set = true;
         }
         else if (stdlib::parse_ulong(words[w], value))
         {
@@ -2696,6 +3231,7 @@ bool window_args(char words[WORDS_MAX][WORD_LEN], ulong n, WindowArgs& out, stdl
                 return false;
             }
             out.count = (value < SHOW_MAX) ? value : SHOW_MAX;
+            out.count_set = true;
         }
         else if (stdlib::str_chr(words[w], '=') != nullptr)
         {
@@ -2705,11 +3241,16 @@ bool window_args(char words[WORDS_MAX][WORD_LEN], ulong n, WindowArgs& out, stdl
                 return false;
             }
             filters[filter_words++] = w;
+            out.selection_set = true;
         }
-        else if (!name_mask(words[w], out.select.mask))
+        else
         {
-            con.printf("trace: no event or group called %s\n", words[w]);
-            return false;
+            if (!name_mask(words[w], out.select.mask))
+            {
+                con.printf("trace: no event or group called %s\n", words[w]);
+                return false;
+            }
+            out.selection_set = true;
         }
     }
     if (out.select.mask == 0)
@@ -2730,7 +3271,138 @@ bool window_args(char words[WORDS_MAX][WORD_LEN], ulong n, WindowArgs& out, stdl
         if (!field_filter(word, eq + 1, out.select, con))
             return false;
     }
+    if (dump && out.cursor_set && (out.count_set || out.offset_set || out.selection_set))
+    {
+        con.printf("trace: cursor= already carries its window and filters; only len= and file= may go with it\n");
+        return false;
+    }
+    if (dump && out.count_set && (out.offset_set || out.len_set || out.cursor_set || out.file[0] != '\0'))
+    {
+        con.printf("trace: a record count belongs to an unpaged dump, not offset=/len=/cursor=/file=\n");
+        return false;
+    }
     return true;
+}
+
+bool dump_stream(stdlib::Printer& con, const WindowArgs& args, stdlib::Printer& out, FilePrinter* file,
+    ulong& saved_records, DumpPage& last_page)
+{
+    const bool external = args.offset_set || args.len_set || args.cursor_set;
+    DumpCursor* cursor = nullptr;
+    u64 expected = 0;
+    ulong take = args.length;
+    saved_records = 0;
+    last_page = {};
+
+    if (args.cursor_set)
+    {
+        cursor = &paged_dump;
+        expected = args.cursor;
+        stdlib::AutoLock lock(control());
+        if (!valid_page_cursor(*cursor, true, expected, con))
+            return false;
+        if (paged_dump_busy)
+        {
+            con.printf("trace: dump cursor %lu is already being read\n", expected);
+            return false;
+        }
+        if (args.len_set)
+            cursor->page_len = args.length;
+        take = cursor->page_len;
+    }
+    else
+    {
+        cursor = new_cursor(args.only, args.select, args.length, external, expected, con);
+        if (cursor == nullptr)
+            return false;
+    }
+
+    bool ok = true;
+    if (!external)
+    {
+        do
+        {
+            ok = dump_page(*cursor, SHOW_MAX, true, true, false, false, 0, out, file, last_page, con);
+            if (!ok)
+                break;
+            saved_records += last_page.records;
+        } while (last_page.more);
+    }
+    else
+    {
+        if (args.offset_set)
+        {
+            ulong skipped;
+            ok = skip_dump_records(*cursor, args.offset, true, expected, con, skipped);
+        }
+        if (ok)
+        {
+            ok = dump_page(*cursor, take, true, true, true, true, expected, out, file, last_page, con);
+            if (ok)
+                saved_records = last_page.records;
+        }
+        if (!ok && !args.cursor_set)
+        {
+            stdlib::AutoLock lock(control());
+            if (paged_dump_active && paged_dump.id == expected)
+                forget_paged_dump();
+        }
+    }
+
+    if (!external)
+        mm::free(cursor);
+    return ok;
+}
+
+void dump_file(stdlib::Printer& con, const WindowArgs& args)
+{
+    FilePrinter file;
+    if (!file.open(args.file))
+    {
+        con.printf("trace: cannot create %s: an existing file is left alone\n", args.file);
+        return;
+    }
+
+    ulong records;
+    DumpPage last_page;
+    const bool ok = dump_stream(con, args, file, &file, records, last_page);
+    const bool finished = file.finish();
+    if (!ok || !finished)
+    {
+        const bool external = args.offset_set || args.len_set || args.cursor_set;
+        if (external && last_page.id != 0)
+        {
+            stdlib::AutoLock lock(control());
+            if (paged_dump.id == last_page.id)
+                forget_paged_dump();
+        }
+        const int removed = kernel_file_remove(args.file, stdlib::str_len(args.file));
+        con.printf("trace: cannot save the dump to %s; partial file %s%s\n", args.file,
+            (removed == 0) ? "removed" : "could not be removed",
+            external ? "; start another dump" : "");
+        return;
+    }
+    con.printf("trace: saved %lu records (%lu bytes) to %s\n", records, file.bytes(), args.file);
+    if (last_page.more)
+        con.printf("trace: next page: trace dump cursor=%lu\n", last_page.id);
+}
+
+void dump_extended(stdlib::Printer& con, const WindowArgs& args)
+{
+    const bool paged = args.offset_set || args.len_set || args.cursor_set;
+    if (!paged && args.file[0] == '\0')
+    {
+        dump(con, args.count, args.only, args.select);
+        return;
+    }
+    if (args.file[0] != '\0')
+    {
+        dump_file(con, args);
+        return;
+    }
+    ulong records;
+    DumpPage last_page;
+    (void)dump_stream(con, args, con, nullptr, records, last_page);
 }
 
 /* `wakeup>N` and a unit -- ns, us, ms or s -- as `trace freeze` takes it. */
@@ -2745,8 +3417,9 @@ bool parse_wakeup_trigger(const char* word, u64& ns)
 void command(const char* args, stdlib::Printer& con)
 {
     char words[WORDS_MAX][WORD_LEN] = {};
+    char file_word[TRACE_PATH_MAX + 5];
     Left left = {};
-    ulong n = split(args, words, left);
+    ulong n = split(args, words, left, file_word);
     const char* verb = (n == 0) ? "list" : words[0];
 
     /* on and off take the rest of the line by themselves (set), which says
@@ -2777,13 +3450,14 @@ void command(const char* args, stdlib::Printer& con)
         || stdlib::str_cmp(verb, "latency") == 0)
     {
         /* Each takes control() to read the rings, and prints with it let go */
-        WindowArgs window;
-        if (!window_args(words, n, window, con))
+        const bool is_dump = stdlib::str_cmp(verb, "dump") == 0;
+        WindowArgs window = {};
+        if (!window_args(words, n, window, is_dump, file_word, con))
             return;
         if (stdlib::str_cmp(verb, "show") == 0)
             show(con, window.count, window.only, window.select);
-        else if (stdlib::str_cmp(verb, "dump") == 0)
-            dump(con, window.count, window.only, window.select);
+        else if (is_dump)
+            dump_extended(con, window);
         else
             latency(con, window.count, window.only, window.select);
     }
@@ -2795,6 +3469,8 @@ void command(const char* args, stdlib::Printer& con)
     else if (stdlib::str_cmp(verb, "clear") == 0)
     {
         stdlib::AutoLock lock(control());
+        rings_epoch++;
+        forget_paged_dump();
         for (ulong cpu = 0; cpu < MAX_CPUS; cpu++)
         {
             TraceRing* ring = __atomic_load_n(&rings[cpu], __ATOMIC_ACQUIRE);
@@ -2881,7 +3557,7 @@ void command(const char* args, stdlib::Printer& con)
     else
     {
         con.printf("usage: trace [list] | on <event|group|all>... | off <...> | show [n] [cpu=N] [event|group|all...] "
-            "[field=value...] | dump [...] | latency [...] | stat | clear | "
+            "[field=value...] | dump [n|offset=N] [len=N] [cursor=N] [file=/path] [...] | latency [...] | stat | clear | "
             "size <KiB> | free | freeze [wakeup>N<ns|us|ms|s>] | thaw | test [n] | bench [cpu=N]\n");
     }
 }

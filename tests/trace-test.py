@@ -324,6 +324,122 @@ def exercise_irq(shell):
     nb.check("5 events off" in shell.run("trace off irq,softirq"), "trace off irq,softirq")
 
 
+def exercise_paging(shell):
+    """A live ring paged without a gap, and whole snapshots saved as JSONL."""
+    first = 1976                 # 3000 records around a ring of 1024
+    offset = 137
+    length = 113
+    rows = [(int(m.group(1)), int(m.group(2))) for m in STAT_ROW.finditer(shell.run("trace stat"))]
+    test_cpu = next(cpu for cpu, written in rows if written == 3000)
+
+    reply = shell.run(f"trace dump offset={offset} len=0 test cpu={test_cpu}")
+    header = [json.loads(line[line.find("{"):]) for line in reply.splitlines() if '{"window"' in line]
+    nb.check(len(header) == 1 and header[0]["window"]["records"] == 0 and header[0]["window"]["more"],
+             "len=0 starts a snapshot without emitting a record")
+    cursor = header[0]["window"]["cursor"] if header else None
+    nb.check(isinstance(cursor, int), "the first page returned its cursor")
+
+    records = []
+    more = True
+    pages = 0
+    while more and pages < 20:
+        reply = shell.run(f"trace dump cursor={cursor} len={length}", timeout=60)
+        windows = [json.loads(line[line.find("{"):])["window"] for line in reply.splitlines()
+                   if '{"window"' in line]
+        nb.check(len(windows) == 1 and windows[0]["records"] <= length, "a paged window header and its bound")
+        page = dumped_records(reply)
+        nb.check(len(page) == windows[0]["records"], "the page's record count is the header's")
+        records.extend(page)
+        more = windows[0]["more"]
+        cursor = windows[0]["cursor"]
+        pages += 1
+        if pages == 1:
+            shell.run("trace test 50")  # after the fixed head: none belongs to the snapshot
+    seqs = [r["f"]["seq"] for r in records]
+    nb.check(seqs == list(range(first + offset, 3000)),
+             f"pages cover the snapshot after the offset, with no gap, duplicate or new record ({len(seqs)})")
+    nb.check(all(r["f"]["value"] == (r["f"]["seq"] * GOLDEN) & (2**64 - 1) for r in records),
+             "every paged payload is the record its sequence names")
+    nb.check(cursor is None and not more, "the last page closes its cursor")
+    nb.check("no active dump cursor" in shell.run("trace dump cursor=1"),
+             "a cursor that is not active is refused")
+
+    reply = shell.run("trace dump offset=100000 len=3 test")
+    nb.check('"records":0' in reply and '"more":false' in reply, "an offset past the snapshot is an empty page")
+    nb.check("unpaged dump" in shell.run("trace dump 20 offset=0 test"),
+             "the old record count and snapshot paging are not mixed ambiguously")
+    nb.check("0 to 4096" in shell.run("trace dump len=4097 test"), "a page past the bound is refused")
+
+    shell.run("trace size 64")
+    shell.run("trace clear")
+    reply = shell.run("trace test 1024")
+    file_cpu = int(re.search(r"records on cpu (\d+)", reply).group(1))
+    path = "/logs/trace-paging-a-long-name-for-checking.jsonl"
+    reply = shell.run(f"trace dump file={path} test cpu={file_cpu}", timeout=60)
+    nb.check("saved 1024 records" in reply, f"the whole retained ring saved to a file: {reply.strip()}")
+    first_page = shell.run(f"cat {path}", timeout=60)
+    nb.check('"window"' in first_page and '"seq":0' in first_page,
+             "the saved file starts with its window and oldest retained record")
+    last = dumped_records(shell.run(f"tail {path} 1"))
+    nb.check(len(last) == 1 and last[0]["f"]["seq"] == 1023, "the saved file ends at the newest retained record")
+    reply = shell.run(f"trace dump file={path} test", timeout=60)
+    nb.check("existing file is left alone" in reply, "an existing dump is not overwritten")
+    last_again = dumped_records(shell.run(f"tail {path} 1"))
+    nb.check(last_again == last, "the refused replacement kept the old file")
+    nb.check("absolute path" in shell.run("trace dump file=relative.jsonl test"),
+             "a relative dump path is refused")
+
+    page1 = "/logs/trace-page-1.jsonl"
+    reply = shell.run(f"trace dump len=5 file={page1} test cpu={file_cpu}", timeout=60)
+    nb.check("saved 5 records" in reply and "next page:" in reply, "a single page can be saved instead of printed")
+    saved1 = dumped_records(shell.run(f"cat {page1}"))
+    nb.check([r["f"]["seq"] for r in saved1] == list(range(0, 5)),
+             "the first saved page is the oldest five")
+    windows = [json.loads(line[line.find("{"):])["window"] for line in shell.run(f"cat {page1}").splitlines()
+               if '{"window"' in line]
+    nb.check(len(windows) == 1 and windows[0]["more"], "the saved page carries its continuation")
+    page2 = "/logs/trace-page-2.jsonl"
+    reply = shell.run(f"trace dump cursor={windows[0]['cursor']} len=5 file={page2}", timeout=60)
+    saved2 = dumped_records(shell.run(f"cat {page2}"))
+    nb.check("saved 5 records" in reply and [r["f"]["seq"] for r in saved2] == list(range(5, 10)),
+             "the next saved page starts exactly after the previous one")
+    for name in (path, page1, page2):
+        shell.run(f"rm {name}")
+
+    cpu_count = len(STAT_ROW.findall(shell.run("trace stat")))
+    wrapped = False
+    for _ in range(cpu_count + 1):
+        reply = shell.run("trace dump len=0 test")
+        windows = [json.loads(line[line.find("{"):])["window"] for line in reply.splitlines()
+                   if '{"window"' in line]
+        shell.run("trace test 2000")
+        reply = shell.run(f"trace dump cursor={windows[0]['cursor']} len=5")
+        if "overwritten" in reply:
+            wrapped = True
+            break
+    nb.check(wrapped and "start another dump" in reply,
+             "a ring that wrapped past an unread page says so instead of skipping it")
+
+    nb.check("rings of 1024 KiB" in shell.run("trace size 1024"), "a larger ring for a multi-part file")
+    shell.run("trace clear")
+    shell.run("trace test 4500")
+    large = "/logs/trace-large.jsonl"
+    reply = shell.run(f"trace dump file={large} test", timeout=120)
+    nb.check("saved 4500 records" in reply, "a dump larger than one 4096-record part saved whole")
+    beginning = shell.run(f"cat {large}", timeout=60)
+    nb.check('"records":4096' in beginning and '"seq":0' in beginning,
+             "the first part's header and oldest record")
+    second = shell.run(f"tail {large} 405", timeout=60)
+    nb.check('"records":404' in second and '"seq":4096' in second,
+             "the second part has its own header and starts exactly at record 4096")
+    last_large = dumped_records(shell.run(f"tail {large} 1"))
+    nb.check(len(last_large) == 1 and last_large[0]["f"]["seq"] == 4499,
+             "the multi-part file reaches the newest record")
+    shell.run(f"rm {large}")
+    nb.check("rings of 64 KiB" in shell.run("trace size 64"), "the small ring restored")
+    shell.run("trace clear")
+
+
 def exercise(shell):
     reply = shell.run("trace list")
     nb.check(re.search(r"^\s*on\s+test\s", reply, re.M) is not None,
@@ -687,6 +803,13 @@ def exercise(shell):
              "after trace free the next rings record")
 
     exercise_irq(shell)
+
+    shell.run("trace off all")
+    shell.run("trace on test")
+    shell.run("trace size 64")
+    shell.run("trace clear")
+    shell.run("trace test 3000")
+    exercise_paging(shell)
 
     shell.run("trace off all")
     shell.run("trace free")
