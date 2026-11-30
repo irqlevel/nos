@@ -1087,7 +1087,7 @@ What it holds to (plans/nbs.md, "Replication: the rules"):
   others in the set's order. Each replica passes it on to the next as it
   takes it, before its own write is done, and answers the writer's session
   itself, at its mailbox by name (`<module>.nbsw.<token>@<host>` --
-  `hv.nbsw.…`, `nbsload.nbsw.…` -- registered for the cluster by nbsdrive
+  `nbsload.nbsw.…` -- registered for the cluster by nbsdrive
   under the namespace of the module it drives the session for, the only one
   a module may name a mailbox under: an ipc address means nothing to a
   third host; a name not had is said, and that session writes directly;
@@ -1117,7 +1117,8 @@ What it holds to (plans/nbs.md, "Replication: the rules"):
   to each where its chain could not be had: sent without its mark, a late
   copy by another way than a newer write of its blocks put older data over
   that one (found by the cluster target). A session with no name -- `nbs
-  io`'s -- sends each piece to each replica directly, as before N13.
+  io`'s and every hv disk's -- sends each piece to each replica directly,
+  as before N13: fan-out measured faster than waiting for the chain's hops.
 - **A write alone goes to each replica directly** (N13c): one whose
   session has no other write out -- none of another's pieces sent and not
   done -- is sent to each replica at once, its marks with it as above, and
@@ -1308,12 +1309,14 @@ IOPS, bandwidth and latency down to the percentiles (`common/latency`, the
 histogram they share).
 
 ```
-nbsload <volume> [randread|randwrite|read|write|verify] [bs=4k] [qd=8] [secs=5] [span=<MiB>] [force]
+nbsload <volume> [randread|randwrite|read|write|verify] [bs=4k] [qd=8] [secs=5] [span=<MiB>] [window=2m] [direct] [force]
 ```
 
-The command's own task keeps qd operations out at once; a write test
-attaches for writing -- `force` takes the volume -- and destroys what is
-on it. `verify` writes blocks each of which says which block and which of
+The command's own task keeps qd operations out at once; `window=` changes
+how many bytes of reads and writes the session lets out, for an A/B against
+the default 2 MiB. `direct` sends each write to every replica instead of
+passing it along their chain, for an A/B of the two paths. A write test attaches for writing -- `force` takes the
+volume -- and destroys what is on it. `verify` writes blocks each of which says which block and which of
 its writes it is, holds every read as it goes to the block's last write
 done, and after a flush reads every block it wrote back: one that does not
 hold its last write is said, with where.

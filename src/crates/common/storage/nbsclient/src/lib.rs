@@ -591,8 +591,7 @@ pub struct Session {
     /// memory.
     #[cfg(feature = "starve")]
     starve_until: u64,
-    /// The fuzzer's: its window, `WINDOW_BYTES` unless set (`set_window`).
-    #[cfg(feature = "small_windows")]
+    /// Its window, `WINDOW_BYTES` unless set (`set_window`).
     window: u64,
 }
 
@@ -617,7 +616,6 @@ impl Session {
             said_attach: 0, here_at: 0, fresh: false, mended: 0,
             #[cfg(feature = "starve")]
             starve_until: 0,
-            #[cfg(feature = "small_windows")]
             window: WINDOW_BYTES,
         }
     }
@@ -647,22 +645,16 @@ impl Session {
         self.starve_until = until;
     }
 
-    /// The fuzzer's: the session's window of reads and writes out, in bytes
-    /// -- one smaller than its operations on some seeds, where one has to go
-    /// alone (`pump`).
-    #[cfg(feature = "small_windows")]
+    /// The session's window of reads and writes out, in bytes -- one smaller
+    /// than its operations has to go alone (`pump`).
     pub fn set_window(&mut self, bytes: u64) {
         self.window = bytes;
     }
 
     /// The bytes of reads and writes the session lets out at once:
-    /// `WINDOW_BYTES`, or the fuzzer's own.
+    /// `WINDOW_BYTES`, or its own.
     fn window(&self) -> u64 {
-        #[cfg(feature = "small_windows")]
-        let window = self.window;
-        #[cfg(not(feature = "small_windows"))]
-        let window = WINDOW_BYTES;
-        window
+        self.window
     }
 
     /// Whether a request of `what` finds no memory now: the fuzzer's write

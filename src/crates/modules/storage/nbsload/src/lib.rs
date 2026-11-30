@@ -38,7 +38,7 @@ use kcore::time::boot_time_ns;
 use latency::Histogram;
 use nbsdrive::{Done, Drive, Op, TURN_NS};
 
-const HELP: &str = "nbsload <volume> [randread|randwrite|read|write|verify] [bs= qd= secs= span=] [force]";
+const HELP: &str = "nbsload <volume> [randread|randwrite|read|write|verify] [bs= qd= secs= window=] [direct force]";
 const _: () = assert!(HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it short");
 
 const KIB: u64 = 1024;
@@ -55,6 +55,7 @@ const DEFAULT_BS: u64 = 4 * KIB;
 const MAX_BS: u64 = 256 * KIB;
 const DEFAULT_QD: u64 = 8;
 const MAX_QD: u64 = 128;
+const MAX_WINDOW: u64 = 64 * MIB;
 const DEFAULT_SECS: u64 = 5;
 const MAX_SECS: u64 = 600;
 /// What `verify` writes over unless `span=` says: what it remembers of each
@@ -125,6 +126,8 @@ struct Options<'a> {
     qd: u64,
     secs: u64,
     span: Option<u64>,
+    window: Option<u64>,
+    direct: bool,
     force: bool,
 }
 
@@ -142,7 +145,7 @@ fn parse(args: &str) -> Result<Options<'_>, String> {
     let mut words = args.split_whitespace();
     let volume = words.next().ok_or_else(|| format!("which volume? `nbs volumes` lists them\nusage: {}", HELP))?;
     let mut o = Options { volume, mode: Mode::RandRead, bs: DEFAULT_BS, qd: DEFAULT_QD, secs: DEFAULT_SECS,
-                          span: None, force: false };
+                          span: None, window: None, direct: false, force: false };
     for word in words {
         match word {
             "randread" => o.mode = Mode::RandRead,
@@ -150,6 +153,7 @@ fn parse(args: &str) -> Result<Options<'_>, String> {
             "read" => o.mode = Mode::Read,
             "write" => o.mode = Mode::Write,
             "verify" => o.mode = Mode::Verify,
+            "direct" => o.direct = true,
             "force" => o.force = true,
             _ => {
                 let value = |v: Option<u64>| v.ok_or_else(|| format!("{}: not a number", word));
@@ -158,6 +162,7 @@ fn parse(args: &str) -> Result<Options<'_>, String> {
                     Some(("qd", v)) => o.qd = value(v.parse().ok())?,
                     Some(("secs", v)) => o.secs = value(v.parse().ok())?,
                     Some(("span", v)) => o.span = Some(value(v.parse::<u64>().ok().and_then(|m| m.checked_mul(MIB)))?),
+                    Some(("window", v)) => o.window = Some(value(parse_size(v))?),
                     _ => return Err(format!("what is '{}'?\nusage: {}", word, HELP)),
                 }
             }
@@ -168,6 +173,9 @@ fn parse(args: &str) -> Result<Options<'_>, String> {
     }
     if o.qd == 0 || o.qd > MAX_QD {
         return Err(format!("qd from 1 to {}", MAX_QD));
+    }
+    if o.window.is_some_and(|bytes| bytes == 0 || bytes > MAX_WINDOW) {
+        return Err(format!("window from 1 byte to {} MiB", MAX_WINDOW / MIB));
     }
     if o.secs == 0 || o.secs > MAX_SECS {
         return Err(format!("secs from 1 to {}", MAX_SECS));
@@ -431,7 +439,10 @@ fn run(args: &str, out: &mut Output) -> Result<(), String> {
     STOPPING.store(false, Ordering::Relaxed);
     let o = parse(args)?;
     let me = nbsdrive::this_host()?;
-    let d = Drive::open(o.volume, &me, o.mode.writes(), o.force, Some("nbsload"))?;
+    let mut d = Drive::open(o.volume, &me, o.mode.writes(), o.force, if o.direct { None } else { Some("nbsload") })?;
+    if let Some(window) = o.window {
+        d.set_window(window);
+    }
     let size = d.session().size();
     let span = match (o.span, o.mode) {
         (Some(s), _) => s.min(size),
@@ -443,9 +454,10 @@ fn run(args: &str, out: &mut Output) -> Result<(), String> {
         let _ = d.stop();
         return Err(format!("{} has no block of {} KiB in {} MiB", o.volume, o.bs / KIB, span / MIB));
     }
-    let _ = writeln!(out, "nbsload {}: {}, bs {} KiB, qd {}, {} s over {} MiB of its {} MiB, generation {}",
+    let _ = writeln!(out, "nbsload {}: {}, bs {} KiB, qd {}, {} s over {} MiB of its {} MiB, generation {}{}, window {} KiB",
                      o.volume, o.mode.name(), o.bs / KIB, o.qd, o.secs, span / MIB, size / MIB,
-                     d.session().generation());
+                     d.session().generation(), if o.direct { ", fan-out" } else { "" },
+                     o.window.unwrap_or(nbsclient::WINDOW_BYTES) / KIB);
     let seed = kcore::random::random_u64().unwrap_or(0x9E37_79B9_7F4A_7C15) | 1;
     let mut r = Run { o: &o, d, blocks, rng: Rng(seed), cursor: 0, out: BTreeMap::new(), busy: BTreeSet::new(),
                       written: BTreeMap::new(), stamp: 0, reads: Histogram::new(), writes: Histogram::new(),

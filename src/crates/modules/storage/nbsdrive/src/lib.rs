@@ -283,6 +283,11 @@ impl Drive {
         &self.s
     }
 
+    /// Its window of reads and writes out, in bytes.
+    pub fn set_window(&mut self, bytes: u64) {
+        self.s.set_window(bytes);
+    }
+
     /// Operation `op` started, its buffer `data` -- a write's bytes, or none
     /// for the rest: a read's room is made here. Its tag, which
     /// `take_done` gives back with it.

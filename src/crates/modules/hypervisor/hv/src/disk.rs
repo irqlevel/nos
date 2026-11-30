@@ -443,11 +443,11 @@ impl Volume {
             event,
             handed: AtomicBool::new(false),
         };
-        /* Its session named under hv's namespace, for its writes' chains
-           to answer at (N13) */
+        /* Its writes go directly to every replica: fan-out measured faster
+           than waiting for each hop of a chain. */
         let drive = match handover {
-            Some((expect, token)) => nbsdrive::Drive::open_handover(name, &me, expect, token, &volume.event, Some("hv"))?,
-            None => nbsdrive::Drive::open_on(name, &me, !read_only, force, &volume.event, Some("hv")).map_err(unknown)?,
+            Some((expect, token)) => nbsdrive::Drive::open_handover(name, &me, expect, token, &volume.event, None)?,
+            None => nbsdrive::Drive::open_on(name, &me, !read_only, force, &volume.event, None).map_err(unknown)?,
         };
         *volume.drive.lock() = Some(drive);
         Ok(volume)

@@ -696,7 +696,7 @@ pub fn pour_volume(from: &str, volume: &str, force: bool, work: &mut dyn Work) -
     let mut first = Vec::new();
     first.try_reserve_exact(VOLUME_POUR_BYTES).map_err(|_| String::from("out of memory"))?;
     let me = nbsdrive::this_host()?;
-    let mut d = nbsdrive::Drive::open(volume, &me, true, force, Some("hv"))
+    let mut d = nbsdrive::Drive::open(volume, &me, true, force, None)
         .map_err(|e| alloc::format!("{}: {}", name, e))?;
     let (room, fresh) = (d.session().size(), d.session().fresh());
     /* The disk whole blocks of the volume's: a last part of one, zeros after */

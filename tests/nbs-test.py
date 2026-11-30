@@ -885,6 +885,13 @@ def main():
         check("nbsload at depth 1: each write alone, sent to each replica directly -- none passed on",
               written is not None and int(written.group(1)) > 0 and "nbsload:" not in out and all(after)
               and [int(m.group(1)) for m in after] == before, (out, before, [m.group(0) if m else None for m in after]))
+        out = a.run("nbsload disk1 verify direct window=3m secs=3 qd=8 span=8")
+        direct_after = [re.search(r"(\d+) writes passed on along chains", x.run("nbscs")) for x in sh]
+        check("nbsload direct and window= override: fan-out, every block read back, none passed on",
+              re.search(r"verify: \d+ reads held to their blocks' last writes as it went, \d+ blocks read back", out)
+              is not None and "WRONG" not in out and "nbsload:" not in out and ", fan-out, window 3072 KiB" in out
+              and all(direct_after) and [int(m.group(1)) for m in direct_after] == [int(m.group(1)) for m in after],
+              (out, [m.group(0) if m else None for m in direct_after]))
         out = b.run("insmod /nbsload.ko")
         out = b.run("nbsload disk1 randread secs=2 qd=8 span=8")
         check("and reads on b, read-only", re.search(r"\d+ reads: \d+ IOPS", out) is not None and "nbsload:" not in out,
