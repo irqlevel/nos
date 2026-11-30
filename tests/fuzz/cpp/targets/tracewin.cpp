@@ -772,6 +772,122 @@ void run_window(fuzz::Input& in)
     INVARIANT(fuzz::heap_blocks() == blocks, "the rings kept %zu blocks", fuzz::heap_blocks() - blocks);
 }
 
+/* A fixed snapshot read in pages while the ring keeps moving: no record of
+   the snapshot repeated or skipped, a new record left for another snapshot,
+   and an overwritten page said instead of skipped. */
+void run_pages(fuzz::Input& in)
+{
+    const size_t blocks = fuzz::heap_blocks();
+    TraceRing ring;
+    INVARIANT(ring.init(in.chance(2) ? 1 : 2, TAG), "a page-test ring not made");
+    const u64 cap = ring.capacity();
+    std::vector<Written> written;
+    const ulong initial = in.range(1, cap * 3);
+    for (ulong i = 0; i < initial; i++)
+    {
+        Written w = {};
+        w.index = written.size();
+        w.cycles = w.index;
+        w.id = (u16)((i % 3 == 0) ? tp::Id::Test : tp::Id::SchedIpi);
+        w.size = sizeof(u64) * 2;
+        u64 payload[2] = {w.index, w.index ^ 0x5A5A5A5A5A5A5A5AULL};
+        memcpy(w.payload, payload, sizeof(payload));
+        INVARIANT(ring.write(w.id, w.cycles, payload, sizeof(payload)), "a page-test write refused");
+        written.push_back(w);
+    }
+
+    tp::Select select = {};
+    select.mask = in.boolean() ? tp::ALL_EVENTS : tp::event_bit((ulong)tp::Id::Test);
+    const u64 fixed = ring.head();
+    const u64 start = (fixed > cap) ? fixed - cap : 0;
+    if (in.chance(3))
+    {
+        u64 wanted = start;
+        while (wanted < fixed && wanted % 3 != 0)
+            wanted++;
+        select.mask = tp::event_bit((ulong)tp::Id::Test);
+        select.filter_count = 1;
+        tp::FieldFilter& f = select.filters[0];
+        f.offset[(ulong)tp::Id::Test] = 0;
+        f.size[(ulong)tp::Id::Test] = sizeof(u64);
+        f.value[(ulong)tp::Id::Test] = wanted;
+        fuzz::reached("a snapshot with a field filter");
+    }
+    u64 next = start;
+    ulong seen = 0;
+    bool lost = false;
+    ulong round = 0;
+    for (; round < initial * 2 + 20 && next < fixed; round++)
+    {
+        if (in.chance(4))
+        {
+            Written w = {};
+            w.index = written.size();
+            w.cycles = w.index;
+            w.id = (u16)tp::Id::Test;
+            w.size = sizeof(u64) * 2;
+            u64 payload[2] = {w.index, w.index ^ 0x5A5A5A5A5A5A5A5AULL};
+            memcpy(w.payload, payload, sizeof(payload));
+            INVARIANT(ring.write(w.id, w.cycles, payload, sizeof(payload)), "a moving-ring write refused");
+            written.push_back(w);
+        }
+
+        const ulong want = (round % 7 == 0) ? 0 : in.range(1, 11);
+        std::vector<TraceRing::Record> out(want + 1);
+        u64 after = 0;
+        ulong kept = 0;
+        const u64 oldest = (ring.head() > cap) ? ring.head() - cap : 0;
+        const bool ok = tp::read_page(ring, next, fixed, want, select, 3, out.data(), after, kept);
+        if (!ok)
+        {
+            INVARIANT(next < oldest, "page at %lu lost with the oldest %lu still retained", (ulong)next,
+                      (ulong)oldest);
+            fuzz::reached("an overwritten page refused");
+            lost = true;
+            break;
+        }
+        INVARIANT(next >= oldest, "a page at %lu silently skipped the oldest %lu", (ulong)next, (ulong)oldest);
+
+        u64 index = next;
+        ulong expected = 0;
+        while (index < fixed && expected < want)
+        {
+            const Written& w = written[index++];
+            if (!model_keeps(select, w))
+                continue;
+            const TraceRing::Record& got = out[expected++];
+            INVARIANT(got.index == w.index && got.cycles == w.cycles && got.id == w.id && got.cpu == 3 &&
+                          memcmp(got.payload, w.payload, w.size) == 0,
+                      "page record %lu is not raw index %lu", expected - 1, (ulong)w.index);
+        }
+        INVARIANT(after == index && kept == expected, "page next %lu kept %lu, model %lu/%lu", (ulong)after, kept,
+                  expected, (ulong)index);
+        next = after;
+        seen += kept;
+    }
+
+    if (!lost)
+    {
+        INVARIANT(next == fixed, "paging stopped at %lu of the fixed head %lu after %lu rounds of %lu", (ulong)next,
+                  (ulong)fixed, round, initial * 2 + 20);
+        ulong expected = 0;
+        for (u64 i = start; i < fixed; i++)
+            expected += model_keeps(select, written[i]) ? 1 : 0;
+        INVARIANT(seen == expected, "pages gave %lu records, the snapshot model %lu", seen, expected);
+        fuzz::reached("a whole snapshot paged");
+    }
+
+    TraceRing::Record one;
+    u64 after;
+    ulong kept;
+    INVARIANT(!tp::read_page(ring, fixed + 1, fixed, 1, select, 0, &one, after, kept), "a backwards page taken");
+    INVARIANT(!tp::read_page(ring, ring.head(), ring.head() + 1, 1, select, 0, &one, after, kept),
+              "a page past the head taken");
+    INVARIANT(!tp::read_page(ring, next, fixed, 1, select, 0, nullptr, after, kept), "a page into null taken");
+    ring.release();
+    INVARIANT(fuzz::heap_blocks() == blocks, "page testing kept %zu blocks", fuzz::heap_blocks() - blocks);
+}
+
 /* A writer thread on a ring and its window read as it writes: every record
    whole and the one its index says, the part's records consecutive and the
    newest there were when it was read, and whole from where it says. */
@@ -847,6 +963,9 @@ void run(fuzz::Input& in)
         break;
     case 3:
         run_threads(in);
+        break;
+    case 4:
+        run_pages(in);
         break;
     default:
         run_window(in);

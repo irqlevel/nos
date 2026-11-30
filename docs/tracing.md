@@ -152,6 +152,8 @@ An NMI that comes in while its CPU is writing takes nothing and is counted
 | `trace off <...>` | turned off; what was recorded stays |
 | `trace show [n] [cpu=N] [event\|group\|all...] [field=value...]` | the newest `n` records (50; 4096 at most) of every CPU, or one, merged by time, oldest first; with events or groups named, only theirs; with a field filter -- up to four, all of which a record must pass -- only the records whose field of that name is the value: a number, decimal or `0x` hex, or an enumeration's name, each event's own (`tcp_recv verdict=outside`, `sched_switch prev_state=blocked`). A record of an event without the field is none the filter keeps. A word that names nothing -- or a cpu not running, `n` of 0, a field no event of the window has or a value it cannot be -- is refused, not taken for a filter that matches nothing; so is a field that is a time (`hv_exit`'s `since_ns`, `irq_exit`'s `ns`): what the record holds for one is half of a stamp, shown as the nanoseconds from it to the record's own, and a number would have been matched against the stamp's bits |
 | `trace dump [n] [cpu=N] [event\|group\|all...] [field=value...]` | the same window as JSON, a record a line, times in exact ns, after a line saying from when the window is whole: what `scripts/trace-decode.py` reads |
+| `trace dump [offset=N] [len=M] [cpu=N] [event\|group...] [field=value...]` | a fixed snapshot of everything retained, from the oldest selected record plus `offset`, at most `len` records (4096; 0 is an empty page). Its window line carries a `cursor` while there may be more; `trace dump cursor=K [len=M] [file=/path]` takes the next page with the snapshot's filters, CPU and clock. New records stay out of it. `trace clear`, `size` and `free` invalidate it; a CPU whose unread part was overwritten ends it with an error, never a silent gap. The positional `n` belongs to the unpaged form alone |
+| `trace dump file=/absolute/path [cpu=N] [event\|group...] [field=value...]` | the whole fixed snapshot streamed to a JSONL file in 4096-record parts, not held in memory and not limited to 4096 records. With `offset`/`len` or `cursor`, one page instead. The file is created exclusively, synced, and removed if a write or sync fails; an existing path is left alone. `/logs` is made for a `/logs/...` path |
 | `trace latency [n] [cpu=N] [event\|group\|all...] [field=value...]` | the window's wakeups, each paired with the switch that answered it: p50/p90/p99/max and the longest five, with the task and the CPUs ([below](#how-long-a-woken-task-waited)) |
 | `trace stat` | each CPU's ring: written, kept, dropped; and the wakeup trigger, armed or what it fired on |
 | `trace clear` | what is recorded forgotten: `show` starts after it |
@@ -168,7 +170,46 @@ the CPU outside the fields' object, as some of them are called `cpu` too --
 so a host reads numbers, not a format. Its first line is the window's own,
 `{"window":{"records":N,"complete_from":<ns>,"cpu":K}}`: from when on no CPU's
 part of it lacks a record, and whose part sets that (0 when nothing is
-missing; `null` when a CPU's part could not be read at all).
+missing; `null` when a CPU's part could not be read at all). A paged dump's
+window also has `"cursor":K,"more":true` while another page may follow, and
+`"cursor":null,"more":false` at the end. The cursor is a snapshot, not an
+offset into a moving ring: each CPU's absolute ring indices and newest index
+were fixed when it was made, so another CPU writing meanwhile cannot move the
+next page's start or make two pages overlap. If that writing reaches an index
+the cursor has not read yet, the next command says which CPU and index were
+overwritten instead of skipping to newer records. A write or sync failure of
+a file page also invalidates its cursor, so an unsaved page is never skipped.
+One paged console cursor is kept: starting another `offset`/`len` snapshot
+replaces it. A whole-file snapshot is independent of it.
+
+For example, to read a live trace in 1000-record pages:
+
+```
+> trace dump len=1000 nbs blk disk
+{"window":{"records":1000,"complete_from":0,"cpu":null,"cursor":1,"more":true}}
+...
+> trace dump cursor=1 len=1000
+{"window":{"records":1000,"complete_from":0,"cpu":null,"cursor":1,"more":true}}
+...
+```
+
+Use the cursor the previous line returned, not the page number.
+`offset=5000 len=1000` starts a new snapshot and discards its
+first 5000 selected records. A continuation takes only `len` and optionally
+`file`; repeating the event, CPU or field filters would be ambiguous and is
+refused.
+
+To keep a whole trace on nos's root filesystem and copy it off afterwards:
+
+```
+> trace dump file=/logs/nbs-full.jsonl nbs blk disk
+trace: saved 261144 records (31888392 bytes) to /logs/nbs-full.jsonl
+```
+
+The file has the same window lines and record objects as console output, one
+window line for each 4096-record part. It is written and synced in bounded
+pieces, so this works for a ring much larger than the console reply and for
+every retained record rather than only 4096.
 
 A CPU whose part begins later than what is shown -- its older records
 written over by its ring, or left out for room -- is said above the records
@@ -293,9 +334,10 @@ task ran on it, a wakeup or a block an instant event on the track of the
 CPU it happened on: a schedule read as a picture of what waited for what.
 
 The shell's UDP reply is 32 KiB, so a `dump` of more than a couple of
-hundred records does not arrive whole over it; read the serial console or
-netconsole for a big window, or dump in parts -- the decode does not care
-where the lines were cut.
+hundred records does not arrive whole over it. Use `len=` and the returned
+`cursor` for pages that cannot overlap or skip while the rings move, or save
+the whole snapshot with `file=` and copy it over SFTP/SCP. The decoder also
+accepts separate dump files and does not care where their lines were cut.
 
 A guest's records -- `trace on hv blk disk fs` -- are read too, after the
 scheduler's, or alone with `--hv`:
@@ -979,6 +1021,15 @@ too.
   the quicksort it replaced is a panic at the 48th input; the window's
   start ignored -- the pairing across a ring's loss behind `trace latency`'s
   made-up waits -- is caught at the 44th.
+- Snapshot paging: `cpp-fuzz.py --target tracewin` reads a fixed range in
+  pages of different sizes, including empty ones, while new records move the
+  ring. The model holds every page to the raw indices selected, the final page
+  to the fixed head, new records to the next snapshot, and an overwritten
+  unread index to an explicit refusal. `trace-test.py` does the same through
+  the shell with an offset and new records between pages; saves a whole ring,
+  4500 records in two file parts, and two consecutive pages as JSONL, reads
+  their boundaries back, refuses to replace an existing file, and checks the
+  wrapped-cursor error.
 - The hypervisor's events: every boot's `rust_test` holds their payloads to
   the descriptions, names and all; `hv-fuzz.py` (host, in CI) builds them
   with its overflow checks on, half its whole-machine runs with them on --

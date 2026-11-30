@@ -87,6 +87,42 @@ ulong read_window(const TraceRing& ring, u64 from, ulong want, const Select& sel
     return kept;
 }
 
+bool read_page(const TraceRing& ring, u64 from, u64 to, ulong want, const Select& select, u32 cpu,
+    TraceRing::Record* out, u64& next, ulong& kept)
+{
+    next = from;
+    kept = 0;
+    if (to < from || (want != 0 && out == nullptr))
+        return false;
+
+    const u64 head = ring.head();
+    const u64 cap = ring.capacity();
+    if (to > head || (from != to && cap == 0))
+        return false;
+    const u64 oldest = (head > cap) ? head - cap : 0;
+    if (from < oldest)
+        return false;
+
+    const bool everything = (select.mask == ALL_EVENTS && select.filter_count == 0);
+    u64 index = from;
+    while (index < to && kept < want)
+    {
+        TraceRing::Record r;
+        if (!ring.read(index, r))
+        {
+            next = index;
+            return false;
+        }
+        index++;
+        if (!everything && !keeps(select, r))
+            continue;
+        r.cpu = cpu;
+        out[kept++] = r;
+    }
+    next = index;
+    return true;
+}
+
 bool merge_next(Window* windows, ulong count, const TraceRing::Record*& out)
 {
     ulong best = count;
