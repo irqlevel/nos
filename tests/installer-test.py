@@ -607,6 +607,7 @@ def download_without_squashfs(tmp):
         f.write("version=test\nrevision=test\n")
     script = (
         "set -eu; "
+        "apk add -q squashfs-tools >/dev/null; "
         "mksquashfs /tmp/release/root /tmp/release/nos-x86_64.squashfs -no-progress -no-xattrs >/dev/null; "
         "cd /tmp/release; sha256sum nos-x86_64.squashfs > SHA256SUMS; "
         "mkdir -p /tmp/fakebin; "
@@ -615,8 +616,8 @@ def download_without_squashfs(tmp):
         "chmod +x /tmp/fakebin/mount /tmp/fakebin/modprobe; "
         "PATH=/tmp/fakebin:$PATH NOS_RELEASE_URL=file:///tmp/release /src/scripts/installer/install.sh other")
     p = subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64", "-v", release + ":/tmp/release",
-                        "-v", ROOT + ":/src", "nos-builder", "sh", "-c", script],
-                       capture_output=True, text=True, timeout=120)
+                        "-v", ROOT + ":/src", INSTALLER_ALPINE, "sh", "-c", script],
+                       capture_output=True, text=True, timeout=600)
     return check("rescue install.sh unpacks the image when squashfs cannot be mounted",
                  p.returncode == 0 and "unpacking the image with unsquashfs" in p.stdout
                  and "nos test (test)" in p.stdout and "NOS_INSTALL_OK other" in p.stdout,
