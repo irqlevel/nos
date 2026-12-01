@@ -607,8 +607,9 @@ and `disk_done` to `blk_complete` the vCPU's round coming for it. With
 ## TCP's events
 
 A connection's life on the wire and in its program, a record at each step,
-group `tcp` (`layers/net/src/tcp.rs`). Every record says the connection by its
-`slot` -- the same in all of them -- and its two ports:
+group `tcp` (`layers/net/src/tcp.rs`). Its wire records say the connection by
+its `slot` -- the same in all of them -- and its two ports; the open and
+listen records below say where an endpoint is before those are had:
 
 | event | where, and what it records |
 |---|---|
@@ -618,6 +619,8 @@ group `tcp` (`layers/net/src/tcp.rs`). Every record says the connection by its
 | `tcp_loss` | what the sender made of a loss: a `recovery` RACK began, its `end`, a `timeout`, one found `spurious`, an `undo` by D-SACKs, a `probe_repair`, a peer that `reneged` -- each with `cwnd`, `ssthresh`, `pipe`, what the peer holds past a hole (`sacked`), what is `lost`, `una` and `nxt` after it |
 | `tcp_rtt` | a round trip measured (Karn's: the segment timed was sent once): the `sample_us`, the estimate and the timeout after it, and RACK's least round trip |
 | `tcp_wait` | a program's `send` or `recv` that waited: `what` for -- the send `buffer`, the peer's `window`, the `cwnd`, what was `lost` to go again first, room in the `table` of what is in flight, or `data` -- how long (`ns`), and whose task |
+| `tcp_open` | an active open's steps (`connect`): `start`, the peer's MAC resolved (`arp`), its slot and local port allocated and SYN sent (`slot`), the handshake's end (`ready`) or a `timeout`; or why it could not start -- `nic_error`, `arp_error`, `ephemeral_error`, `slot_error`. `ip` is the peer, `slot` 255 before one is had, `lport` 0 before an ephemeral one is allocated, and `state` the RFC 9293 state number at `ready` and `timeout` (2 syn-sent, 4 established, 7 close-wait, 11 closed) |
+| `tcp_listen` | a listener bound (`listen`), a connection accepted (`accept`), or an accept's `timeout`: its `port` and configured `backlog`; `slot` is the listener's for `listen` and `timeout`, the accepted connection's for `accept` |
 
 So where a connection's time goes is in its records: a receive's `tcp_wait`
 for `data` is the network's share of a request, a send's for `cwnd` or
@@ -729,7 +732,7 @@ their handlers put off, recorded by `kernel/softirq.cpp`:
 |---|---|
 | `irq_entry` | an interrupt taken: its `vector` -- x86's; the INTID on arm64 -- its `kind`, and the `pid` of the task it landed on, whose time it takes (its CPU's idle task when it had nothing to run) |
 | `irq_exit` | its handler done: the same three, how long the handler took (`ns`, from the entry), and for the local timer how far past the deadline it was armed for the interrupt was taken (`late_ns`; 0 for any other kind, whose raise is a device's and unseen) |
-| `softirq_raise` | a soft IRQ raised for its CPU's softirq task: its `type` (`net_rx`, `blk_io`, `net_tx`) and what the raise did (`how`): joined a run already owed (`pending`), left to the softirq task because it is the one running there -- its handler asking for another pass, or an interrupt that landed on it (`running`) -- woke the task and kicked its CPU (`kicked`), or found no task to run it (`none`, before they are made or once they are stopped) |
+| `softirq_raise` | a soft IRQ raised for its CPU's softirq task: its `type` (`net_rx`, `net_rx_1`, `net_rx_2`, `net_rx_3` for the four receive lanes; `blk_io`, `net_tx`) and what the raise did (`how`): joined a run already owed (`pending`), left to the softirq task because it is the one running there -- its handler asking for another pass, or an interrupt that landed on it (`running`) -- woke the task and kicked its CPU (`kicked`), or found no task to run it (`none`, before they are made or once they are stopped) |
 | `softirq_entry` | a type's handler about to run on the softirq task: how long the work waited for it (`wait_ns`), from the raise that made the type pending; 0 when that raise was not timed |
 | `softirq_exit` | that handler done: how long it ran (`ns`) -- a preemption of the task in it counted in, which the scheduler's events show -- and whether it was raised again meanwhile (`again`), so that the task's loop runs it again |
 

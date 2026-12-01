@@ -89,50 +89,65 @@ impl Lent<'_> {
     }
 }
 
-/// The kernel runs the receive soft IRQ on one CPU at a time, and a
-/// listener is called from its pass and from nowhere else. Each call is lent
-/// one of these, so holding it is what it means to be the only code on the
-/// receive path right now -- which is what lets [`RxOwned`] hand out its
-/// contents without a lock. Only the two functions the kernel calls a typed
+/// Receive lanes run concurrently on their own soft IRQ types. A listener's
+/// calls on one lane are serial, and this context identifies the lane whose
+/// state they may touch. Only the two functions the kernel calls a typed
 /// listener through make one.
 pub struct RxContext {
-    _only_the_receive_pass_makes_one: (),
+    lane: usize,
 }
 
-/// What only the receive path touches: the replies a listener gathers
-/// during a batch. No lock, because the [`RxContext`] borrowed to reach in
-/// is the proof nobody else is there.
-pub struct RxOwned<T>(core::cell::UnsafeCell<T>);
+/// What one receive lane touches: a driver's receive ring, or the replies a
+/// listener gathers during a batch. Each lane has its own value, reached
+/// without a lock through the [`RxContext`] lent to that lane.
+pub const RX_LANES: usize = 4;
 
-/* Reached on whichever CPU the receive soft IRQ runs on, one at a time. */
+pub struct RxOwned<T>([core::cell::UnsafeCell<T>; RX_LANES]);
+
+/* Different cells may run on different CPUs at once, never the same cell. */
 unsafe impl<T: Send> Sync for RxOwned<T> {}
 
 impl<T> RxOwned<T> {
-    pub const fn new(value: T) -> Self {
-        Self(core::cell::UnsafeCell::new(value))
+    pub fn from_fn(mut make: impl FnMut() -> T) -> Self {
+        Self(core::array::from_fn(|_| core::cell::UnsafeCell::new(make())))
     }
 
     #[inline]
-    pub fn get<'a>(&'a self, _rx: &'a mut RxContext) -> &'a mut T {
-        /* There is one `RxContext` at a time and it is borrowed for as long
-         * as what is returned here lives. */
-        unsafe { &mut *self.0.get() }
+    pub fn get<'a>(&'a self, rx: &'a mut RxContext) -> &'a mut T {
+        /* The lane's soft IRQ is serial, and the borrow lasts no longer than
+         * the context from which it was made. */
+        unsafe { &mut *self.0[rx.lane].get() }
     }
+}
+
+pub fn selftest() -> bool {
+    let owned = RxOwned::from_fn(|| 0usize);
+    for lane in 0..RX_LANES {
+        let mut rx = RxContext { lane };
+        *owned.get(&mut rx) = lane + 11;
+    }
+    for lane in 0..RX_LANES {
+        let mut rx = RxContext { lane };
+        if *owned.get(&mut rx) != lane + 11 {
+            return false;
+        }
+    }
+    true
 }
 
 /* What the kernel calls a typed listener through. `ctx` is the hold
  * `Nic::listen` took on the handler, which the listener's drop gives up only
  * after `kernel_net_udp_unlisten` has waited out every call of these. */
 
-extern "C" fn on_frame<H: UdpHandler>(ctx: *mut u8, frame: usize) {
+extern "C" fn on_frame<H: UdpHandler>(ctx: *mut u8, frame: usize, lane: usize) {
     let handler = unsafe { &*(ctx as *const H) };
-    let mut rx = RxContext { _only_the_receive_pass_makes_one: () };
+    let mut rx = RxContext { lane };
     handler.on_frame(Lent { handle: frame, _for_the_call: PhantomData }, &mut rx);
 }
 
-extern "C" fn on_batch_end<H: UdpHandler>(ctx: *mut u8) {
+extern "C" fn on_batch_end<H: UdpHandler>(ctx: *mut u8, lane: usize) {
     let handler = unsafe { &*(ctx as *const H) };
-    let mut rx = RxContext { _only_the_receive_pass_makes_one: () };
+    let mut rx = RxContext { lane };
     handler.on_batch_end(&mut rx);
 }
 

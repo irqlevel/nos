@@ -63,6 +63,14 @@ pub fn register<D: NetDriver>(
     device::DEVICES.register(name, mac, driver, tx, rx).map(Nic::of)
 }
 
+/// The same registration with up to four independent receive queues. A flow
+/// stays on one queue; queues on different lanes may run on different CPUs.
+pub fn register_lanes<D: NetDriver>(
+    name: &str, mac: [u8; 6], driver: &'static D, tx: D::Tx, rx: alloc::vec::Vec<D::Rx>,
+) -> Option<Nic> {
+    device::DEVICES.register_lanes(name, mac, driver, tx, rx).map(Nic::of)
+}
+
 /// The name the next NIC registers by: the lowest `ethN` no device has yet
 /// (`DeviceTable::free_eth_name`).
 pub fn free_eth_name(buf: &mut [u8; device::ETH_NAME_MAX]) -> Option<&str> {

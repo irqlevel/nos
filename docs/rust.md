@@ -184,10 +184,11 @@ able to say why.
   hypervisor's entry had three, one a table, and they cost every exit on the
   EX44 400 ns of its 2.2 µs (`Entries` in `hypervisor/hvarch/src/x86.rs` is the one
   now).
-- **What only the receive path touches** is an `RxOwned<T>`, reached with
-  the `&mut RxContext` the receive pass makes once and lends down: a
-  driver's receive ring, and the replies a listener gathers during a batch.
-  A service's `UdpHandler` is lent each frame as a `Lent` (`net::nic`); a
+- **What one receive lane touches** is an `RxOwned<T>`, reached with the
+  `&mut RxContext` the lane makes once and lends down. Each lane has its own
+  value: a driver's receive ring, and the replies a listener gathers during a
+  batch. Calls on one lane are serial; different lanes run concurrently. A
+  service's `UdpHandler` is lent each frame as a `Lent` (`net::nic`); a
   module's is the same shape across the C ABI (`kcore::net`), told when a
   receive batch ends too, and gathers its replies in a `TxBatch`.
 - **An on-disk or on-wire structure** goes through `kcore::pod`:
@@ -314,15 +315,16 @@ its rings as `type Tx` / `type Rx`.
 
 - The rings stay the init function's until `net::register(name, mac, dev,
   tx_ring, rx_ring)` hands them over, which comes last, because from there
-  on the driver is called. If `register` refuses, it leaks the rings rather
-  than dropping them -- the hardware is running on them -- and the driver
-  quiesces.
+  on the driver is called. A multi-queue driver uses `net::register_lanes`
+  with up to four `Rx` values. If registration refuses, it leaks the rings
+  rather than dropping them -- the hardware is running on them -- and the
+  driver quiesces.
 - The transmit ring then lives *inside* the device's transmit lock, next to
-  the queue it drains, and the receive ring behind the receive pass's
+  the queue it drains. Each receive ring lives behind its own lane's
   `RxContext`: `flush_tx` and `process_rx` are lent them as `&mut`, nothing
   else can reach them, and the interrupt handler gets registers and atomics
-  and no more. What a state dump needs of a ring the poll publishes in
-  atomics.
+  and no more. One lane is serial; different lanes are concurrent. What a
+  state dump needs of a ring the poll publishes in atomics.
 - A frame from `TxQueue::dequeue()` holds the DMA buffer the hardware is
   about to read: keep it in the ring's `Vec<Option<Frame>>` shadow until the
   hardware is done, then hand it to `stack.done(frame)` -- the only way out

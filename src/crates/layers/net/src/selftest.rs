@@ -1,4 +1,5 @@
-//! What the boot self-test checks of the network layer: the packet formats.
+//! What the boot self-test checks of the network layer: the packet formats
+//! and the independence of receive-lane state.
 //!
 //! The protocols themselves are judged by using them -- a ping that comes
 //! back has exercised ARP, the checksum and every header on the way out and
@@ -187,7 +188,8 @@ fn echo_exchange() -> bool {
 #[no_mangle]
 pub extern "C" fn rust_net_selftest() -> i32 {
     let ok = checksum_vectors() & headers() & arp_packets() & echo_exchange()
-        & crate::nat::selftest() & crate::settings::selftest();
+        & crate::nat::selftest() & crate::settings::selftest()
+        & check("receive lanes", crate::device::selftest());
 
     if ok {
         klog!(0, "net selftest: passed");

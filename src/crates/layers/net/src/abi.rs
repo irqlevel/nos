@@ -13,6 +13,7 @@ use crate::device::{Device, DEVICES, MAX_DEVICES};
 use crate::nic::Nic;
 use kcore::once::OnceBox;
 use kcore::klog;
+use kcore::trace::{self, TcpOpen, TcpOpenWhat};
 
 use crate::arp::ArpTable;
 use crate::dhcp::Dhcp;
@@ -415,7 +416,14 @@ pub extern "C" fn kernel_tcp_connect(owner: usize, dev: usize, ip: u32, port: u1
     }
     let nic = match Nic::from_handle(dev) {
         Some(nic) => nic,
-        None => return NO_CONN,
+        None => {
+            if trace::on::<TcpOpen>() {
+                trace::emit(&TcpOpen {
+                    ip, rport: port, slot: u8::MAX, what: TcpOpenWhat::NicError as u8, ..Default::default()
+                });
+            }
+            return NO_CONN;
+        }
     };
     /* The slot's own buffer: what a module opens -- hv's forwards among
      * them -- someone outside may have it open, and a bulk buffer each
@@ -436,7 +444,14 @@ pub extern "C" fn kernel_tcp_connect_bulk(owner: usize, dev: usize, ip: u32, por
     }
     let nic = match Nic::from_handle(dev) {
         Some(nic) => nic,
-        None => return NO_CONN,
+        None => {
+            if trace::on::<TcpOpen>() {
+                trace::emit(&TcpOpen {
+                    ip, rport: port, slot: u8::MAX, what: TcpOpenWhat::NicError as u8, ..Default::default()
+                });
+            }
+            return NO_CONN;
+        }
     };
     match TCP.connect(&nic, ip, port, 0, Receive::Both) {
         Some(conn) => handed(conn, Owner::at(owner)),

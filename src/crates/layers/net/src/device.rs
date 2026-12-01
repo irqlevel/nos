@@ -23,6 +23,7 @@
 //!   the datapath are what all of this exists to remove.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use kcore::once::Once;
@@ -43,6 +44,17 @@ const _: () = assert!(MAX_DEVICES <= 100 && ETH_NAME_MAX < NAME_MAX);
 
 const TX_CAPACITY: usize = 256;
 const RX_CAPACITY: usize = 256;
+pub const RX_LANES: usize = kcore::net::RX_LANES;
+pub const RX_TYPES: [usize; RX_LANES] = [
+    kcore::softirq::TYPE_NET_RX,
+    kcore::softirq::TYPE_NET_RX_1,
+    kcore::softirq::TYPE_NET_RX_2,
+    kcore::softirq::TYPE_NET_RX_3,
+];
+pub const RX_MASK: usize = (1 << kcore::softirq::TYPE_NET_RX)
+    | (1 << kcore::softirq::TYPE_NET_RX_1)
+    | (1 << kcore::softirq::TYPE_NET_RX_2)
+    | (1 << kcore::softirq::TYPE_NET_RX_3);
 
 /// DHCP, DNS and the shell take three at boot; every block server takes one
 /// more.
@@ -77,8 +89,9 @@ const HANDLE_CHUNK: usize = 64;
 ///
 /// - `flush_tx`, with the device's transmit lock held around it, so one at a
 ///   time per device: it is handed the transmit side as `&mut Self::Tx`;
-/// - `process_rx`, from the receive soft IRQ, which the kernel runs on one
-///   CPU at a time: it is handed the receive side as `&mut Self::Rx`.
+/// - `process_rx`, from the receive soft IRQ of its lane, which the kernel
+///   runs on one CPU at a time per lane: it is handed the receive side as
+///   `&mut Self::Rx`. Different lanes may run in parallel.
 ///
 /// Everything else of the driver -- what an interrupt handler or a shell
 /// command looks at -- is `&self`, shared between whatever runs: registers,
@@ -127,12 +140,14 @@ impl<D: NetDriver> TxHalf for TxOf<D> {
 
 struct RxOf<D: NetDriver> {
     driver: &'static D,
-    state: D::Rx,
+    state: Option<D::Rx>,
 }
 
 impl<D: NetDriver> RxHalf for RxOf<D> {
     fn process(&mut self, queue: &mut RxQueue<'_>) {
-        self.driver.process_rx(&mut self.state, queue);
+        if let Some(state) = &mut self.state {
+            self.driver.process_rx(state, queue);
+        }
     }
 }
 
@@ -175,6 +190,7 @@ impl TxQueue<'_> {
 /// The stack's receive queue, for the length of one `process_rx`.
 pub struct RxQueue<'a> {
     dev: &'a Device,
+    lane: usize,
 }
 
 impl RxQueue<'_> {
@@ -195,7 +211,7 @@ impl RxQueue<'_> {
         if frames.is_empty() {
             return;
         }
-        self.dev.enqueue_rx(frames);
+        self.dev.enqueue_rx_lane(self.lane, frames);
         let left = frames.len();
         if left != 0 {
             self.dev.rx_full.fetch_add(left, Ordering::Relaxed);
@@ -206,36 +222,28 @@ impl RxQueue<'_> {
 
 /* ---- the receive path, as a value ---- */
 
-/// Being inside the receive dispatch, as a value.
-///
-/// The kernel runs the receive soft IRQ on one CPU at a time, and the pass
-/// in it -- `DeviceTable::process_all_rx` -- is what harvests every driver
-/// and calls every listener. It makes one of these, and lends it down. So
-/// there is one at a time, and holding it is what it means to be the only
-/// code on the receive path right now -- which is what lets `RxOwned` hand
-/// out its contents without a lock.
+/// Being inside a receive lane's dispatch, as a value. The lane's soft IRQ
+/// type is serial, while different lanes may run on different CPUs at once.
 pub struct RxContext {
-    _only_the_receive_pass_makes_one: (),
+    lane: usize,
 }
 
-/// What only the receive path touches: a driver's receive ring, the replies
-/// a listener gathers during a batch. No lock, because the `RxContext`
-/// borrowed to reach in is the proof nobody else is there.
-pub struct RxOwned<T>(core::cell::UnsafeCell<T>);
+/// What one receive lane touches: a driver's receive ring, the replies a
+/// listener gathers during a batch. Each lane has a value of its own, so two
+/// lanes never alias one through a shared `UnsafeCell`.
+pub struct RxOwned<T>([core::cell::UnsafeCell<T>; RX_LANES]);
 
-/* Reached on whichever CPU the receive soft IRQ runs on, one at a time. */
+/* Different cells may run on different CPUs at once, never the same cell. */
 unsafe impl<T: Send> Sync for RxOwned<T> {}
 
 impl<T> RxOwned<T> {
-    pub const fn new(value: T) -> Self {
-        Self(core::cell::UnsafeCell::new(value))
+    pub fn from_fn(mut make: impl FnMut() -> T) -> Self {
+        Self(core::array::from_fn(|_| core::cell::UnsafeCell::new(make())))
     }
 
     #[inline]
-    pub fn get<'a>(&'a self, _rx: &'a mut RxContext) -> &'a mut T {
-        /* There is one `RxContext` at a time and it is borrowed for as long
-         * as what is returned here lives. */
-        unsafe { &mut *self.0.get() }
+    pub fn get<'a>(&'a self, rx: &'a mut RxContext) -> &'a mut T {
+        unsafe { &mut *self.0[rx.lane].get() }
     }
 }
 
@@ -281,8 +289,8 @@ enum Sink {
     /// listener that answers from the receive path and hands its replies
     /// over together -- the load target, which is a module.
     Callback {
-        frame_cb: extern "C" fn(ctx: *mut u8, frame: usize),
-        batch_end: Option<extern "C" fn(ctx: *mut u8)>,
+        frame_cb: extern "C" fn(ctx: *mut u8, frame: usize, lane: usize),
+        batch_end: Option<extern "C" fn(ctx: *mut u8, lane: usize)>,
         ctx: usize,
     },
 }
@@ -332,6 +340,12 @@ struct TxCounters {
     other: LocalCounter,
 }
 
+#[repr(align(64))]
+struct RxLaneCounters {
+    frames: [LocalCounter; RX_LANES],
+    bytes: [LocalCounter; RX_LANES],
+}
+
 impl ConstInit for RxCounters {
     const INIT: Self = RxCounters {
         icmp: LocalCounter::new(), udp: LocalCounter::new(), tcp: LocalCounter::new(),
@@ -344,6 +358,13 @@ impl ConstInit for TxCounters {
     const INIT: Self = TxCounters {
         icmp: LocalCounter::new(), udp: LocalCounter::new(), tcp: LocalCounter::new(),
         arp: LocalCounter::new(), other: LocalCounter::new(),
+    };
+}
+
+impl ConstInit for RxLaneCounters {
+    const INIT: Self = RxLaneCounters {
+        frames: [const { LocalCounter::new() }; RX_LANES],
+        bytes: [const { LocalCounter::new() }; RX_LANES],
     };
 }
 
@@ -412,11 +433,11 @@ pub struct Device {
     /// Taken from a driver's interrupt handler, so interrupts go off with it
     tx: IrqSpinLock<Tx>,
 
-    rx: IrqSpinLock<FrameQueue>,
-    /// How long the receive queue is, left where the poll can see it without
-    /// the lock: a hint, not an invariant
-    rx_waiting: AtomicUsize,
-    /// The driver's receive side, from registration on: the receive path's
+    rx: [IrqSpinLock<FrameQueue>; RX_LANES],
+    /// Each lane's queue length, left where the poll can see it without the
+    /// lock: a hint, not an invariant.
+    rx_waiting: [AtomicUsize; RX_LANES],
+    /// The driver's receive sides, one for each receive lane.
     rx_driver: Once<RxOwned<Box<dyn RxHalf>>>,
 
     /// Never taken from a hard interrupt
@@ -430,6 +451,7 @@ pub struct Device {
     /// What the driver took to send, and what the stack was handed
     tx_sent: Counted,
     rx_seen: Counted,
+    rx_lane_seen: PerCpu<RxLaneCounters>,
     /// Datagrams refused for an address no packet may go to.
     tx_refused: AtomicUsize,
     /// Frames a driver handed up that the receive queue had no room for:
@@ -454,8 +476,8 @@ impl Device {
             tx: IrqSpinLock::new(Tx {
                 queue: FrameQueue::new(), done: FrameQueue::new(), driver: None,
             }),
-            rx: IrqSpinLock::new(FrameQueue::new()),
-            rx_waiting: AtomicUsize::new(0),
+            rx: [const { IrqSpinLock::new(FrameQueue::new()) }; RX_LANES],
+            rx_waiting: [const { AtomicUsize::new(0) }; RX_LANES],
             rx_driver: Once::new(),
             listeners: PreemptSpinLock::new(Listeners {
                 table: [NO_LISTENER; MAX_LISTENERS],
@@ -466,6 +488,7 @@ impl Device {
             tx_proto: PerCpu::new(),
             tx_sent: Counted::new(),
             rx_seen: Counted::new(),
+            rx_lane_seen: PerCpu::new(),
             tx_refused: AtomicUsize::new(0),
             rx_full: AtomicUsize::new(0),
             tx_full: AtomicUsize::new(0),
@@ -728,7 +751,11 @@ impl Device {
     /// Takes what there is room for; what is left in `frames` is the
     /// caller's still, to release once this returns -- with the lock down.
     pub fn enqueue_rx(&self, frames: &mut FrameQueue) -> usize {
-        let mut queue = self.rx.lock();
+        self.enqueue_rx_lane(0, frames)
+    }
+
+    fn enqueue_rx_lane(&self, lane: usize, frames: &mut FrameQueue) -> usize {
+        let mut queue = self.rx[lane].lock();
 
         let mut taken = 0;
         while queue.len() < RX_CAPACITY {
@@ -738,15 +765,16 @@ impl Device {
             }
             taken += 1;
         }
-        self.rx_waiting.store(queue.len(), Ordering::Relaxed);
+        self.rx_waiting[lane].store(queue.len(), Ordering::Relaxed);
         taken
     }
 
-    /// The driver's turn: what the hardware has received, into the receive
-    /// queue. The receive pass's own, which is what `rx` says.
+    /// The driver's turn: what the hardware has received, into this lane's
+    /// receive queue.
     fn harvest(&self, rx: &mut RxContext) {
         if let Some(driver) = self.rx_driver.get() {
-            driver.get(rx).process(&mut RxQueue { dev: self });
+            let lane = rx.lane;
+            driver.get(rx).process(&mut RxQueue { dev: self, lane });
         }
     }
 
@@ -758,7 +786,11 @@ impl Device {
     /// What the hardware has waiting, as a hint for the receive poll -- read
     /// without the lock, because it is a hint and not an invariant.
     pub fn rx_pending(&self) -> usize {
-        self.rx_waiting.load(Ordering::Relaxed)
+        self.rx_waiting.iter().map(|waiting| waiting.load(Ordering::Relaxed)).sum()
+    }
+
+    fn rx_pending_lane(&self, lane: usize) -> usize {
+        self.rx_waiting[lane].load(Ordering::Relaxed)
     }
 
     /// Take the whole receive queue and dispatch it to the protocols.
@@ -769,8 +801,8 @@ impl Device {
     /// a profile at thirty-seven thousand packets a second.
     fn drain_rx_and_dispatch(&'static self, rx: &mut RxContext) {
         let mut batch = {
-            let mut queue = self.rx.lock();
-            self.rx_waiting.store(0, Ordering::Relaxed);
+            let mut queue = self.rx[rx.lane].lock();
+            self.rx_waiting[rx.lane].store(0, Ordering::Relaxed);
             queue.take()
         };
 
@@ -817,13 +849,16 @@ impl Device {
             drop(frame);
         }
         self.rx_seen.add(seen, seen_bytes);
+        let lane_seen = self.rx_lane_seen.here();
+        lane_seen.frames[rx.lane].add(seen);
+        lane_seen.bytes[rx.lane].add(seen_bytes);
 
         /* The batch is dispatched: a listener that answers from here hands
          * its replies over now, together. Still inside the in-flight count,
          * so an unlisten waiting on it knows they have gone. */
         for listener in listeners {
             if let Some(Sink::Callback { batch_end: Some(batch_end), ctx, .. }) = listener.sink {
-                batch_end(ctx as *mut u8);
+                batch_end(ctx as *mut u8, rx.lane);
             }
         }
 
@@ -935,7 +970,7 @@ impl Device {
                     match listener.sink {
                         Some(Sink::Handler { handler }) => handler.on_frame(Lent(frame), rx),
                         Some(Sink::Callback { frame_cb, ctx, .. }) => {
-                            frame_cb(ctx as *mut u8, frame.as_lent())
+                            frame_cb(ctx as *mut u8, frame.as_lent(), rx.lane)
                         }
                         None => {}
                     }
@@ -1035,8 +1070,8 @@ impl Device {
     /// A module's callback on `port`, handed the frame as a word; `ctx` is
     /// its key.
     fn listen_callback(
-        &self, port: u16, frame_cb: extern "C" fn(ctx: *mut u8, frame: usize),
-        batch_end: Option<extern "C" fn(ctx: *mut u8)>, ctx: usize,
+        &self, port: u16, frame_cb: extern "C" fn(ctx: *mut u8, frame: usize, lane: usize),
+        batch_end: Option<extern "C" fn(ctx: *mut u8, lane: usize)>, ctx: usize,
     ) -> Result<(), ListenError> {
         self.listen(port, ctx, Sink::Callback { frame_cb, batch_end, ctx })
     }
@@ -1129,6 +1164,16 @@ impl Device {
 
     /* ---- what the shell reports ---- */
 
+    pub fn lane_stats(&self, lane: usize) -> (usize, usize) {
+        let mut frames = 0;
+        let mut bytes = 0;
+        for slot in self.rx_lane_seen.iter() {
+            frames += slot.frames[lane].get();
+            bytes += slot.bytes[lane].get();
+        }
+        (frames, bytes)
+    }
+
     pub fn stats(&self) -> Stats {
         let mut stats = Stats {
             tx_total: self.tx_sent.frames(),
@@ -1200,8 +1245,8 @@ pub struct DeviceTable {
     rx_polls: AtomicUsize,
     rx_poll_work: AtomicUsize,
     rx_stalls: AtomicUsize,
-    /// Whether the previous pass was a poll's
-    last_pass_was_poll: AtomicBool,
+    /// Which lanes' previous pass was a poll's, as a bitmask.
+    last_pass_was_poll: AtomicUsize,
     handlers_registered: AtomicBool,
 }
 
@@ -1212,7 +1257,7 @@ pub static DEVICES: DeviceTable = DeviceTable {
     rx_polls: AtomicUsize::new(0),
     rx_poll_work: AtomicUsize::new(0),
     rx_stalls: AtomicUsize::new(0),
-    last_pass_was_poll: AtomicBool::new(false),
+    last_pass_was_poll: AtomicUsize::new(0),
     handlers_registered: AtomicBool::new(false),
 };
 
@@ -1312,9 +1357,19 @@ impl DeviceTable {
     pub fn register<D: NetDriver>(
         &'static self, name: &str, mac: Mac, driver: &'static D, tx: D::Tx, rx: D::Rx,
     ) -> Option<&'static Device> {
+        self.register_lanes(name, mac, driver, tx, alloc::vec![rx])
+    }
+
+    pub fn register_lanes<D: NetDriver>(
+        &'static self, name: &str, mac: Mac, driver: &'static D, tx: D::Tx, rx: Vec<D::Rx>,
+    ) -> Option<&'static Device> {
+        assert!(!rx.is_empty() && rx.len() <= RX_LANES);
         /* Made before any lock is taken: nothing allocates under one. */
         let tx_half: Box<dyn TxHalf> = Box::new(TxOf { driver, state: tx });
-        let rx_half: Box<dyn RxHalf> = Box::new(RxOf { driver, state: rx });
+        let mut states = rx.into_iter();
+        let rx_half = RxOwned::from_fn(|| {
+            Box::new(RxOf { driver, state: states.next() }) as Box<dyn RxHalf>
+        });
 
         let dev = match self.claim(name, mac) {
             Some(dev) => dev,
@@ -1329,22 +1384,28 @@ impl DeviceTable {
          * what the softirq passes walk, and the transmit path starts from a
          * device somebody was handed. */
         dev.tx.lock().driver = Some(tx_half);
-        if dev.rx_driver.set(RxOwned::new(rx_half)).is_err() {
+        if dev.rx_driver.set(rx_half).is_err() {
             /* The slot was this registration's alone: see `claim`. */
             return None;
         }
 
         self.count.store(self.count() + 1, Ordering::Release);
 
-        /* One handler per softirq type, dispatching to every device. The
-         * types are this layer's: one somebody else holds -- a module that
-         * took it first -- would leave every NIC's receive or transmit
-         * unrun, a network dead without a word, so it stops here instead. */
+        /* One handler per receive lane and one for transmit, dispatching to
+         * every device. The types are this layer's: one somebody else holds
+         * would leave work unrun, a network dead without a word. */
         if !self.handlers_registered.swap(true, Ordering::AcqRel) {
-            if !kcore::softirq::register_for(
-                kcore::softirq::TYPE_NET_RX, self, DeviceTable::process_all_rx) {
-                panic!("net: the receive soft IRQ ({}) has a handler that is not the net layer's",
-                    kcore::softirq::TYPE_NET_RX);
+            if !kcore::softirq::register_for(kcore::softirq::TYPE_NET_RX, self, DeviceTable::process_all_rx) {
+                panic!("net: the receive soft IRQ has a handler that is not the net layer's");
+            }
+            if !kcore::softirq::register_for(kcore::softirq::TYPE_NET_RX_1, self, DeviceTable::process_rx_lane_1) {
+                panic!("net: receive lane 1 has a handler that is not the net layer's");
+            }
+            if !kcore::softirq::register_for(kcore::softirq::TYPE_NET_RX_2, self, DeviceTable::process_rx_lane_2) {
+                panic!("net: receive lane 2 has a handler that is not the net layer's");
+            }
+            if !kcore::softirq::register_for(kcore::softirq::TYPE_NET_RX_3, self, DeviceTable::process_rx_lane_3) {
+                panic!("net: receive lane 3 has a handler that is not the net layer's");
             }
             if !kcore::softirq::register_for(
                 kcore::softirq::TYPE_NET_TX, self, DeviceTable::process_all_tx) {
@@ -1438,40 +1499,50 @@ impl DeviceTable {
         Self::name_will_do(name) && self.count() < MAX_DEVICES && !self.named(name)
     }
 
-    /// The receive softirq: harvest every device, then dispatch what it
-    /// harvested.
+    /// The first receive lane, kept under the original softirq's name.
     pub fn process_all_rx(&'static self) {
-        /* Test and clear: whoever gets the 1 owns the attribution for this
-         * pass. */
-        let polled = self.poll_pending.swap(0, Ordering::AcqRel) == 1;
-        let mut pending = 0;
+        self.process_rx_lane(0);
+    }
 
-        /* This is the one place an `RxContext` comes from, and what makes it
-         * true: this function is the receive soft IRQ's handler and nothing
-         * else calls it, and the kernel runs a soft IRQ type on one CPU at a
-         * time. */
-        let mut rx = RxContext { _only_the_receive_pass_makes_one: () };
+    pub fn process_rx_lane_1(&'static self) {
+        self.process_rx_lane(1);
+    }
+
+    pub fn process_rx_lane_2(&'static self) {
+        self.process_rx_lane(2);
+    }
+
+    pub fn process_rx_lane_3(&'static self) {
+        self.process_rx_lane(3);
+    }
+
+    /// One receive lane: harvest its queue on every device, then dispatch
+    /// what it harvested. A lane's soft IRQ type is serial; lanes run apart.
+    fn process_rx_lane(&'static self, lane: usize) {
+        let bit = 1 << lane;
+        let polled = self.poll_pending.fetch_and(!bit, Ordering::AcqRel) & bit != 0;
+        let mut pending = 0;
+        let mut rx = RxContext { lane };
 
         for dev in self.devices[..self.count()].iter() {
             dev.harvest(&mut rx);
             /* After the harvest, before the dispatch: what the hardware had
              * waiting. */
-            pending += dev.rx_pending();
+            pending += dev.rx_pending_lane(lane);
             dev.drain_rx_and_dispatch(&mut rx);
         }
 
+        let previous = self.last_pass_was_poll.load(Ordering::Acquire);
         if polled && pending != 0 {
             self.rx_poll_work.fetch_add(1, Ordering::Relaxed);
-
-            /* Two polls in a row finding work, with no interrupt-driven pass
-             * between them, is the shape of a wakeup that is not coming. One
-             * on its own is just the poll winning a race against an interrupt
-             * already in flight. */
-            if self.last_pass_was_poll.load(Ordering::Acquire) {
+            if previous & bit != 0 {
                 self.rx_stalls.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.last_pass_was_poll.store(polled, Ordering::Release);
+        self.last_pass_was_poll.fetch_and(!bit, Ordering::AcqRel);
+        if polled {
+            self.last_pass_was_poll.fetch_or(bit, Ordering::AcqRel);
+        }
     }
 
     pub fn process_all_tx(&'static self) {
@@ -1506,14 +1577,15 @@ impl DeviceTable {
         if !kcore::net::rx_poll_on() || self.count() == 0 {
             return;
         }
-        if kcore::softirq::is_pending(kcore::softirq::TYPE_NET_RX) {
-            /* An interrupt has already asked; leave it to say so. */
-            return;
+        for (lane, &typ) in RX_TYPES.iter().enumerate() {
+            if kcore::softirq::is_pending(typ) {
+                /* An interrupt has already asked; leave it to say so. */
+                continue;
+            }
+            self.rx_polls.fetch_add(1, Ordering::Relaxed);
+            self.poll_pending.fetch_or(1 << lane, Ordering::AcqRel);
+            kcore::softirq::raise(typ);
         }
-
-        self.rx_polls.fetch_add(1, Ordering::Relaxed);
-        self.poll_pending.store(1, Ordering::Release);
-        kcore::softirq::raise(kcore::softirq::TYPE_NET_RX);
     }
 
     pub fn poll_counts(&self) -> (usize, usize, usize) {
@@ -1586,8 +1658,8 @@ pub unsafe extern "C" fn kernel_net_mac(dev: usize, out: *mut u8) {
 
 #[no_mangle]
 pub extern "C" fn kernel_net_udp_listen(
-    dev: usize, port: u16, cb: extern "C" fn(ctx: *mut u8, frame: usize),
-    batch_end: Option<extern "C" fn(ctx: *mut u8)>, ctx: *mut u8,
+    dev: usize, port: u16, cb: extern "C" fn(ctx: *mut u8, frame: usize, lane: usize),
+    batch_end: Option<extern "C" fn(ctx: *mut u8, lane: usize)>, ctx: *mut u8,
 ) -> i32 {
     let dev = match DEVICES.by_handle(dev) {
         Some(dev) => dev,
@@ -1674,6 +1746,27 @@ pub extern "C" fn kernel_net_rx_stats() -> ffi::net::RxStats {
         rx_poll_work: work as u64,
         rx_stalls: stalls as u64,
     }
+}
+
+pub fn selftest() -> bool {
+    if RX_TYPES.iter().any(|&typ| typ >= kcore::softirq::MAX_TYPES)
+        || RX_TYPES.iter().enumerate().any(|(i, &typ)| RX_TYPES[..i].contains(&typ))
+        || !kcore::net::selftest()
+    {
+        return false;
+    }
+    let owned = RxOwned::from_fn(|| 0usize);
+    for lane in 0..RX_LANES {
+        let mut rx = RxContext { lane };
+        *owned.get(&mut rx) = lane + 17;
+    }
+    for lane in 0..RX_LANES {
+        let mut rx = RxContext { lane };
+        if *owned.get(&mut rx) != lane + 17 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Look at the receive path without waiting to be asked. From the tick.

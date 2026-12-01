@@ -503,6 +503,29 @@ names! {
         Data = "data",
     }
 
+    /// Where an active TCP open got to (`tcp_open`'s `what`)
+    TcpOpenWhat {
+        Start = "start",
+        /// The peer's MAC address resolved
+        Arp = "arp",
+        /// Its connection slot and local port allocated, its SYN sent
+        Slot = "slot",
+        /// The handshake finished; `state` tells established from refused
+        Ready = "ready",
+        Timeout = "timeout",
+        NicError = "nic_error",
+        ArpError = "arp_error",
+        EphemeralError = "ephemeral_error",
+        SlotError = "slot_error",
+    }
+
+    /// A TCP listener's step (`tcp_listen`'s `what`)
+    TcpListenWhat {
+        Listen = "listen",
+        Accept = "accept",
+        Timeout = "timeout",
+    }
+
     /// What an NBS request asks (`nbs_req`'s and the chunk server's `op`):
     /// nbswire's `Op`, in its order
     NbsOp {
@@ -1193,5 +1216,29 @@ events! {
         alone: u8,
         stage: u8 as NbsTurnStage,
         _pad: [u8; 2],
+    }
+
+    /// `tcp_open`: an active open's stage or the error that ended it
+    TcpOpen = 61, "tcp_open" {
+        /// The peer's IPv4 address
+        ip: u32,
+        lport: u16,
+        rport: u16,
+        /// 255 before a connection slot is had
+        slot: u8,
+        what: u8 as TcpOpenWhat,
+        /// The RFC 9293 state at `ready` and `timeout`; 0 elsewhere
+        state: u8,
+        _pad: u8,
+    }
+
+    /// `tcp_listen`: a listener bound, an accept, or its timeout
+    TcpListen = 62, "tcp_listen" {
+        port: u16,
+        /// The listener, or the accepted connection at `accept`
+        slot: u8,
+        what: u8 as TcpListenWhat,
+        backlog: u8,
+        _pad: [u8; 3],
     }
 }

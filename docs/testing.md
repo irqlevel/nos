@@ -1213,10 +1213,13 @@ which makes the host's key, and everything else is the registry's
 
 Compiles the driver's hardware-independent modules as they are and holds them
 to simulated firmware and known bytes: BAR numbering on EDK2 and AMI, MCG
-entry encoding and chained attach/detach with rollback on failure, and
-SFP/QSFP EEPROM and PTYS link-mode decoding. ConnectX-3 has no emulator: the
-RX/TX path, both ports, static IPv4, ARP, SSH, reboot and link recovery are
-the manual hardware checklist on the Supermicro X9 machines with `15b3:1003`.
+entry encoding and chained attach/detach with rollback on failure, the RSS
+indirection-QP context (consecutive QP range, TCP/UDP flags and Toeplitz key),
+and SFP/QSFP EEPROM and PTYS link-mode decoding. ConnectX-3 has no emulator:
+the RX/TX path, both ports, static IPv4, ARP, SSH, RSS distribution across all
+four receive lanes, raw TCP/UDP throughput against the tree before, reboot and
+link recovery are the manual hardware checklist on the Supermicro X9 machines
+with `15b3:1003`.
 On 2026-11-28, firmware 2.42.5000 brought up both ports at 10G; static /31
 IPv4, ARP, ICMP to the gateway, a peer host and the internet, and root SSH
 logins through the first port passed. The firmware refused the TX QP's FPP bit
