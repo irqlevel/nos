@@ -137,7 +137,7 @@ RAN_SLACK_NS = 50000
 
 # The interrupts' and the soft IRQs' values, as tracepoint.cpp names them
 IRQ_KINDS = {"timer", "ipi", "msi", "line", "shared", "pit", "hpet", "kbd", "serial", "posted", "stray", "spurious"}
-SOFTIRQ_TYPES = {"net_rx", "blk_io", "net_tx"}
+SOFTIRQ_TYPES = {"net_rx", "blk_io", "net_tx", "net_rx_1", "net_rx_2", "net_rx_3"}
 SOFTIRQ_HOW = {"pending", "running", "kicked", "none"}
 # A pid no task has: what a record says of an interrupt off any task's stack
 NO_TASK = 4294967295

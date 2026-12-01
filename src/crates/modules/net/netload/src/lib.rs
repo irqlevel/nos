@@ -776,7 +776,7 @@ fn build_target(port: u16, echo: bool, nic_name: &str) -> Result<TargetRun, &'st
         mac: nic.mac(),
         port,
         echo,
-        pending: RxOwned::new(TxBatch::new()),
+        pending: RxOwned::from_fn(TxBatch::new),
         running: AtomicBool::new(false),
         rates: Rates::new(),
     });

@@ -159,6 +159,10 @@ enum class Id : u16
     /* A chunk server's storage stage or a turn's wait (group "nbs"). */
     NbsCsStep,
     NbsTurn,
+    /* An active TCP open's stages and a listener's (group "tcp"), appended
+       after the events above so every existing number stays as it was. */
+    TcpOpen,
+    TcpListen,
 
     Count
 };
@@ -689,6 +693,26 @@ struct TcpWait
     u8 slot;
     u8 what;
     u8 pad[2];
+};
+
+struct TcpOpen
+{
+    u32 ip;
+    u16 lport;
+    u16 rport;
+    u8 slot;
+    u8 what;
+    u8 state;
+    u8 pad[1];
+};
+
+struct TcpListen
+{
+    u16 port;
+    u8 slot;
+    u8 what;
+    u8 backlog;
+    u8 pad[3];
 };
 
 /* fw_deny: a packet to or from a VM its firewall kept out (the hv module's

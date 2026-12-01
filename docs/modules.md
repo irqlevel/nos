@@ -543,8 +543,10 @@ It is the one module that lives on the receive path, and the reason a
 module's UDP listener is what it is: `kcore::net::Nic::listen` takes a
 handler the listener owns, lends it each frame as a `Lent`, tells it when a
 receive batch ends, and lends both calls the `RxContext` that reaches what
-only the receive path touches (`RxOwned`) with no lock -- here, the `TxBatch`
-the replies gather in. The module has no `unsafe` in it; the frame formats
+only their receive lane touches (`RxOwned`) with no lock -- here, the `TxBatch`
+the replies gather in. Calls on one lane are serial and each lane has its own
+batch state; different lanes may run on different CPUs. The module has no
+`unsafe` in it; the frame formats
 are the `netwire` crate's, which the network layer is built on too.
 `tests/netload-test.py` is its test ([Tests and gates](testing.md)).
 

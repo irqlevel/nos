@@ -23,6 +23,7 @@ use crate::fw::{self, fail, Fail, Hca, PortInfo, Setup};
 use crate::hcr;
 use crate::mcg::{self, Amgm, Entry};
 use crate::pci::PciIo;
+use crate::rss;
 use crate::sent::Sent;
 
 /// Queue sizes: EQ entries (4.6), receive descriptors (5.6), send TXBBs (5.7).
@@ -169,7 +170,7 @@ impl Eq {
         }
         self.doorbell(pci, true);
         if completion {
-            kcore::softirq::raise(kcore::softirq::TYPE_NET_RX);
+            kcore::softirq::raise_mask(net::device::RX_MASK);
         }
     }
 
@@ -252,6 +253,18 @@ struct Shared {
     sw_cq_init: bool,
 }
 
+struct RxRing {
+    qpn: u32,
+    cq: Cq,
+    /// The RX doorbell record and the frame buffers.
+    db: Mem,
+    bufs: Mem,
+    prod: u32,
+    /// What an RSS indirection QP borrows from the first data QP.
+    mtt: u64,
+    db_addr: u64,
+}
+
 /// One port's queues, as the SNP uses them.
 pub struct Port {
     num: u8,
@@ -266,14 +279,11 @@ pub struct Port {
     /// PCI I/O's `BarIndex` for the UAR BAR (`Hca::uar_bar`).
     uar_bar: u8,
     lkey: u32,
+    /// The steering target: the only data QP, or the RSS indirection QP.
     rx_qpn: u32,
     tx_qpn: u32,
-    rx_cq: Cq,
+    rx: Vec<RxRing>,
     tx_cq: Cq,
-    /// The RX doorbell record and the frame buffers.
-    rx_db: Mem,
-    rx_bufs: Mem,
-    rx_prod: u32,
     sq: Mem,
     tx_bufs: Mem,
     tx_prod: u32,
@@ -679,33 +689,12 @@ fn shared(hca: &mut Hca, pci: &mut PciIo, s: &Setup, intr: u8) -> Result<Shared,
     })
 }
 
-/// 6.1 steps 19–27 for one port.
-fn port_up(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, s: &Setup, p: &PortInfo) -> Result<Port, Fail> {
-    let (t, idx) = (&s.prof.t, u32::from(p.num - 1));
-    // 4.1: the RX QP 128-aligned with the 127 numbers above it unused (A0),
-    // TX QPs after port 1's RX block; two CQs per port.
-    let sqpn = s.prof.base_sqpn as u32;
-    let rx_qpn = sqpn + 128 * (2 * idx + 1);
-    let tx_qpn = sqpn + 256 + idx;
-    let rx_cqn = s.cap.rsvd_cqs as u32 + 2 * idx;
-    let tx_cqn = rx_cqn + 1;
-    if u64::from(rx_qpn.max(tx_qpn)) >= t[fw::QPC].count || u64::from(tx_cqn) >= t[fw::CQC].count {
-        return Err(fail!("port {}: QP/CQ numbers outside the profile; stopping", p.num));
-    }
-    trace!(
-        "  port {}: MAC {}, MTU cap {}, RX QP {rx_qpn:#x} CQ {rx_cqn:#x}, TX QP {tx_qpn:#x} CQ {tx_cqn:#x}, {} steering",
-        p.num,
-        Mac(p.mac),
-        p.mtu_cap,
-        if sh.b0 { "B0" } else { "A0" }
-    );
+/// One data RX QP, its CQ, doorbell records and posted buffers.
+fn rx_ring(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, port: u8, qpn: u32, cqn: u32) -> Result<RxRing, Fail> {
+    let db = hca.lend(pci, "RX doorbell records", PAGE)?;
+    let rx_cq = cq(hca, pci, sh, cqn, RX_ENTRIES, db.slice(RX_CQ_DB, 8))?;
 
-    // 4.4: the doorbell records: RX CQ, TX CQ, RX QP, TX QP (unused).
-    let db = hca.lend(pci, "doorbell records", PAGE)?;
-    let rx_cq = cq(hca, pci, sh, rx_cqn, RX_ENTRIES, db.slice(RX_CQ_DB, 8))?;
-    let tx_cq = cq(hca, pci, sh, tx_cqn, TX_TXBBS, db.slice(TX_CQ_DB, 8))?;
-
-    // 4.8.2: RX QP buffer: one dummy TXBB, owner bit set, then the RQ.
+    // 4.8.2: one dummy TXBB, owner bit set, then the RQ.
     let rxq = hca.lend(pci, "RX QP", TXBB + RX_ENTRIES as usize * RX_STRIDE)?;
     rxq.set_be32(0, 0x8000_0000);
     let rq = rxq.slice(TXBB, RX_ENTRIES as usize * RX_STRIDE);
@@ -717,24 +706,76 @@ fn port_up(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, s: &Setup, p: &PortI
         rq.set_be32(d + 4, sh.lkey);
         rq.set_be64(d + 8, rx_bufs.dev + (i * BUF) as u64);
     }
-    let rx_mtt = sh.mtt.map(rxq)?;
+    let mtt = sh.mtt.map(rxq)?;
     let rx = Qp {
-        qpn: rx_qpn,
+        qpn,
         rq_size_stride: (fw::log2(u64::from(RX_ENTRIES)) << 3) as u8,
         sq_size_stride: 0x02,
-        cqn_send: rx_cqn,
-        cqn_recv: rx_cqn,
+        cqn_send: cqn,
+        cqn_recv: cqn,
         db: db.dev + RX_QP_DB as u64,
-        mtt: rx_mtt,
+        mtt,
         rx: true,
+        rss: None,
     };
-    qp(hca, pci, sh, p.num, &rx)?;
+    qp(hca, pci, sh, port, &rx)?;
     let rx_db = db.slice(RX_QP_DB, 4);
     wmb();
     rx_db.set_be32(0, RX_ENTRIES & 0xffff);
+    Ok(RxRing { qpn, cq: rx_cq, db: rx_db, bufs: rx_bufs, prod: RX_ENTRIES, mtt, db_addr: db.dev + RX_QP_DB as u64 })
+}
 
-    // 4.8.2, 5.7: TX QP: the SQ, every TXBB stamped not-yet-valid, plus a
-    // spare page for the phantom RQ ([HW-CHECK] 10 says it may not be needed).
+/// 6.1 steps 19–27 for one port.
+fn port_up(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, s: &Setup, p: &PortInfo) -> Result<Port, Fail> {
+    let (t, idx) = (&s.prof.t, u32::from(p.num - 1));
+    let queues = rss::queues(s.cap.flags, s.cap.flags2);
+    let udp_rss = s.cap.flags & (1 << 40) != 0;
+    // 4.1: the steering QP stays 128-aligned (A0). RSS data QPs are a
+    // consecutive range after the TX numbers; one CQ per data QP and one TX CQ.
+    let sqpn = s.prof.base_sqpn as u32;
+    let rx_qpn = sqpn + 128 * (2 * idx + 1);
+    let data_qpn = if queues == 1 { rx_qpn } else { rss::data_qpn(sqpn, idx, queues) };
+    let tx_qpn = sqpn + 256 + idx;
+    let rx_cqn = s.cap.rsvd_cqs as u32 + idx * (queues + 1);
+    let tx_cqn = rx_cqn + queues;
+    if u64::from(rx_qpn.max(tx_qpn).max(data_qpn + queues - 1)) >= t[fw::QPC].count
+        || u64::from(tx_cqn) >= t[fw::CQC].count
+    {
+        return Err(fail!("port {}: QP/CQ numbers outside the profile; stopping", p.num));
+    }
+    trace!(
+        "  port {}: MAC {}, MTU cap {}, steering QP {rx_qpn:#x}, {queues} data RX QP(s) at {data_qpn:#x}, CQ {rx_cqn:#x}, TX QP {tx_qpn:#x} CQ {tx_cqn:#x}, {} steering, UDP RSS {}",
+        p.num,
+        Mac(p.mac),
+        p.mtu_cap,
+        if sh.b0 { "B0" } else { "A0" },
+        if udp_rss { "on" } else { "off" },
+    );
+
+    let mut rx_rings = Vec::new();
+    for lane in 0..queues {
+        rx_rings.push(rx_ring(hca, pci, sh, p.num, data_qpn + lane, rx_cqn + lane)?);
+    }
+    if queues > 1 {
+        let first = &rx_rings[0];
+        let indirection = Qp {
+            qpn: rx_qpn,
+            rq_size_stride: 0,
+            sq_size_stride: 0x02,
+            cqn_send: first.cq.cqn,
+            cqn_recv: first.cq.cqn,
+            db: first.db_addr,
+            mtt: first.mtt,
+            rx: false,
+            rss: Some(Rss { base_qpn: data_qpn, queues, udp: udp_rss }),
+        };
+        qp(hca, pci, sh, p.num, &indirection)?;
+    }
+
+    // 4.4 and 5.7: the TX CQ and QP, every TXBB stamped not-yet-valid, plus a
+    // spare page for the phantom RQ.
+    let db = hca.lend(pci, "TX doorbell records", PAGE)?;
+    let tx_cq = cq(hca, pci, sh, tx_cqn, TX_TXBBS, db.slice(TX_CQ_DB, 8))?;
     let sq_bytes = TX_TXBBS as usize * TXBB;
     let txq = hca.lend(pci, "TX QP", sq_bytes + PAGE)?;
     for i in 0..TX_TXBBS as usize {
@@ -751,6 +792,7 @@ fn port_up(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, s: &Setup, p: &PortI
         db: db.dev + TX_QP_DB as u64,
         mtt: tx_mtt,
         rx: false,
+        rss: None,
     };
     qp(hca, pci, sh, p.num, &tx)?;
 
@@ -782,11 +824,8 @@ fn port_up(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, s: &Setup, p: &PortI
         lkey: sh.lkey,
         rx_qpn,
         tx_qpn,
-        rx_cq,
+        rx: rx_rings,
         tx_cq,
-        rx_db,
-        rx_bufs,
-        rx_prod: RX_ENTRIES,
         sq: txq.slice(0, sq_bytes),
         tx_bufs,
         tx_prod: 0,
@@ -822,7 +861,13 @@ fn cq(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, cqn: u32, n: u32, db: Mem
     Ok(Cq { n, mem, db, ci: 0, uar: sh.uar, uar_bar: hca.uar_bar, cqn, arm_sn: 0 })
 }
 
-/// The context values that differ between the two QPs (4.8.4).
+/// The context values that differ between data, indirection and transmit QPs (4.8.4).
+struct Rss {
+    base_qpn: u32,
+    queues: u32,
+    udp: bool,
+}
+
 struct Qp {
     qpn: u32,
     rq_size_stride: u8,
@@ -832,6 +877,7 @@ struct Qp {
     db: u64,
     mtt: u64,
     rx: bool,
+    rss: Option<Rss>,
 }
 
 pub fn dump_qp_mailbox(m: &crate::dma::DmaBuf) {
@@ -851,7 +897,7 @@ fn qp(hca: &mut Hca, pci: &mut PciIo, sh: &Shared, port: u8, q: &Qp) -> Result<(
         let m = &hca.hcr.inbox;
         m.zero();
         let c = m.slice(0x08, 0xf8);
-        c.set_be32(0x00, (state << 28) | (0x7 << 16));
+        c.set_be32(0x00, (state << 28) | (0x7 << 16) | if q.rss.is_some() { rss::QP_FLAG } else { 0 });
         c.set_be32(0x04, sh.pd);
         c.set_u8(0x08, 0xff);
         c.set_u8(0x09, q.rq_size_stride);
@@ -868,15 +914,22 @@ fn qp(hca: &mut Hca, pci: &mut PciIo, sh: &Shared, port: u8, q: &Qp) -> Result<(
         c.set_u8(0x20, 0x01);
         c.set_u8(0x38, 0x83 | ((port - 1) << 6));
         c.set_be32(0x7c, q.cqn_send);
-        if i == 1 && !q.rx && sh.port_remap {
+        if i == 1 && !q.rx && q.rss.is_none() && sh.port_remap {
             c.set_be32(0x90, 0x08);
         }
         c.set_be32(0x9c, q.cqn_recv);
         c.set_be64(0xa0, q.db);
         c.set_be32(0xc0, 0x4000_0000);
         set_mtt(&c, 0xcb, 0xcc, q.mtt);
+        if let Some(config) = &q.rss {
+            let mut bytes = [0u8; rss::BYTES];
+            rss::write(&mut bytes, config.base_qpn, config.queues, config.udp);
+            for (at, byte) in bytes.iter().enumerate() {
+                c.set_u8(rss::AT + at, *byte);
+            }
+        }
         let mut r = hca.hcr.with_in(pci, op, 0, q.qpn);
-        if i == 1 && !q.rx && sh.port_remap && matches!(r, Err(hcr::CmdError::Status(3))) {
+        if i == 1 && !q.rx && q.rss.is_none() && sh.port_remap && matches!(r, Err(hcr::CmdError::Status(3))) {
             say!("  QP {:#x}: firmware refused FPP; retrying INIT2RTR without port remapping", q.qpn);
             c.set_be32(0x90, 0);
             r = hca.hcr.with_in(pci, op, 0, q.qpn);
@@ -957,12 +1010,9 @@ impl Port {
         self.mac
     }
 
-    pub fn qpns(&self) -> (u32, u32) {
-        (self.rx_qpn, self.tx_qpn)
-    }
-
-    pub fn cqns(&self) -> (u32, u32) {
-        (self.rx_cq.cqn, self.tx_cq.cqn)
+    pub fn queue_report(&self) -> (u32, u32, Vec<(u32, u32)>, u32) {
+        let data = self.rx.iter().map(|ring| (ring.qpn, ring.cq.cqn)).collect();
+        (self.rx_qpn, self.tx_qpn, data, self.tx_cq.cqn)
     }
 
     pub fn link_up(&self) -> bool {
@@ -995,7 +1045,7 @@ impl Port {
     /// Error and bad-FCS completions on the way are dropped (5.6).
     pub fn peek_rx(&mut self) -> Option<(Mem, usize)> {
         loop {
-            let e = self.rx_cq.peek()?;
+            let e = self.rx[0].cq.peek()?;
             if e.u8(0x1f) & 0x1f == CQE_ERROR {
                 say!(
                     "  port {} rx: error completion, syndrome {:#04x} (vendor {:#04x})",
@@ -1006,7 +1056,7 @@ impl Port {
             } else if e.u8(0x13) & 0x10 == 0 {
                 let slot = (u32::from(e.be16(0x18)) % RX_ENTRIES) as usize;
                 let len = (e.be32(0x14) as usize).min(BUF);
-                return Some((self.rx_bufs.slice(slot * BUF, BUF), len));
+                return Some((self.rx[0].bufs.slice(slot * BUF, BUF), len));
             }
             self.pop_rx();
         }
@@ -1014,18 +1064,18 @@ impl Port {
 
     /// Is a completion waiting? Only looks, for `WaitForPacket`.
     pub fn rx_ready(&self) -> bool {
-        self.rx_cq.peek().is_some()
+        self.rx[0].cq.peek().is_some()
     }
 
     /// Done with the frame `peek_rx` returned: consume its completion and
     /// hand the buffer back to the device.
     pub fn pop_rx(&mut self) {
-        self.rx_cq.pop();
+        self.rx[0].cq.pop();
         // The slot's descriptor still names its buffer: reposting it is
         // just advancing the producer counter.
-        self.rx_prod = self.rx_prod.wrapping_add(1);
+        self.rx[0].prod = self.rx[0].prod.wrapping_add(1);
         wmb();
-        self.rx_db.set_be32(0, self.rx_prod & 0xffff);
+        self.rx[0].db.set_be32(0, self.rx[0].prod & 0xffff);
     }
 
     /// Reclaim completed sends and stamp their TXBBs (5.7). Every WQE is one
@@ -1114,16 +1164,22 @@ impl Port {
 }
 
 impl Port {
-    pub fn into_halves(self, pci: PciIo) -> (RxPort, TxPort) {
-        let mut rx = RxPort {
-            num: self.num,
-            rx_cq: self.rx_cq,
-            rx_db: self.rx_db,
-            rx_bufs: self.rx_bufs,
-            rx_prod: self.rx_prod,
-            pci: pci.clone(),
-        };
-        rx.arm();
+    pub fn into_halves(self, pci: PciIo) -> (Vec<RxPort>, TxPort) {
+        let mut rx = Vec::new();
+        for (lane, ring) in self.rx.into_iter().enumerate() {
+            let mut port = RxPort {
+                num: self.num,
+                lane,
+                qpn: ring.qpn,
+                rx_cq: ring.cq,
+                rx_db: ring.db,
+                rx_bufs: ring.bufs,
+                rx_prod: ring.prod,
+                pci: pci.clone(),
+            };
+            port.arm();
+            rx.push(port);
+        }
         let tx = TxPort {
             num: self.num,
             uar: self.uar,
@@ -1145,6 +1201,8 @@ impl Port {
 
 pub struct RxPort {
     num: u8,
+    lane: usize,
+    qpn: u32,
     rx_cq: Cq,
     rx_db: Mem,
     rx_bufs: Mem,
@@ -1153,6 +1211,10 @@ pub struct RxPort {
 }
 
 impl RxPort {
+    pub fn lane(&self) -> usize {
+        self.lane
+    }
+
     pub fn arm(&mut self) {
         self.rx_cq.arm(&mut self.pci);
     }

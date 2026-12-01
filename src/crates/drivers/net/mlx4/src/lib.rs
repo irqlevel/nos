@@ -28,6 +28,7 @@ mod hcr;
 mod mcg;
 mod module;
 mod pci;
+mod rss;
 mod sent;
 mod time;
 
@@ -57,11 +58,19 @@ const PCI_CAP_MSIX: u8 = 0x11;
 const RX_BUDGET: usize = 64;
 const POLL_MS: u64 = 1;
 
+struct PortQueues {
+    number: u8,
+    steering_qpn: u32,
+    tx_qpn: u32,
+    data: Vec<(u32, u32)>,
+    tx_cqn: u32,
+}
+
 struct HcaState {
     hca: fw::Hca,
     pci: PciIo,
     eqn: u32,
-    ports: Vec<(u8, u32, u32, u32, u32)>,
+    ports: Vec<PortQueues>,
     events: Option<&'static HcaEvents>,
     event_timer: Option<timer::Timer>,
     irq: Option<msix::MsixInterrupt>,
@@ -116,7 +125,7 @@ impl HcaEvents {
         if let Some(table) = &self.msix {
             table.mask(0);
         }
-        softirq::raise(softirq::TYPE_NET_RX);
+        softirq::raise_mask(net::device::RX_MASK);
     }
 
     fn unmask(&self) {
@@ -152,6 +161,33 @@ static HCAS: OnceBox<Mutex<Vec<HcaState>>> = OnceBox::new();
 
 fn hcas() -> Option<&'static Mutex<Vec<HcaState>>> {
     HCAS.get_or_try_init(|| Some(Box::new(Mutex::new(Vec::new())?)))
+}
+
+fn dump_queue(out: &mut Output, hca: &mut fw::Hca, pci: &mut PciIo, port: u8, kind: &str, lane: Option<usize>, qpn: u32, cqn: u32) {
+    let lane = lane.map_or_else(|| alloc::string::String::new(), |lane| alloc::format!(" lane {}", lane));
+    match hca.hcr.with_out(pci, hcr::QUERY_CQ, 0, cqn) {
+        Ok(()) => {
+            let context = hca.hcr.outbox.be32(0x0c);
+            let comp_eqn = hca.hcr.outbox.u8(0x17);
+            let _ = writeln!(out, "port {} {}{} cqn {:#x}: context {:#010x}, eq {:#x}; full mailbox in dmesg",
+                port, kind, lane, cqn, context, comp_eqn);
+            eth::dump_qp_mailbox(&hca.hcr.outbox);
+        }
+        Err(e) => {
+            let _ = writeln!(out, "port {} {}{} cqn {:#x}: QUERY_CQ: {}", port, kind, lane, cqn, e);
+        }
+    }
+    match hca.hcr.with_out(pci, hcr::QUERY_QP, 0, qpn) {
+        Ok(()) => {
+            let context = hca.hcr.outbox.be32(0x08);
+            let _ = writeln!(out, "port {} {}{} qpn {:#x}: context {:#010x}; full mailbox in dmesg",
+                port, kind, lane, qpn, context);
+            eth::dump_qp_mailbox(&hca.hcr.outbox);
+        }
+        Err(e) => {
+            let _ = writeln!(out, "port {} {}{} qpn {:#x}: QUERY_QP: {}", port, kind, lane, qpn, e);
+        }
+    }
 }
 
 fn dump(args: &str, out: &mut Output) {
@@ -193,32 +229,14 @@ fn dump(args: &str, out: &mut Output) {
             let _ = writeln!(out, "eq {:#x}: QUERY_EQ: {}", eqn, e);
         }
     }
-    for &(port, rx_qpn, tx_qpn, rx_cqn, tx_cqn) in ports.iter() {
-        for (kind, qpn, cqn) in [("rx", rx_qpn, rx_cqn), ("tx", tx_qpn, tx_cqn)] {
-            match hca.hcr.with_out(pci, hcr::QUERY_CQ, 0, cqn) {
-                Ok(()) => {
-                    let context = hca.hcr.outbox.be32(0x0c);
-                    let comp_eqn = hca.hcr.outbox.u8(0x17);
-                    let _ = writeln!(out, "port {} {} cqn {:#x}: context {:#010x}, eq {:#x}; full mailbox in dmesg",
-                        port, kind, cqn, context, comp_eqn);
-                    eth::dump_qp_mailbox(&hca.hcr.outbox);
-                }
-                Err(e) => {
-                    let _ = writeln!(out, "port {} {} cqn {:#x}: QUERY_CQ: {}", port, kind, cqn, e);
-                }
-            }
-            match hca.hcr.with_out(pci, hcr::QUERY_QP, 0, qpn) {
-                Ok(()) => {
-                    let context = hca.hcr.outbox.be32(0x08);
-                    let _ = writeln!(out, "port {} {} qpn {:#x}: context {:#010x}; full mailbox in dmesg",
-                        port, kind, qpn, context);
-                    eth::dump_qp_mailbox(&hca.hcr.outbox);
-                }
-                Err(e) => {
-                    let _ = writeln!(out, "port {} {} qpn {:#x}: QUERY_QP: {}", port, kind, qpn, e);
-                }
-            }
+    for port in ports {
+        if let Some(&(_, cqn)) = port.data.first() {
+            dump_queue(out, hca, pci, port.number, "steer", None, port.steering_qpn, cqn);
         }
+        for (lane, &(qpn, cqn)) in port.data.iter().enumerate() {
+            dump_queue(out, hca, pci, port.number, "rx", Some(lane), qpn, cqn);
+        }
+        dump_queue(out, hca, pci, port.number, "tx", None, port.tx_qpn, port.tx_cqn);
     }
     hca.hcr.log_catas(pci);
 }
@@ -227,6 +245,7 @@ struct Mlx4Device {
     name: [u8; net::device::ETH_NAME_MAX],
     name_len: usize,
     events: Option<&'static HcaEvents>,
+    /// The first of this port's `RX_LANES` bits in the HCA's busy mask.
     port_bit: u32,
 }
 
@@ -238,7 +257,7 @@ impl Mlx4Device {
     fn wake_queues(_dev: &'static Mlx4Device) {
         /* flush_tx is also what reaps completions. A full queue can sleep
          * with no new frame to call it, so poll both directions. */
-        softirq::raise_mask((1 << softirq::TYPE_NET_RX) | (1 << softirq::TYPE_NET_TX));
+        softirq::raise_mask(net::device::RX_MASK | (1 << softirq::TYPE_NET_TX));
     }
 
     fn poll_task(dev: &'static Mlx4Device) {
@@ -300,12 +319,12 @@ impl NetDriver for Mlx4Device {
         }
         let more = rounds == RX_BUDGET && rx.peek_rx().is_some();
         if more {
-            softirq::raise(softirq::TYPE_NET_RX);
+            softirq::raise(net::device::RX_TYPES[rx.lane()]);
         } else {
             rx.arm();
         }
         if let Some(events) = self.events {
-            events.finish_rx(self.port_bit, more);
+            events.finish_rx(self.port_bit << rx.lane(), more);
         }
     }
 }
@@ -373,9 +392,8 @@ fn init_device(dev: &kernel_pci::PciDevice) {
     for port in ports {
         let mac = port.mac();
         let port_number = port.num();
-        let (rx_qpn, tx_qpn) = port.qpns();
-        let (rx_cqn, tx_cqn) = port.cqns();
-        qpns.push((port_number, rx_qpn, tx_qpn, rx_cqn, tx_cqn));
+        let (steering_qpn, tx_qpn, data, tx_cqn) = port.queue_report();
+        qpns.push(PortQueues { number: port_number, steering_qpn, tx_qpn, data, tx_cqn });
         let (rx, tx) = port.into_halves(pci.clone());
         let mut name = [0u8; net::device::ETH_NAME_MAX];
         let name_len = match net::free_eth_name(&mut name) {
@@ -389,9 +407,9 @@ fn init_device(dev: &kernel_pci::PciDevice) {
             name,
             name_len,
             events,
-            port_bit: 1u32 << (port_number - 1),
+            port_bit: rss::busy_bit(port_number, 0, net::device::RX_LANES),
         }));
-        if net::register(dev.name(), mac, dev, tx, rx).is_none() {
+        if net::register_lanes(dev.name(), mac, dev, tx, rx).is_none() {
             kcore::klog!(0, "mlx4: cannot register port {}", port_number);
             continue;
         }

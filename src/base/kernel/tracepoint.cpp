@@ -437,6 +437,8 @@ static_assert(sizeof(TcpRecv) <= TraceRing::PAYLOAD_BYTES, "a payload fits a slo
 static_assert(sizeof(TcpLoss) <= TraceRing::PAYLOAD_BYTES, "a payload fits a slot");
 static_assert(sizeof(TcpRtt) <= TraceRing::PAYLOAD_BYTES, "a payload fits a slot");
 static_assert(sizeof(TcpWait) <= TraceRing::PAYLOAD_BYTES, "a payload fits a slot");
+static_assert(sizeof(TcpOpen) <= TraceRing::PAYLOAD_BYTES, "a payload fits a slot");
+static_assert(sizeof(TcpListen) <= TraceRing::PAYLOAD_BYTES, "a payload fits a slot");
 
 /* What sent a segment: new data, a recovery's copy, a loss probe, the
    timeout's, the handshake, the close, a reset, the persist timer's probe */
@@ -457,6 +459,9 @@ const char* const TCP_LOSS[] = { "recovery", "end", "timeout", "spurious", "undo
    window, the congestion window, what was lost going again first, room in
    the table of what is in flight, or data */
 const char* const TCP_WAIT_FOR[] = { "buffer", "window", "cwnd", "lost", "table", "data" };
+const char* const TCP_OPEN_WHAT[] = { "start", "arp", "slot", "ready", "timeout", "nic_error", "arp_error",
+                                      "ephemeral_error", "slot_error" };
+const char* const TCP_LISTEN_WHAT[] = { "listen", "accept", "timeout" };
 
 const Field TCP_SEND_FIELDS[] = {
     { "slot", __builtin_offsetof(TcpSend, slot), sizeof(u8), Kind::Unsigned, nullptr, 0 },
@@ -554,6 +559,24 @@ const Field TCP_WAIT_FIELDS[] = {
     /* How long the wait was, to the wake or the look that ended it */
     { "ns", __builtin_offsetof(TcpWait, ns), sizeof(u32), Kind::Ns, nullptr, 0 },
     { "pid", __builtin_offsetof(TcpWait, pid), sizeof(u32), Kind::Pid, nullptr, 0 },
+};
+
+const Field TCP_OPEN_FIELDS[] = {
+    { "ip", __builtin_offsetof(TcpOpen, ip), sizeof(u32), Kind::Ipv4, nullptr, 0 },
+    { "lport", __builtin_offsetof(TcpOpen, lport), sizeof(u16), Kind::Unsigned, nullptr, 0 },
+    { "rport", __builtin_offsetof(TcpOpen, rport), sizeof(u16), Kind::Unsigned, nullptr, 0 },
+    { "slot", __builtin_offsetof(TcpOpen, slot), sizeof(u8), Kind::Unsigned, nullptr, 0 },
+    { "what", __builtin_offsetof(TcpOpen, what), sizeof(u8), Kind::Enum, TCP_OPEN_WHAT,
+      sizeof(TCP_OPEN_WHAT) / sizeof(TCP_OPEN_WHAT[0]) },
+    { "state", __builtin_offsetof(TcpOpen, state), sizeof(u8), Kind::Unsigned, nullptr, 0 },
+};
+
+const Field TCP_LISTEN_FIELDS[] = {
+    { "port", __builtin_offsetof(TcpListen, port), sizeof(u16), Kind::Unsigned, nullptr, 0 },
+    { "slot", __builtin_offsetof(TcpListen, slot), sizeof(u8), Kind::Unsigned, nullptr, 0 },
+    { "what", __builtin_offsetof(TcpListen, what), sizeof(u8), Kind::Enum, TCP_LISTEN_WHAT,
+      sizeof(TCP_LISTEN_WHAT) / sizeof(TCP_LISTEN_WHAT[0]) },
+    { "backlog", __builtin_offsetof(TcpListen, backlog), sizeof(u8), Kind::Unsigned, nullptr, 0 },
 };
 
 /* ---- the firewalls' events ----
@@ -744,7 +767,7 @@ static_assert(sizeof(IRQ_KINDS) / sizeof(IRQ_KINDS[0]) == (ulong)IrqKind::Spurio
 
 /* SoftIrq's types, by their numbers (SoftIrq::TYPE_*): one past them prints
    as its number */
-const char* const SOFTIRQ_TYPES[] = { "net_rx", "blk_io", "net_tx" };
+const char* const SOFTIRQ_TYPES[] = { "net_rx", "blk_io", "net_tx", "net_rx_1", "net_rx_2", "net_rx_3" };
 /* What a raise did (SoftirqHow) */
 const char* const SOFTIRQ_HOW[] = { "pending", "running", "kicked", "none" };
 static_assert(sizeof(SOFTIRQ_HOW) / sizeof(SOFTIRQ_HOW[0]) == SoftirqNone + 1, "every raise's outcome named");
@@ -1157,6 +1180,11 @@ const Event EVENTS[] = {
       sizeof(NbsCsStep), sizeof(NBS_CS_STEP_FIELDS) / sizeof(NBS_CS_STEP_FIELDS[0]), NBS_CS_STEP_FIELDS },
     { "nbs_turn", "nbs", "a turn ticket's wait, acquisition and release",
       sizeof(NbsTurn), sizeof(NBS_TURN_FIELDS) / sizeof(NBS_TURN_FIELDS[0]), NBS_TURN_FIELDS },
+    { "tcp_open", "tcp", "an active open's stage: address resolution, a slot and local port, the handshake's end, "
+      "or the error that ended it", sizeof(TcpOpen), sizeof(TCP_OPEN_FIELDS) / sizeof(TCP_OPEN_FIELDS[0]),
+      TCP_OPEN_FIELDS },
+    { "tcp_listen", "tcp", "a listener bound, a connection accepted, or an accept's timeout",
+      sizeof(TcpListen), sizeof(TCP_LISTEN_FIELDS) / sizeof(TCP_LISTEN_FIELDS[0]), TCP_LISTEN_FIELDS },
 };
 static_assert(sizeof(EVENTS) / sizeof(EVENTS[0]) == COUNT, "every event has its description, in tp::Id's order");
 

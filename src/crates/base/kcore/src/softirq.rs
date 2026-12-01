@@ -1,6 +1,9 @@
 pub const TYPE_NET_RX: usize = 0;
 pub const TYPE_BLK_IO: usize = 1;
 pub const TYPE_NET_TX: usize = 2;
+pub const TYPE_NET_RX_1: usize = 3;
+pub const TYPE_NET_RX_2: usize = 4;
+pub const TYPE_NET_RX_3: usize = 5;
 pub const MAX_TYPES: usize = 8;
 
 /// Raise a soft IRQ type. Safe to call from a hard IRQ handler. One past

@@ -63,14 +63,14 @@ unsafe extern "C" {
     /// moment for a listener that answers from the receive path to hand the
     /// NIC what it built, one lock and one doorbell for the lot.
     ///
-    /// Both are called from the receive pass and from nowhere else, and
-    /// there is one receive pass at a time in the whole kernel: what only
-    /// they touch needs no lock.
+    /// Both are called from a receive lane and from nowhere else. Calls on
+    /// one lane are serial; different lanes run in parallel and their state
+    /// is kept apart by the lane number.
     pub fn kernel_net_udp_listen(
         dev: usize,
         port: u16,
-        cb: extern "C" fn(ctx: *mut u8, frame: usize),
-        batch_end: Option<extern "C" fn(ctx: *mut u8)>,
+        cb: extern "C" fn(ctx: *mut u8, frame: usize, lane: usize),
+        batch_end: Option<extern "C" fn(ctx: *mut u8, lane: usize)>,
         ctx: *mut u8,
     ) -> i32;
     /// Takes away the listener kernel_net_udp_listen put on the port with this

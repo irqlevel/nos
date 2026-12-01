@@ -127,8 +127,8 @@ use kcore::{flog, klog};
 use crate::abi;
 use crate::wire::{self, eth, ip, tcp as seg, Mac, ETH_HDR_LEN, ETH_TYPE_IP,
                   IP_HDR_LEN, IP_PROTO_TCP};
-use kcore::trace::{self, TcpAck, TcpLoss, TcpLossWhat, TcpRecv, TcpRecovery, TcpRtt, TcpSend, TcpVerdict, TcpWait,
-                   TcpWaitFor, TcpWhy};
+use kcore::trace::{self, TcpAck, TcpListen, TcpListenWhat, TcpLoss, TcpLossWhat, TcpOpen, TcpOpenWhat, TcpRecv,
+                   TcpRecovery, TcpRtt, TcpSend, TcpVerdict, TcpWait, TcpWaitFor, TcpWhy};
 
 pub const MAX_CONNECTIONS: usize = 64;
 
@@ -3014,6 +3014,14 @@ fn recovery_of(inner: &Inner) -> TcpRecovery {
     }
 }
 
+fn trace_open(what: TcpOpenWhat, ip: u32, lport: u16, rport: u16, slot: u8, state: u8) {
+    trace::emit(&TcpOpen { ip, lport, rport, slot, what: what as u8, state, ..Default::default() });
+}
+
+fn trace_listen(what: TcpListenWhat, port: u16, slot: u8, backlog: u8) {
+    trace::emit(&TcpListen { port, slot, what: what as u8, backlog, ..Default::default() });
+}
+
 /// `tcp_loss`: what the sender made of a loss, with its windows and what
 /// is in flight after it. The caller has asked `on`.
 fn trace_loss(inner: &Inner, what: TcpLossWhat) {
@@ -4138,6 +4146,9 @@ impl Tcp {
         if !self.initialized.load(Ordering::Acquire) {
             return None;
         }
+        if trace::on::<TcpOpen>() {
+            trace_open(TcpOpenWhat::Start, dst_ip, src_port, dst_port, u8::MAX, 0);
+        }
 
         /* Bulk buffers come from the heap before any lock is taken -- and,
          * should the connect go no further, go back after the last one is
@@ -4147,14 +4158,28 @@ impl Tcp {
 
         /* Resolved before any lock is taken: it sleeps. Off-subnet goes to
          * the gateway. */
-        let arp = abi::arp_table()?;
+        let arp = match abi::arp_table() {
+            Some(arp) => arp,
+            None => {
+                if trace::on::<TcpOpen>() {
+                    trace_open(TcpOpenWhat::ArpError, dst_ip, src_port, dst_port, u8::MAX, 0);
+                }
+                return None;
+            }
+        };
         let peer_mac = match arp.resolve(nic, nic.route_ip(dst_ip)) {
             Some(mac) => mac,
             None => {
+                if trace::on::<TcpOpen>() {
+                    trace_open(TcpOpenWhat::ArpError, dst_ip, src_port, dst_port, u8::MAX, 0);
+                }
                 klog!(0, "tcp: nothing answered for the address to connect to");
                 return None;
             }
         };
+        if trace::on::<TcpOpen>() {
+            trace_open(TcpOpenWhat::Arp, dst_ip, src_port, dst_port, u8::MAX, 0);
+        }
 
         let mut pool = self.pool.lock();
 
@@ -4162,6 +4187,9 @@ impl Tcp {
             let port = pool.alloc_ephemeral_port();
             if port == 0 {
                 drop(pool);
+                if trace::on::<TcpOpen>() {
+                    trace_open(TcpOpenWhat::EphemeralError, dst_ip, 0, dst_port, u8::MAX, 0);
+                }
                 klog!(0, "tcp: no ephemeral port is free");
                 return None;
             }
@@ -4171,6 +4199,9 @@ impl Tcp {
              * other's segments. */
             if pool.lookup(nic.ip(), src_port, dst_ip, dst_port, nic).is_some() {
                 drop(pool);
+                if trace::on::<TcpOpen>() {
+                    trace_open(TcpOpenWhat::SlotError, dst_ip, src_port, dst_port, u8::MAX, 0);
+                }
                 klog!(0, "tcp: port {} is already connected to that address", src_port);
                 return None;
             }
@@ -4186,6 +4217,9 @@ impl Tcp {
             Some(index) => index,
             None => {
                 drop(pool);
+                if trace::on::<TcpOpen>() {
+                    trace_open(TcpOpenWhat::SlotError, dst_ip, src_port, dst_port, u8::MAX, 0);
+                }
                 klog!(0, "tcp: no free connection");
                 return None;
             }
@@ -4223,6 +4257,9 @@ impl Tcp {
         inner.snd_nxt = inner.snd_nxt.wrapping_add(1);
         inner.retransmit_in_rto(now_ms(), &self.timer);
         drop(inner);
+        if trace::on::<TcpOpen>() {
+            trace_open(TcpOpenWhat::Slot, dst_ip, src_port, dst_port, index as u8, 0);
+        }
         self.conn_count.fetch_add(1, Ordering::Relaxed);
 
         /* Looked at once more after the last sleep, whatever the clock
@@ -4232,6 +4269,9 @@ impl Tcp {
         loop {
             if conn.conn_ready.load(Ordering::Acquire) {
                 let state = conn.inner.lock().state;
+                if trace::on::<TcpOpen>() {
+                    trace_open(TcpOpenWhat::Ready, dst_ip, src_port, dst_port, index as u8, state as u8);
+                }
 
                 /* Up -- and maybe closed by the peer already: a server
                  * that answers and closes at once has its answer and its
@@ -4250,6 +4290,10 @@ impl Tcp {
             poll.sleep();
         }
 
+        if trace::on::<TcpOpen>() {
+            let state = conn.inner.lock().state as u8;
+            trace_open(TcpOpenWhat::Timeout, dst_ip, src_port, dst_port, index as u8, state);
+        }
         klog!(0, "tcp: nothing answered {} -> {}", src_port, dst_port);
         self.close(conn);
         None
@@ -4360,13 +4404,12 @@ impl Tcp {
         /* The wildcard address, which a segment for any address matches:
          * bound to the device's address of the moment, the port would answer
          * nobody once a lease renewal moved it. */
+        /* LISTEN_BACKLOG fits a byte: checked where it is defined */
+        let backlog = backlog.clamp(1, LISTEN_BACKLOG) as u8;
         let index = self.take_slot(&mut pool, Slot {
             used: true, listening: true,
             local_ip: 0, local_port: port, remote_ip: 0, remote_port: 0,
-            device: Some(*nic),
-            /* LISTEN_BACKLOG fits a byte: checked where it is defined */
-            backlog: backlog.clamp(1, LISTEN_BACKLOG) as u8,
-            buffers,
+            device: Some(*nic), backlog, buffers,
         })?;
         pool.allows[index] = allow;
 
@@ -4376,6 +4419,9 @@ impl Tcp {
         inner.local_port = port;
         inner.state = State::Listen;
         inner.owned_by_app = true;
+        if trace::on::<TcpListen>() {
+            trace_listen(TcpListenWhat::Listen, port, index as u8, backlog);
+        }
         Some(&self.conns[index])
     }
 
@@ -4388,13 +4434,13 @@ impl Tcp {
         /* The device and port, taken once: a close from another task frees
          * the slot, and a later listen may take it for another port. */
         let listener_index = self.index_of(listener)?;
-        let (port, nic) = {
+        let (port, nic, backlog) = {
             let pool = self.pool.lock();
             let slot = &pool.slots[listener_index];
             if !slot.used || !slot.listening {
                 return None;
             }
-            (slot.local_port, slot.device?)
+            (slot.local_port, slot.device?, slot.backlog)
         };
 
         let deadline = if timeout_ms != 0 { now_ms() + timeout_ms } else { 0 };
@@ -4451,12 +4497,18 @@ impl Tcp {
                             self.attach_bulk(&mut inner, recv, send);
                         }
                     }
+                    if trace::on::<TcpListen>() {
+                        trace_listen(TcpListenWhat::Accept, port, i as u8, backlog);
+                    }
                     return Some(&self.conns[i]);
                 }
             }
             drop(pool);
 
             if deadline != 0 && now_ms() >= deadline {
+                if trace::on::<TcpListen>() {
+                    trace_listen(TcpListenWhat::Timeout, port, listener_index as u8, backlog);
+                }
                 return None;
             }
             poll.sleep();

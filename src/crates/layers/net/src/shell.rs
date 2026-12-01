@@ -33,7 +33,11 @@ fn parse_ip(text: &str) -> Option<u32> {
 
 /* ---- what the counters say ---- */
 
-pub fn net(_args: &str, out: &mut Output) {
+pub fn net(args: &str, out: &mut Output) {
+    if args.trim() == "lanes" {
+        net_lanes(out);
+        return;
+    }
     let count = DEVICES.count();
     if count == 0 {
         let _ = writeln!(out, "no network devices");
@@ -89,6 +93,16 @@ pub fn net(_args: &str, out: &mut Output) {
     for route in given.routes[..given.route_count].iter().flatten() {
         let _ = writeln!(out, "route {}/{} via {} dev eth{}", Ip(route.net), route.mask.count_ones(),
             Ip(route.gw), route.dev);
+    }
+}
+
+fn net_lanes(out: &mut Output) {
+    for index in 0..DEVICES.count() {
+        let Some(dev) = DEVICES.at(index) else { continue };
+        for lane in 0..crate::device::RX_LANES {
+            let (frames, bytes) = dev.lane_stats(lane);
+            let _ = writeln!(out, "{} lane{} packets:{} bytes:{}", core::str::from_utf8(dev.name()).unwrap_or("?"), lane, frames, bytes);
+        }
     }
 }
 
