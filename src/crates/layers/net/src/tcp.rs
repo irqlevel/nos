@@ -118,6 +118,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use crate::frame::{Frame, FrameQueue};
 use crate::nic::Nic;
 use kcore::once::Once;
 use kcore::sync::{PreemptSpinGuard, PreemptSpinLock};
@@ -2039,6 +2040,29 @@ impl Tcp {
     /// acknowledgement every segment that comes is answered with carries
     /// instead.
     fn send_segment(&'static self, inner: &mut Inner, flags: u8, data: &[u8], why: Option<TcpWhy>) {
+        let mut frames = FrameQueue::new();
+        self.queue_segment(inner, flags, data, why, &mut frames);
+        Self::submit_segments(inner, &mut frames);
+    }
+
+    fn submit_segments(inner: &Inner, frames: &mut FrameQueue) {
+        let Some(nic) = inner.nic else { return };
+        while !frames.is_empty() {
+            let room = nic.tx_room();
+            if room == 0 {
+                nic.submit_tx(frames.take());
+                break;
+            }
+            let mut part = FrameQueue::new();
+            for _ in 0..room {
+                let Some(frame) = frames.pop() else { break };
+                part.push(frame);
+            }
+            nic.submit_tx(part);
+        }
+    }
+
+    fn queue_segment(&'static self, inner: &mut Inner, flags: u8, data: &[u8], why: Option<TcpWhy>, frames: &mut FrameQueue) {
         let nic = match inner.nic {
             Some(nic) => nic,
             None => return,
@@ -2102,53 +2126,59 @@ impl Tcp {
             offer_window(inner)
         };
 
-        let mut frame = [0u8; MAX_FRAME];
-        eth::write(&mut frame, &inner.peer_mac, &nic.mac(), ETH_TYPE_IP);
-        ip::write(&mut frame[ETH_HDR_LEN..], IP_PROTO_TCP,
+        let mut frame = match Frame::alloc_tx(frame_len) {
+            Some(frame) => frame,
+            None => return,
+        };
+        let bytes = frame.data_raw_mut(frame_len);
+        eth::write(&mut *bytes, &inner.peer_mac, &nic.mac(), ETH_TYPE_IP);
+        ip::write(&mut bytes[ETH_HDR_LEN..], IP_PROTO_TCP,
             inner.local_ip, inner.remote_ip, tcp_len, 0);
-        frame[ETH_HDR_LEN + ip::TTL] = DEFAULT_TTL;
-        recompute_ip_checksum(&mut frame[ETH_HDR_LEN..]);
+        bytes[ETH_HDR_LEN + ip::TTL] = DEFAULT_TTL;
+        recompute_ip_checksum(&mut bytes[ETH_HDR_LEN..]);
 
         let at = ETH_HDR_LEN + IP_HDR_LEN;
-        seg::write(&mut frame[at..], inner.local_port, inner.remote_port,
+        seg::write(&mut bytes[at..], inner.local_port, inner.remote_port,
             inner.snd_nxt, inner.rcv_nxt, hdr_len, flags, window);
 
         if syn {
             let mut opt = at + seg::HDR_LEN;
-            frame[opt] = seg::OPT_MSS;
-            frame[opt + 1] = seg::OPT_MSS_LEN;
-            frame[opt + 2..opt + 4].copy_from_slice(&OUR_MSS.to_be_bytes());
+            bytes[opt] = seg::OPT_MSS;
+            bytes[opt + 1] = seg::OPT_MSS_LEN;
+            bytes[opt + 2..opt + 4].copy_from_slice(&OUR_MSS.to_be_bytes());
             opt += 4;
             if sack_perm {
-                frame[opt..opt + 4].copy_from_slice(&[seg::OPT_NOP, seg::OPT_NOP, seg::OPT_SACK_PERM,
+                bytes[opt..opt + 4].copy_from_slice(&[seg::OPT_NOP, seg::OPT_NOP, seg::OPT_SACK_PERM,
                                                       seg::OPT_SACK_PERM_LEN]);
                 opt += 4;
             }
             if let Some(shift) = wscale {
-                frame[opt] = seg::OPT_NOP;
-                frame[opt + 1] = seg::OPT_WS;
-                frame[opt + 2] = seg::OPT_WS_LEN;
-                frame[opt + 3] = shift;
+                bytes[opt] = seg::OPT_NOP;
+                bytes[opt + 1] = seg::OPT_WS;
+                bytes[opt + 2] = seg::OPT_WS_LEN;
+                bytes[opt + 3] = shift;
             }
         } else if blocks != 0 {
             let opt = at + seg::HDR_LEN;
-            frame[opt..opt + 4].copy_from_slice(&[seg::OPT_NOP, seg::OPT_NOP, seg::OPT_SACK,
+            bytes[opt..opt + 4].copy_from_slice(&[seg::OPT_NOP, seg::OPT_NOP, seg::OPT_SACK,
                                                   (2 + blocks * seg::SACK_BLOCK_LEN) as u8]);
             for (k, &(left, right)) in sacks[..blocks].iter().enumerate() {
                 let b = opt + SACK_OPT_HEAD + k * seg::SACK_BLOCK_LEN;
-                frame[b..b + 4].copy_from_slice(&left.to_be_bytes());
-                frame[b + 4..b + 8].copy_from_slice(&right.to_be_bytes());
+                bytes[b..b + 4].copy_from_slice(&left.to_be_bytes());
+                bytes[b + 4..b + 8].copy_from_slice(&right.to_be_bytes());
             }
         }
         if !data.is_empty() {
-            frame[at + hdr_len..at + tcp_len].copy_from_slice(data);
+            bytes[at + hdr_len..at + tcp_len].copy_from_slice(data);
         }
 
         let sum = seg::checksum(inner.local_ip, inner.remote_ip,
-            &frame[at..at + tcp_len]);
-        wire::set_be16(&mut frame[at..], seg::CHECKSUM, sum);
+            &bytes[at..at + tcp_len]);
+        wire::set_be16(&mut bytes[at..], seg::CHECKSUM, sum);
 
-        nic.send_raw(&frame[..frame_len]);
+        frame.set_len(frame_len);
+        nic.count_tx(&frame);
+        frames.push(frame);
         self.tx_segments.fetch_add(1, Ordering::Relaxed);
 
         match why {
@@ -4594,6 +4624,8 @@ impl Tcp {
     /// the timeout passes with no room for the rest -- 0 when there was room
     /// for none -- or -1 when the connection went before any were.
     pub fn send(&'static self, conn: &'static Conn, data: &[u8], timeout_ms: u64) -> isize {
+        const BATCH_FRAMES: usize = 32;
+
         let mut sent = 0;
         /* A deadline for the whole call: a caller that has to notice
          * something else meanwhile -- its server stopping -- calls again
@@ -4601,21 +4633,24 @@ impl Tcp {
         let deadline = if timeout_ms != 0 { now_ms() + timeout_ms } else { 0 };
 
         let mut poll = Poll::new();
+        let mut batch = FrameQueue::new();
+        let mut inner = conn.inner.lock();
         while sent < data.len() {
-            let mut inner = conn.inner.lock();
-
             if !matches!(inner.state, State::Established | State::CloseWait) {
+                Self::submit_segments(&inner, &mut batch);
                 return if sent > 0 { sent as isize } else { -1 };
             }
 
             let room = inner.send_buf.free();
             let who = (inner.slot, inner.local_port, inner.remote_port);
             if room == 0 {
+                Self::submit_segments(&inner, &mut batch);
                 drop(inner);
                 if deadline != 0 && now_ms() >= deadline {
                     return sent as isize;
                 }
                 wait_for(conn, &mut poll, deadline, who, TcpWaitFor::Buffer);
+                inner = conn.inner.lock();
                 continue;
             }
 
@@ -4666,11 +4701,13 @@ impl Tcp {
                 } else {
                     TcpWaitFor::Cwnd
                 };
+                Self::submit_segments(&inner, &mut batch);
                 drop(inner);
                 if deadline != 0 && now_ms() >= deadline {
                     return sent as isize;
                 }
                 wait_for(conn, &mut poll, deadline, who, what);
+                inner = conn.inner.lock();
                 continue;
             }
             let window_room = window_room as usize;
@@ -4686,7 +4723,7 @@ impl Tcp {
             let at = inner.send_buf.used() - chunk;
             let len = inner.send_buf.peek(&mut segment[..chunk], at);
 
-            self.send_segment(&mut inner, seg::ACK_FLAG | seg::PSH, &segment[..len], Some(TcpWhy::New));
+            self.queue_segment(&mut inner, seg::ACK_FLAG | seg::PSH, &segment[..len], Some(TcpWhy::New), &mut batch);
             inner.snd_nxt = inner.snd_nxt.wrapping_add(len as u32);
             let sent_ns = now_ns();
             let end = inner.snd_nxt;
@@ -4711,12 +4748,17 @@ impl Tcp {
                     inner.arm_early(Early::Probe, at, &self.timer);
                 }
             }
-            drop(inner);
             sent += chunk;
             /* Moving again: the next stall is waited for from the start */
             poll = Poll::new();
+            if batch.len() >= BATCH_FRAMES {
+                Self::submit_segments(&inner, &mut batch);
+                drop(inner);
+                inner = conn.inner.lock();
+            }
         }
 
+        Self::submit_segments(&inner, &mut batch);
         sent as isize
     }
 
