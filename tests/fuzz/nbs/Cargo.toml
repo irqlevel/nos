@@ -12,6 +12,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+ipcwire = { path = "../../../src/crates/common/ipc/ipcwire" }
 nbsmeta = { path = "../../../src/crates/common/storage/nbsmeta" }
 nbscs = { path = "../../../src/crates/common/storage/nbscs" }
 # Its lists a few entries a page, so that every list goes past its first

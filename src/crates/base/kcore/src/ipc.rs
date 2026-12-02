@@ -25,6 +25,11 @@ pub use ipc::{IPC_TAG_BOUNCED as TAG_BOUNCED, IPC_TAG_BULK as TAG_BULK, IPC_TAG_
               IPC_TAG_NAME_DOWN as TAG_NAME_DOWN, IPC_TAG_NAME_UP as TAG_NAME_UP, IPC_TAG_SYSTEM as TAG_SYSTEM,
               IPC_TAG_WATCH_LOST as TAG_WATCH_LOST};
 
+/// With TAG_BULK, a message's reference picks its bulk lane. This is
+/// ipcnet's routing hint, not a kernel ABI value: only a protocol that
+/// allows different references to pass one another sets it.
+pub const TAG_STRIPE: u32 = 0x2000_0000;
+
 /// Where a mailbox is: its host (0, this one), its slot and the slot's
 /// generation, packed as the channel carries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

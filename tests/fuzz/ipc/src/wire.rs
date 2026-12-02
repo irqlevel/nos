@@ -15,7 +15,8 @@
 
 use std::collections::VecDeque;
 
-use ipcwire::{decode, encode, frames, Assembler, Dest, Error, Frame, Message, To, BODY_MAX, FRAME_MAX, MESSAGE_MAX};
+use ipcwire::{bulk_id, bulk_lane, decode, encode, frames, Assembler, Dest, Error, Frame, Message, To, BODY_MAX,
+              BULK_STREAMS, FRAME_MAX, MESSAGE_MAX};
 
 use crate::{reached, Input};
 
@@ -74,7 +75,26 @@ fn canonical(bytes: &[u8]) {
     }
 }
 
+fn bulk_ids() {
+    let mut lanes = [false; BULK_STREAMS as usize];
+    for key in 0..16u64 {
+        for next in [1, 2, 3, 4, 5, 17, 63] {
+            let id = bulk_id(next, key);
+            let lane = bulk_lane(key);
+            invariant!(id >= next && id < next + BULK_STREAMS, "bulk id {} of key {} after {}", id, key, next);
+            invariant!(bulk_lane(id) == lane, "bulk id {} on lane {}, key {} on {}", id, bulk_lane(id), key, lane);
+            for earlier in next..id {
+                invariant!(bulk_lane(earlier) != lane, "bulk id {} not the first of its lane after {}", id, next);
+            }
+            lanes[lane] = true;
+        }
+    }
+    invariant!(lanes.iter().all(|&seen| seen), "not every bulk lane exercised");
+    reached("wire: striped request ids keep their key's lane");
+}
+
 pub fn run(r: &mut Input) {
+    bulk_ids();
     /* Bytes as they come: of no frame at all, and a frame of the input's
      * broken -- a bit flipped, its length changed, bytes added (and the
      * length made to say so, or not) or cut off */

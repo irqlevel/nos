@@ -19,5 +19,6 @@ small_pages = []
 
 [dependencies]
 codec = { path = "../../codec" }
+ipcwire = { path = "../../ipc/ipcwire" }
 nbscs = { path = "../nbscs" }
 nbsmeta = { path = "../nbsmeta" }

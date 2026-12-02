@@ -987,11 +987,19 @@ epoch since, the cs made the set's joiner meanwhile, is kept. And sooner
 than 30 s once a write was refused for want of room: the room of a replica
 taken out came back to it only that way.
 
-A client's requests and their answers go between hosts by ipcnet's bulk
-connection, all of them, so that they keep their order and their data do not
-hold up raft's messages. A request carries 256 KiB at most. One to a host
-with no cs -- nbs-cs not loaded there -- comes back from the channel as a
-bounce, and the client takes the cs for one that does not answer.
+A client's requests and their answers go between hosts by ipcnet's striped
+bulk connections, so that their data do not hold up raft's messages. A
+request id's low two bits choose its lane: a write, read, close or copy-up
+uses its 4 MiB map place, so that a chunk's every retry, relay and answer
+keeps one lane and one chunk server's arrival order, including across a
+copy-up. Different chunks may use all four lanes at once; volume-wide
+fences, held listings and flushes keep the first. A join copy's pulls and
+sums keep their chunk's lane too. An answer and a relayed write inherit
+their request's `TAG_STRIPE`, so a client from before striping still
+recognizes the answer while the modules are upgraded one at a time. A request
+carries 256 KiB at most. One to
+a host with no cs -- nbs-cs not loaded there -- comes back from the channel
+as a bounce, and the client takes the cs for one that does not answer.
 
 ## The client
 

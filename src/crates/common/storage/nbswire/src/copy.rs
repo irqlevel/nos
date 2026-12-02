@@ -55,6 +55,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use ipcwire::bulk_id;
 use nbscs::{ChunkRef, Device, Epoch, SlotState, Store, GRANULE, SLOT};
 
 use crate::{JoinView, Op, Refusal, Reply, Request, DATA_MAX, PAGE};
@@ -621,8 +622,13 @@ impl Copy {
             self.state = State::Stale;
             return;
         };
-        let id = *next_id;
-        *next_id += 1;
+        let key = match &op {
+            Op::Pull { chunk, .. } | Op::Sums { chunk, .. } => u64::from(chunk.chunk),
+            Op::Holdings { set, .. } => u64::from(*set),
+            _ => 0,
+        };
+        let id = bulk_id(*next_id, key);
+        *next_id = id + 1;
         let bytes = Request { id, volume: 0, generation: 0, op }.encode();
         self.sent.insert(id, Sent { ask, at: now });
         out.push(Out::Send { host: host.clone(), bytes });

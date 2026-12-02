@@ -1,8 +1,8 @@
 //! `ipcnet`: the ipcnet module -- its source, as the kernel builds it into
 //! ipcnet.ko -- as host `b` of a cluster whose other host, `a`, is the
 //! world's: on the LAN, pinned by the key the world shows, dialing `b`
-//! (its name sorts first) on both of a session's connections, control and
-//! bulk, and speaking ipcwire inside them -- its Hello, Pongs for `b`'s
+//! (its name sorts first) on a session's control and four bulk connections,
+//! speaking ipcwire inside them -- its Hello, Pongs for `b`'s
 //! Pings, and the messages, monitors and bounces the input says.
 //!
 //! On the machine, the channel (the `ipc` crate, the image's) with two
@@ -69,11 +69,24 @@ const OTHER_CLUSTER: [u8; 16] = *b"nos-ipc-fuzz-0x2";
 const A_BOX: u64 = (3 << 32) | 1;
 const A_BOX2: u64 = (4 << 32) | 1;
 /// What the classes' connections say they are.
-const ALPN: [&[u8]; 2] = [b"nos-ipc/1", b"nos-ipc-bulk/1"];
+const ALPN: [&[u8]; 5] = [b"nos-ipc/1", b"nos-ipc-bulk/1", b"nos-ipc-bulk/2", b"nos-ipc-bulk/3",
+                          b"nos-ipc-bulk/4"];
 const CONTROL: usize = 0;
 const BULK: usize = 1;
-/// The bulk bit of a tag (the channel's TAG_BULK).
+const CLASSES: usize = 1 + ipcwire::BULK_STREAMS as usize;
+/// The bulk and striped bits of a tag (the channel's TAG_BULK/TAG_STRIPE).
 const TAG_BULK: u32 = 0x4000_0000;
+const TAG_STRIPE: u32 = 0x2000_0000;
+
+fn class_of(tag: u32, reference: u64) -> usize {
+    if tag & TAG_BULK == 0 {
+        CONTROL
+    } else if tag & TAG_STRIPE != 0 {
+        BULK + ipcwire::bulk_lane(reference)
+    } else {
+        BULK
+    }
+}
 /// The machine's sink: its limits, small enough for a pause to fill.
 const SINK_LIMITS: Limits = Limits { messages: 4, bytes: 96 << 10 };
 /// How late a loss may be seen past the module's 3 s: a Ping's period and
@@ -508,7 +521,6 @@ fn a_up() -> Option<u16> {
 /// message as the sink should get it, `from` but for its host.
 struct Sent {
     by_name: bool,
-    bulk: bool,
     from: u64,
     tag: u32,
     reference: u64,
@@ -563,7 +575,7 @@ pub fn ipcnet(r: &mut Input) {
 
     let mut sent: Vec<Sent> = Vec::new();
     let mut said: Vec<Msg> = Vec::new();
-    let mut next_msg = [1u32; 2];
+    let mut next_msg = [1u32; CLASSES];
     let mut session = 0u64;
     let mut port = 41000u16;
     let mut silent_since: Option<u64> = None;
@@ -599,17 +611,17 @@ pub fn ipcnet(r: &mut Input) {
         }
         match op {
             0 if !stopped => {
-                /* A session: both connections, with the Hellos and the key
+                /* A session: every connection, with the Hellos and the key
                  * the input says */
                 session = session.wrapping_add(1 + r.below(1000));
                 let who = r.pick(&[Who::Known, Who::Known, Who::Known, Who::Stranger, Who::Impostor]);
-                /* As a host of nos dials: the bulk connection once the control
-                 * one has said its Hello, the listener taking one handshake
-                 * from a source at a time -- and now and then both at once,
-                 * the second of which it resets */
+                /* As a host of nos dials: the next connection once the one
+                 * before it has said its Hello, the listener taking one
+                 * handshake from a source at a time -- and now and then all
+                 * at once, all but the first of which it resets */
                 let together = r.u8() < 24;
-                for class in [CONTROL, BULK] {
-                    if class == BULK && !together {
+                for class in 0..CLASSES {
+                    if class != CONTROL && !together {
                         let control = w.peers.links.last().map(|l| l.speaker.clone());
                         if let Some(c) = control {
                             let end = sched::now() + 2 * SEC;
@@ -631,9 +643,9 @@ pub fn ipcnet(r: &mut Input) {
                 }
                 silent_since = None;
                 w.run_for(300 * MS);
-                let fresh_up = w.peers.links.iter().rev().take(2).all(|l| l.speaker.borrow().up());
+                let fresh_up = w.peers.links.iter().rev().take(CLASSES).all(|l| l.speaker.borrow().up());
                 if who != Who::Known {
-                    invariant!(w.peers.links.iter().rev().take(2).all(|l| !l.speaker.borrow().up()),
+                    invariant!(w.peers.links.iter().rev().take(CLASSES).all(|l| !l.speaker.borrow().up()),
                                "a key not the pinned one let up");
                     reached("ipcnet: a key not the pinned one refused");
                 } else if fresh_up && a_up().is_some() {
@@ -642,10 +654,15 @@ pub fn ipcnet(r: &mut Input) {
             }
             1 | 2 if sent.len() < SENDS => {
                 /* A message to the sink, by name -- or by its address, which
-                 * reaches it only once the sink has sent to `a` */
+                 * reaches it only once the sink has sent to `a`. Striped bulk
+                 * goes on the connection its reference picks. */
                 let Some(i) = w.peers.links.iter().rposition(|l| l.speaker.borrow().up()) else { continue };
                 let bulk = r.bool();
-                let class = if bulk { BULK } else { CONTROL };
+                let striped = bulk && r.bool();
+                let reference = next_ref << 16 | u64::from(r.u16());
+                next_ref += 1;
+                let tag = if striped { 7 | TAG_BULK | TAG_STRIPE } else if bulk { 7 | TAG_BULK } else { 7 };
+                let class = class_of(tag, reference);
                 /* The live session's connection of that class */
                 let Some(j) = w.peers.links.iter().rposition(|l| {
                     let s = l.speaker.borrow();
@@ -658,16 +675,13 @@ pub fn ipcnet(r: &mut Input) {
                     _ => r.below(300) as usize,
                 };
                 let data: Vec<u8> = (0..len).map(|k| (k as u8).wrapping_mul(13) ^ r.u8()).collect();
-                let tag = if bulk { 7 | TAG_BULK } else { 7 };
-                let reference = next_ref << 16 | u64::from(r.u16());
-                next_ref += 1;
                 let from = if r.u8() < 230 { A_BOX } else { A_BOX2 };
                 let by_name = op == 1 || r.bool();
                 let to = if by_name { To::Name(b"nbs.sink") } else { To::Addr(sink_addr & !(0xFFFF << 48)) };
                 let num = next_msg[class];
                 next_msg[class] = next_msg[class].wrapping_add(1).max(1);
                 w.peers.links[j].speaker.borrow_mut().message(num, to, from, tag, reference, &data);
-                sent.push(Sent { by_name, bulk, from, tag, reference, data });
+                sent.push(Sent { by_name, from, tag, reference, data });
                 flush(&mut w);
             }
             3 => {
@@ -689,7 +703,8 @@ pub fn ipcnet(r: &mut Input) {
                 /* Of a frame's bytes or a few: two of them begun at once could
                  * end, and be delivered, out of their order */
                 let len = if r.u8() < 64 { r.below(BYTES_MAX as u64) as usize } else { r.below(200) as usize };
-                let m = Msg { from: sink_addr, tag: if r.bool() { 5 | TAG_BULK } else { 5 }, reference: r.u64(),
+                let tag = if r.bool() { 5 | TAG_BULK | if r.bool() { TAG_STRIPE } else { 0 } } else { 5 };
+                let m = Msg { from: sink_addr, tag, reference: r.u64(),
                               data: (0..len).map(|k| (k as u8) ^ 0x5A ^ (len as u8)).collect() };
                 said.push(m.clone());
                 sink_sends.lock().unwrap_or_else(|e| e.into_inner()).push_back(m);
@@ -712,7 +727,7 @@ pub fn ipcnet(r: &mut Input) {
                     0 => s.queue.push_back(vec![0xEE, 0, 0, 0, 0, 0, 0, 1, 0]),
                     1 => s.say(&Frame::Hello { version: 1, cluster: CLUSTER, session: 1, from: b"a", to: b"b" }),
                     _ => {
-                        if s.class == BULK {
+                        if s.class != CONTROL {
                             s.say(&Frame::Monitor { id: 1, target: 2 });
                         } else {
                             s.say(&Frame::Body { msg: 999, data: b"x" });
@@ -781,7 +796,7 @@ pub fn ipcnet(r: &mut Input) {
                     let data: Vec<u8> = (0..r.below(64) as usize).map(|k| k as u8).collect();
                     w.peers.links[j].speaker.borrow_mut().message(num, To::Name(b"nbs.sink"), A_BOX, 11, reference,
                                                                    &data);
-                    sent.push(Sent { by_name: true, bulk: false, from: A_BOX, tag: 11, reference, data });
+                    sent.push(Sent { by_name: true, from: A_BOX, tag: 11, reference, data });
                 }
                 flush(&mut w);
                 w.run_for(200 * MS);
@@ -1043,11 +1058,11 @@ fn check(w: &World<Wire>, sent: &[Sent], said: &[Msg], silent_since: Option<u64>
     }
     /* What reached the sink: the world's, each once, in order within a
      * class and a sender -- and by address only once the sink had sent */
-    for class in [false, true] {
+    for class in 0..CLASSES {
         for from in [A_BOX, A_BOX2] {
-            let mine: Vec<&Sent> = sent.iter().filter(|x| x.bulk == class && x.from == from).collect();
+            let mine: Vec<&Sent> = sent.iter().filter(|x| class_of(x.tag, x.reference) == class && x.from == from).collect();
             let mut at = 0;
-            for (g, sent_ok, only) in s.sink.iter().filter(|(g, _, _)| (g.tag & TAG_BULK != 0) == class
+            for (g, sent_ok, only) in s.sink.iter().filter(|(g, _, _)| class_of(g.tag, g.reference) == class
                                                                  && (g.from & 0xFFFF_FFFF_FFFF) == from) {
                 let Some(k) = mine[at..].iter().position(|x| x.tag == g.tag && x.reference == g.reference && x.data == g.data)
                     else {
@@ -1070,11 +1085,11 @@ fn check(w: &World<Wire>, sent: &[Sent], said: &[Msg], silent_since: Option<u64>
     /* What reached the world: the sink's, each once, in order within a
      * class -- the connections in the order they were made, a session's
      * after the one before */
-    for class in [false, true] {
-        let mine: Vec<&Msg> = said.iter().filter(|m| (m.tag & TAG_BULK != 0) == class).collect();
+    for class in 0..CLASSES {
+        let mine: Vec<&Msg> = said.iter().filter(|m| class_of(m.tag, m.reference) == class).collect();
         let mut at = 0;
         let speakers: Vec<std::cell::Ref<'_, Speaker>> = w.peers.links.iter().map(|l| l.speaker.borrow()).collect();
-        for g in speakers.iter().flat_map(|sp| sp.got.iter()).filter(|g| (g.tag & TAG_BULK != 0) == class) {
+        for g in speakers.iter().flat_map(|sp| sp.got.iter()).filter(|g| class_of(g.tag, g.reference) == class) {
             let data: Vec<u8> = g.pieces.concat();
             let Some(k) = mine[at..].iter().position(|m| m.tag == g.tag && m.reference == g.reference && m.data == data)
                 else {
@@ -1090,6 +1105,13 @@ fn check(w: &World<Wire>, sent: &[Sent], said: &[Msg], silent_since: Option<u64>
     }
     for l in w.peers.links.iter() {
         let sp = l.speaker.borrow();
+        for g in &sp.got {
+            invariant!(class_of(g.tag, g.reference) == sp.class,
+                       "a message of class {} arrived on connection {}", class_of(g.tag, g.reference), sp.class);
+            if g.tag & TAG_STRIPE != 0 {
+                reached("ipcnet: striped bulk on its reference's lane");
+            }
+        }
         if let Some(b) = &sp.broken {
             panic!("invariant: {}", b);
         }

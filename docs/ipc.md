@@ -251,11 +251,15 @@ hands back what peers say.
   counted, when the sender has no room: a bounce keeps no place, as a Down
   does. A send to another host is `Ok` once it is in the router's mailbox,
   so a bounce is the only word there is of one that went nowhere.
-- **Two classes**: a tag with the bit `TAG_BULK` (0x4000_0000) goes between
-  hosts by the bulk connection, any other by the control one, so that a
-  megabyte of data never stands in front of a heartbeat. Order between two
-  mailboxes holds within a class, not across them -- nor between a bulk
-  message and the Down of its sender, which comes by the control one.
+- **Control and striped bulk**: a tag with the bit `TAG_BULK`
+  (0x4000_0000) goes between hosts by the first bulk connection, any other
+  by the control one, so that a megabyte of data never stands in front of a
+  heartbeat. With `TAG_STRIPE` (0x2000_0000) as well, the reference chooses
+  one of four bulk connections. A protocol sets it only where different
+  references may pass one another: one mailbox pair keeps its order on one
+  connection, not across different references, nor between a bulk message
+  and the Down of its sender, which comes by the control one. NBS gives a
+  chunk's every request, retry, relay and answer an id on the same lane.
 - **Hosts coming and going** are told to the watchers of `host.`
   (`NameUp`/`NameDown` of `host.<name>`, from the peer's number); nobody may
   name a mailbox under `host.`. A router's own close loses every peer, and
@@ -330,8 +334,8 @@ hosts and back.
   rekey`), the server and every peer's clients made anew with it and the
   connections up kept. It answers while the module is loaded, serving or
   not (docs/cluster.md).
-- **Two TCP connections a peer**, control and bulk, on the host's one port
-  -- 39240 unless hosts.toml's `port` says another -- on the interface
+- **Five TCP connections a peer**, control and four bulk lanes, on the host's
+  one port -- 39240 unless hosts.toml's `port` says another -- on the interface
   hosts.toml names (eth0 unless told; never hv0, so that no guest reaches
   it). A peer is called at the port its address says, `<ip>:<port>` in
   hosts.toml and in the registry, and at 39240 where it says none: two
@@ -348,22 +352,25 @@ hosts and back.
 - **TLS 1.3, both keys pinned**: the dialer is a `tls::pinned::Client` of
   the peer's keys, the listener a `Server` of every peer's, ChaCha20-
   Poly1305 asked for first (measured: docs/tls.md). The connection's class is
-  its ALPN, `nos-ipc/1` or `nos-ipc-bulk/1`. Then the `Hello` each way: the
-  cluster's id, the session, both names -- the name the dialer says has to
-  be the one its key is pinned under, its address that peer's.
+  its ALPN, `nos-ipc/1`, or `nos-ipc-bulk/1` through `nos-ipc-bulk/4` by
+  lane. Then the `Hello` each way: the cluster's id, the session, both names
+  -- the name the dialer says has to be the one its key is pinned under, its
+  address that peer's.
 - **Who dials**: of two names, the one that sorts first, a session at a
-  time: the control connection, and once it has said its Hello the bulk one;
-  the other end pairs them by the session's number, a new session ending its
-  old. The peer is up -- the channel's `peer_up` -- once both have said
-  their Hello, and lost the moment either ends, a frame the wire refuses
+  time: control, then each bulk lane once the connection before it has said
+  its Hello; the other end pairs them by the session's number, a new session
+  ending its old. The peer is up -- the channel's `peer_up` -- once all five
+  have said their Hello, and lost the moment any one ends, a frame the wire refuses
   comes, or nothing is heard for 3 s (a `Ping` goes every 500 ms each way):
   what was queued for it and never went is bounced (`Unsent`), the channel
   told (HostLost to every monitor of an address there), and the monitors it
   had this host hold taken back. The dialer tries again after a wait that
   doubles from 250 ms to 8 s while no session comes up.
 - **Out**: the router's task takes each message from its mailbox into the
-  peer's queue of its class, at most a megabyte (control) or four
-  (bulk) waiting -- past that, bounced. A connection's task sends small
+  queue of its connection, at most a megabyte (control) or four (one bulk
+  lane) waiting -- and no more than four across all the bulk lanes, the
+  bound one connection had before striping -- past that, bounced. A
+  connection's task sends small
   frames first, then messages a frame at a time, up to eight begun at once
   and in turn -- but never two of one pair, sender and destination, since
   the other end hands a message over as its last frame comes and a pair is

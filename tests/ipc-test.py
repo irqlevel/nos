@@ -319,6 +319,10 @@ def main():
         out = b.run("tcpstat")
         check("and b's, a's among them, which b accepted", links(out) and all("floor=20" in l for l in links(out)),
               out)
+        check("control and four bulk lanes up on each side",
+              len([l for l in links(a.run("tcpstat")) if ip(1) in l]) == 5
+              and len([l for l in links(out) if ip(0) in l]) == 5,
+              a.run("tcpstat") + "\n" + out)
 
         # -- the network benchmark, with and without the pinned session --
         for name, sh in (("a", a), ("b", b)):

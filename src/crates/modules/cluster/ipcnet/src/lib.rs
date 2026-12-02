@@ -22,8 +22,8 @@
 //! what peers send (`deliver_remote`), which delivers only to a `Cluster`
 //! name or to a mailbox that has sent there. files.rs has its folder,
 //! server.rs its tasks, link.rs a connection, router.rs the router, and
-//! peer.rs a peer's session -- up once both connections have said their
-//! Hello, lost the moment either ends or is silent for three seconds.
+//! peer.rs a peer's session -- up once every connection has said its
+//! Hello, lost the moment any one ends or is silent for three seconds.
 
 extern crate alloc;
 
@@ -322,11 +322,14 @@ fn status(state: &State, out: &mut Output) -> Result<(), String> {
             }
         });
         let _ = writeln!(out, "  {:<12} {:<15} {} -- {}; sent {} got {}, bytes {} / {}, bounced {} / {}, refused {}, \
-                               dropped {}, ups {}, losses {}", name,
+                               dropped {}, ups {}, losses {}, links {}/{}/{}/{}/{}", name,
                          alloc::format!("{}", files::Addr(p.conf.ip, p.conf.port)),
                          if p.dials { "dials" } else { "takes" }, state, get(&c.sent), get(&c.received),
                          get(&c.bytes_out), get(&c.bytes_in), get(&c.bounced_out), get(&c.bounced_in),
-                         get(&c.refused), get(&c.dropped), get(&c.ups), get(&c.losses));
+                         get(&c.refused), get(&c.dropped), get(&c.ups), get(&c.losses),
+                         get(&c.sent_by_link[peer::CONTROL]), get(&c.sent_by_link[peer::BULK]),
+                         get(&c.sent_by_link[peer::BULK + 1]), get(&c.sent_by_link[peer::BULK + 2]),
+                         get(&c.sent_by_link[peer::BULK + 3]));
     }
     let c = &sh.counters;
     let _ = writeln!(out, "ipcnet: taken {}, busy {}, handshakes refused {} in / {} out, hellos refused {}, frames \

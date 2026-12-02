@@ -1,5 +1,5 @@
 //! A peer -- another host of the cluster -- as this host keeps it: the
-//! session its two connections are of, its number in the channel while it
+//! session its control and bulk connections are of, its number in the channel while it
 //! is up, what waits to go to it by class, and the monitors this host's
 //! router holds for it.
 //!
@@ -16,7 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 use ipcwire::Dest;
 use kcore::ipc::{Addr, Bounce, Mailbox, RemoteTo, TAG_BULK};
@@ -26,17 +26,19 @@ use kcore::trace::IpcnetWhy;
 use super::files::PeerConf;
 use tls::pinned::Fingerprint;
 
-/// The classes of what goes to a peer, each its own connection: control --
-/// Hello, heartbeats, monitors, Downs, bounces, and every message whose
-/// tag has not TAG_BULK -- and bulk.
+/// The connections a peer has: control -- Hello, heartbeats, monitors,
+/// Downs, bounces, and every message whose tag has not TAG_BULK -- and four
+/// bulk lanes. Ordinary bulk uses the first; TAG_STRIPE picks by reference.
 pub const CONTROL: usize = 0;
 pub const BULK: usize = 1;
-pub const CLASSES: usize = 2;
+pub const CLASSES: usize = 1 + ipcwire::BULK_STREAMS as usize;
 
-/// What may wait to go to a peer, by class, before the router bounces what
-/// comes for it (`Bounce::Unsent`): the bytes of messages not yet begun on
-/// their connection.
-pub const QUEUE_BYTES: [usize; CLASSES] = [1 << 20, 4 << 20];
+/// What may wait on one connection, before the router bounces what comes
+/// for it (`Bounce::Unsent`): the bytes of messages not yet begun on it.
+pub const QUEUE_BYTES: [usize; CLASSES] = [1 << 20, 4 << 20, 4 << 20, 4 << 20, 4 << 20];
+/// What all the bulk lanes together may wait, the bound one connection had
+/// before striping. Counted as messages start, beside each lane's own bytes.
+pub const BULK_QUEUE_BYTES: usize = 4 << 20;
 /// Frames of the control kind waiting at once: Pongs, Downs, bounces,
 /// monitors. Past it the newest is dropped and counted -- a bounce or a Pong
 /// is news, and what asked for a monitor's Down is told by HostLost should
@@ -115,6 +117,8 @@ pub struct Counts {
     pub ups: AtomicU64,
     pub losses: AtomicU64,
     pub sent: AtomicU64,
+    /// Whole messages begun on each connection, control then the bulk lanes.
+    pub sent_by_link: [AtomicU64; CLASSES],
     pub received: AtomicU64,
     pub bytes_out: AtomicU64,
     pub bytes_in: AtomicU64,
@@ -157,6 +161,8 @@ pub struct Peer {
     pub dials: bool,
     pub st: Locked<State>,
     pub out: [Locked<Out>; CLASSES],
+    /// Bytes waiting on every bulk lane together, BULK_QUEUE_BYTES at most.
+    pub bulk_bytes: AtomicUsize,
     /// Its number while up, as the router looks it up -- with no lock; the
     /// queues' own `number` is what a message is held to.
     pub number_now: AtomicU16,
@@ -184,7 +190,9 @@ impl Peer {
             dials,
             st: Locked::new(State { session: 0, attached: [false; CLASSES], number: 0, up_since_ns: 0, said: "new",
                                     monitors: Vec::new() })?,
-            out: [Locked::new(Out::new())?, Locked::new(Out::new())?],
+            out: [Locked::new(Out::new())?, Locked::new(Out::new())?, Locked::new(Out::new())?,
+                  Locked::new(Out::new())?, Locked::new(Out::new())?],
+            bulk_bytes: AtomicUsize::new(0),
             number_now: AtomicU16::new(0),
             removed: AtomicBool::new(false),
             counts: Counts::default(),
@@ -245,7 +253,7 @@ impl Peer {
 
     /// The connection of class `class` of `session` has said its Hello: let
     /// into the session -- which, accepted, may be a new one that ends the
-    /// peer's old -- and, the second of two, the peer is up.
+    /// peer's old -- and, the last of them, the peer is up.
     pub fn attach(&self, router: &Mailbox, class: usize, session: u64, accepted: bool) -> Result<(), Refusal> {
         let mut lost = None;
         let up = self.st.with(|st| {
@@ -328,6 +336,7 @@ impl Peer {
                 unsent.extend(o.msgs.drain(..));
             });
         }
+        self.bulk_bytes.store(0, Ordering::Release);
         if was_up != 0 {
             add(&self.counts.losses, 1);
         }
