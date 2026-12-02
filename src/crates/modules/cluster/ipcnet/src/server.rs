@@ -37,9 +37,9 @@ const HANDSHAKES_MAX: usize = 2;
 /// Connections the kernel holds for the port before the listener takes
 /// them.
 const BACKLOG: usize = 2;
-/// Connections' tasks the listener keeps at once: two a peer, and those in
-/// their handshake or their Hello.
-const ACCEPTED_MAX: usize = 2 * files::PEERS_MAX + 8;
+/// Connections' tasks the listener keeps at once: every lane of every peer,
+/// and those in their handshake or their Hello.
+const ACCEPTED_MAX: usize = CLASSES * files::PEERS_MAX + 8;
 /// How long a listener waits for a connection at a time, and a dialer
 /// between looks at its session: how soon a stop is seen.
 const POLL_MS: u64 = 100;
@@ -47,9 +47,9 @@ const POLL_MS: u64 = 100;
 /// up, to the most.
 const BACKOFF_MIN_MS: u64 = 250;
 const BACKOFF_MAX_MS: u64 = 8000;
-/// How long the bulk connection waits for the control one to have said its
-/// Hello: its handshake, its Hello and a margin.
-const CONTROL_FIRST_MS: u64 = 2 * HANDSHAKE_MS + 1000;
+/// How long the next connection waits for the one before it to have said
+/// its Hello: its handshake, its Hello and a margin.
+const LINK_FIRST_MS: u64 = 2 * HANDSHAKE_MS + 1000;
 /// How often the listener's bind is tried again when it fails.
 const BIND_RETRY_MS: u64 = 1000;
 const NS_PER_MS: u64 = 1_000_000;
@@ -144,7 +144,7 @@ fn make_clients(identity: &Identity, name: &str, keys: &[Fingerprint]) -> Result
         Client::with_suites(&identity.cert, &identity.key, keys, &[ALPN[class]], &SUITES)
             .map_err(|e| alloc::format!("{}'s TLS client could not be made: {:?}", name, e))
     };
-    Ok([client(CONTROL)?, client(BULK)?])
+    Ok([client(CONTROL)?, client(BULK)?, client(BULK + 1)?, client(BULK + 2)?, client(BULK + 3)?])
 }
 
 fn make_peer(identity: &Identity, me: &str, conf: PeerConf) -> Result<Peer, String> {
@@ -390,8 +390,8 @@ fn listener_main(shared: Arc<Shared>) {
     drop(tasks);
 }
 
-/// A dialer: a session at a time -- the control connection, and once it
-/// has said its Hello the bulk one -- waited out as it ends, its links let
+/// A dialer: a session at a time -- control, then each bulk lane once the
+/// one before it has said its Hello -- waited out as it ends, its links let
 /// go of then, and the next after a wait that doubles while none comes up.
 fn dialer_main((shared, peer): (Arc<Shared>, Arc<Peer>)) {
     let mut backoff = BACKOFF_MIN_MS;
@@ -413,16 +413,21 @@ fn dialer_main((shared, peer): (Arc<Shared>, Arc<Peer>)) {
         if control.is_none() {
             peer.lose(&shared.router, session, "no task for its connection");
         }
-        /* The bulk connection once the control one is in: so that a peer
-         * takes one handshake from this host at a time */
-        let until = kcore::time::boot_time_ns() + CONTROL_FIRST_MS * NS_PER_MS;
-        while peer.current(session) && !peer.st.with(|st| st.attached[CONTROL])
-            && kcore::time::boot_time_ns() < until && !shared.stop.load(Ordering::Acquire) {
-            kcore::task::sleep_ms(5);
-        }
-        let bulk = if peer.current(session) { link(BULK) } else { None };
-        if bulk.is_none() {
-            peer.lose(&shared.router, session, "its bulk connection never began");
+        let mut bulks = Vec::new();
+        for class in BULK..CLASSES {
+            /* One handshake from this host at a time, as the listener holds it */
+            let until = kcore::time::boot_time_ns() + LINK_FIRST_MS * NS_PER_MS;
+            while peer.current(session) && !peer.st.with(|st| st.attached[class - 1])
+                && kcore::time::boot_time_ns() < until && !shared.stop.load(Ordering::Acquire) {
+                kcore::task::sleep_ms(5);
+            }
+            let bulk = if peer.current(session) { link(class) } else { None };
+            let failed = bulk.is_none();
+            bulks.push(bulk);
+            if failed {
+                peer.lose(&shared.router, session, "a bulk connection never began");
+                break;
+            }
         }
         /* The session waited out here, its links let go of once it is over
          * -- each at its end by then, or within a poll or a handshake's wait.
@@ -436,7 +441,7 @@ fn dialer_main((shared, peer): (Arc<Shared>, Arc<Peer>)) {
         while peer.current(session) && !shared.stop.load(Ordering::Acquire) {
             kcore::task::sleep_ms(POLL_MS);
         }
-        drop(bulk);
+        drop(bulks);
         drop(control);
         backoff = if peer.counts.ups.load(Ordering::Relaxed) != ups {
             BACKOFF_MIN_MS

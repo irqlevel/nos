@@ -44,7 +44,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use kcore::ipc::{Addr, Mailbox, Message, TAG_BOUNCED, TAG_BULK};
+use kcore::ipc::{Addr, Mailbox, Message, TAG_BOUNCED, TAG_BULK, TAG_STRIPE};
 use kcore::klog;
 use kcore::time::boot_time_ns;
 use nbsmeta::repair::{self, Seen};
@@ -268,7 +268,7 @@ impl App for Mds {
         if self.half.on_message(&*self, core, m) {
             return;
         }
-        match m.tag & !TAG_BULK {
+        match m.tag & !(TAG_BULK | TAG_STRIPE) {
             nbswire::TAG_QUERY => self.on_cs_query(core, m),
             nbswire::TAG_ASK => self.on_client(core, m),
             nbswire::TAG_ANSWER => self.on_answer(core, m),
@@ -876,7 +876,7 @@ impl Group for Mds {
     /// A question of this host's cs, while there is no member to answer it:
     /// answered so, rather than left to time out.
     fn idle(mb: &Mailbox, m: &Message) {
-        if m.tag & !TAG_BULK != nbswire::TAG_QUERY || m.from.host() != 0 {
+        if m.tag & !(TAG_BULK | TAG_STRIPE) != nbswire::TAG_QUERY || m.from.host() != 0 {
             return;
         }
         let Some(q) = Query::decode(&m.data) else { return };

@@ -312,6 +312,22 @@ fn unmarked(chains: bool, bytes: &[u8], who: &str, id: u64, cs: u32) -> Result<(
     }
 }
 
+/// A client's chunk requests keep the map place's bulk lane, through
+/// retries, chains and copy-ups. The cs's answer carries the same id back.
+fn chunk_lane(bytes: &[u8], id: u64, who: &str) -> Result<(), String> {
+    let Some((r, _)) = Request::decode_relayed(bytes) else { return Ok(()) };
+    let place = match &r.op {
+        nbswire::Op::Write { position, .. } | nbswire::Op::Read { position, .. }
+        | nbswire::Op::Close { position, .. } | nbswire::Op::CopyUp { position, .. } => *position,
+        _ => return Ok(()),
+    };
+    if ipcwire::bulk_lane(id) != ipcwire::bulk_lane(u64::from(place)) {
+        return Err(format!("{} sent request #{} for place {} on bulk lane {}, not {}", who, id, place,
+                           ipcwire::bulk_lane(id), ipcwire::bulk_lane(u64::from(place))));
+    }
+    Ok(())
+}
+
 fn named_end(answer: &str) -> Option<End> {
     let (name, _) = answer.split_once('@')?;
     let n: usize = name.get(1..)?.parse().ok()?;
@@ -768,6 +784,7 @@ impl World {
                         });
                     }
                     unmarked(self.clients[c].s.chains(), &bytes, &format!("client {}", c), id, cs)?;
+                    chunk_lane(&bytes, id, &format!("client {}", c))?;
                     if let (Some(g), Some(r)) = (self.clients[c].failed_write_gen, Request::decode(&bytes)) {
                         if r.generation == g && matches!(r.op, nbswire::Op::Close { .. }) {
                             return Err(format!("client {} closed a chunk at generation {} after a write of that \
@@ -2711,6 +2728,7 @@ impl World {
                 Out::Send { to: To::Cs(cs), id, bytes } => {
                     let Some(h) = self.host_of_cs(cs) else { return Err(format!("a request to cs {}, none", cs)) };
                     unmarked(self.clones[k].s.chains(), &bytes, &format!("the clone's writer {}", k), id, cs)?;
+                    chunk_lane(&bytes, id, &format!("the clone's writer {}", k))?;
                     if self.trace {
                         if let Some(r) = Request::decode(&bytes).filter(|r| matches!(r.op, nbswire::Op::CopyUp { .. })) {
                             eprintln!("  [{}] the clone's writer {} sends #{} to cs {}: {:?} -- view {}", self.step, k,

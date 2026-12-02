@@ -858,7 +858,7 @@ def main():
               "from c: 0x77x4096 0x5ax4096" in out, out)
         # nbsload: the client driven by a module of its own
         a.run("insmod /nbsload.ko")
-        out = a.run("nbsload disk1 verify secs=3 qd=8 span=8")
+        out = a.run("nbsload disk1 verify secs=3 qd=8 span=16")
         check("nbsload verify through the client: every block read back as last written",
               re.search(r"verify: \d+ reads held to their blocks' last writes as it went, \d+ blocks read back", out)
               is not None and "WRONG" not in out and "nbsload:" not in out, out)
@@ -876,6 +876,10 @@ def main():
         # is the cs's silence to its client
         check("no cs's answer lost: the sessions' mailboxes had room for them all",
               all(chains) and all(int(m.group(3)) == 0 for m in chains), [m.group(0) if m else None for m in chains])
+        lanes = [[int(n) for n in m] for x in sh for m in re.findall(r"links (\d+)/(\d+)/(\d+)/(\d+)/(\d+)",
+                                                                     x.run("ipcnet"))]
+        check("nbsload's four chunks striped over all four bulk lanes",
+              len(lanes) == 6 and all(any(row[lane] > 0 for row in lanes) for lane in range(1, 5)), lanes)
         # At depth 1 a write is alone, and goes to each replica directly
         # (N13c): no cs passes one on
         before = [int(m.group(1)) for m in chains if m]

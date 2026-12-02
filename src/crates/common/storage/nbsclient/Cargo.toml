@@ -22,6 +22,7 @@ starve = []
 small_windows = []
 
 [dependencies]
+ipcwire = { path = "../../ipc/ipcwire" }
 nbscs = { path = "../nbscs" }
 nbsmeta = { path = "../nbsmeta" }
 nbswire = { path = "../nbswire" }

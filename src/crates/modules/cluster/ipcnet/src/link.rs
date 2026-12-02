@@ -24,12 +24,12 @@ use kcore::ipc::{Addr, Bounce, Reason, RemoteTo};
 use kcore::tcp::{TcpStream, RECV_TIMEOUT};
 use tls::pinned::{Flush, Read, Recv, Socket};
 
-use super::peer::{add, OutMsg, Peer, BULK, CLASSES, CONTROL, FRAMES_MAX, MONITORS_MAX};
+use super::peer::{add, OutMsg, Peer, CLASSES, CONTROL, FRAMES_MAX, MONITORS_MAX};
 use super::server::Shared;
 
-/// What a connection says it is, by ALPN: the control connection or the
-/// bulk one of a pair.
-pub const ALPN: [&[u8]; CLASSES] = [b"nos-ipc/1", b"nos-ipc-bulk/1"];
+/// What a connection says it is, by ALPN: control, or its bulk lane.
+pub const ALPN: [&[u8]; CLASSES] = [b"nos-ipc/1", b"nos-ipc-bulk/1", b"nos-ipc-bulk/2", b"nos-ipc-bulk/3",
+                                    b"nos-ipc-bulk/4"];
 /// A link's floor for its retransmissions: both ends are nos, which
 /// acknowledges every segment at once (plans/tcp.md, T2).
 const LINK_RTO_MS: u32 = 20;
@@ -46,8 +46,9 @@ static NET: kcore::logs::Log = kcore::logs::Log::new("net");
 /// A handshake's time, and the Hello's after it.
 pub const HANDSHAKE_MS: u64 = 3000;
 const HELLO_MS: u64 = 3000;
-/// How long a connection waits for the other of its session.
-const ATTACH_MS: u64 = 3000;
+/// How long a connection waits for the others of its session: each may
+/// take a TLS handshake and a Hello, and the lanes are dialed one at a time.
+const ATTACH_MS: u64 = 2 * HANDSHAKE_MS * CLASSES as u64;
 const ATTACH_POLL_MS: u64 = 5;
 /// A Ping each way this often; nothing heard for LOST_MS and the peer is
 /// lost.
@@ -242,7 +243,7 @@ fn dial(shared: &Arc<Shared>, peer: Arc<Peer>, class: usize, session: u64) -> Up
     let ip = peer.conf.ip;
     /* Its own port where it says one (#99), else ipcnet's */
     let port = if peer.conf.port != 0 { peer.conf.port } else { super::files::DEFAULT_PORT };
-    let stream = if class == BULK {
+    let stream = if class != CONTROL {
         TcpStream::connect_bulk(&shared.nic, ip, port)
     } else {
         TcpStream::connect(&shared.nic, ip, port)
@@ -324,14 +325,11 @@ fn accept(shared: &Arc<Shared>, stream: TcpStream, ip: u32) -> Up {
         }
     };
     let key = *s.client();
-    let class = match s.alpn() {
-        Some(p) if p == ALPN[CONTROL] => CONTROL,
-        Some(p) if p == ALPN[BULK] => BULK,
-        _ => {
-            s.into_socket().tcp.abort();
-            add(&shared.counters.hello_refused, 1);
-            return None;
-        }
+    let class = s.alpn().and_then(|p| ALPN.iter().position(|a| *a == p));
+    let Some(class) = class else {
+        s.into_socket().tcp.abort();
+        add(&shared.counters.hello_refused, 1);
+        return None;
     };
     let mut sess = Session::Server(s);
     let mut inbuf = Vec::new();
@@ -496,6 +494,9 @@ impl Sender {
             if o.msgs.front().is_some_and(fits) {
                 let m = o.msgs.pop_front()?;
                 o.bytes = o.bytes.saturating_sub(m.len);
+                if class != CONTROL {
+                    peer.bulk_bytes.fetch_sub(m.len, Ordering::Relaxed);
+                }
                 return Some(m);
             }
             None
@@ -520,6 +521,7 @@ impl Sender {
                 return false;
             }
             add(&peer.counts.sent, 1);
+            add(&peer.counts.sent_by_link[class], 1);
             if msg.len > 0 {
                 self.promised += msg.len;
                 let left = msg.len;

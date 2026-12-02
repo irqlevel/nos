@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use kcore::cmd::Output;
-use kcore::ipc::{Bounce, Limits, Mailbox, TAG_BULK};
+use kcore::ipc::{Bounce, Limits, Mailbox, TAG_BULK, TAG_STRIPE};
 use kcore::time::{boot_time_ns, Duration};
 use nbsdrive::Drive;
 use nbsmeta::Volume;
@@ -327,7 +327,7 @@ fn held_answer(mb: &Mailbox, to: &str, id: u64, name: &str) -> String {
                 why => alloc::format!("{} not reached: {}", to, why.name()),
             };
         }
-        if m.tag & !TAG_BULK != TAG_ANSWER {
+        if m.tag & !(TAG_BULK | TAG_STRIPE) != TAG_ANSWER {
             continue;
         }
         let Some(a) = Answer::decode(&m.data).filter(|a| a.id == id) else { continue };

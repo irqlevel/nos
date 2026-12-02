@@ -74,6 +74,7 @@ dependencies = [
 name = "nbs-fuzz"
 version = "0.1.0"
 dependencies = [
+ "ipcwire",
  "nbsclient",
  "nbscs",
  "nbsmeta",
@@ -85,6 +86,7 @@ dependencies = [
 name = "nbsclient"
 version = "0.1.0"
 dependencies = [
+ "ipcwire",
  "nbscs",
  "nbsmeta",
  "nbswire",
@@ -114,6 +116,7 @@ name = "nbswire"
 version = "0.1.0"
 dependencies = [
  "codec",
+ "ipcwire",
  "nbscs",
  "nbsmeta",
 ]

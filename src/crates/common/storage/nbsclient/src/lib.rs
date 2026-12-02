@@ -81,6 +81,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use ipcwire::bulk_id;
 use nbscs::{ChunkRef, Epoch, SLOT};
 use nbsmeta::Pieces;
 use nbswire::{Answer, Ask, Asking, Hop, Op, Refusal, Relay, Reply, ReplicaState, Request, Said, Saying, DATA_MAX,
@@ -831,6 +832,21 @@ impl Session {
         id
     }
 
+    /// A cs request's id on its chunk's bulk lane. The map place, not the
+    /// chunk number, so a copy-up keeps the lane too; everything that orders
+    /// the volume as a whole stays on the first. A retry keeps this id, and a
+    /// cs's answer carries it back as its reference.
+    fn take_id_for(&mut self, what: What) -> u64 {
+        let key = match what {
+            What::Close(place) | What::CopyUp(place) => u64::from(place),
+            What::Piece(pid) => self.pieces.get(&pid).map_or(0, |p| u64::from(p.place)),
+            What::Fence | What::Held(_) | What::Flush(_) => 0,
+        };
+        let id = bulk_id(self.next_id, key);
+        self.next_id = id + 1;
+        id
+    }
+
     /* ---- the mds ---- */
 
     fn ask_mds(&mut self, want: MdsWant, ask: Ask, now: u64, out: &mut Vec<Out>) {
@@ -1243,7 +1259,7 @@ impl Session {
         let chained = matches!(what, What::Piece(pid) if self.chained_write(pid));
         let id = match what {
             What::Piece(pid) if chained => self.piece_id(pid, cs),
-            _ => self.take_id(),
+            _ => self.take_id_for(what),
         };
         self.subs.insert(id, Sub { cs, what, stamp, sent: now, first: now, went: false, again: None, chained: false,
                                    after: 0, relayed: chained });
@@ -1416,7 +1432,7 @@ impl Session {
         if let Some(&id) = self.piece_ids.get(&(pid, cs)) {
             return id;
         }
-        let id = self.take_id();
+        let id = self.take_id_for(What::Piece(pid));
         self.piece_ids.insert((pid, cs), id);
         id
     }

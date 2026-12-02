@@ -2,8 +2,9 @@
 //! (docs/ipc.md, "Between hosts: the router"), and the task that takes it.
 //!
 //! A message for a peer -- `TAG_ROUTE`, its payload the route head and then
-//! the message's own bytes -- goes into the peer's queue of its class, bulk
-//! for a tag with TAG_BULK and control for any other, and is bounced back
+//! the message's own bytes -- goes into the queue of its connection: control
+//! without TAG_BULK, the first bulk lane ordinarily, or the striped
+//! reference's lane, and is bounced back
 //! to its sender (`Unsent`) when the peer is not up any more or its queue
 //! is full: what waits to go to a host has its cap, and a sender hears when
 //! it was met. A monitor of a mailbox there is asked of the peer -- a
@@ -16,12 +17,12 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use ipcwire::{route, Dest, Frame, To};
-use kcore::ipc::{Addr, Bounce, Pieces, Reason, RemoteTo, PIECE_MAX, TAG_BULK, TAG_DOWN, TAG_ROUTE};
+use kcore::ipc::{Addr, Bounce, Pieces, Reason, RemoteTo, PIECE_MAX, TAG_BULK, TAG_DOWN, TAG_ROUTE, TAG_STRIPE};
 use kcore::time::Duration;
 use kcore::trace::IpcnetWhy;
 
 use super::link::{byte, push_frame};
-use super::peer::{add, OutMsg, Peer, BULK, CONTROL, QUEUE_BYTES};
+use super::peer::{add, OutMsg, Peer, BULK, BULK_QUEUE_BYTES, CONTROL, QUEUE_BYTES};
 use super::records;
 use super::server::Shared;
 
@@ -71,7 +72,13 @@ fn route(shared: &Shared, m: Pieces) {
                 To::Name(n) => Dest::Name(n.to_vec()),
             };
             let (tag, reference, peer_number) = (head.tag, head.reference, head.peer);
-            let class = if tag & TAG_BULK != 0 { BULK } else { CONTROL };
+            let class = if tag & TAG_BULK == 0 {
+                CONTROL
+            } else if tag & TAG_STRIPE != 0 {
+                BULK + ipcwire::bulk_lane(reference)
+            } else {
+                BULK
+            };
             let len = m.len.saturating_sub(route::HEAD);
             let msg = OutMsg { from: m.from.0, to, tag, reference, pieces: m.pieces, skip: route::HEAD, len };
             let left = match &peer {
@@ -79,11 +86,15 @@ fn route(shared: &Shared, m: Pieces) {
                     if o.number != peer_number {
                         return Err((msg, IpcnetWhy::Down, o.bytes));
                     }
-                    if o.bytes + len > QUEUE_BYTES[class] || o.msgs.try_reserve(1).is_err() {
+                    let bulk_full = class != CONTROL && p.bulk_bytes.load(Ordering::Relaxed) + len > BULK_QUEUE_BYTES;
+                    if o.bytes + len > QUEUE_BYTES[class] || bulk_full || o.msgs.try_reserve(1).is_err() {
                         return Err((msg, IpcnetWhy::Full, o.bytes));
                     }
                     o.bytes += len;
                     o.msgs.push_back(msg);
+                    if class != CONTROL {
+                        p.bulk_bytes.fetch_add(len, Ordering::Relaxed);
+                    }
                     Ok((o.waker, o.bytes))
                 }),
                 None => Err((msg, IpcnetWhy::Down, 0)),
@@ -91,13 +102,13 @@ fn route(shared: &Shared, m: Pieces) {
             match left {
                 /* Its connection's task told, out of the lock */
                 Ok((waker, queue)) => {
-                    records::queued(peer_number, class == BULK, reference, len, queue);
+                    records::queued(peer_number, class != CONTROL, reference, len, queue);
                     if let Some(w) = waker {
                         w.wake();
                     }
                 }
                 Err((msg, why, queue)) => {
-                    records::bounced(peer_number, class == BULK, reference, len, queue, why);
+                    records::bounced(peer_number, class != CONTROL, reference, len, queue, why);
                     unsent(shared, peer.as_deref(), peer_number, &msg)
                 }
             }

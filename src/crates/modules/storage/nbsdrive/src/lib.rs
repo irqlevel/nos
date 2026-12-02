@@ -30,7 +30,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use kcore::events::SharedEvent;
-use kcore::ipc::{Bounce, Error, Limits, Mailbox, Scope, TAG_BULK};
+use kcore::ipc::{Bounce, Error, Limits, Mailbox, Scope, TAG_BULK, TAG_STRIPE};
 use kcore::time::{boot_time_ns, Duration};
 use kcore::trace::BounceWhy;
 use nbsclient::{Buffers, Out, Phase, Session, To, UserOp};
@@ -42,8 +42,8 @@ pub const TURN_NS: u64 = 50_000_000;
 /// What an operation's offset and length are whole multiples of: the
 /// volume's block, a disk's that is one.
 pub const BLOCK: u64 = nbsclient::BLOCK;
-/// A request to a cs as it goes: between hosts by the bulk connection.
-const REQUEST: u32 = TAG_REQUEST | TAG_BULK;
+/// A request to a cs as it goes: between hosts by its id's striped bulk lane.
+const REQUEST: u32 = TAG_REQUEST | TAG_BULK | TAG_STRIPE;
 
 /// NBS's file log, /logs/nbs.log (docs/logs.md): what a session met -- a
 /// replica taken out, a request refused, an operation failed at its
@@ -360,13 +360,13 @@ impl Drive {
     fn feed(&mut self, m: &kcore::ipc::Message, out: &mut Vec<Out>) {
         let now = boot_time_ns();
         if let Some(b) = m.bounced() {
-            if b.tag & !TAG_BULK == TAG_REQUEST {
+            if b.tag & !(TAG_BULK | TAG_STRIPE) == TAG_REQUEST {
                 nbstrace::bounced(m.reference, nbstrace::bounce_why(b.why));
                 self.s.on_bounce(m.reference, b.why == Bounce::Gone, now, &mut self.bufs, out);
             }
             return;
         }
-        match m.tag & !TAG_BULK {
+        match m.tag & !(TAG_BULK | TAG_STRIPE) {
             TAG_ANSWER if self.from_a_cs(m) => {
                 nbstrace::answered(m.from.host(), &m.data);
                 self.s.on_cs(&m.data, now, &mut self.bufs, out)

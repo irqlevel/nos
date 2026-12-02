@@ -55,7 +55,7 @@ use core::future::{poll_fn, Future};
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
-use kcore::ipc::{Error, Limits, Mailbox, Message, Scope, TAG_BULK};
+use kcore::ipc::{Error, Limits, Mailbox, Message, Scope, TAG_BULK, TAG_STRIPE};
 use kcore::klog;
 use kcore::time::{boot_time_ns, Duration};
 use nbscs::{Device, Identity as DevIdentity, OpenError, Store};
@@ -106,7 +106,9 @@ const PASSES_MAX: usize = 64;
 /// How often what the shell shows is made again, at most: it walks the chunks.
 const SHOW_EVERY_MS: u64 = 1_000;
 const NS_PER_MS: u64 = 1_000_000;
-/// An answer's tag, as it goes; and a request's, a copy's pull.
+/// An answer and a relayed write inherit their request's striping, so a
+/// client from before striping still recognizes the answer while the modules
+/// are upgraded one at a time. A copy's own pull is striped at its send.
 const ANSWER: u32 = TAG_ANSWER | TAG_BULK;
 const REQUEST: u32 = TAG_REQUEST | TAG_BULK;
 /// How long a copy done, or given up, waits before its end is asked of the
@@ -182,8 +184,8 @@ impl Asker for Cs {
 }
 
 /// A request's id, where its bytes have one.
-fn request_id(m: &Message) -> u64 {
-    m.data.get(..8).map_or(0, |b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+fn request_id(bytes: &[u8]) -> u64 {
+    bytes.get(..8).map_or(0, |b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
 }
 
 /// Ready once `at` has come: a task's sleep, until a turn after it.
@@ -270,7 +272,7 @@ pub fn run(shared: Arc<Shared>) {
 /// A request, served by nbswire's `serve` and answered.
 async fn request(cs: Rc<Cs>, m: Message) {
     let Some((req, relay)) = Request::decode_relayed(&m.data) else {
-        cs.answer(&m, None, Answer { id: request_id(&m), reply: Reply::Refused(Refusal::Bad) });
+        cs.answer(&m, None, Answer { id: request_id(&m.data), reply: Reply::Refused(Refusal::Bad) });
         return;
     };
     /* Its records (`trace on nbs`): taken, and answered after so long */
@@ -395,7 +397,7 @@ impl Cs {
         let mut bytes: usize = backlog.iter().map(|m| m.data.len()).sum();
         for _ in 0..TAKE_MAX {
             let Some(m) = self.mb.try_recv() else { return false };
-            match m.tag & !TAG_BULK {
+            match m.tag & !(TAG_BULK | TAG_STRIPE) {
                 /* This host's mds's word alone: a question's id is a count, and
                    any host of the registry could have one of its own taken for
                    it (the review of 2026-11) */
@@ -414,14 +416,14 @@ impl Cs {
                     }
                     if look {
                         let reply = if self.serving.get() { Reply::Done } else { Reply::Refused(Refusal::NotReady) };
-                        self.answer(&m, None, Answer { id: request_id(&m), reply });
+                        self.answer(&m, None, Answer { id: request_id(&m.data), reply });
                     } else if !stopping && backlog.len() < BACKLOG_MAX && bytes < MAILBOX_BYTES {
                         bytes += m.data.len();
                         backlog.push_back(m);
                     } else {
                         self.overflowed.set(self.overflowed.get() + 1);
                         let to = Request::decode_relayed(&m.data).and_then(|(_, r)| r.map(|r| r.answer));
-                        self.answer(&m, to, Answer { id: request_id(&m), reply: Reply::Refused(Refusal::NotReady) });
+                        self.answer(&m, to, Answer { id: request_id(&m.data), reply: Reply::Refused(Refusal::NotReady) });
                     }
                 }
                 /* A late answer of the mds's, or the channel's own: dropped */
@@ -602,8 +604,9 @@ impl Cs {
         let Some((req, Some(relay))) = Request::decode_relayed(&m.data) else { return };
         let Some(first) = relay.next.first() else { return };
         let to = alloc::format!("{}@{}", CS_NAME, first.host);
+        let tag = REQUEST | (m.tag & TAG_STRIPE);
         let sent = nbswire::relay_on(&req, &relay).is_some_and(|(_, bytes)| {
-            self.send_named(&to, REQUEST, 0, &bytes).is_ok()
+            self.send_named(&to, tag, first.id, &bytes).is_ok()
         });
         let counter = if sent { &self.passed_on } else { &self.not_passed };
         counter.set(counter.get() + 1);
@@ -641,9 +644,10 @@ impl Cs {
         } else {
             self.served.set(self.served.get() + 1);
         }
+        let tag = ANSWER | (m.tag & TAG_STRIPE);
         let sent = match to {
-            Some(name) => self.send_named(name, ANSWER, m.reference, &bytes),
-            None => self.mb.reply(m, ANSWER, &bytes),
+            Some(name) => self.send_named(name, tag, m.reference, &bytes),
+            None => self.mb.reply(m, tag, &bytes),
         };
         if sent.is_err() {
             self.answers_lost.set(self.answers_lost.get() + 1);
@@ -851,7 +855,7 @@ impl Joins {
                    there now -- it is asked again once its answer is late */
                 copy::Out::Send { host, bytes } => {
                     let to = alloc::format!("{}@{}", CS_NAME, host);
-                    let _ = cs.mb.send_to(&to, REQUEST, 0, &bytes);
+                    let _ = cs.mb.send_to(&to, REQUEST | TAG_STRIPE, request_id(&bytes), &bytes);
                 }
                 copy::Out::Say(line) => {
                     kcore::flog_limited!(NBS, "cs: {}", line.strip_prefix("nbs-cs: ").unwrap_or(&line));

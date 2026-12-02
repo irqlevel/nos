@@ -464,7 +464,17 @@ impl World {
     fn sent(&mut self, out: Vec<copy::Out>) {
         for o in out {
             match o {
-                copy::Out::Send { bytes, .. } => self.net.push(Msg::Request(bytes)),
+                copy::Out::Send { bytes, .. } => {
+                    let req = Request::decode(&bytes).expect("a copy's request");
+                    let key = match &req.op {
+                        Op::Pull { chunk, .. } | Op::Sums { chunk, .. } => u64::from(chunk.chunk),
+                        Op::Holdings { set, .. } => u64::from(*set),
+                        _ => 0,
+                    };
+                    assert_eq!(ipcwire::bulk_lane(req.id), ipcwire::bulk_lane(key),
+                               "copy request #{} for key {} on the wrong bulk lane", req.id, key);
+                    self.net.push(Msg::Request(bytes));
+                }
                 copy::Out::Say(line) => {
                     if self.trace {
                         eprintln!("{}", line);

@@ -41,6 +41,24 @@ pub const MESSAGE_MAX: usize = 1 << 20;
 pub const NAME_MAX: usize = 48;
 /// A host's name at most: a DNS label's.
 pub const HOST_MAX: usize = 63;
+/// Independent bulk connections a peer has, control apart. A striped
+/// message's reference chooses one; an unstriped one keeps the first.
+pub const BULK_STREAMS: u64 = 4;
+
+/// The bulk lane a striped reference belongs to.
+#[inline]
+pub const fn bulk_lane(reference: u64) -> usize {
+    (reference % BULK_STREAMS) as usize
+}
+
+/// The first request id at or after `next` on `key`'s lane. A client that
+/// keeps one lane per chunk gives every retry, relay and answer of a request
+/// the same lane without the channel reading the request's bytes.
+#[inline]
+pub const fn bulk_id(next: u64, key: u64) -> u64 {
+    next + (key + BULK_STREAMS - next % BULK_STREAMS) % BULK_STREAMS
+}
+
 /// ipcnet's port, beside the host API's 39234: what a host listens on
 /// unless its hosts.toml says another, and what a peer whose address says
 /// no port is called at (#99).
