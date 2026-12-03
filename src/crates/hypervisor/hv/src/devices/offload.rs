@@ -44,6 +44,8 @@ pub const GSO_ECN: u8 = 0x80;
 const TCP_FIN: u8 = 0x01;
 const TCP_PSH: u8 = 0x08;
 const TCP_CWR: u8 = 0x80;
+const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
 
 /// The fields of IPv4's header and TCP's a segmentation rewrites, by offset.
 const IP_TOTAL_LEN: usize = 2;
@@ -372,58 +374,181 @@ pub fn check_tcp4(frame: &[u8], mss: usize) -> Result<Tcp4, Dropped> {
     Ok(Tcp4 { ihl, thl, mss })
 }
 
+/// A TCP segment that may take part in receive coalescing: its layout,
+/// sequence and IP ID, flags and payload. Made only for a whole IPv4 packet
+/// whose header and TCP checksums are both right.
+pub struct GroSegment<'a> {
+    pub layout: Tcp4,
+    pub sequence: u32,
+    pub id: u16,
+    pub flags: u8,
+    pub payload: &'a [u8],
+}
+
+/// Whether `frame` is such a segment. Anything else follows the ordinary
+/// per-frame path rather than being dropped or changed by GRO.
+pub fn parse_gro(frame: &[u8]) -> Option<GroSegment<'_>> {
+    if frame.len() < ETH_HDR_LEN + IP_MIN + TCP_MIN || frame.len() > MAX_FRAME
+        || wire::be16(frame, 12) != ETH_TYPE_IP
+    {
+        return None;
+    }
+    let ip = &frame[ETH_HDR_LEN..];
+    if ip[0] >> 4 != 4 || ip[IP_PROTO] != IP_PROTO_TCP || wire::be16(ip, IP_FRAG) & IP_FRAG_MASK != 0
+        || usize::from(wire::be16(ip, IP_TOTAL_LEN)) != ip.len()
+    {
+        return None;
+    }
+    let ihl = usize::from(ip[0] & 0xF) * 4;
+    if ihl < IP_MIN || ip.len() < ihl + TCP_MIN {
+        return None;
+    }
+    let thl = usize::from(ip[ihl + TCP_OFFSET] >> 4) * 4;
+    if thl < TCP_MIN || ip.len() < ihl + thl {
+        return None;
+    }
+    let headers = ETH_HDR_LEN + ihl + thl;
+    let payload = &frame[headers..];
+    if payload.len() < MIN_SEGMENT {
+        return None;
+    }
+    let layout = check_tcp4(frame, payload.len()).ok()?;
+    let tcp_at = ETH_HDR_LEN + ihl;
+    let flags = ip[ihl + TCP_FLAGS];
+    if flags & (TCP_SYN | TCP_RST) != 0 {
+        return None;
+    }
+    if checksum(sum(&frame[ETH_HDR_LEN..ETH_HDR_LEN + ihl], 0)) != 0 {
+        return None;
+    }
+    let (src, dst) = (wire::be32(ip, IP_SRC), wire::be32(ip, IP_DST));
+    if checksum(sum(&frame[tcp_at..], pseudo(src, dst, IP_PROTO_TCP, frame.len() - tcp_at))) != 0 {
+        return None;
+    }
+    Some(GroSegment { layout, sequence: wire::be32(&ip[ihl..], TCP_SEQ), id: wire::be16(ip, IP_ID), flags, payload })
+}
+
+/// Whether a segment's flags end a coalescing opportunity: FIN or PSH is
+/// kept on the last segment of the send, and delivery is not held past it.
+pub fn gro_last(flags: u8) -> bool {
+    flags & (TCP_FIN | TCP_PSH) != 0
+}
+
+/// Whether `next` continues the coalesced send in `first` without a gap, an
+/// IP ID jump or a change to anything the segmentation does not rewrite.
+pub fn gro_appendable(first: &[u8], layout: Tcp4, next_frame: &[u8], next: &GroSegment<'_>, sequence: u32, id: u16)
+    -> bool
+{
+    if next.sequence != sequence || next.id != id || next.payload.len() > layout.mss
+        || next.layout.ihl != layout.ihl || next.layout.thl != layout.thl || next.flags & TCP_CWR != 0
+        || first.len() < layout.headers() || next_frame.len() < layout.headers()
+    {
+        return false;
+    }
+    let tcp_at = ETH_HDR_LEN + layout.ihl;
+    let first_flags = first[tcp_at + TCP_FLAGS];
+    if (first_flags ^ next.flags) & !(TCP_FIN | TCP_PSH | TCP_CWR) != 0 {
+        return false;
+    }
+    for at in 0..layout.headers() {
+        let variable = (ETH_HDR_LEN + IP_TOTAL_LEN..ETH_HDR_LEN + IP_TOTAL_LEN + 2).contains(&at)
+            || (ETH_HDR_LEN + IP_ID..ETH_HDR_LEN + IP_ID + 2).contains(&at)
+            || (ETH_HDR_LEN + IP_CHECKSUM..ETH_HDR_LEN + IP_CHECKSUM + 2).contains(&at)
+            || (tcp_at + TCP_SEQ..tcp_at + TCP_SEQ + 4).contains(&at)
+            || at == tcp_at + TCP_FLAGS
+            || (tcp_at + TCP_CHECKSUM..tcp_at + TCP_CHECKSUM + 2).contains(&at);
+        if !variable && first[at] != next_frame[at] {
+            return false;
+        }
+    }
+    true
+}
+
+/// A coalesced send made ready for a guest that takes TCP whole: its new IP
+/// length and checksum, the last segment's FIN/PSH, and the pseudo-header sum
+/// such a guest expects to finish the TCP checksum itself.
+pub fn finish_gro(frame: &mut [u8], layout: Tcp4, last_flags: u8) -> bool {
+    if frame.len() < layout.headers() || frame.len() > MAX_SEND {
+        return false;
+    }
+    let ihl = layout.ihl;
+    let ip_at = ETH_HDR_LEN;
+    let tcp_at = ip_at + ihl;
+    let total = frame.len() - ip_at;
+    wire::set_be16(frame, ip_at + IP_TOTAL_LEN, total as u16);
+    wire::set_be16(frame, ip_at + IP_CHECKSUM, 0);
+    let c = checksum(sum(&frame[ip_at..ip_at + ihl], 0));
+    wire::set_be16(frame, ip_at + IP_CHECKSUM, c);
+    let first_flags = frame[tcp_at + TCP_FLAGS];
+    frame[tcp_at + TCP_FLAGS] = (first_flags & !(TCP_FIN | TCP_PSH)) | (last_flags & (TCP_FIN | TCP_PSH));
+    let src = wire::be32(frame, ip_at + IP_SRC);
+    let dst = wire::be32(frame, ip_at + IP_DST);
+    let partial = !checksum(pseudo(src, dst, IP_PROTO_TCP, frame.len() - tcp_at));
+    wire::set_be16(frame, tcp_at + TCP_CHECKSUM, partial);
+    true
+}
+
+/// Segment `index` of a send `check_tcp4` passed, written directly into
+/// `seg`: its full length, Ethernet header included, or None when the frame,
+/// index or output room does not hold up.
+pub fn segment_tcp4_one(frame: &[u8], t: Tcp4, index: usize, seg: &mut [u8]) -> Option<usize> {
+    let (ihl, thl, mss) = (t.ihl, t.thl, t.mss);
+    let headers = t.headers();
+    if frame.len() < headers || frame.len() > MAX_SEND {
+        return None;
+    }
+    let payload = &frame[headers..];
+    let count = t.frames(payload.len());
+    if index >= count {
+        return None;
+    }
+    let from = index.checked_mul(mss)?;
+    let len = mss.min(payload.len().checked_sub(from)?);
+    let total = headers.checked_add(len)?;
+    if seg.len() < total {
+        return None;
+    }
+    seg[..headers].copy_from_slice(&frame[..headers]);
+    seg[headers..total].copy_from_slice(&payload[from..from + len]);
+
+    let ip = &frame[ETH_HDR_LEN..];
+    let (src, dst) = (wire::be32(ip, IP_SRC), wire::be32(ip, IP_DST));
+    let ip_at = ETH_HDR_LEN;
+    wire::set_be16(seg, ip_at + IP_TOTAL_LEN, (ihl + thl + len) as u16);
+    wire::set_be16(seg, ip_at + IP_ID, wire::be16(ip, IP_ID).wrapping_add(index as u16));
+    wire::set_be16(seg, ip_at + IP_CHECKSUM, 0);
+    let c = checksum(sum(&seg[ip_at..ip_at + ihl], 0));
+    wire::set_be16(seg, ip_at + IP_CHECKSUM, c);
+
+    let tcp = &ip[ihl..];
+    let tcp_at = ETH_HDR_LEN + ihl;
+    let mut flags = tcp[TCP_FLAGS];
+    if index + 1 < count {
+        flags &= !(TCP_FIN | TCP_PSH);
+    }
+    if index > 0 {
+        flags &= !TCP_CWR;
+    }
+    seg[tcp_at + TCP_FLAGS] = flags;
+    wire::set_be32(seg, tcp_at + TCP_SEQ, wire::be32(tcp, TCP_SEQ).wrapping_add(from as u32));
+    wire::set_be16(seg, tcp_at + TCP_CHECKSUM, 0);
+    let c = checksum(sum(&seg[tcp_at..total], pseudo(src, dst, IP_PROTO_TCP, total - tcp_at)));
+    wire::set_be16(seg, tcp_at + TCP_CHECKSUM, c);
+    Some(total)
+}
+
 /// A send `check_tcp4` passed, cut into frames whose payloads are `mss`
 /// bytes but the last, each through `seg` and handed to `out`: the headers
 /// of the send in front of each, with its IP length, ID and checksum, its
 /// sequence number and its TCP checksum its own, FIN and PSH the last
 /// one's, CWR the first's. How many frames went out.
 pub fn segment_tcp4(frame: &[u8], t: Tcp4, seg: &mut [u8; MAX_FRAME], out: &mut dyn FnMut(&[u8])) -> usize {
-    let (ihl, thl, mss) = (t.ihl, t.thl, t.mss);
-    let headers = t.headers();
-    /* A layout checked against another frame than this one: nothing cut,
-     * rather than a slice past its end. */
-    if frame.len() < headers || frame.len() > MAX_SEND {
+    if frame.len() < t.headers() || frame.len() > MAX_SEND {
         return 0;
     }
-    let ip = &frame[ETH_HDR_LEN..];
-    let payload = &frame[headers..];
-    let count = t.frames(payload.len());
-    let id = wire::be16(ip, IP_ID);
-    let tcp = &ip[ihl..];
-    let seq = wire::be32(tcp, TCP_SEQ);
-    let flags = tcp[TCP_FLAGS];
-    let (src, dst) = (wire::be32(ip, IP_SRC), wire::be32(ip, IP_DST));
-    let (ip_at, tcp_at) = (ETH_HDR_LEN, ETH_HDR_LEN + ihl);
-
-    for i in 0..count {
-        /* Under 64 KiB of payload in all, cut at `MIN_SEGMENT` bytes at
-         * least: the offset fits a sequence number's step, and the count --
-         * 8,192 at most -- an ID's 16 bits. */
-        let from = i * mss;
-        let len = mss.min(payload.len() - from);
-        let total = headers + len;
-        seg[..headers].copy_from_slice(&frame[..headers]);
-        seg[headers..total].copy_from_slice(&payload[from..from + len]);
-
-        wire::set_be16(seg, ip_at + IP_TOTAL_LEN, (ihl + thl + len) as u16);
-        wire::set_be16(seg, ip_at + IP_ID, id.wrapping_add(i as u16));
-        wire::set_be16(seg, ip_at + IP_CHECKSUM, 0);
-        let c = checksum(sum(&seg[ip_at..ip_at + ihl], 0));
-        wire::set_be16(seg, ip_at + IP_CHECKSUM, c);
-
-        let mut f = flags;
-        if i + 1 < count {
-            f &= !(TCP_FIN | TCP_PSH);
-        }
-        if i > 0 {
-            f &= !TCP_CWR;
-        }
-        seg[tcp_at + TCP_FLAGS] = f;
-        wire::set_be32(seg, tcp_at + TCP_SEQ, seq.wrapping_add(from as u32));
-        wire::set_be16(seg, tcp_at + TCP_CHECKSUM, 0);
-        let c = checksum(sum(&seg[tcp_at..total], pseudo(src, dst, IP_PROTO_TCP, total - tcp_at)));
-        wire::set_be16(seg, tcp_at + TCP_CHECKSUM, c);
-
+    let count = t.frames(frame.len() - t.headers());
+    for index in 0..count {
+        let total = segment_tcp4_one(frame, t, index, seg).expect("a checked TCP segment fits its output");
         out(&seg[..total]);
     }
     count

@@ -251,7 +251,7 @@ pub mod net {
     /// hv's switch, and what it carries by, as `tunnel.rs` names them:
     /// `crate::net` is the switch in the module, and `kcore::net` here --
     /// one path for the two.
-    pub use crate::switch::{Carrier, Switch};
+    pub(crate) use crate::switch::{Carrier, GroBatch, Switch};
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]
@@ -501,6 +501,21 @@ pub mod net {
         /// The target's: the receive pass's own, for one call.
         pub fn for_the_target() -> RxContext {
             RxContext { _only_the_receive_pass: () }
+        }
+    }
+
+    /// The target has one serial receive pass, so one value stands in for
+    /// the kernel's per-lane ones. Sync is sound only under that serial turn.
+    pub struct RxOwned<T>(std::cell::UnsafeCell<T>);
+    unsafe impl<T> Sync for RxOwned<T> {}
+
+    impl<T> RxOwned<T> {
+        pub fn from_fn(make: impl Fn() -> T) -> RxOwned<T> {
+            RxOwned(std::cell::UnsafeCell::new(make()))
+        }
+
+        pub fn get<'a>(&'a self, _rx: &'a mut RxContext) -> &'a mut T {
+            unsafe { &mut *self.0.get() }
         }
     }
 

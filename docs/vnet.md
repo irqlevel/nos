@@ -132,6 +132,11 @@ datagram to the other host's address, opened there into the port's inbox
   before kept `keylife=` (120): `insmod /hv.ko rekey=S keylife=S`. A
   counter seen before, a key not given, a tag that does not hold, a packet
   from a port the receiver's table has elsewhere: dropped, counted.
+- **TCP segments coalesced on receive** within one NIC batch, only when
+  contiguous and valid, for a guest that takes sends whole; a different flow,
+  a gap or a bad checksum, and every batch's end, delivers what is pending.
+  A guest without that offload, or without whole-send room, gets the original
+  segments back byte for byte. On the wire nothing changes.
 - **An echo** every five seconds to each host, every third one as large as
   the networks' largest MTU: a host that stops answering is said in the log
   and its key asked for anew; a way that loses the large echoes and not the
@@ -189,14 +194,16 @@ refused while its VM runs, the alerts of a public address's host -- is in
 
 ## The gates
 
-- `tests/hv-fuzz.py` (host, in CI): `vnetswitch` (the switch's rules for
-  the cluster's networks, held to a model of its own), `vnetwire` (the
-  datagram -- every one held to the wire built without vnetwire -- its
-  window, the keys' messages), `tunnel` (three hosts' real
-  switches and tunnels over a wire that loses, repeats, damages, reorders
-  and forges, public addresses through the real NAT, ports migrated between
-  them); `--mutants`: a hundred and four rules taken out -- five of them a
-  migration's network's -- each to be found.
+- `tests/hv-fuzz.py` (host, in CI): `offload` (a large send's segments
+  coalesced and cut back to exactly them), `vnetswitch` (the switch's rules
+  for the cluster's networks, held to a model of its own, GRO delivery and
+  fallback among them), `vnetwire` (the datagram -- every one held to the
+  wire built without vnetwire -- its window, the keys' messages), `tunnel`
+  (three hosts' real switches and tunnels over a wire that loses, repeats,
+  damages, reorders and forges, public addresses through the real NAT, ports
+  migrated between them, direct in-place segmentation and sealing);
+  `--mutants`: two hundred and twenty-eight rules taken out -- five of them
+  a migration's network's -- each to be found.
 - `tests/raft-test.py` (host, in CI): vnet's state (`vnetmeta`).
 - `tests/vnet-test.py` (by hand, on `tests/hub.py`): `--phase v1b` the group
   and its state on three hosts, `v2` one host's networks with probes, `v3`

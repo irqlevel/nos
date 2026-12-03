@@ -844,7 +844,10 @@ impl World {
             let Ok((_, packet)) = vnetwire::open(&RustCrypto, &key, &mut copy) else {
                 panic!("invariant: a batch's datagram does not open");
             };
-            invariant!(packet == &expected[k][ETH..], "segment {} of the batch differs from the model's cut", k);
+            let want = &expected[k][ETH..];
+            let at = packet.iter().zip(want.iter()).position(|(a, b)| a != b).unwrap_or(packet.len().min(want.len()));
+            invariant!(packet == want, "segment {} of the batch differs at byte {}: got {:02x?}, want {:02x?}", k, at,
+                       &packet[at..(at + 8).min(packet.len())], &want[at..(at + 8).min(want.len())]);
             invariant!(self.sealed.insert((key, header.counter)),
                        "a batch sealed counter {} under key {} twice", header.counter, header.key);
         }

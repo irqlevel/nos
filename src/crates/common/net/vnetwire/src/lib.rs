@@ -172,15 +172,27 @@ pub enum SealError {
 /// What a sender that reserves a counter under its lock and seals outside
 /// it calls.
 pub fn seal(aead: &dyn Aead, key: &[u8; KEY], header: &Header, packet: &[u8], out: &mut [u8]) -> Result<usize, SealError> {
-    let len = HEADER + packet.len() + TAG;
+    if out.len() < HEADER + packet.len() + TAG {
+        return Err(SealError::Room);
+    }
+    header.bytes().ok_or(SealError::Network)?;
+    out[HEADER..HEADER + packet.len()].copy_from_slice(packet);
+    seal_in_place(aead, key, header, packet.len(), out)
+}
+
+/// A datagram sealed where its packet already lies at `out[HEADER..]`:
+/// no second copy of its bytes. Its length, or why not.
+pub fn seal_in_place(aead: &dyn Aead, key: &[u8; KEY], header: &Header, packet_len: usize, out: &mut [u8])
+    -> Result<usize, SealError>
+{
+    let len = HEADER + packet_len + TAG;
     if out.len() < len {
         return Err(SealError::Room);
     }
     let head = header.bytes().ok_or(SealError::Network)?;
     out[..HEADER].copy_from_slice(&head);
-    out[HEADER..HEADER + packet.len()].copy_from_slice(packet);
-    let tag = aead.seal(key, &nonce(header.counter), associated(&head), &mut out[HEADER..HEADER + packet.len()]);
-    out[HEADER + packet.len()..len].copy_from_slice(&tag);
+    let tag = aead.seal(key, &nonce(header.counter), associated(&head), &mut out[HEADER..HEADER + packet_len]);
+    out[HEADER + packet_len..len].copy_from_slice(&tag);
     Ok(len)
 }
 

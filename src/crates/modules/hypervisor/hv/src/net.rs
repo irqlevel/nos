@@ -1018,6 +1018,97 @@ impl For {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Gro {
+    port: usize,
+    to: For,
+    layout: Tcp4,
+    next_sequence: u32,
+    next_id: u16,
+    segments: usize,
+    last_flags: u8,
+    full: bool,
+}
+
+/// One receive lane's coalescing state. Its buffer is reserved when the
+/// listener is made, never on the packet path, and every batch is flushed by
+/// its end, so no flow or packet is held past it.
+pub(crate) struct GroBatch {
+    frame: Vec<u8>,
+    pending: Option<Gro>,
+}
+
+impl GroBatch {
+    pub(crate) fn new() -> Option<GroBatch> {
+        let mut frame = Vec::new();
+        frame.try_reserve_exact(SEND).ok()?;
+        Some(GroBatch { frame, pending: None })
+    }
+
+    fn flush(&mut self, ports: &Ports) {
+        let Some(g) = self.pending.take() else {
+            self.frame.clear();
+            return;
+        };
+        if g.segments == 1 {
+            ports.deliver(g.port, &self.frame, g.to);
+        } else {
+            let whole = offload::finish_gro(&mut self.frame, g.layout, g.last_flags)
+                && ports.deliver_whole(g.port, &self.frame, g.layout, g.to);
+            if !whole {
+                let mut seg = [0u8; FRAME];
+                offload::segment_tcp4(&self.frame, g.layout, &mut seg, &mut |frame| {
+                    ports.deliver(g.port, frame, g.to);
+                });
+            }
+        }
+        self.frame.clear();
+    }
+
+    fn push(&mut self, ports: &Ports, port: usize, frame: &[u8], to: For) {
+        let Some(part) = offload::parse_gro(frame) else {
+            self.flush(ports);
+            ports.deliver(port, frame, to);
+            return;
+        };
+        let last = offload::gro_last(part.flags);
+        let append = self.pending.filter(|g| {
+            g.port == port && g.full && self.frame.len() + part.payload.len() <= SEND
+                && offload::gro_appendable(&self.frame, g.layout, frame, &part, g.next_sequence, g.next_id)
+        });
+        if let Some(mut g) = append {
+            self.frame.extend_from_slice(part.payload);
+            g.next_sequence = part.sequence.wrapping_add(part.payload.len() as u32);
+            g.next_id = part.id.wrapping_add(1);
+            g.segments += 1;
+            g.full = part.payload.len() == g.layout.mss();
+            g.last_flags = part.flags;
+            g.to = to;
+            self.pending = Some(g);
+        } else {
+            self.flush(ports);
+            if last {
+                ports.deliver(port, frame, to);
+                return;
+            }
+            self.frame.extend_from_slice(frame);
+            self.pending = Some(Gro {
+                port,
+                to,
+                layout: part.layout,
+                next_sequence: part.sequence.wrapping_add(part.payload.len() as u32),
+                next_id: part.id.wrapping_add(1),
+                segments: 1,
+                last_flags: part.flags,
+                full: true,
+            });
+        }
+        if last {
+            self.flush(ports);
+        }
+    }
+}
+
 /// What a frame a guest sent is, where it comes into the switch.
 enum Ingress {
     /// IPv4 or ARP, sent as the guest on its port: on its way.
@@ -2915,6 +3006,22 @@ impl Switch {
     /// address. Whether it was for a port here at all. The receive soft
     /// IRQ's: nothing waits, nothing allocates.
     pub fn from_tunnel(&self, vni: u32, packet: &[u8]) -> bool {
+        self.from_tunnel_impl(vni, packet, None)
+    }
+
+    /// The same through one receive batch's GRO state, allocated before the
+    /// batch began. Every call returns whether the packet was for a port here.
+    pub(crate) fn from_tunnel_gro(&self, vni: u32, packet: &[u8], gro: &mut GroBatch) -> bool {
+        self.from_tunnel_impl(vni, packet, Some(gro))
+    }
+
+    /// Everything not delivered by a batch's last call, coalesced where the
+    /// guest takes it, ordinary frames otherwise.
+    pub(crate) fn finish_tunnel_batch(&self, gro: &mut GroBatch) {
+        gro.flush(&self.ports);
+    }
+
+    fn from_tunnel_impl(&self, vni: u32, packet: &[u8], mut gro: Option<&mut GroBatch>) -> bool {
         use netwire::{eth, ip, ETH_HDR_LEN, ETH_TYPE_IP, IP_HDR_LEN};
         if packet.len() < IP_HDR_LEN || vni == 0 || vni > VNI_MASK {
             return false;
@@ -2927,6 +3034,9 @@ impl Switch {
          * still: carried on to where it is, once (its new host carries
          * nothing on for it) */
         if let Some(node) = ports.moved_to(vni, to) {
+            if let Some(g) = gro.as_deref_mut() {
+                g.flush(ports);
+            }
             if ports.carrier_now().is_some_and(|c| c.carry_to(node, vni, packet)) {
                 ports.relayed.fetch_add(1, Ordering::Relaxed);
             }
@@ -2941,7 +3051,11 @@ impl Switch {
         eth::write(&mut frame, &vnet_mac(to), &vnet_mac(from), ETH_TYPE_IP);
         frame[ETH_HDR_LEN..len].copy_from_slice(packet);
         if let Some(claim) = ports.judged(q, Dir::In, &frame[..len], false) {
-            ports.deliver(q, &frame[..len], For { group: Some(group), ip: Some(to), claim: Some(claim) });
+            let to = For { group: Some(group), ip: Some(to), claim: Some(claim) };
+            match gro {
+                Some(g) => g.push(ports, q, &frame[..len], to),
+                None => ports.deliver(q, &frame[..len], to),
+            }
         }
         true
     }

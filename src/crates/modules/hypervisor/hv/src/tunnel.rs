@@ -72,7 +72,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use kcore::events::SharedEvent;
 use kcore::ipc::{Limits, Mailbox, Scope};
-use kcore::net::{Lent, NetFrame, Nic, RxContext, TxBatch, UdpHandler, UdpListener};
+use kcore::net::{Lent, NetFrame, Nic, RxContext, RxOwned, TxBatch, UdpHandler, UdpListener};
 use kcore::sync::{IrqSpinLock, Mutex};
 use kcore::time::Duration;
 use kcore::trace::{self, TunnelDrop, TunnelKey, TunnelKeyWhat, TunnelKind, TunnelWhy, VnetIoSpan, VnetIoStage};
@@ -319,6 +319,45 @@ pub enum Sent {
     Lost,
 }
 
+/// What a tunnel datagram carries. A TCP segment is made in the output
+/// frame itself rather than copied through a temporary segmentation buffer.
+#[derive(Clone, Copy)]
+enum OutPacket<'a> {
+    Ip(&'a [u8]),
+    Tcp4 { frame: &'a [u8], layout: hv::offload::Tcp4, index: usize },
+}
+
+impl OutPacket<'_> {
+    fn ip_len(&self) -> Option<usize> {
+        match self {
+            OutPacket::Ip(packet) => Some(packet.len()),
+            OutPacket::Tcp4 { frame, layout, index } => {
+                let payload = frame.len().checked_sub(layout.headers())?;
+                let from = index.checked_mul(layout.mss())?;
+                let len = layout.mss().min(payload.checked_sub(from)?);
+                layout.headers().checked_sub(ETH_HDR_LEN)?.checked_add(len)
+            }
+        }
+    }
+
+    /// The IP packet at `out[ETH_HDR_LEN..]`. The bytes before it are scratch
+    /// for a TCP segment's Ethernet header, replaced by the outer headers.
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        match self {
+            OutPacket::Ip(packet) => {
+                let end = ETH_HDR_LEN.checked_add(packet.len())?;
+                let dest = out.get_mut(ETH_HDR_LEN..end)?;
+                dest.copy_from_slice(packet);
+                Some(packet.len())
+            }
+            OutPacket::Tcp4 { frame, layout, index } => {
+                let total = hv::offload::segment_tcp4_one(frame, *layout, *index, out)?;
+                total.checked_sub(ETH_HDR_LEN)
+            }
+        }
+    }
+}
+
 /// One uplink's frames handed over together. `room` includes only what the
 /// tunnel may use, with the rest of the stack's headroom left alone.
 const SEND_BATCH: usize = 64;
@@ -515,18 +554,29 @@ impl Tunnel {
     /// `packet` sealed to host `node` and sent: whether it went.
     fn send_to(&self, node: u64, kind: Kind, vni: u32, packet: &[u8]) -> bool {
         let mut batch = SendBatch::new();
-        let built = self.send_to_gather(node, kind, vni, packet, &mut batch);
+        let mut accept = |_: &[u8]| true;
+        let built = self.send_to_gather(node, kind, vni, OutPacket::Ip(packet), &mut accept, &mut batch);
         let sent = batch.finish(&self.counts);
         built && sent == 1
     }
 
     /// `packet` made a frame of `batch`, which its caller hands over with the
-    /// rest. False leaves it out; a failure of the NIC itself is counted when
-    /// the batch goes, as for a frame sent on its own.
-    fn send_to_gather(&self, node: u64, kind: Kind, vni: u32, packet: &[u8], batch: &mut SendBatch) -> bool {
+    /// rest. A TCP segment is built in that frame and judged there, before it
+    /// is sealed. False leaves it out; a failure of the NIC itself is counted
+    /// when the batch goes, as for a frame sent on its own.
+    fn send_to_gather(&self, node: u64, kind: Kind, vni: u32, packet: OutPacket<'_>,
+                      judge: &mut dyn FnMut(&[u8]) -> bool, batch: &mut SendBatch) -> bool {
+        let Some(ip_len) = packet.ip_len() else { return false };
         let mut span = VnetIoSpan::new(VnetIoStage::TunnelTx, 0,
-            u32::try_from(packet.len()).unwrap_or(u32::MAX), 1, 0, 0);
-        let id = if span.active() { netwire::trace_id(packet) } else { 0 };
+            u32::try_from(ip_len).unwrap_or(u32::MAX), 1, 0, 0);
+        let id = if span.active() {
+            match packet {
+                OutPacket::Ip(packet) => netwire::trace_id(packet),
+                OutPacket::Tcp4 { frame, .. } => netwire::trace_id(frame),
+            }
+        } else {
+            0
+        };
         span.set_id(id);
         let Some(nic) = *self.nic.lock() else {
             self.counts.no_hop.fetch_add(1, Ordering::Relaxed);
@@ -567,7 +617,7 @@ impl Tunnel {
             return false;
         }
         let at = ETH_HDR_LEN + IP_HDR_LEN + UDP_HDR_LEN;
-        let len = at + HEADER + packet.len() + TAG;
+        let len = at + HEADER + ip_len + TAG;
         let Some(mut frame) = kcore::net::NetFrame::alloc_tx(len) else {
             self.counts.no_room.fetch_add(1, Ordering::Relaxed);
             dropped(addr, port, None, TunnelWhy::NoRoom);
@@ -578,11 +628,20 @@ impl Tunnel {
             self.counts.no_room.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        let built_at = at + HEADER - ETH_HDR_LEN;
+        let built_end = at + HEADER + ip_len;
+        if packet.write(&mut buf[built_at..built_end]) != Some(ip_len) {
+            self.counts.no_room.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if matches!(packet, OutPacket::Tcp4 { .. }) && !judge(&buf[built_at..built_end]) {
+            return false;
+        }
         let header = Header { kind, network: vni, key: number, counter };
         let sealed = {
             let _span = VnetIoSpan::new(VnetIoStage::Seal, id,
-                u32::try_from(packet.len()).unwrap_or(u32::MAX), 1, 0, 0);
-            vnetwire::seal(self.aead, &key, &header, packet, &mut buf[at..len])
+                u32::try_from(ip_len).unwrap_or(u32::MAX), 1, 0, 0);
+            vnetwire::seal_in_place(self.aead, &key, &header, ip_len, &mut buf[at..len])
         };
         if sealed.is_err() {
             self.counts.no_room.fetch_add(1, Ordering::Relaxed);
@@ -591,7 +650,7 @@ impl Tunnel {
         /* From the uplink's own address -- a NAT's makes it the address
          * the others know -- and this host's port */
         eth::write(buf, &mac, &nic.mac(), ETH_TYPE_IP);
-        let udp_len = UDP_HDR_LEN + HEADER + packet.len() + TAG;
+        let udp_len = UDP_HDR_LEN + HEADER + ip_len + TAG;
         ip::write_flags(&mut buf[ETH_HDR_LEN..], IP_PROTO_UDP, nic.ip(), addr, udp_len, 0, ip::DONT_FRAGMENT);
         let u = ETH_HDR_LEN + IP_HDR_LEN;
         buf[u..u + 2].copy_from_slice(&self.port.load(Ordering::Relaxed).to_be_bytes());
@@ -612,7 +671,7 @@ impl Tunnel {
     /// A datagram to the tunnel's port, `frame` -- its Ethernet header
     /// first -- held to what the table lets through and opened: the
     /// receive soft IRQ's.
-    fn receive(&self, frame: Lent<'_>) {
+    fn receive(&self, frame: Lent<'_>, mut gro: Option<&mut crate::net::GroBatch>) {
         let mut span = VnetIoSpan::new(VnetIoStage::TunnelRx, 0,
             u32::try_from(frame.bytes().len()).unwrap_or(u32::MAX), 1, 0, 0);
         /* What the frame says, read before it is kept */
@@ -694,8 +753,13 @@ impl Tunnel {
             return;
         }
         self.counts.received.fetch_add(1, Ordering::Relaxed);
+        if header.kind != Kind::PortToPort {
+            if let Some(g) = gro.as_deref_mut() {
+                self.switch.finish_tunnel_batch(g);
+            }
+        }
         match header.kind {
-            Kind::PortToPort => self.arrived(node, (addr, port), &header, packet),
+            Kind::PortToPort => self.arrived(node, (addr, port), &header, packet, gro.as_deref_mut()),
             Kind::Echo => {
                 /* Answered as it asked: as large, so a full one tries the
                  * way back too */
@@ -737,7 +801,7 @@ impl Tunnel {
     /// -- the host at `at`, its address and port -- for a port here: from a
     /// port the table has on that host, of that network -- or counted as
     /// `stale`, as what the switch will not take.
-    fn arrived(&self, node: u64, at: (u32, u16), header: &Header, packet: &[u8]) {
+    fn arrived(&self, node: u64, at: (u32, u16), header: &Header, packet: &[u8], gro: Option<&mut crate::net::GroBatch>) {
         let mut span = VnetIoSpan::new(VnetIoStage::SwitchRx, 0,
             u32::try_from(packet.len()).unwrap_or(u32::MAX), 1, 0, 0);
         if span.active() {
@@ -756,7 +820,11 @@ impl Tunnel {
         let from = self.elsewhere(vni, ip::src(packet));
         let sent = from == Some(node)
             || (from.is_some() && self.switch.came_from(vni, ip::dst(packet)) == Some(node));
-        if !sent || !self.switch.from_tunnel(vni, packet) {
+        let delivered = sent && match gro {
+            Some(g) => self.switch.from_tunnel_gro(vni, packet, g),
+            None => self.switch.from_tunnel(vni, packet),
+        };
+        if !delivered {
             self.counts.stale.fetch_add(1, Ordering::Relaxed);
             dropped(at.0, at.1, Some(header), TunnelWhy::Stale);
         }
@@ -1006,7 +1074,7 @@ impl Tunnel {
         let old = self.listener.lock().take();
         drop(old);
         if let Some(n) = nic {
-            match n.listen(port, Arc::new(Receiver(self.clone()))) {
+            match n.listen(port, Arc::new(Receiver::new(self.clone()))) {
                 Ok(l) => *self.listener.lock() = Some((n, port, l)),
                 Err(e) => kcore::klog!(0, "hv: tunnel: not listening on port {}: {:?}", port, e),
             }
@@ -1176,12 +1244,32 @@ impl Tunnel {
     }
 }
 
-/// The tunnel's listener on the uplink.
-struct Receiver(Arc<Tunnel>);
+/// The tunnel's listener on the uplink, with coalescing room made once for
+/// each receive lane. A lane that could not get it uses the ordinary path.
+struct Receiver {
+    tunnel: Arc<Tunnel>,
+    gro: RxOwned<Option<crate::net::GroBatch>>,
+}
+
+impl Receiver {
+    fn new(tunnel: Arc<Tunnel>) -> Receiver {
+        Receiver { tunnel, gro: RxOwned::from_fn(crate::net::GroBatch::new) }
+    }
+}
 
 impl UdpHandler for Receiver {
-    fn on_frame(&self, frame: Lent<'_>, _rx: &mut RxContext) {
-        self.0.receive(frame);
+    fn on_frame(&self, frame: Lent<'_>, rx: &mut RxContext) {
+        let tunnel = &self.tunnel;
+        match self.gro.get(rx).as_mut() {
+            Some(gro) => tunnel.receive(frame, Some(gro)),
+            None => tunnel.receive(frame, None),
+        }
+    }
+
+    fn on_batch_end(&self, rx: &mut RxContext) {
+        if let Some(gro) = self.gro.get(rx).as_mut() {
+            self.tunnel.switch.finish_tunnel_batch(gro);
+        }
     }
 }
 
@@ -1200,14 +1288,11 @@ impl crate::net::Carrier for Tunnel {
                   judge: &mut dyn FnMut(&[u8]) -> bool) {
         let Some(node) = self.elsewhere(vni, to) else { return };
         let mut batch = SendBatch::new();
-        let mut seg = [0u8; hv::offload::MAX_FRAME];
-        hv::offload::segment_tcp4(frame, layout, &mut seg, &mut |f| {
-            if !judge(f) {
-                return;
-            }
-            let end = (ETH_HDR_LEN + usize::from(netwire::ip::total_len(&f[ETH_HDR_LEN..]))).min(f.len());
-            self.send_to_gather(node, Kind::PortToPort, vni, &f[ETH_HDR_LEN..end], &mut batch);
-        });
+        let count = layout.frames(frame.len().saturating_sub(layout.headers()));
+        for index in 0..count {
+            let packet = OutPacket::Tcp4 { frame, layout, index };
+            self.send_to_gather(node, Kind::PortToPort, vni, packet, judge, &mut batch);
+        }
         batch.finish(&self.counts);
     }
 
