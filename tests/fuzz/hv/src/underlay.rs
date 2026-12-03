@@ -26,6 +26,8 @@ pub struct Uplink {
     pub room: AtomicUsize,
     /// What was sent out of it, for the target to put on the wire.
     pub sent: Mutex<Vec<Vec<u8>>>,
+    /// Calls into the NIC, however many frames each carried.
+    pub submissions: AtomicUsize,
     /// Its listener: the port, the listener's own number -- so that one
     /// dropped late takes away no listener after it -- and the handler a
     /// datagram is lent to.
@@ -57,9 +59,15 @@ pub fn reset() {
 pub fn add(ip: u32, mac: [u8; 6]) -> usize {
     let mut all = locked(&UPLINKS);
     all.push(Arc::new(Uplink {
-        ip, mac, room: AtomicUsize::new(256), sent: Mutex::new(Vec::new()), listener: Mutex::new(None),
+        ip, mac, room: AtomicUsize::new(256), sent: Mutex::new(Vec::new()), submissions: AtomicUsize::new(0),
+        listener: Mutex::new(None),
     }));
     BASE + all.len() - 1
+}
+
+/// The uplink whose own address is `ip`, if one was added.
+pub fn with_ip(ip: u32) -> Option<usize> {
+    locked(&UPLINKS).iter().position(|u| u.ip == ip).map(|i| BASE + i)
 }
 
 /// The uplink a handle names, if it names one.
@@ -93,6 +101,10 @@ pub fn dry() -> bool {
 /// What was sent out of the uplink `handle` names since last asked.
 pub fn take_sent(handle: usize) -> Vec<Vec<u8>> {
     get(handle).map(|u| core::mem::take(&mut *locked(&u.sent))).unwrap_or_default()
+}
+
+pub fn submissions(handle: usize) -> usize {
+    get(handle).map_or(0, |u| u.submissions.load(Ordering::Relaxed))
 }
 
 /// The handler listening on `port` of the uplink `handle` names.

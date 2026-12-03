@@ -35,7 +35,7 @@ use crate::frame::{Frame, FrameQueue};
 use crate::wire::{eth, ip, udp, Mac, ETH_HDR_LEN, ETH_TYPE_ARP, ETH_TYPE_IP,
                   IP_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, UDP_HDR_LEN};
 
-pub const MAX_DEVICES: usize = 16;
+pub const MAX_DEVICES: usize = kcore::net::MAX_DEVICES;
 const NAME_MAX: usize = 32;
 /// The longest name `DeviceTable::free_eth_name` hands out: `eth` and the
 /// two digits a table of MAX_DEVICES needs.

@@ -61,7 +61,7 @@ use hvarch::x86::vmx::PostedInterrupts;
 use hvarch::{Error, Result};
 use kcore::sync::Mutex;
 use kcore::time;
-use kcore::trace::{self, HvHalt, HvWake, InjectKind, RingHow, TimerHow, WakeHow};
+use kcore::trace::{self, HvHalt, HvWake, InjectKind, RingHow, TimerHow, WakeHow, VnetIoSpan, VnetIoStage};
 
 use crate::acpi;
 use crate::smbios;
@@ -4185,6 +4185,8 @@ impl LinuxGuest {
     /// what the NICs' backends have for it, into its buffers: each kind's
     /// line raised when that calls for an interrupt.
     fn poll_devices(&self, p: &mut Platform, me: u32, lapic: &mut Lapic, counts: &mut Counts, now: u64) {
+        let _span = VnetIoSpan::new(VnetIoStage::PlatformPoll, 0, 0, 0,
+            u16::try_from(me).unwrap_or(u16::MAX), 0);
         let mut raised = [Raise::default(); MAX_DISKS + MAX_NICS];
         for (d, r) in p.pci_devs.iter_mut().zip(raised.iter_mut()) {
             *r = match d {
@@ -4496,6 +4498,8 @@ impl LinuxGuest {
         /* Whether the first CPU, whose loop does the devices' rounds, has to
          * look at them again for what this access did. */
         let mut first = false;
+        let _span = VnetIoSpan::new(VnetIoStage::PlatformIo, u64::from(io.port), u32::from(io.size), 1,
+            u16::try_from(me).unwrap_or(u16::MAX), 0);
         let mut p = self.platform.lock();
         if io.input && !Uart::owns(COM1, io.port) && (io.port as usize) < p.port_hist.len() {
             let slot = &mut p.port_hist[io.port as usize];

@@ -18,7 +18,7 @@ namespace tp
 /* A set of events, a bit each. */
 using EventMask = u64;
 static_assert(COUNT <= 64, "an event mask holds every event");
-const EventMask ALL_EVENTS = (COUNT == 64) ? ~(EventMask)0 : (((EventMask)1 << COUNT) - 1);
+const EventMask ALL_EVENTS = ~(EventMask)0 >> (64 - COUNT);
 
 inline EventMask event_bit(ulong id)
 {

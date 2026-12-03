@@ -62,7 +62,7 @@ use crate::vnic::VnicSink;
 use crate::nic::Backend as _;
 use crate::switch::{Identity, PortBackend, Route, Switch};
 use crate::targets::Input;
-use crate::tunnel::{RemotePort, TableHost, Tunnel, SILENT_S};
+use crate::tunnel::{Clock, RemotePort, TableHost, Tunnel, SILENT_S};
 use crate::underlay::{self, ipc};
 use crate::vms::Shared;
 use crate::vnetmodel::{eth, ipv4, mac_for, udp};
@@ -374,6 +374,9 @@ impl World {
             invariant!(sw.cluster_networks(&subnets), "the cluster's networks not taken");
             let table = w.truth(h);
             let tunnel = start(h, nic, &sw, rekey_s, keylife_s, &layout.hosts(), &table);
+            if !nat {
+                tunnel.tick(crate::time::boot_time_ns(), &mut Clock::default());
+            }
             w.hosts.push(Host { nic, sw, sink, tunnel, table, ways: BTreeMap::new() });
         }
         for i in 0..PORTS.len() {
@@ -763,6 +766,89 @@ impl World {
         self.put_on_wire(h, frames);
         self.drain(h, None);
         id
+    }
+
+    /// A whole TCP send to another host: every segment sealed and submitted
+    /// in one batch, checked against the offload model's independent cut.
+    fn guest_tcp4(&mut self, r: &mut Input) {
+        let sources: Vec<usize> = (0..PORTS.len()).filter(|&i| {
+            let h = self.at[i];
+            (0..PORTS.len()).any(|j| j != i && PORTS[j].0 == PORTS[i].0 && self.at[j] != h)
+        }).collect();
+        if sources.is_empty() {
+            return;
+        }
+        let i = sources[r.below(sources.len() as u64) as usize];
+        let (vni, src, _) = PORTS[i];
+        let h = self.at[i];
+        let others: Vec<usize> = (0..PORTS.len()).filter(|&j| {
+            j != i && PORTS[j].0 == vni && self.at[j] != h
+        }).collect();
+        let j = others[r.below(others.len() as u64) as usize];
+        let to = PORTS[j].1;
+        let to_host = self.at[j];
+        let payload = r.pick(&[4000usize, 20_000, 60_000]);
+        let mss = 1360;
+        let mut frame = crate::offloadmodel::build(r, 6, 20, 20, payload, 0x0800, 0x4000, 0x18, true);
+        frame[..6].copy_from_slice(&mac_for(to));
+        frame[6..12].copy_from_slice(&mac_for(src));
+        frame[ETH + 12..ETH + 16].copy_from_slice(&src.to_be_bytes());
+        frame[ETH + 16..ETH + 20].copy_from_slice(&to.to_be_bytes());
+        let Ok(layout) = crate::offload::check_tcp4(&frame, mss) else { return };
+        let expected = crate::offloadmodel::cut(&frame, mss).expect("the model cuts the TCP send");
+        let tunnel = self.hosts[h].tunnel.clone();
+        underlay::set_dry(false);
+        if let Some(u) = underlay::get(self.hosts[h].nic) {
+            u.room.store(256, std::sync::atomic::Ordering::Relaxed);
+        }
+        let hosts = self.layout.hosts();
+        for x in 0..HOSTS {
+            let table = self.truth(x);
+            ipc::set_current(x);
+            self.hosts[x].tunnel.set_table(node(x), &hosts, &table, MTU);
+            self.hosts[x].table = table;
+        }
+        self.warm();
+        self.collect_all();
+        let before = underlay::submissions(self.hosts[h].nic);
+        ipc::set_current(h);
+        invariant!(tunnel.elsewhere(vni, to).is_some(), "the model's remote port {:#x} is not elsewhere", to);
+        crate::net::Carrier::carry_tcp4(tunnel.as_ref(), vni, to, &frame, layout, &mut |_| true);
+        let frames = underlay::take_sent(self.hosts[h].nic);
+        if frames.len() != expected.len() {
+            let mut out = String::new();
+            tunnel.report(&mut out);
+            panic!("invariant: a TCP send of {} bytes made {} datagrams, the model's {}: {}", payload, frames.len(),
+                   expected.len(), out);
+        }
+        invariant!(underlay::submissions(self.hosts[h].nic) == before + 1,
+                   "{} datagrams of a TCP burst took {} submissions, not one", frames.len(),
+                   underlay::submissions(self.hosts[h].nic) - before);
+        for (k, f) in frames.iter().enumerate() {
+            let at = ETH + IP + UDP;
+            let header = Header::read(&f[at..]).expect("a batch's tunnel header");
+            let mut found = None;
+            for &(giver, taker, number, key) in self.keys.iter() {
+                if giver == to_host && taker == h && number == header.key {
+                    let mut copy = f[at..].to_vec();
+                    if vnetwire::open(&RustCrypto, &key, &mut copy).is_ok() {
+                        found = Some(key);
+                        break;
+                    }
+                }
+            }
+            let Some(key) = found else {
+                panic!("invariant: a batch's datagram was sealed by a key nobody gave");
+            };
+            let mut copy = f[at..].to_vec();
+            let Ok((_, packet)) = vnetwire::open(&RustCrypto, &key, &mut copy) else {
+                panic!("invariant: a batch's datagram does not open");
+            };
+            invariant!(packet == &expected[k][ETH..], "segment {} of the batch differs from the model's cut", k);
+            invariant!(self.sealed.insert((key, header.counter)),
+                       "a batch sealed counter {} under key {} twice", header.counter, header.key);
+        }
+        seen(Seen::Sealed);
     }
 
     /// The wire's datagram `k` handed on: delivered, lost, repeated,
@@ -1241,6 +1327,7 @@ pub fn tunnel_target(r: &mut Input) {
                         else { r.below(PORTS.len() as u64) as usize };
                 w.world_out(i, r.below(200) as usize);
             }
+            15 => w.guest_tcp4(r),
             0..=2 => {
                 /* A guest sends: to a port of its network on another host,
                  * mostly; on its own host, of another network, or to no one */

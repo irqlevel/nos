@@ -423,6 +423,45 @@ pub mod trace {
         }
     }
 
+    pub struct VnetIoSpan {
+        event: VnetIo,
+        started: u64,
+    }
+
+    impl VnetIoSpan {
+        pub fn new(stage: VnetIoStage, id: u64, bytes: u32, frames: u16, pair: u16, port: u8) -> Self {
+            let started = if on::<VnetIo>() { crate::time::boot_time_ns() } else { 0 };
+            Self {
+                event: VnetIo { id, ns: 0, bytes, frames, pair, stage: stage as u8, port, _pad: [0; 2] },
+                started,
+            }
+        }
+
+        pub fn active(&self) -> bool {
+            self.started != 0
+        }
+
+        pub fn set_id(&mut self, id: u64) {
+            self.event.id = id;
+        }
+
+        pub fn set(&mut self, bytes: u32, frames: u16) {
+            self.event.bytes = bytes;
+            self.event.frames = frames;
+        }
+    }
+
+    impl Drop for VnetIoSpan {
+        fn drop(&mut self) {
+            if !self.active() {
+                return;
+            }
+            let elapsed = crate::time::boot_time_ns().saturating_sub(self.started);
+            self.event.ns = u32::try_from(elapsed).unwrap_or(u32::MAX);
+            emit(&self.event);
+        }
+    }
+
     /// The running task's pid: a vCPU's thread's, as far as a record cares.
     pub fn pid() -> u32 {
         1

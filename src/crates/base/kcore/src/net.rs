@@ -132,7 +132,24 @@ pub fn selftest() -> bool {
             return false;
         }
     }
-    true
+    for index in 0..MAX_DEVICES {
+        let mut name = [0u8; 5];
+        name[..3].copy_from_slice(b"eth");
+        let len = if index < 10 {
+            name[3] = b'0' + index as u8;
+            4
+        } else {
+            name[3] = b'1';
+            name[4] = b'0' + (index - 10) as u8;
+            5
+        };
+        let Ok(name) = core::str::from_utf8(&name[..len]) else { continue };
+        let Some(nic) = Nic::find(name) else { continue };
+        if nic.ip() != 0 && Nic::with_ip(nic.ip()).map(|found| found.handle()) != Some(nic.handle()) {
+            return false;
+        }
+    }
+    Nic::with_ip(0).is_none() && Nic::with_ip(u32::MAX).is_none()
 }
 
 /* What the kernel calls a typed listener through. `ctx` is the hold
@@ -142,6 +159,13 @@ pub fn selftest() -> bool {
 extern "C" fn on_frame<H: UdpHandler>(ctx: *mut u8, frame: usize, lane: usize) {
     let handler = unsafe { &*(ctx as *const H) };
     let mut rx = RxContext { lane };
+    let bytes = if crate::trace::on::<crate::trace::VnetIo>() {
+        unsafe { net::kernel_netframe_len(frame) }
+    } else {
+        0
+    };
+    let _span = crate::trace::VnetIoSpan::new(crate::trace::VnetIoStage::NicRx, 0,
+        u32::try_from(bytes).unwrap_or(u32::MAX), 1, u16::try_from(lane).unwrap_or(u16::MAX), 0);
     handler.on_frame(Lent { handle: frame, _for_the_call: PhantomData }, &mut rx);
 }
 
@@ -157,10 +181,38 @@ unsafe fn release<H>(ctx: usize) {
     drop(unsafe { Arc::from_raw(ctx as *const H) });
 }
 
+/// The most network devices the kernel keeps.
+pub const MAX_DEVICES: usize = 16;
+
 impl Nic {
     pub fn find(name: &str) -> Option<Self> {
         let handle = unsafe { net::kernel_net_find(name.as_ptr(), name.len()) };
         if handle == 0 { None } else { Some(Self { handle }) }
+    }
+
+    /// The device whose own address is `ip`, if one is configured.
+    pub fn with_ip(ip: u32) -> Option<Self> {
+        if ip == 0 {
+            return None;
+        }
+        for index in 0..MAX_DEVICES {
+            let mut name = [0u8; 5];
+            name[..3].copy_from_slice(b"eth");
+            let len = if index < 10 {
+                name[3] = b'0' + index as u8;
+                4
+            } else {
+                name[3] = b'1';
+                name[4] = b'0' + (index - 10) as u8;
+                5
+            };
+            let Ok(name) = core::str::from_utf8(&name[..len]) else { continue };
+            let Some(nic) = Self::find(name) else { continue };
+            if nic.ip() == ip {
+                return Some(nic);
+            }
+        }
+        None
     }
 
     /// The device a handle names: what a call arriving from outside
@@ -187,6 +239,12 @@ impl Nic {
     /// (`tcp::TcpListener::bind`).
     pub(crate) fn handle(&self) -> usize {
         self.handle
+    }
+
+    /// Whether `other` is this same device.
+    #[inline]
+    pub fn is(&self, other: &Nic) -> bool {
+        self.handle == other.handle
     }
 
     /// Every UDP datagram to `port`, handed to `handler` from the receive
@@ -489,6 +547,18 @@ impl<const N: usize> TxBatch<N> {
         let queued = unsafe { nic.transmit_raw(&self.frames[..self.len]) };
         self.len = 0;
         queued
+    }
+
+    /// `send`, timed as the physical transmit stage of `vnet_io`: one record
+    /// for the whole batch, of its bytes and frames.
+    #[inline]
+    pub fn send_with_id(&mut self, nic: &Nic, id: u64, bytes: u32) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let _span = crate::trace::VnetIoSpan::new(crate::trace::VnetIoStage::NicTx, id, bytes,
+            u16::try_from(self.len).unwrap_or(u16::MAX), 0, 0);
+        self.send(nic)
     }
 }
 

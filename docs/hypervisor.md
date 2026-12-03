@@ -3292,10 +3292,17 @@ Ethernet | IPv4, DF | UDP 39241 -> 39241 | kind 1, network 3, key 4, counter 8 |
   an underlay short of the networks' MTU, said too (`does not carry a packet
   of N bytes`). A network's MTU is its packets' bound: the tunnel adds 60
   bytes to each, so 1440 fills a 1500-byte underlay.
-- **Its uplink** is NAT's -- the device the default route is on -- put on
-  as soon as there is another host to reach. Sends go only while the uplink
-  keeps room for the stack's own; the next hop's MAC is had beforehand, by
-  the tunnel's task (`hv/tunnel`).
+- **Its uplink** is the device that has this host's underlay address, or
+  NAT's default-route device when that address is not a local one (a host
+  reached through NAT). The guests' own NAT stays on the default route. Sends
+  go only while the uplink keeps room for the stack's own; the next hop's MAC
+  is had beforehand, by the tunnel's task (`hv/tunnel`). A whole TCP send for
+  a remote unicast is cut and sealed a frame at a time, its counters and
+  firewall checks as before, but the frames go to the NIC in batches of at
+  most 64: one transmit lock and doorbell for the batch, bounded by the room
+  left after the stack's headroom. `sent` and `no_room` count what the NIC
+  actually took and refused; an uplink changed in the middle flushes the old
+  one's batch first.
 
 ```
 $ hv tunnel
@@ -3304,6 +3311,13 @@ hv tunnel: instance 5a1c..., node 1, at 10.9.0.1:39241
   c                203.0.113.7:39242     hop known  key to it had  keys given it 1  echo answered 3 s ago, a full one never
   sent 1873, received 1869; not sent: no key 2, no room 0, no hop 0; not taken: unknown 0, replayed 0, forged 0, stale 0; echoes answered 41
 ```
+
+For the time each stage of a packet's way takes -- the guest's notify and
+copy, the switch, the tunnel's seal/open, the physical NIC and delivery back
+to the guest -- `trace on vnetio` records `vnet_io`, including the platform
+lock and with one fingerprint shared by the stages of a packet. A batched
+`nic_tx` is one record for the batch, with the last frame's fingerprint
+([tracing.md](tracing.md#a-packets-way-between-a-guest-and-another-host)).
 
 The gates: the hv fuzzer's `tunnel` target -- three hosts' switches and
 tunnels over a wire that loses, repeats, damages, reorders, misdelivers
