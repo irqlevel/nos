@@ -7,5 +7,7 @@ edition = "2021"
 
 [dependencies]
 ffi = { path = "../ffi" }
+# Shared message payloads, their ownership rules in one place.
+ipc-buffer = { path = "../../common/ipc/buffer" }
 # The management bus's JSON writer and status codes, for a provider's answer.
 mgmtwire = { path = "../../common/ipc/mgmtwire" }

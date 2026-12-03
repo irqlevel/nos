@@ -1,18 +1,19 @@
 //! The channel's C ABI: what a module reaches it through (base/ffi/src/ipc.rs
 //! declares it, kcore::ipc wraps it), and what the C++ calls after a
-//! module's exit and at the halt. Everything a module hands over is checked
-//! for its length before a slice is made of it, and copied. A mailbox is
-//! looked up by its address on every call, and only a module's own --
-//! never one of the image's -- is closed, named, received from or sent from
-//! through here.
+//! module's exit and at the halt. Borrowed byte slices are checked for their
+//! length and copied; shared `Arc<Vec<u8>>` buffers keep their allocation and
+//! cross by strong reference. A mailbox is looked up by its address on every
+//! call, and only a module's own -- never one of the image's -- is closed,
+//! named, received from or sent from through here.
 
 use crate::{close, demonitor, handle, list, lookup, monitor, open, owner_at, register, send, wait, wait_part,
-            Addr, Error, Limits, Mbox, Part, Payload, Reason, Scope, Taken, To, MAX_PAYLOAD, NAME_MAX,
-            OWNER_NAME_MAX};
+            wait_shared, Addr, Error, Limits, Mbox, Part, Payload, Reason, Scope, SharedParts, Taken, To,
+            MAX_PAYLOAD, NAME_MAX, OWNER_NAME_MAX};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use ffi::ipc::{IpcHeader, IpcName, IpcPiece, IPC_NAME_MAX, IPC_OK, IPC_PIECES_MAX, IPC_RECV_CLOSED, IPC_RECV_NONE,
-               IPC_RECV_STALE, IPC_RECV_TOO_SMALL, IPC_SCOPE_CLUSTER, IPC_SCOPE_HOST};
+use ipc_buffer::SharedBuffer;
+use ffi::ipc::{IpcHeader, IpcName, IpcSharedPiece, IPC_NAME_MAX, IPC_OK, IPC_PIECES_MAX, IPC_RECV_CLOSED,
+               IPC_RECV_NONE, IPC_RECV_STALE, IPC_RECV_TOO_SMALL, IPC_SCOPE_CLUSTER, IPC_SCOPE_HOST};
 use kcore::time::Duration;
 
 const _: () = assert!(NAME_MAX == IPC_NAME_MAX, "a name's bytes, the crate's and the ABI's");
@@ -159,6 +160,39 @@ pub unsafe extern "C" fn kernel_ipc_send(mbox: u64, to: u64, name: *const u8, na
 }
 
 /// # Safety
+/// `data` is an `Arc<Vec<u8>>` pointer from `Arc::as_ptr`; `name` is readable
+/// for `name_len` bytes. The caller keeps its own reference for the call.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_ipc_send_shared(mbox: u64, to: u64, name: *const u8, name_len: usize, tag: u32,
+                                                reference: u64, data: *const u8) -> i32 {
+    let Some(m) = module_box(mbox) else { return Error::Gone.code() };
+    if data.is_null() {
+        return Error::Invalid.code();
+    }
+    let target = if name_len == 0 {
+        To::Addr(Addr::from_u64(to))
+    } else {
+        match unsafe { text(name, name_len, ffi::ipc::IPC_REMOTE_NAME_MAX) } {
+            Some(n) => To::Name(n),
+            None => return Error::Invalid.code(),
+        }
+    };
+    let ptr = data as *const Vec<u8>;
+    // SAFETY: the caller lends a live Arc; the message takes its own strong
+    // reference, so it cannot depend on the module's one.
+    unsafe { Arc::increment_strong_count(ptr) };
+    let shared = SharedBuffer::from(unsafe { Arc::from_raw(ptr) });
+    let payload = match Payload::from_buffer(shared) {
+        Ok(p) => p,
+        Err(e) => return e.code(),
+    };
+    match send(m.addr(), target, tag, reference, payload) {
+        Ok(()) => IPC_OK,
+        Err((e, _)) => e.code(),
+    }
+}
+
+/// # Safety
 /// `header` is writable, and `buf` writable for `cap` bytes when `cap` is
 /// past 0.
 #[no_mangle]
@@ -219,37 +253,80 @@ pub unsafe extern "C" fn kernel_ipc_recv_part(mbox: u64, timeout_ns: u64, header
     }
 }
 
-/// The `count` pieces at `pieces` as one payload, copied: refused for more
-/// than IPC_PIECES_MAX of them, a null one with bytes, or more than the
-/// channel's largest payload in all.
+/// # Safety
+/// `header` and `ticket` are writable. With `pieces` null, `cap` is 0;
+/// otherwise it points at `cap` writable entries. Each successful entry gets
+/// an `Arc<Vec<u8>>` strong reference from the message taken.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_ipc_recv_shared(mbox: u64, timeout_ns: u64, header: *mut IpcHeader,
+                                                pieces: *mut IpcSharedPiece, cap: usize, ticket: *mut u64) -> i64 {
+    let query = pieces.is_null();
+    if header.is_null() || ticket.is_null() || (query && cap != 0) {
+        return IPC_RECV_CLOSED;
+    }
+    let Some(m) = module_box(mbox) else { return IPC_RECV_CLOSED };
+    let out: &mut [IpcSharedPiece] = if query {
+        &mut []
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(pieces, cap) }
+    };
+    let mut t = unsafe { ticket.read() };
+    let got = wait_shared(&m, Duration::from_nanos(timeout_ns), query, out.len(), &mut t);
+    unsafe { ticket.write(t) };
+    match got {
+        SharedParts::Need { from, tag, reference, len, pieces } => {
+            unsafe { header.write(IpcHeader { from: from.to_u64(), reference, len: len as u64, tag, _pad: 0 }) };
+            pieces as i64
+        }
+        SharedParts::Message(msg) => {
+            let h = IpcHeader { from: msg.from().to_u64(), reference: msg.reference(), len: msg.payload().len() as u64,
+                                tag: msg.tag(), _pad: 0 };
+            unsafe { header.write(h) };
+            let shared = msg.into_payload().into_shared();
+            let n = shared.len();
+            for (out, piece) in out.iter_mut().zip(shared) {
+                out.data = Arc::into_raw(piece.into_arc()) as *mut u8;
+            }
+            n as i64
+        }
+        SharedParts::TooSmall => IPC_RECV_TOO_SMALL,
+        SharedParts::Nothing => IPC_RECV_NONE,
+        SharedParts::Closed => IPC_RECV_CLOSED,
+        SharedParts::Stale => IPC_RECV_STALE,
+    }
+}
+
+/// The `count` shared pieces at `pieces` as one payload: their strong counts
+/// cloned, no bytes copied. Refused for more than IPC_PIECES_MAX of them, a
+/// null one, or more than the channel's largest payload in all.
 ///
 /// # Safety
-/// `pieces` points at `count` readable `IpcPiece`s when `count` is past 0,
-/// each naming `len` readable bytes.
-unsafe fn payload_of(pieces: *const IpcPiece, count: usize) -> Result<Payload, Error> {
+/// `pieces` points at `count` readable entries, each holding a live
+/// `Arc<Vec<u8>>` pointer from `Arc::as_ptr` for the duration of the call.
+unsafe fn payload_of(pieces: *const IpcSharedPiece, count: usize) -> Result<Payload, Error> {
     if count == 0 {
         return Ok(Payload::empty());
     }
     if count > IPC_PIECES_MAX || pieces.is_null() {
         return Err(Error::Invalid);
     }
-    // SAFETY: the caller's `count` pieces.
     let given = unsafe { core::slice::from_raw_parts(pieces, count) };
-    let mut parts: Vec<&[u8]> = Vec::new();
+    let mut parts: Vec<SharedBuffer> = Vec::new();
     parts.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
     let mut total = 0usize;
     for p in given {
-        if p.len > 0 && p.data.is_null() {
+        if p.data.is_null() {
             return Err(Error::Invalid);
         }
-        total = total.checked_add(p.len).ok_or(Error::TooLarge)?;
+        let ptr = p.data as *const Vec<u8>;
+        total = total.checked_add(unsafe { &*ptr }.len()).ok_or(Error::TooLarge)?;
         if total > MAX_PAYLOAD {
             return Err(Error::TooLarge);
         }
-        // SAFETY: the caller's `len` bytes at the piece's data.
-        parts.push(if p.len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(p.data, p.len) } });
+        unsafe { Arc::increment_strong_count(ptr) };
+        parts.push(SharedBuffer::from(unsafe { Arc::from_raw(ptr) }));
     }
-    Payload::gather(&parts)
+    Payload::from_shared(parts)
 }
 
 #[no_mangle]
@@ -357,12 +434,12 @@ pub extern "C" fn kernel_ipc_peer_lost(router: u64, peer: u32) -> i32 {
 
 /// # Safety
 /// `name` points at `name_len` readable bytes when `name_len` is past 0,
-/// and `pieces` at `count` readable `IpcPiece`s, each naming its readable
-/// bytes.
+/// and `pieces` at `count` readable `IpcSharedPiece`s, each holding a live
+/// `Arc<Vec<u8>>` pointer for the call.
 #[no_mangle]
 pub unsafe extern "C" fn kernel_ipc_deliver_remote(router: u64, peer: u32, from: u64, to: u64, name: *const u8,
                                                    name_len: usize, tag: u32, reference: u64,
-                                                   pieces: *const IpcPiece, count: usize) -> i32 {
+                                                   pieces: *const IpcSharedPiece, count: usize) -> i32 {
     let Some(m) = module_box(router) else { return Error::Gone.code() };
     let Ok(host) = u16::try_from(peer) else { return Error::Invalid.code() };
     if name_len > crate::NAME_MAX || (name_len > 0 && name.is_null()) {

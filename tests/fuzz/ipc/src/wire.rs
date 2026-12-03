@@ -326,7 +326,8 @@ fn assemble(r: &mut Input) {
                     match &res {
                         Ok(Some(m)) => {
                             invariant!(m.to == want.to && m.from == want.from && m.tag == 3 && m.reference == 4
-                                           && m.pieces.concat() == o.data && m.pieces.iter().all(|p| p.len() <= BODY_MAX),
+                                           && m.pieces.iter().map(|p| &p[..]).collect::<Vec<_>>().concat() == o.data
+                                           && m.pieces.iter().all(|p| p.len() <= BODY_MAX),
                                        "a message of {} bytes came back other than sent", o.data.len());
                             reached("wire: a message put back together");
                         }

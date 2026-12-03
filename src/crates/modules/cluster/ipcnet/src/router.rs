@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use ipcwire::{route, Dest, Frame, To};
-use kcore::ipc::{Addr, Bounce, Pieces, Reason, RemoteTo, PIECE_MAX, TAG_BULK, TAG_DOWN, TAG_ROUTE, TAG_STRIPE};
+use kcore::ipc::{Addr, Bounce, Reason, RemoteTo, SharedPieces, TAG_BULK, TAG_DOWN, TAG_ROUTE, TAG_STRIPE};
 use kcore::time::Duration;
 use kcore::trace::IpcnetWhy;
 
@@ -33,7 +33,7 @@ const WAIT_MS: u64 = 250;
 /// The router's task.
 pub fn router_main(shared: Arc<Shared>) {
     while !shared.stop.load(Ordering::Acquire) {
-        let Some(m) = shared.router.recv_pieces(Duration::from_millis(WAIT_MS), PIECE_MAX) else { continue };
+        let Some(m) = shared.router.recv_shared(Duration::from_millis(WAIT_MS)) else { continue };
         match m.tag {
             TAG_ROUTE => route(&shared, m),
             TAG_DOWN => down(&shared, &m),
@@ -50,7 +50,7 @@ fn peer_by_number(shared: &Shared, number: u16) -> Option<Arc<Peer>> {
     shared.peers.with(|v| v.iter().find(|p| p.number_now.load(Ordering::Acquire) == number).cloned())
 }
 
-fn route(shared: &Shared, m: Pieces) {
+fn route(shared: &Shared, m: SharedPieces) {
     let Some(first) = m.pieces.first() else {
         add(&shared.counters.bad_route, 1);
         return;
@@ -151,11 +151,11 @@ fn unsent(shared: &Shared, peer: Option<&Peer>, number: u16, msg: &OutMsg) {
 
 /// A Down of a monitor the router holds for a peer: told to the peer, under
 /// the id it gave.
-fn down(shared: &Shared, m: &Pieces) {
+fn down(shared: &Shared, m: &SharedPieces) {
     let mut reason = [0u8; 4];
     let mut at = 0;
     for p in &m.pieces {
-        for &b in p {
+        for &b in p.iter() {
             if at < reason.len() {
                 reason[at] = b;
             }

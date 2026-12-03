@@ -26,9 +26,10 @@ module that carries messages between hosts, `ipcnet`, comes next.
   between hosts.
 - A **message** is who sent it, a tag the protocol defines (tags from
   `0xFFFF0000` up are the channel's own), a reference that says which request
-  a reply answers, and up to 1 MiB of payload, held in pieces of a page: no
-  allocation of the channel's is larger than a page. Copied in at a send and
-  out at a receive.
+  a reply answers, and up to 1 MiB of payload. A borrowed buffer is copied
+  into pieces of a page; a `SharedBuffer` (`common/ipc/buffer`) crosses by
+  strong reference instead, keeping its original allocation. A receive can
+  copy out or take the shared buffers.
 - A **monitor** says once, with a `Down`, when the mailbox it watches goes:
   closed by its owner, closed because its module was unloaded, or gone
   already when the monitor was made. Its `Down` is made when the monitor is,
@@ -61,7 +62,8 @@ In a module (`kcore::ipc`):
 let mb = Mailbox::new(Limits::DEFAULT)?;        // owned by this module: the kernel knows it by its code's address
 mb.register("nbs.mds", Scope::Cluster)?;
 let msg = mb.recv(Duration::from_secs(1));      // Message { from, tag, reference, data }
-let big = mb.recv_pieces(Duration::from_secs(1), PIECE_MAX);   // Pieces { .., len, pieces: Vec<Vec<u8>> }
+let big = mb.recv_pieces(Duration::from_secs(1), PIECE_MAX);   // copied Pieces
+let shared = mb.recv_shared(Duration::from_secs(1));            // SharedPieces: Vec<SharedBuffer>
 let answer = mb.call(lookup("kernel.echo").unwrap(), 7, b"ping", Duration::from_secs(5))?;
 ```
 
@@ -77,10 +79,13 @@ that may be sent a message that large receives with `recv_pieces`, which
 takes any message, in pieces of at most 64
 KiB, through `kernel_ipc_recv_part` -- a part of the first message at an
 offset, a ticket from its first part held to at every part after so that
-all of them are of one message, the message taken with its last byte. What
-the router hands on from a peer (`deliver_remote`) goes in pieces too. A
-module's `send` is still of one buffer: a module sends at most what its heap
-holds in one block.
+all of them are of one message, the message taken with its last byte.
+`recv_shared` instead moves the message's `SharedBuffer` pieces to the module
+without copying their bytes. `send_shared` and `reply_shared` clone a shared
+buffer into a message, and the router's `deliver_remote` does the same in
+pieces. The ordinary `send` still copies one borrowed buffer: a module sends
+at most what its heap holds in one block. The newtype keeps the `Arc` private;
+raw pointers stay in `layers/ipc::abi` and `kcore::ipc`, at the C ABI.
 
 ## One event to wait on
 
@@ -185,7 +190,8 @@ on its way back.
   dropped, and one into a full mailbox; a watch's names coming and going),
   then `test_module_ipc`: kernel.echo started, modtest's `modtest ipc`
   calling it with payloads up to 200 KB, its names, a `Down`, a full mailbox;
-  one mailbox left open on purpose, which the sweep after the unload must
+  shared sends and receives held to the payload's bytes and to the very same
+  allocation, an empty one too; one mailbox left open on purpose, which the sweep after the unload must
   close; and the unload done under the echo's traffic, which must see its
   `Down` -- the host's queues empty after. And one event to wait on:
   `one_event::selftest` in `rust_test` (a mailbox and a block queue made on
@@ -415,10 +421,12 @@ in, a stranger's SYNs dropped, and `rmmod ipcnet` under traffic.
 - Between hosts, a message lost with its connection -- sent, or part way
   -- is lost: a monitor's HostLost is the word of it, and a bounce
   (`Unsent`) only of what had not begun to go.
-- Copies: a payload is copied in and out.
+- The ordinary send and receive copy a payload. The shared variants remove
+  those copies, but not the copies made while encoding TLS frames or when a
+  protocol needs one contiguous buffer.
 - A module sends a message of one buffer, so of at most what one block of
-  its heap holds (512 KiB): a send in pieces comes when a module needs one
-  (NBS's data).
+  its heap holds (512 KiB). A shared receive can take several buffers; a
+  shared send still takes one `SharedBuffer`.
 - One receiver a mailbox: a second task waiting on the same one -- or on the
   event it was made on -- is refused and said.
 - A module's events are not swept at its unload, as its mailboxes are: one

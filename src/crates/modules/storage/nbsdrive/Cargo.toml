@@ -13,6 +13,7 @@ name = "nbsdrive"
 
 [dependencies]
 kcore = { path = "../../../base/kcore" }
+ipc-buffer = { path = "../../../common/ipc/buffer" }
 nbsclient = { path = "../../../common/storage/nbsclient" }
 nbswire = { path = "../../../common/storage/nbswire" }
 # Its requests' records (`trace on nbs`).

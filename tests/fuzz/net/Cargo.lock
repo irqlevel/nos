@@ -439,19 +439,28 @@ version = "0.1.0"
 dependencies = [
  "events",
  "ffi",
+ "ipc-buffer",
  "ipcwire",
  "kcore",
 ]
 
 [[package]]
+name = "ipc-buffer"
+version = "0.1.0"
+
+[[package]]
 name = "ipcwire"
 version = "0.1.0"
+dependencies = [
+ "ipc-buffer",
+]
 
 [[package]]
 name = "kcore"
 version = "0.1.0"
 dependencies = [
  "ffi",
+ "ipc-buffer",
  "mgmtwire",
 ]
 
@@ -521,6 +530,7 @@ dependencies = [
  "ffi",
  "fs",
  "ipc",
+ "ipc-buffer",
  "ipcwire",
  "kcore",
  "kmod",

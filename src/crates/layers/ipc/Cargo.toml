@@ -15,5 +15,7 @@ ffi = { path = "../../base/ffi" }
 kcore = { path = "../../base/kcore" }
 # The events tasks wait on: a mailbox made on one signals it, and holds it.
 events = { path = "../../base/events" }
+# Shared message payloads, with no kernel in them.
+ipc-buffer = { path = "../../common/ipc/buffer" }
 # The head of a message routed to another host, which ipcnet reads.
 ipcwire = { path = "../../common/ipc/ipcwire" }

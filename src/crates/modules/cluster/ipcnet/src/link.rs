@@ -799,9 +799,8 @@ fn deliver(shared: &Shared, peer: &Peer, number: u16, m: ipcwire::Message) {
         add(&peer.counts.refused, 1);
         return;
     }
-    let pieces: Vec<&[u8]> = m.pieces.iter().map(|p| &p[..]).collect();
     add(&peer.counts.received, 1);
-    let why = match shared.router.deliver_remote(number, m.from, to, name, m.tag, m.reference, &pieces) {
+    let why = match shared.router.deliver_remote(number, m.from, to, name, m.tag, m.reference, &m.pieces) {
         Ok(()) => return,
         Err(kcore::ipc::Error::Full) => Bounce::Full,
         Err(kcore::ipc::Error::Gone) => Bounce::Gone,

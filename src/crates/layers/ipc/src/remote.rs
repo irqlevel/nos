@@ -238,20 +238,33 @@ fn deliver(rec: RemoteMonitor, reason: Reason) {
     push_kept(&watcher, down);
 }
 
-/// A routed message: the head, then `body`'s bytes, into the router.
-fn hand(router: &Arc<Mbox>, from: Addr, head: &route::Head<'_>, body: Option<&Payload>)
-    -> Result<(), Error>
+/// A routed message: the head in a piece of its own, then `body`'s shared
+/// buffers, into the router. A refusal hands the body back as it came.
+fn hand(router: &Arc<Mbox>, from: Addr, head: &route::Head<'_>, body: Option<Payload>)
+    -> Result<(), (Error, Option<Payload>)>
 {
-    let bytes = route::encode(head).map_err(|_| Error::Invalid)?;
-    let mut parts: Vec<&[u8]> = Vec::new();
-    let n = body.map_or(0, |b| b.pieces().count());
-    parts.try_reserve_exact(1 + n).map_err(|_| Error::NoMemory)?;
-    parts.push(&bytes);
-    if let Some(b) = body {
-        parts.extend(b.pieces());
+    let had_body = body.is_some();
+    let bytes = match route::encode(head) {
+        Ok(b) => b,
+        Err(_) => return Err((Error::Invalid, body)),
+    };
+    let payload = match body {
+        Some(body) => match body.prepend(bytes.to_vec(), MAX_PAYLOAD + route::HEAD) {
+            Ok(p) => p,
+            Err((e, body)) => return Err((e, Some(body))),
+        },
+        None => match Payload::from_buffer(crate::SharedBuffer::from_vec(bytes.to_vec())) {
+            Ok(p) => p,
+            Err(e) => return Err((e, None)),
+        },
+    };
+    match push(router, Message { from, tag: TAG_ROUTE, reference: 0, payload }) {
+        Ok(()) => Ok(()),
+        Err((e, msg)) => {
+            let payload = msg.into_payload();
+            Err((e, had_body.then(|| payload.without_head(route::HEAD))))
+        }
     }
-    let payload = Payload::gather_within(&parts, MAX_PAYLOAD + route::HEAD)?;
-    push(router, Message { from, tag: TAG_ROUTE, reference: 0, payload }).map_err(|(e, _)| e)
 }
 
 /// A message for the peer `host`, into the router -- its sender kept as one
@@ -280,13 +293,16 @@ pub(crate) fn send(from: Addr, router: Arc<Mbox>, host: u16, to: RemoteTo<'_>, t
         }
     }
     let head = route::Head { kind: route::SEND, peer: host, tag, to: wire_to, reference };
-    match hand(&router, from, &head, Some(&payload)) {
+    match hand(&router, from, &head, Some(payload)) {
         Ok(()) => {
             count(&STATS.sent);
             count(&STATS.routed);
             Ok(())
         }
-        Err(e) => Err((e, payload)),
+        Err((e, body)) => {
+            let Some(payload) = body else { panic!("ipc: a refused route lost its body's payload") };
+            Err((e, payload))
+        }
     }
 }
 
@@ -405,7 +421,7 @@ pub(crate) fn monitor(watcher: &Arc<Mbox>, target: Addr) -> Result<u64, Error> {
         };
         drop(rec);
         undo(watcher);
-        return Err(asked.err().unwrap_or(Error::Gone));
+        return Err(asked.err().map(|(e, _)| e).unwrap_or(Error::Gone));
     }
     Ok(id)
 }

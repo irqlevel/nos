@@ -60,8 +60,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipc-buffer"
+version = "0.1.0"
+
+[[package]]
 name = "ipcwire"
 version = "0.1.0"
+dependencies = [
+ "ipc-buffer",
+]
 
 [[package]]
 name = "members"

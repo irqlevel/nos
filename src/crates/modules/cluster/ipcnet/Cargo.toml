@@ -14,6 +14,8 @@ kcore = { path = "../../../base/kcore" }
 tls = { path = "../../../layers/tls", features = ["pinned"] }
 # The host's key and its certificate, made at the first start.
 web = { path = "../../../common/net/web" }
+# Shared message payloads.
+ipc-buffer = { path = "../../../common/ipc/buffer" }
 # What two hosts say inside their session.
 ipcwire = { path = "../../../common/ipc/ipcwire" }
 # An address read and printed, with its port (#99): the one copy of a quad

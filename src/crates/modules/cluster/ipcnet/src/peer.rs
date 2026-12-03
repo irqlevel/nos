@@ -18,6 +18,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
+use ipc_buffer::SharedBuffer;
 use ipcwire::Dest;
 use kcore::ipc::{Addr, Bounce, Mailbox, RemoteTo, TAG_BULK};
 use kcore::sync::Mutex;
@@ -69,7 +70,7 @@ pub struct OutMsg {
     pub to: Dest,
     pub tag: u32,
     pub reference: u64,
-    pub pieces: Vec<Vec<u8>>,
+    pub pieces: Vec<SharedBuffer>,
     pub skip: usize,
     pub len: usize,
 }

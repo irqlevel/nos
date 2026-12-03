@@ -606,7 +606,7 @@ impl Cs {
         let to = alloc::format!("{}@{}", CS_NAME, first.host);
         let tag = REQUEST | (m.tag & TAG_STRIPE);
         let sent = nbswire::relay_on(&req, &relay).is_some_and(|(_, bytes)| {
-            self.send_named(&to, tag, first.id, &bytes).is_ok()
+            self.send_named(&to, tag, first.id, &ipc_buffer::SharedBuffer::from_vec(bytes)).is_ok()
         });
         let counter = if sent { &self.passed_on } else { &self.not_passed };
         counter.set(counter.get() + 1);
@@ -619,10 +619,10 @@ impl Cs {
     /// answers went nowhere, and every write of a chain waited for its
     /// deadline -- nbs-test's slow-cs phase on the hardware, where the
     /// fuzzer's network had delivered by any name).
-    fn send_named(&self, name: &str, tag: u32, reference: u64, bytes: &[u8]) -> Result<(), Error> {
-        match self.mb.send_to(name, tag, reference, bytes) {
+    fn send_named(&self, name: &str, tag: u32, reference: u64, bytes: &ipc_buffer::SharedBuffer) -> Result<(), Error> {
+        match self.mb.send_shared_to(name, tag, reference, bytes) {
             Err(Error::NoRoute) => match name.split_once('@') {
-                Some((bare, _)) => self.mb.send_to(bare, tag, reference, bytes),
+                Some((bare, _)) => self.mb.send_shared_to(bare, tag, reference, bytes),
                 None => Err(Error::NoRoute),
             },
             r => r,
@@ -645,9 +645,10 @@ impl Cs {
             self.served.set(self.served.get() + 1);
         }
         let tag = ANSWER | (m.tag & TAG_STRIPE);
+        let bytes = ipc_buffer::SharedBuffer::from_vec(bytes);
         let sent = match to {
             Some(name) => self.send_named(name, tag, m.reference, &bytes),
-            None => self.mb.reply(m, tag, &bytes),
+            None => self.mb.reply_shared(m, tag, &bytes),
         };
         if sent.is_err() {
             self.answers_lost.set(self.answers_lost.get() + 1);
