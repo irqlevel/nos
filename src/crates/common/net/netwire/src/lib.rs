@@ -803,6 +803,34 @@ pub mod tcp {
 /// IPv6's header, and the chain of extension headers after it (RFC 8200).
 /// Nothing of nos's speaks it; the guests' switch reads it to tell whose a
 /// packet is, and answers one kind of it (`icmpv6`).
+/// A fingerprint shared by the stages of an IPv4 packet's way through the
+/// stack. Accepts the packet with or without its Ethernet header; 0 for
+/// another protocol. Only the header is read, never past 64 bytes.
+#[inline]
+pub fn trace_id(frame: &[u8]) -> u64 {
+    let direct = !frame.is_empty() && frame[0] >> 4 == 4 && {
+        let ihl = ip::header_len(frame);
+        let total = usize::from(ip::total_len(frame));
+        ihl != 0 && total >= ihl && total <= frame.len()
+    };
+    let packet = if direct {
+        frame
+    } else if frame.len() >= ETH_HDR_LEN && eth::ether_type(frame) == ETH_TYPE_IP {
+        &frame[ETH_HDR_LEN..]
+    } else {
+        frame
+    };
+    if packet.len() < IP_HDR_LEN || packet[0] >> 4 != 4 {
+        return 0;
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in packet.iter().take(64) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /* ---- a flow, as a box in the middle keeps it ---- */
 
 /// What NAT and a VM's firewall keep of a flow between its packets: what its

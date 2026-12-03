@@ -96,7 +96,7 @@ use hv::offload::{self, Partial, Rx, Takes, Tcp4};
 use kcore::consts::NS_PER_SEC;
 use kcore::net::{Inside, Nat, NatError, OneToOne};
 use kcore::sync::{IrqSpinLock, Mutex};
-use kcore::trace::{self, FwDeny, FwDir, FwWhy};
+use kcore::trace::{self, FwDeny, FwDir, FwWhy, VnetIoSpan, VnetIoStage};
 use kcore::vnic::{Attached, Vnic, VnicSink, BACKLOG};
 
 use netwire::{icmpv6, ipv6};
@@ -452,6 +452,20 @@ pub trait Carrier: Send + Sync {
     /// The IPv4 `packet` of network `vni` carried to the port at `to` on its
     /// host: whether it went. A guest's CPU's context: nothing may wait.
     fn carry(&self, vni: u32, to: u32, packet: &[u8]) -> bool;
+    /// A send of TCP over IPv4 cut and carried to `to`, with `judge` applied
+    /// to each frame as the ordinary path does. A carrier may gather the
+    /// frames for one submit; the default carries each on its own.
+    fn carry_tcp4(&self, vni: u32, to: u32, frame: &[u8], layout: Tcp4, judge: &mut dyn FnMut(&[u8]) -> bool) {
+        let mut seg = [0u8; offload::MAX_FRAME];
+        offload::segment_tcp4(frame, layout, &mut seg, &mut |f| {
+            if !judge(f) {
+                return;
+            }
+            let end = (netwire::ETH_HDR_LEN + usize::from(netwire::ip::total_len(&f[netwire::ETH_HDR_LEN..])))
+                .min(f.len());
+            self.carry(vni, to, &f[netwire::ETH_HDR_LEN..end]);
+        });
+    }
     /// The IPv4 `packet` a port here of network `vni` sent the world,
     /// carried to host `node` -- its public address's -- to go out there.
     /// A guest's CPU's context.
@@ -1974,6 +1988,27 @@ impl Ports {
                     return;
                 }
             }
+            /* A remote unicast's segments go to one host. Let its carrier
+             * submit them together; a moved or local port keeps the path
+             * below, whose destination may differ from segment to segment. */
+            let to = netwire::ip::dst(&frame[netwire::ETH_HDR_LEN..]);
+            let vni = group & VNI_MASK;
+            if self.port_by_ip(to).is_none() && self.moved_to(vni, to).is_none()
+                && vnet_ip(&frame[..6]) == Some(to)
+            {
+                if let Some(c) = self.carrier_now().filter(|c| c.elsewhere(vni, to)) {
+                    let mut span = VnetIoSpan::new(VnetIoStage::SwitchTx, 0,
+                        u32::try_from(frame.len()).unwrap_or(u32::MAX),
+                        u16::try_from(layout.frames(frame.len() - layout.headers())).unwrap_or(u16::MAX), 0,
+                        u8::try_from(from).unwrap_or(u8::MAX));
+                    if span.active() {
+                        span.set_id(netwire::trace_id(frame));
+                    }
+                    let mut judge = |f: &[u8]| self.judged(from, Dir::Out, f, false).is_some();
+                    c.carry_tcp4(vni, to, frame, layout, &mut judge);
+                    return;
+                }
+            }
             let mut seg = [0u8; FRAME];
             offload::segment_tcp4(frame, layout, &mut seg, &mut |f| self.forward(Some(from), f));
             return;
@@ -2232,6 +2267,11 @@ pub struct PortBackend {
 
 impl hv::nic::Backend for PortBackend {
     fn send(&mut self, frame: &[u8]) {
+        let mut span = VnetIoSpan::new(VnetIoStage::SwitchTx, 0,
+            u32::try_from(frame.len()).unwrap_or(u32::MAX), 1, 0, u8::try_from(self.port).unwrap_or(u8::MAX));
+        if span.active() {
+            span.set_id(netwire::trace_id(frame));
+        }
         self.ports.forward(Some(self.port), frame);
     }
 

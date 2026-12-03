@@ -353,6 +353,9 @@ pub mod net {
     }
 
     impl Nic {
+        pub fn with_ip(ip: u32) -> Option<Nic> {
+            crate::underlay::with_ip(ip).map(|handle| Nic { handle })
+        }
         pub fn from_handle(handle: usize) -> Option<Nic> {
             if handle == 0 { None } else { Some(Nic { handle }) }
         }
@@ -393,18 +396,31 @@ pub mod net {
             Ok(UdpListener { handle: self.handle, id })
         }
 
-        /// A frame out of the uplink: refused where it has no room. The
-        /// tunnel transmits with no lock of its own held.
-        pub fn transmit(&self, frame: NetFrame) -> bool {
+        pub fn is(&self, other: &Nic) -> bool {
+            self.handle == other.handle
+        }
+
+        /// Frames out of the uplink in one submission: refused where it has
+        /// no room. The tunnel transmits with no lock of its own held.
+        fn transmit_many(&self, frames: Vec<NetFrame>) -> usize {
             invariant!(crate::sync::held() == 0, "a transmit with {} of the kernel's locks held",
                        crate::sync::held());
-            let Some(u) = crate::underlay::get(self.handle) else { return false };
+            let Some(u) = crate::underlay::get(self.handle) else { return 0 };
+            u.submissions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if u.room.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-                return false;
+                return 0;
             }
-            u.sent.lock().unwrap_or_else(|e| e.into_inner()).push(frame.data().to_vec());
-            true
+            let mut sent = u.sent.lock().unwrap_or_else(|e| e.into_inner());
+            for frame in &frames {
+                sent.push(frame.data().to_vec());
+            }
+            frames.len()
         }
+
+        pub fn transmit(&self, frame: NetFrame) -> bool {
+            self.transmit_many(vec![frame]) == 1
+        }
+
         pub fn nat(&self) -> core::result::Result<Nat, NatError> {
             let on = crate::nat::kernel_net_nat_enable(0, self.handle);
             match on.code {
@@ -541,6 +557,47 @@ pub mod net {
         }
         pub fn set_len(&mut self, len: usize) {
             self.len = len.min(self.buf.len());
+        }
+    }
+
+    pub struct TxBatch<const N: usize> {
+        frames: Vec<NetFrame>,
+    }
+
+    impl<const N: usize> TxBatch<N> {
+        pub const fn new() -> Self {
+            Self { frames: Vec::new() }
+        }
+        pub fn is_full(&self) -> bool {
+            self.frames.len() >= N
+        }
+        pub fn len(&self) -> usize {
+            self.frames.len()
+        }
+        pub fn is_empty(&self) -> bool {
+            self.frames.is_empty()
+        }
+        pub fn push(&mut self, frame: NetFrame) -> bool {
+            if self.is_full() {
+                return false;
+            }
+            self.frames.push(frame);
+            true
+        }
+        pub fn clear(&mut self) {
+            self.frames.clear();
+        }
+        pub fn send(&mut self, nic: &Nic) -> usize {
+            nic.transmit_many(core::mem::take(&mut self.frames))
+        }
+        pub fn send_with_id(&mut self, nic: &Nic, _id: u64, _bytes: u32) -> usize {
+            self.send(nic)
+        }
+    }
+
+    impl<const N: usize> Drop for TxBatch<N> {
+        fn drop(&mut self) {
+            self.clear();
         }
     }
 

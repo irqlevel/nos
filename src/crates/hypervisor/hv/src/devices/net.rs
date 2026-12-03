@@ -30,6 +30,8 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use kcore::trace::{VnetIoSpan, VnetIoStage};
+
 use super::offload::{self, Offloads, Partial, Rx, Send as Sent, Takes, Tcp4, TxHeader};
 use super::pci::Identity;
 use super::virtio::{self, Asked, Broken, Queue, Raise, Room, Seg, Transport};
@@ -555,6 +557,7 @@ impl Net {
             Asked::Notify(queue) if Some(queue) == self.ctrl_queue() => self.control(mem, now),
             Asked::Notify(queue) if queue < 2 * self.data_pairs() && queue % 2 == 1 => {
                 self.stats.tx_notifies += 1;
+                let _span = VnetIoSpan::new(VnetIoStage::TxNotify, 0, 0, 1, queue / 2, 0);
                 self.send(mem, queue / 2)
             }
             /* Buffers posted for receiving: whatever is waiting can go. */
@@ -580,6 +583,7 @@ impl Net {
     /// pass's worth -- a queue's chains, and the frames and bytes of
     /// `TX_PASS_FRAMES` and `TX_PASS_BYTES`.
     fn send(&mut self, mem: &GuestMemory, pair: u16) -> Raise {
+        let mut span = VnetIoSpan::new(VnetIoStage::TxPass, 0, 0, 0, pair, 0);
         let queue = tx_queue(pair);
         self.tx_more &= !(1 << pair);
         if self.broken.is_some() {
@@ -634,6 +638,7 @@ impl Net {
                 }
             }
         }
+        span.set(u32::try_from(moved.bytes).unwrap_or(u32::MAX), u16::try_from(moved.frames).unwrap_or(u16::MAX));
         let wants = sent && self.transport.live(queue).map_or(false, |q| q.wants_interrupt(mem));
         if !wants {
             return Raise::default();
@@ -678,6 +683,11 @@ impl Net {
         let mut header = [0u8; HDR];
         header.copy_from_slice(&tx_buf[..HDR]);
         let header = TxHeader::parse(&header);
+        let mut span = VnetIoSpan::new(VnetIoStage::TxChain, 0,
+            u32::try_from(len).unwrap_or(u32::MAX), 0, pair, 0);
+        if span.active() {
+            span.set_id(netwire::trace_id(&tx_buf[hdr..len]));
+        }
         let frames = match offload::transmit(&header, &mut tx_buf[hdr..len], offloads) {
             Ok(Sent::Frame(frame, None)) => {
                 backend.send(frame);
@@ -698,6 +708,7 @@ impl Net {
                 0
             }
         };
+        span.set(u32::try_from(done).unwrap_or(u32::MAX), u16::try_from(frames).unwrap_or(u16::MAX));
         stats.sent += frames as u64;
         Moved { frames, bytes: done }
     }
@@ -770,6 +781,11 @@ impl Net {
             self.rx_buf[start..start + HDR].copy_from_slice(&header.bytes());
             let total = hdr + len;
             let pair = self.steer(&self.rx_buf[HDR_MRG..HDR_MRG + len]);
+            let mut span = VnetIoSpan::new(VnetIoStage::GuestRx, 0,
+                u32::try_from(len).unwrap_or(u32::MAX), 1, pair, 0);
+            if span.active() {
+                span.set_id(netwire::trace_id(&self.rx_buf[HDR_MRG..HDR_MRG + len]));
+            }
             let queue = rx_queue(pair);
             let mut segs = core::mem::take(&mut self.segs);
             let result = if merged {

@@ -105,6 +105,48 @@ pub fn emit<E: Event>(event: &E) {
     ffi::trace::kernel_tp_record(id_size, words[0], words[1], words[2], words[3], words[4]);
 }
 
+/// A timed stage of a packet's way between a guest and another host. The
+/// clock is read only with `vnet_io` on, and the record is emitted when the
+/// stage ends, including an early return. Nested stages include each other.
+pub struct VnetIoSpan {
+    event: VnetIo,
+    started: u64,
+}
+
+impl VnetIoSpan {
+    pub fn new(stage: VnetIoStage, id: u64, bytes: u32, frames: u16, pair: u16, port: u8) -> Self {
+        let started = if on::<VnetIo>() { crate::time::boot_time_ns() } else { 0 };
+        Self {
+            event: VnetIo { id, ns: 0, bytes, frames, pair, stage: stage as u8, port, _pad: [0; 2] },
+            started,
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        self.started != 0
+    }
+
+    pub fn set_id(&mut self, id: u64) {
+        self.event.id = id;
+    }
+
+    pub fn set(&mut self, bytes: u32, frames: u16) {
+        self.event.bytes = bytes;
+        self.event.frames = frames;
+    }
+}
+
+impl Drop for VnetIoSpan {
+    fn drop(&mut self) {
+        if !self.active() {
+            return;
+        }
+        let elapsed = crate::time::boot_time_ns().saturating_sub(self.started);
+        self.event.ns = u32::try_from(elapsed).unwrap_or(u32::MAX);
+        emit(&self.event);
+    }
+}
+
 /// The pid a record says the running task by: its own -- an interrupt's on
 /// a task's stack the task's -- or the kernel's none, `u32::MAX`, off one.
 /// What a site that records on its task's behalf puts in its payload.

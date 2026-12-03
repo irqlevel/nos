@@ -579,6 +579,22 @@ const Field TCP_LISTEN_FIELDS[] = {
     { "backlog", __builtin_offsetof(TcpListen, backlog), sizeof(u8), Kind::Unsigned, nullptr, 0 },
 };
 
+/* A packet's way between a guest and another host (vnetio). */
+static_assert(sizeof(VnetIo) <= TraceRing::PAYLOAD_BYTES, "a payload fits a slot");
+const char* const VNET_IO_STAGE[] = { "tx_notify", "tx_pass", "tx_chain", "switch_tx", "tunnel_tx", "seal",
+                                      "nic_tx", "nic_rx", "tunnel_rx", "open", "switch_rx", "guest_rx",
+                                      "platform_io", "platform_poll" };
+const Field VNET_IO_FIELDS[] = {
+    { "id", __builtin_offsetof(VnetIo, id), sizeof(u64), Kind::Hex, nullptr, 0 },
+    { "ns", __builtin_offsetof(VnetIo, ns), sizeof(u32), Kind::Ns, nullptr, 0 },
+    { "bytes", __builtin_offsetof(VnetIo, bytes), sizeof(u32), Kind::Unsigned, nullptr, 0 },
+    { "frames", __builtin_offsetof(VnetIo, frames), sizeof(u16), Kind::Unsigned, nullptr, 0 },
+    { "pair", __builtin_offsetof(VnetIo, pair), sizeof(u16), Kind::Unsigned, nullptr, 0 },
+    { "stage", __builtin_offsetof(VnetIo, stage), sizeof(u8), Kind::Enum, VNET_IO_STAGE,
+      sizeof(VNET_IO_STAGE) / sizeof(VNET_IO_STAGE[0]) },
+    { "port", __builtin_offsetof(VnetIo, port), sizeof(u8), Kind::Unsigned, nullptr, 0 },
+};
+
 /* ---- the firewalls' events ----
    A packet to or from a VM its firewall kept out, in the hv module's switch
    (modules/hypervisor/hv/src/net.rs), and a client the forward's relay held
@@ -1185,6 +1201,8 @@ const Event EVENTS[] = {
       TCP_OPEN_FIELDS },
     { "tcp_listen", "tcp", "a listener bound, a connection accepted, or an accept's timeout",
       sizeof(TcpListen), sizeof(TCP_LISTEN_FIELDS) / sizeof(TCP_LISTEN_FIELDS[0]), TCP_LISTEN_FIELDS },
+    { "vnet_io", "vnetio", "a stage of a packet's way between a guest and another host",
+      sizeof(VnetIo), sizeof(VNET_IO_FIELDS) / sizeof(VNET_IO_FIELDS[0]), VNET_IO_FIELDS },
 };
 static_assert(sizeof(EVENTS) / sizeof(EVENTS[0]) == COUNT, "every event has its description, in tp::Id's order");
 

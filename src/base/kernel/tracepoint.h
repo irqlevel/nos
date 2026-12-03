@@ -164,6 +164,9 @@ enum class Id : u16
     TcpOpen,
     TcpListen,
 
+    /* A packet's way between a guest and another host (group "vnetio"). */
+    VnetIo,
+
     Count
 };
 
@@ -1240,6 +1243,20 @@ struct IpcnetBounce
     u16 peer;
     u8 bulk;
     u8 why;
+};
+
+/* vnet_io: one stage of a packet's way between a guest and another host --
+   its fingerprint, how long the stage took, what it moved, and where. */
+struct VnetIo
+{
+    u64 id;
+    u32 ns;
+    u32 bytes;
+    u16 frames;
+    u16 pair;
+    u8 stage;
+    u8 port;
+    u8 pad[2];
 };
 
 /* ---- the sites ----

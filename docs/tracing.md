@@ -677,6 +677,42 @@ packet's way through, so nothing on that path costs anything, on or off.
 > trace show tunnel_key                      # the keys going round
 ```
 
+## A packet's way between a guest and another host
+
+Group `vnetio`: one `vnet_io` record for each timed stage of a packet's way.
+Every record has a `stage` and its `ns` -- how long that stage took, including
+locks, waits and nested stages. `bytes` and `frames` say what it moved, `pair`
+the virtio queue pair (or receive lane), and `port` the switch's port. The
+`id` is a fingerprint of the first 64 bytes of the IPv4 packet, shared by the
+stages that handle it; no packet bytes are recorded. The stages are:
+
+- `tx_notify`, `tx_pass`, `tx_chain`: the guest's notify, the pass that takes
+  its descriptors and the chain copied out of its memory;
+- `switch_tx`, `tunnel_tx`, `seal`, `nic_tx`: the switch, the whole tunnel
+  send, its encryption, and the physical NIC's queue and doorbell;
+- `nic_rx`, `tunnel_rx`, `open`, `switch_rx`, `guest_rx`: the UDP listener,
+  the whole tunnel receive, its decryption, delivery through the switch, and
+  the guest's receive buffers;
+- `platform_io`, `platform_poll`: the whole I/O access, including the wait
+  for the VM's platform lock, and the devices' round on the first vCPU.
+
+Nested stages include one another: `tunnel_tx` includes `seal`, and
+`tx_notify` includes the rest of the send. `nic_tx` is one record when a
+batch is handed over, not a record inside every `tunnel_tx`; a remote TCP
+burst's `switch_tx` covers its tunnel sends and the batch. A batched
+`nic_tx`'s `bytes` and `frames` cover the batch, and `id` is the last
+frame's fingerprint. Compare a stage with its parent before adding their
+times. The timestamp is read only while the event is on; off, a site is the
+usual `trace::on` check. A short window is enough at network rates: the ring
+holds only its newest records.
+
+```
+trace on vnetio
+# run iperf for a few seconds
+trace off vnetio
+trace dump file=/logs/vnetio.json
+```
+
 ## A migration's events
 
 Group `migrate`: a VM moved between hosts' hv ([Moving a VM to another

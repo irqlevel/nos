@@ -417,6 +417,24 @@ names! {
         NoHop = "no_hop",
     }
 
+    /// A stage of a packet's way between a guest and another host (`vnet_io`)
+    VnetIoStage {
+        TxNotify = "tx_notify",
+        TxPass = "tx_pass",
+        TxChain = "tx_chain",
+        SwitchTx = "switch_tx",
+        TunnelTx = "tunnel_tx",
+        Seal = "seal",
+        NicTx = "nic_tx",
+        NicRx = "nic_rx",
+        TunnelRx = "tunnel_rx",
+        Open = "open",
+        SwitchRx = "switch_rx",
+        GuestRx = "guest_rx",
+        PlatformIo = "platform_io",
+        PlatformPoll = "platform_poll",
+    }
+
     /// Which side of a migration a record is of (`mig_take`'s and
     /// `mig_end`'s `side`)
     MigSide {
@@ -1240,5 +1258,22 @@ events! {
         what: u8 as TcpListenWhat,
         backlog: u8,
         _pad: [u8; 3],
+    }
+
+    /// `vnet_io`: one stage of a packet's way between a guest and another host
+    VnetIo = 63, "vnet_io" {
+        /// A fingerprint of the IPv4 packet, shared by every stage that has it
+        id: u64,
+        /// How long the stage took, including the locks and work it nests
+        ns: u32,
+        /// Bytes and frames the stage moved
+        bytes: u32,
+        frames: u16,
+        /// The virtio queue pair, or the receive lane where that is meant
+        pair: u16,
+        stage: u8 as VnetIoStage,
+        /// The switch's port
+        port: u8,
+        _pad: [u8; 2],
     }
 }
