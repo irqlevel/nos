@@ -15,6 +15,7 @@ crate-type = ["staticlib"]
 [dependencies]
 kmod = { path = "../../../base/kmod" }
 kcore = { path = "../../../base/kcore" }
+ipc-buffer = { path = "../../../common/ipc/buffer" }
 nbscs = { path = "../../../common/storage/nbscs" }
 nbswire = { path = "../../../common/storage/nbswire" }
 # Its requests' records (`trace on nbs`).

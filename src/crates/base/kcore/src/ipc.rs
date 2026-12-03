@@ -14,12 +14,15 @@
 //! at its unload is closed after it, and said.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use ffi::ipc;
 
 use crate::events::SharedEvent;
 use crate::time::{boot_time_ns, Duration};
+
+pub use ipc_buffer::SharedBuffer;
 
 pub use ipc::{IPC_TAG_BOUNCED as TAG_BOUNCED, IPC_TAG_BULK as TAG_BULK, IPC_TAG_DOWN as TAG_DOWN,
               IPC_TAG_NAME_DOWN as TAG_NAME_DOWN, IPC_TAG_NAME_UP as TAG_NAME_UP, IPC_TAG_SYSTEM as TAG_SYSTEM,
@@ -306,6 +309,15 @@ pub struct Pieces {
     pub pieces: Vec<Vec<u8>>,
 }
 
+/// A message taken without copying its payload: the channel's shared buffers.
+pub struct SharedPieces {
+    pub from: Addr,
+    pub tag: u32,
+    pub reference: u64,
+    pub len: usize,
+    pub pieces: Vec<SharedBuffer>,
+}
+
 /// The largest piece `recv_pieces` is asked for: well under what one block
 /// of the kernel's heap gives (512 KiB).
 pub const PIECE_MAX: usize = 64 * 1024;
@@ -392,9 +404,34 @@ impl Mailbox {
         })
     }
 
+    /// Shared `data` to the mailbox at `to`, without copying its bytes: the
+    /// message takes its own strong reference.
+    pub fn send_shared(&self, to: Addr, tag: u32, reference: u64, data: &SharedBuffer) -> Result<(), Error> {
+        Error::from_code(unsafe {
+            ipc::kernel_ipc_send_shared(self.addr, to.0, core::ptr::null(), 0, tag, reference,
+                                        Arc::as_ptr(data.as_arc()) as *const u8)
+        })
+    }
+
+    /// Shared `data` to the mailbox `name` names, here or on a peer.
+    pub fn send_shared_to(&self, name: &str, tag: u32, reference: u64, data: &SharedBuffer) -> Result<(), Error> {
+        if name.is_empty() {
+            return Err(Error::Invalid);
+        }
+        Error::from_code(unsafe {
+            ipc::kernel_ipc_send_shared(self.addr, 0, name.as_ptr(), name.len(), tag, reference,
+                                        Arc::as_ptr(data.as_arc()) as *const u8)
+        })
+    }
+
     /// The answer to `msg`: to its sender, with its reference.
     pub fn reply(&self, msg: &Message, tag: u32, data: &[u8]) -> Result<(), Error> {
         self.send(msg.from, tag, msg.reference, data)
+    }
+
+    /// A shared answer to `msg`, without copying its bytes.
+    pub fn reply_shared(&self, msg: &Message, tag: u32, data: &SharedBuffer) -> Result<(), Error> {
+        self.send_shared(msg.from, tag, msg.reference, data)
     }
 
     /// The next message, waiting up to `timeout` for one: None when nothing
@@ -523,6 +560,44 @@ impl Mailbox {
         Some(Pieces { from: Addr(h.from), tag: h.tag, reference: h.reference, len, pieces })
     }
 
+    /// The next message in shared buffers, without copying its payload. None
+    /// when nothing came, it was closed, or no room was left for the pieces'
+    /// descriptors; in the last case the message stays first.
+    pub fn recv_shared(&self, timeout: Duration) -> Option<SharedPieces> {
+        let mut h = ipc::IpcHeader::default();
+        let mut ticket = 0u64;
+        let got = unsafe {
+            ipc::kernel_ipc_recv_shared(self.addr, timeout.as_nanos(), &mut h, core::ptr::null_mut(), 0, &mut ticket)
+        };
+        let count = usize::try_from(got).ok()?;
+        let mut raw: Vec<ipc::IpcSharedPiece> = Vec::new();
+        raw.try_reserve_exact(count).ok()?;
+        let mut pieces: Vec<SharedBuffer> = Vec::new();
+        pieces.try_reserve_exact(count).ok()?;
+        if count > 0 {
+            let wrote = unsafe {
+                ipc::kernel_ipc_recv_shared(self.addr, 0, &mut h, raw.as_mut_ptr(), count, &mut ticket)
+            };
+            if wrote < 0 || wrote as usize != count {
+                return None;
+            }
+            /* The kernel moved one strong reference into each entry. */
+            unsafe { raw.set_len(count) };
+        }
+        let mut valid = true;
+        for p in raw {
+            if p.data.is_null() {
+                valid = false;
+                continue;
+            }
+            pieces.push(SharedBuffer::from(unsafe { Arc::from_raw(p.data as *const Vec<u8>) }));
+        }
+        if !valid {
+            return None;
+        }
+        Some(SharedPieces { from: Addr(h.from), tag: h.tag, reference: h.reference, len: h.len as usize, pieces })
+    }
+
     /// The next message, if there is one.
     pub fn try_recv(&self) -> Option<Message> {
         self.recv(Duration::zero())
@@ -580,9 +655,10 @@ impl Mailbox {
     /// What the peer `peer` said -- from its mailbox `from`, the peer's own
     /// address of it -- delivered here: to `to` (an address here, host 0),
     /// or to the `Cluster` name `name` when one is given, its payload the
-    /// pieces `data` in order. `NotYours` for anything a peer may not reach.
+    /// shared pieces `data` in order, cloned without copying their bytes.
+    /// `NotYours` for anything a peer may not reach.
     pub fn deliver_remote(&self, peer: u16, from: u64, to: Addr, name: Option<&str>, tag: u32, reference: u64,
-                          data: &[&[u8]]) -> Result<(), Error> {
+                          data: &[SharedBuffer]) -> Result<(), Error> {
         let (np, nl) = match name {
             Some("") => return Err(Error::Invalid),
             Some(n) => (n.as_ptr(), n.len()),
@@ -591,10 +667,10 @@ impl Mailbox {
         if data.len() > ipc::IPC_PIECES_MAX {
             return Err(Error::TooLarge);
         }
-        let mut pieces: Vec<ipc::IpcPiece> = Vec::new();
+        let mut pieces: Vec<ipc::IpcSharedPiece> = Vec::new();
         pieces.try_reserve_exact(data.len()).map_err(|_| Error::NoMemory)?;
-        pieces.extend(data.iter().map(|d| ipc::IpcPiece { data: d.as_ptr(), len: d.len() }));
-        /* The name is its length's bytes, and each piece names its own */
+        pieces.extend(data.iter().map(|d| ipc::IpcSharedPiece { data: Arc::as_ptr(d.as_arc()) as *mut u8 }));
+        /* The name is its length's bytes, and each Arc is live for the call */
         Error::from_code(unsafe {
             ipc::kernel_ipc_deliver_remote(self.addr, u32::from(peer), from, to.0, np, nl, tag, reference,
                                            pieces.as_ptr(), pieces.len())

@@ -1,0 +1,8 @@
+[package]
+name = "ipc-buffer"
+version = "0.1.0"
+edition = "2021"
+
+# A shared message payload, with no kernel in it and no unsafe: the channel,
+# ipcnet, NBS and the host's fuzzers use the same ownership rules.
+[dependencies]

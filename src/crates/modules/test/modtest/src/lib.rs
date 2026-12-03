@@ -637,6 +637,22 @@ fn ipc(keep: &Mutex<Option<Mailbox>>) -> core::result::Result<(), &'static str> 
             return Err("an echo received in pieces");
         }
     }
+    /* A shared send and receive: the echo returns the very allocation, not a
+     * copy of its bytes, an empty one included. */
+    for n in [200_000, 0] {
+        let data = kcore::ipc::SharedBuffer::from_vec(pattern(n));
+        mb.send_shared(echo, 8, 100, &data).map_err(|_| "a shared send to kernel.echo")?;
+        let got = mb.recv_shared(Duration::from_secs(5)).ok_or("a shared echo")?;
+        if got.tag != 8 || got.reference != 100 || got.from != echo || got.len != n || got.pieces.len() != 1 {
+            return Err("a shared echo's header");
+        }
+        if got.pieces[0].as_slice() != data.as_slice() {
+            return Err("a shared echo's bytes");
+        }
+        if !got.pieces[0].same(&data) {
+            return Err("a shared echo copied its buffer");
+        }
+    }
     /* A message past one block of the heap, to a mailbox read with `recv`:
      * dropped, said in the log, and the next one taken -- left first, it
      * once wedged the mailbox, every later `recv` finding it again. A

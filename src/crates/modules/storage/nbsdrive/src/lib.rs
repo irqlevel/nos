@@ -403,7 +403,7 @@ impl Drive {
                     /* Not there now -- nbs-mds not loaded: asked again in a
                        second, as one not answered */
                     Out::Send { to: To::Mds, id, bytes } => {
-                        let _ = self.mb.send_to(MDS_NAME, TAG_ASK, id, &bytes);
+                        let _ = self.mb.send_shared_to(MDS_NAME, TAG_ASK, id, &ipc_buffer::SharedBuffer::from_vec(bytes));
                     }
                     Out::Send { to: To::Cs(cs), id, bytes } => {
                         let Some(host) = self.s.host_of(cs) else { continue };
@@ -413,7 +413,7 @@ impl Drive {
                             alloc::format!("{}@{}", CS_NAME, host)
                         };
                         nbstrace::sent(cs, &bytes);
-                        if let Err(e) = self.mb.send_to(&to, REQUEST, id, &bytes) {
+                        if let Err(e) = self.mb.send_shared_to(&to, REQUEST, id, &ipc_buffer::SharedBuffer::from_vec(bytes)) {
                             /* No such name or way: the cs is not there; the
                                way full: sent again in a moment */
                             let gone = matches!(e, Error::Gone | Error::NoRoute);

@@ -24,6 +24,7 @@ extern crate alloc;
 pub mod control;
 
 use alloc::vec::Vec;
+use ipc_buffer::SharedBuffer;
 
 /// The version a `Hello` says, and the one it must say.
 pub const VERSION: u16 = 1;
@@ -443,8 +444,8 @@ pub struct Message {
     pub from: u64,
     pub tag: u32,
     pub reference: u64,
-    /// Its bytes, in the pieces they came in: none larger than a frame.
-    pub pieces: Vec<Vec<u8>>,
+    /// Its bytes, in shared pieces as they came in: none larger than a frame.
+    pub pieces: Vec<SharedBuffer>,
 }
 
 impl Message {
@@ -533,7 +534,7 @@ impl Assembler {
                 if self.pieces >= self.max_pieces {
                     return Err(Error::Limit);
                 }
-                o.message.pieces.push(data.to_vec());
+                o.message.pieces.push(SharedBuffer::from_slice(data));
                 self.pieces += 1;
                 o.left -= data.len() as u32;
                 if o.left > 0 {

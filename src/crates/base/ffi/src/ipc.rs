@@ -107,13 +107,13 @@ pub const IPC_RECV_CLOSED: i64 = -3;
 /// or of a message that is no longer the one its ticket names.
 pub const IPC_RECV_STALE: i64 = -4;
 
-/// Bytes somewhere in the caller's memory: one piece of a payload given in
-/// several.
+/// An `Arc<Vec<u8>>`'s opaque pointer, from `Arc::as_ptr`/`into_raw` on both
+/// sides of this Rust module ABI. Sending and delivering clone it; receiving
+/// moves one strong reference into each entry. Its bytes are never copied.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct IpcPiece {
-    pub data: *const u8,
-    pub len: usize,
+pub struct IpcSharedPiece {
+    pub data: *mut u8,
 }
 
 /// The most pieces a payload is given in.
@@ -149,6 +149,11 @@ unsafe extern "C" {
     pub fn kernel_ipc_send(mbox: u64, to: u64, name: *const u8, name_len: usize, tag: u32, reference: u64,
                            data: *const u8, len: usize) -> i32;
 
+    /// The same, with `data` an `Arc<Vec<u8>>`'s opaque pointer: its strong
+    /// count is cloned into the message without copying its bytes.
+    pub fn kernel_ipc_send_shared(mbox: u64, to: u64, name: *const u8, name_len: usize, tag: u32, reference: u64,
+                                  data: *const u8) -> i32;
+
     /// The next message of `mbox`, waiting up to `timeout_ns` for one: its
     /// header into `header` and its payload into `buf` (`cap` bytes) --
     /// its length -- or one of the IPC_RECV_*. One task receives from a
@@ -166,6 +171,15 @@ unsafe extern "C" {
     /// IPC_RECV_CLOSED, IPC_RECV_STALE.
     pub fn kernel_ipc_recv_part(mbox: u64, timeout_ns: u64, header: *mut IpcHeader, buf: *mut u8, cap: usize,
                                 offset: u64, ticket: *mut u64) -> i64;
+
+    /// The next message as shared `Arc<Vec<u8>>` pieces, without copying its
+    /// bytes. With `pieces` null and `cap` 0, returns its piece count and sets
+    /// `ticket` (an empty message is taken at once). The caller then gives at
+    /// least that many entries and the same ticket: each gets one strong
+    /// reference, the message is taken, and the count is returned. Or one of
+    /// IPC_RECV_NONE, IPC_RECV_CLOSED, IPC_RECV_TOO_SMALL, IPC_RECV_STALE.
+    pub fn kernel_ipc_recv_shared(mbox: u64, timeout_ns: u64, header: *mut IpcHeader, pieces: *mut IpcSharedPiece,
+                                  cap: usize, ticket: *mut u64) -> i64;
 
     /// The task waiting in `kernel_ipc_recv` on `mbox` woken, with nothing:
     /// a module's way to tell its own server task to look at something else
@@ -207,11 +221,11 @@ unsafe extern "C" {
     /// A message come from the peer `peer`, the router's call: from its
     /// mailbox `from` (the peer's own address of it), to this host's mailbox
     /// `to` -- or, with `name_len` past 0, to the `Cluster` name `name` --
-    /// its payload the `count` pieces at `pieces`, copied in order.
-    /// Delivered to a `Cluster` name, or to a mailbox that has sent to that
-    /// peer; refused otherwise. ipc's `Error::code`.
+    /// its payload the `count` shared pieces at `pieces`, cloned in order
+    /// without copying their bytes. Delivered to a `Cluster` name, or to a
+    /// mailbox that has sent to that peer; refused otherwise. ipc's `Error::code`.
     pub fn kernel_ipc_deliver_remote(router: u64, peer: u32, from: u64, to: u64, name: *const u8, name_len: usize,
-                                     tag: u32, reference: u64, pieces: *const IpcPiece, count: usize) -> i32;
+                                     tag: u32, reference: u64, pieces: *const IpcSharedPiece, count: usize) -> i32;
 
     /// The peer `peer` says the mailbox a monitor of this host's watched has
     /// gone (`reason`, an IPC_DOWN_*): the monitor `id`'s Down delivered.

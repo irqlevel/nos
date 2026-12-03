@@ -1090,7 +1090,7 @@ fn check(w: &World<Wire>, sent: &[Sent], said: &[Msg], silent_since: Option<u64>
         let mut at = 0;
         let speakers: Vec<std::cell::Ref<'_, Speaker>> = w.peers.links.iter().map(|l| l.speaker.borrow()).collect();
         for g in speakers.iter().flat_map(|sp| sp.got.iter()).filter(|g| class_of(g.tag, g.reference) == class) {
-            let data: Vec<u8> = g.pieces.concat();
+            let data: Vec<u8> = g.pieces.iter().map(|p| &p[..]).collect::<Vec<_>>().concat();
             let Some(k) = mine[at..].iter().position(|m| m.tag == g.tag && m.reference == g.reference && m.data == data)
                 else {
                     panic!("invariant: the world got a message (tag {:x}, {} bytes) the sink never sent, or out of \

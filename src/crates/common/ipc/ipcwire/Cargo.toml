@@ -7,3 +7,4 @@ edition = "2021"
 # and messages put back together from them. No kernel in it and no unsafe:
 # the ipcnet module builds it, and the fuzzers on the host (tests/fuzz/ipc).
 [dependencies]
+ipc-buffer = { path = "../buffer" }

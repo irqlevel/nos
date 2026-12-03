@@ -31,6 +31,7 @@ use events::SharedEvent;
 use ffi::events as abi_ev;
 use ffi::ipc as abi;
 use ipc::{Addr, Bounce, Error, Limits, Mailbox, Payload, Reason, Scope, To};
+use ipc_buffer::SharedBuffer;
 use ipcwire as wire;
 use ipcwire::route;
 use kcore::time::Duration;
@@ -1223,11 +1224,12 @@ fn deliver_remote(m: &mut Model, r: &mut Input) {
             if by_name && name.is_empty() {
                 return;
             }
-            /* The data in pieces, as an assembled message has it */
-            let cuts = split(&data, r);
-            let pieces: Vec<abi::IpcPiece> = cuts.iter().map(|c| abi::IpcPiece { data: c.as_ptr(), len: c.len() })
-                .collect();
-            // SAFETY: the name is its length's bytes, and each piece names its own.
+            /* The data in shared pieces, as an assembled message has it */
+            let cuts: Vec<SharedBuffer> = split(&data, r).into_iter().map(|c| SharedBuffer::from_slice(c)).collect();
+            let pieces: Vec<abi::IpcSharedPiece> = cuts.iter().map(|c| abi::IpcSharedPiece {
+                data: Arc::as_ptr(c.as_arc()) as *mut u8,
+            }).collect();
+            // SAFETY: the name is its length's bytes, and every Arc is live for the call.
             let code = unsafe {
                 abi::kernel_ipc_deliver_remote(m.boxes[at].addr, u32::from(host), from, to, np, nl, tag, reference,
                                                pieces.as_ptr(), pieces.len())

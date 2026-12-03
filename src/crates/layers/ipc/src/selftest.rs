@@ -65,6 +65,20 @@ fn order_and_sizes() {
     check(Payload::gather(&parts).err() == Some(Error::TooLarge), "a payload past the most");
     let parts = [&b"ab"[..], &b""[..], &b"cde"[..]];
     check(Payload::gather(&parts).is_ok_and(|p| p.equals(b"abcde")), "a gathered payload");
+    let shared = super::SharedBuffer::from_vec(pattern(8192, 9));
+    let routed = Payload::from_buffer(shared.clone()).and_then(|p| {
+        p.prepend(b"route".to_vec(), super::MAX_PAYLOAD + 5).map_err(|e| e.0)
+    });
+    check(routed.is_ok(), "a shared payload with a route head");
+    if let Ok(routed) = routed {
+        let restored = routed.without_head(5);
+        check(restored.equals(shared.as_slice()), "a route head taken off a shared payload");
+        check(restored.into_shared()[0].same(&shared), "routing copied a shared payload");
+    }
+    let mut changed = shared.clone();
+    changed.as_mut_slice()[0] = 0xFF;
+    check(shared.as_slice()[0] == 9 && changed.as_slice()[0] == 0xFF, "a shared buffer changed copy-on-write");
+    check(!changed.same(&shared) && changed.strong_count() == 1, "a shared buffer made unique before a write");
 }
 
 fn limits() {

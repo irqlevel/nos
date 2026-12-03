@@ -12,8 +12,9 @@
 //! `Gone`, never another's. A **name** is a mailbox's, unique on the host,
 //! and goes when the mailbox does. A **message** is who sent it, a tag the
 //! protocol defines, a reference that says which request a reply answers,
-//! and a payload of up to `MAX_PAYLOAD` bytes in pieces of a page, so that
-//! no allocation of the channel's is larger than a page. A **monitor** says
+//! and a payload of up to `MAX_PAYLOAD` bytes in shared buffers: the
+//! channel's own copies are in pieces of a page, an owned buffer keeps its
+//! allocation. A **monitor** says
 //! once, with a `Down`, when a mailbox it watches is gone; a **watch** says
 //! when names under a prefix come and go.
 //!
@@ -61,6 +62,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use events::SharedEvent;
+use ipc_buffer::SharedBuffer;
 use kcore::klog;
 use kcore::once::OnceBox;
 use kcore::sync::Mutex;
@@ -75,7 +77,7 @@ pub const NAME_MAX: usize = 48;
 /// A message's payload, at most: a guest's largest disk request is 256 KiB
 /// (`blk::REQUEST_BYTES`), with room to spare.
 pub const MAX_PAYLOAD: usize = 1 << 20;
-/// A payload's piece: no allocation of a payload is larger than this.
+/// A piece of a payload the channel copies from a borrowed buffer.
 pub const PIECE: usize = 4096;
 /// What a mailbox's limits may be, at most.
 pub const MAX_QUEUE_MESSAGES: u32 = 4096;
@@ -343,10 +345,12 @@ fn owner_namespace(owner: &Owner) -> &str {
     name.split('-').next().unwrap_or(name)
 }
 
-/// A message's bytes, in pieces of `PIECE` -- the last one shorter.
+/// A message's bytes, shared between its channel, router and receiver. The
+/// channel's own copies are in pieces of `PIECE`; an owned buffer sent by a
+/// module keeps its original allocation.
 pub struct Payload {
     len: usize,
-    pieces: Vec<Box<[u8]>>,
+    pieces: Vec<SharedBuffer>,
 }
 
 impl Payload {
@@ -375,7 +379,7 @@ impl Payload {
         if len > limit {
             return Err(Error::TooLarge);
         }
-        let mut pieces: Vec<Box<[u8]>> = Vec::new();
+        let mut pieces: Vec<SharedBuffer> = Vec::new();
         pieces.try_reserve_exact(len.div_ceil(PIECE)).map_err(|_| Error::NoMemory)?;
         let mut piece: Vec<u8> = Vec::new();
         let mut want = 0usize;
@@ -392,12 +396,74 @@ impl Payload {
                 rest = &rest[take..];
                 done += take;
                 if piece.len() == want {
-                    pieces.push(core::mem::take(&mut piece).into_boxed_slice());
+                    pieces.push(SharedBuffer::from_vec(core::mem::take(&mut piece)));
                     want = 0;
                 }
             }
         }
         Ok(Payload { len, pieces })
+    }
+
+    /// One shared buffer, its bytes moved with it rather than copied.
+    pub(crate) fn from_buffer(data: SharedBuffer) -> Result<Payload, Error> {
+        if data.len() > MAX_PAYLOAD {
+            return Err(Error::TooLarge);
+        }
+        let mut pieces = Vec::new();
+        pieces.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+        let len = data.len();
+        pieces.push(data);
+        Ok(Payload { len, pieces })
+    }
+
+    /// Shared parts, checked as one payload and moved without copying bytes.
+    pub(crate) fn from_shared(parts: Vec<SharedBuffer>) -> Result<Payload, Error> {
+        let mut len = 0usize;
+        for p in &parts {
+            len = len.checked_add(p.len()).ok_or(Error::TooLarge)?;
+            if len > MAX_PAYLOAD {
+                return Err(Error::TooLarge);
+            }
+        }
+        Ok(Payload { len, pieces: parts })
+    }
+
+    /// `head` before this payload, without copying its bytes. On failure the
+    /// payload is handed back unchanged for its sender to try again.
+    pub(crate) fn prepend(mut self, head: Vec<u8>, limit: usize) -> Result<Payload, (Error, Payload)> {
+        let Some(len) = head.len().checked_add(self.len) else { return Err((Error::TooLarge, self)) };
+        if len > limit {
+            return Err((Error::TooLarge, self));
+        }
+        if self.pieces.try_reserve(1).is_err() {
+            return Err((Error::NoMemory, self));
+        }
+        self.pieces.insert(0, SharedBuffer::from_vec(head));
+        self.len = len;
+        Ok(self)
+    }
+
+    /// The payload after `head` bytes, used to undo `prepend` when a router
+    /// cannot take the message. Its route head is one whole piece, so this
+    /// only moves buffers in the ordinary case.
+    pub(crate) fn without_head(mut self, head: usize) -> Payload {
+        let mut left = head.min(self.len);
+        self.len -= left;
+        while left > 0 {
+            let n = left.min(self.pieces[0].len());
+            left -= n;
+            if n == self.pieces[0].len() {
+                self.pieces.remove(0);
+            } else {
+                self.pieces[0] = SharedBuffer::from_vec(self.pieces[0].as_slice()[n..].to_vec());
+            }
+        }
+        self
+    }
+
+    /// The shared buffers, moved out of the message taken off its queue.
+    pub(crate) fn into_shared(self) -> Vec<SharedBuffer> {
+        self.pieces
     }
 
     pub fn len(&self) -> usize {
@@ -463,7 +529,7 @@ impl Payload {
     fn overwrite(&mut self, data: &[u8]) {
         if let Some(p) = self.pieces.first_mut() {
             let n = data.len().min(p.len());
-            p[..n].copy_from_slice(&data[..n]);
+            p.as_mut_slice()[..n].copy_from_slice(&data[..n]);
         }
     }
 }
@@ -1045,6 +1111,50 @@ pub(crate) fn wait_part(mbox: &Mbox, timeout: Duration, offset: usize, out: &mut
         got => Some(got),
     };
     look_and_wait(mbox, deadline, look).unwrap_or(Part::Nothing)
+}
+
+/// A shared receive: first the message's shape, then its buffers moved to
+/// the receiver. The ticket holds both calls to the same queue entry.
+pub(crate) enum SharedParts {
+    Message(Message),
+    Need { from: Addr, tag: u32, reference: u64, len: usize, pieces: usize },
+    TooSmall,
+    Nothing,
+    Closed,
+    Stale,
+}
+
+fn take_shared(mbox: &Mbox, query: bool, cap: usize, ticket: &mut u64) -> SharedParts {
+    let mut i = mbox.inner.lock();
+    let Some(front) = i.queue.front() else {
+        return if i.closed { SharedParts::Closed } else { SharedParts::Nothing };
+    };
+    if query {
+        *ticket = i.received;
+    } else if *ticket != i.received {
+        return SharedParts::Stale;
+    }
+    let pieces = front.payload.pieces.len();
+    if cap < pieces {
+        if !query {
+            return SharedParts::TooSmall;
+        }
+        return SharedParts::Need { from: front.from, tag: front.tag, reference: front.reference,
+                                   len: front.payload.len(), pieces };
+    }
+    let Some(msg) = pop_front(&mut i) else { return SharedParts::Nothing };
+    drop(i);
+    count(&STATS.received);
+    SharedParts::Message(msg)
+}
+
+pub(crate) fn wait_shared(mbox: &Mbox, timeout: Duration, query: bool, cap: usize, ticket: &mut u64) -> SharedParts {
+    let deadline = if query { boot_time_ns().saturating_add(timeout.as_nanos()) } else { boot_time_ns() };
+    let look = || match take_shared(mbox, query, cap, ticket) {
+        SharedParts::Nothing => None,
+        got => Some(got),
+    };
+    look_and_wait(mbox, deadline, look).unwrap_or(SharedParts::Nothing)
 }
 
 /// `take`, waiting up to `timeout` for one.
