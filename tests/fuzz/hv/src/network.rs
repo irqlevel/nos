@@ -251,7 +251,7 @@ pub mod net {
     /// hv's switch, and what it carries by, as `tunnel.rs` names them:
     /// `crate::net` is the switch in the module, and `kcore::net` here --
     /// one path for the two.
-    pub use crate::switch::{Carrier, Switch};
+    pub(crate) use crate::switch::{Carrier, GroBatch, Switch};
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]
@@ -414,7 +414,24 @@ pub mod net {
             for frame in &frames {
                 sent.push(frame.data().to_vec());
             }
+            let _ = u.room.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
+                                        |room| Some(room.saturating_sub(frames.len())));
             frames.len()
+        }
+
+        fn transmit_some(&self, mut frames: Vec<NetFrame>) -> (usize, usize, Vec<NetFrame>) {
+            invariant!(crate::sync::held() == 0, "a transmit with {} of the kernel's locks held",
+                       crate::sync::held());
+            let Some(u) = crate::underlay::get(self.handle) else { return (0, 0, frames) };
+            u.submissions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let room = u.room.load(std::sync::atomic::Ordering::Relaxed);
+            let taken = frames.len().min(room);
+            let mut sent = u.sent.lock().unwrap_or_else(|e| e.into_inner());
+            for frame in frames.drain(..taken) {
+                sent.push(frame.data().to_vec());
+            }
+            u.room.fetch_sub(taken, std::sync::atomic::Ordering::Relaxed);
+            (taken, taken, frames)
         }
 
         pub fn transmit(&self, frame: NetFrame) -> bool {
@@ -504,6 +521,21 @@ pub mod net {
         }
     }
 
+    /// The target has one serial receive pass, so one value stands in for
+    /// the kernel's per-lane ones. Sync is sound only under that serial turn.
+    pub struct RxOwned<T>(std::cell::UnsafeCell<T>);
+    unsafe impl<T> Sync for RxOwned<T> {}
+
+    impl<T> RxOwned<T> {
+        pub fn from_fn(make: impl Fn() -> T) -> RxOwned<T> {
+            RxOwned(std::cell::UnsafeCell::new(make()))
+        }
+
+        pub fn get<'a>(&'a self, _rx: &'a mut RxContext) -> &'a mut T {
+            unsafe { &mut *self.0.get() }
+        }
+    }
+
     /// A port listened on: given back when dropped -- which waits out a
     /// receive still running, so never with a lock.
     pub struct UdpListener {
@@ -568,6 +600,11 @@ pub mod net {
         pub const fn new() -> Self {
             Self { frames: Vec::new() }
         }
+        /// # Safety
+        /// The pointer is valid for writes and no initialized batch exists there.
+        pub unsafe fn init(ptr: *mut Self) {
+            unsafe { ptr.write_bytes(0, 1) }
+        }
         pub fn is_full(&self) -> bool {
             self.frames.len() >= N
         }
@@ -592,6 +629,17 @@ pub mod net {
         }
         pub fn send_with_id(&mut self, nic: &Nic, _id: u64, _bytes: u32) -> usize {
             self.send(nic)
+        }
+        pub fn send_some(&mut self, nic: &Nic) -> (usize, usize) {
+            let (taken, queued, left) = nic.transmit_some(core::mem::take(&mut self.frames));
+            self.frames = left;
+            (taken, queued)
+        }
+        pub fn send_some_with_id(&mut self, nic: &Nic, _id: u64, _bytes: u32) -> (usize, usize) {
+            self.send_some(nic)
+        }
+        pub fn bytes(&self) -> u32 {
+            self.frames.iter().fold(0u32, |total, frame| total.saturating_add(frame.len() as u32))
         }
     }
 

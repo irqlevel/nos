@@ -956,6 +956,38 @@ fn identity(r: &mut Input, n: usize, host: u32) -> Identity {
     who
 }
 
+/// A large send to a remote port is judged once and never reaches the
+/// carrier when its outbound firewall refuses it.
+fn remote_offloaded_denied(r: &mut Input, tunnel: &Arc<Tunnel>) {
+    network::reset();
+    let sw = Switch::new().expect("a switch for a refused remote send");
+    let mut rules = firewall::Rules::DEFAULT;
+    rules.inbound = firewall::Action::Deny;
+    rules.outbound = firewall::Action::Deny;
+    sw.install(DENY_ALL, &rules).expect("the denying place");
+    let who = Identity { ip: NETS[0].net + 250, vni: NETS[0].vni, net: NETS[0].net,
+                         prefix: NETS[0].prefix, mtu: NETS[0].mtu, out: true };
+    let vm = Arc::new(Shared::default());
+    let p = sw.claim_vnet(&vm, &who, DENY_ALL).expect("a remote-sending port");
+    let mut backend = sw.backend(p);
+    let to = REMOTE[0].1;
+    let mss = 1360;
+    let mut frame = crate::offloadmodel::build(r, 6, 20, 20, 4000, 0x0800, 0x4000, 0x18, true);
+    frame[..6].copy_from_slice(&mac_for(to));
+    frame[6..12].copy_from_slice(&mac_for(who.ip));
+    frame[ETH + 12..ETH + 16].copy_from_slice(&who.ip.to_be_bytes());
+    frame[ETH + 16..ETH + 20].copy_from_slice(&to.to_be_bytes());
+    let layout = offload::check_tcp4(&frame, mss).expect("a valid large send");
+    let before = sw.counts(p).denied_out;
+    sw.carrier(Some(tunnel.clone()));
+    backend.send_tcp4(&frame, layout);
+    invariant!(sw.counts(p).denied_out == before + 1, "a refused large send was not judged exactly once");
+    invariant!(tunnel.carried.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+               "a refused large send reached the remote carrier");
+    invariant!(tunnel.carried_on.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+               "a refused large send reached the public carrier");
+}
+
 /// The switch's cluster networks against the model.
 pub fn vnetswitch_target(r: &mut Input) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1113,12 +1145,16 @@ pub fn vnetswitch_target(r: &mut Input) {
                 } else {
                     i.ip
                 };
-                let data: Vec<u8> = (0..r.below(80)).map(|k| k as u8).collect();
-                let packet = ipv4(from, to, 17, r.u16(), 0, &udp(5000, 7, &data));
                 /* A port moved away first -- carried on to its host -- then
                  * one here */
                 let moved = m.moved_to(vni, to);
                 let here = m.port_at(to).filter(|&k| m.vnet(k).is_some_and(|o| o.vni == vni));
+                if moved.is_none() && here == Some(q) && r.u8() < 96 {
+                    tunnel_gro(r, &sw, &mut m, &mut backends, q, vni, from, to);
+                    continue;
+                }
+                let data: Vec<u8> = (0..r.below(80)).map(|k| k as u8).collect();
+                let packet = ipv4(from, to, 17, r.u16(), 0, &udp(5000, 7, &data));
                 let got = sw.from_tunnel(vni, &packet);
                 invariant!(got == (moved.is_some() || here.is_some()), "a packet out of the tunnel for {:#x} of \
                            network {} taken {}, the model's {:?} here, {:?} moved", to, vni, got, here, moved);
@@ -1238,6 +1274,7 @@ pub fn vnetswitch_target(r: &mut Input) {
         invariant!((arps, echoes) == (m.arps, m.echoes), "ARPs {} and echoes {} answered, the model {} and {}", arps,
                    echoes, m.arps, m.echoes);
     }
+    remote_offloaded_denied(r, &tunnel);
 }
 
 /// A send of port `p`'s guest that it left the switch to finish -- a
@@ -1308,6 +1345,62 @@ fn send_offloaded(r: &mut Input, m: &mut Model, backends: &mut [Option<switch::P
     }
     if let Some(b) = backends[p].as_mut() {
         b.send_tcp4(&f, layout);
+    }
+}
+
+/// A burst of valid, contiguous TCP segments out of the tunnel. The model
+/// independently joins them when the guest takes sends whole; otherwise the
+/// guest must see exactly the segments that arrived.
+fn tunnel_gro(r: &mut Input, sw: &Switch, m: &mut Model, backends: &mut [Option<switch::PortBackend>], q: usize,
+              vni: u32, from: u32, to: u32) {
+    let mode = r.u8() % 6;
+    let mss = r.pick(&[256usize, 1360]);
+    let payload = if mode == 1 { 3 * mss } else if mode < 3 { 2 * mss } else { r.pick(&[4000usize, 20_000]) };
+    let flags = if mode == 0 { 0x10 } else { 0x18 };
+    let mut frame = crate::offloadmodel::build(r, 6, 20, 20, payload, 0x0800, 0x4000, flags, true);
+    frame[ETH + 12..ETH + 16].copy_from_slice(&from.to_be_bytes());
+    frame[ETH + 16..ETH + 20].copy_from_slice(&to.to_be_bytes());
+    let Ok(layout) = offload::check_tcp4(&frame, mss) else { return };
+    let mut segments = crate::offloadmodel::cut(&frame, mss).expect("the model cuts the TCP send");
+    invariant!(layout.frames(payload) == segments.len(), "the model's segment count differs");
+    if mode < 3 {
+        if let Some(backend) = backends[q].as_mut() {
+            backend.takes(offload::Takes { partial: true, whole: true });
+        }
+        m.ports[q].takes_partial = true;
+        m.ports[q].takes_whole = true;
+    }
+    if mode == 1 {
+        segments.swap(0, 1);
+    } else if mode == 2 {
+        /* The first TCP checksum is wrong: nothing may be coalesced. */
+        segments[0][ETH + 20 + 16] ^= 1;
+    }
+    let expected: Vec<Vec<u8>> = segments.iter().map(|segment| eth(mac_for(to), mac_for(from), 0x0800, &segment[ETH..]))
+        .collect();
+    let mut gro = switch::GroBatch::new().expect("GRO room");
+    for segment in &segments {
+        invariant!(sw.from_tunnel_gro(vni, &segment[ETH..], &mut gro), "a GRO segment's port not taken");
+    }
+    sw.finish_tunnel_batch(&mut gro);
+
+    let port = &m.ports[q];
+    let wholes = port.queue.iter().filter(|(_, kind)| *kind == Kind::Whole).count();
+    let whole = expected.len() > 1 && mode != 1 && mode != 2 && port.takes_whole && port.queue.len() < INBOX
+        && wholes < WHOLE;
+    if whole {
+        let joined = crate::offloadmodel::join(&expected);
+        if m.judged(q, false, &joined) {
+            seen(Seen::FromTunnel);
+            m.deliver(q, joined, Kind::Whole);
+        }
+    } else {
+        for frame in expected {
+            if m.judged(q, false, &frame) {
+                seen(Seen::FromTunnel);
+                m.deliver(q, frame, Kind::Done);
+            }
+        }
     }
 }
 

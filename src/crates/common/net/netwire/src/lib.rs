@@ -808,7 +808,7 @@ pub mod tcp {
 /// another protocol. Only the header is read, never past 64 bytes.
 #[inline]
 pub fn trace_id(frame: &[u8]) -> u64 {
-    let direct = !frame.is_empty() && frame[0] >> 4 == 4 && {
+    let direct = frame.len() >= IP_HDR_LEN && frame[0] >> 4 == 4 && {
         let ihl = ip::header_len(frame);
         let total = usize::from(ip::total_len(frame));
         ihl != 0 && total >= ihl && total <= frame.len()

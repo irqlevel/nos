@@ -8,6 +8,7 @@
 //! reading is a load.
 
 use alloc::boxed::Box;
+use crate::const_init::ConstInit;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
@@ -78,6 +79,10 @@ pub struct OnceBox<T> {
     _owns: PhantomData<Box<T>>,
 }
 
+impl<T> ConstInit for OnceBox<T> {
+    const INIT: Self = OnceBox::new();
+}
+
 /* An `AtomicPtr` is `Sync` whatever it points at; what it points at here is
  * shared by `get` and moved in by whoever makes it. */
 unsafe impl<T: Send + Sync> Sync for OnceBox<T> {}
@@ -93,6 +98,22 @@ impl<T> OnceBox<T> {
         /* Null, or the box `get_or_try_init` leaked into it for as long as
          * `self` lives. */
         unsafe { self.ptr.load(Ordering::Acquire).as_ref() }
+    }
+
+    /// The same, mutable while this OnceBox is exclusively borrowed.
+    #[inline]
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        unsafe { self.ptr.load(Ordering::Acquire).as_mut() }
+    }
+
+    /// The value taken out, leaving this OnceBox empty. It can then be
+    /// initialized again, with no copy of the value made.
+    pub fn take(&mut self) -> Option<Box<T>> {
+        let raw = self.ptr.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if raw.is_null() {
+            return None;
+        }
+        Some(unsafe { Box::from_raw(raw) })
     }
 
     /// The one there is, made by `make` if there is none yet. `None` only

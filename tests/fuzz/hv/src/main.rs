@@ -93,6 +93,12 @@ pub use devices::offload;
 pub use netwire as wire;
 #[path = "../../../../src/crates/base/kcore/src/pod.rs"]
 pub mod pod;
+#[path = "../../../../src/crates/base/kcore/src/const_init.rs"]
+pub mod const_init;
+#[path = "../../../../src/crates/base/kcore/src/percpu.rs"]
+pub mod percpu;
+#[path = "../../../../src/crates/base/kcore/src/once.rs"]
+pub mod once;
 mod cpu;
 pub use cpu::{machine, svm, vm, x86, Caps, Error, Ext, Result, Vendor};
 pub mod memory;

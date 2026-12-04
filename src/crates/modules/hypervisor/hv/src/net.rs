@@ -449,6 +449,11 @@ impl Bindings {
 pub trait Carrier: Send + Sync {
     /// Whether `addr`, of network `vni`, is a port on another host.
     fn elsewhere(&self, vni: u32, addr: u32) -> bool;
+    /// Whether a guest's next send can be accepted whole rather than dropped
+    /// for want of room. A guest's CPU's context: nothing may wait.
+    fn tx_ready(&self) -> bool {
+        true
+    }
     /// The IPv4 `packet` of network `vni` carried to the port at `to` on its
     /// host: whether it went. A guest's CPU's context: nothing may wait.
     fn carry(&self, vni: u32, to: u32, packet: &[u8]) -> bool;
@@ -612,6 +617,10 @@ struct Inbox {
 }
 
 impl Inbox {
+    fn whole_room(&self) -> bool {
+        self.count < INBOX_FRAMES && self.free_sends != 0 && self.sends.len() >= WHOLE_SENDS
+    }
+
     /// Empty, every room for a whole send free.
     fn clear(&mut self) {
         self.head = 0;
@@ -1015,6 +1024,116 @@ impl For {
             && self.group.is_none_or(|g| p.group.load(Ordering::Relaxed) == g)
             && self.ip.is_none_or(|ip| p.ip.load(Ordering::Relaxed) == ip)
             && self.claim.is_none_or(|c| c == inbox.claim)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Gro {
+    port: usize,
+    group: u32,
+    ip: u32,
+    layout: Tcp4,
+    next_sequence: u32,
+    next_id: u16,
+    segments: usize,
+    last_flags: u8,
+    full: bool,
+}
+
+/// One receive lane's coalescing state. Its buffer is reserved when the
+/// listener is made, never on the packet path, and every batch is flushed by
+/// its end, so no flow or packet is held past it.
+pub(crate) struct GroBatch {
+    frame: Vec<u8>,
+    pending: Option<Gro>,
+}
+
+impl GroBatch {
+    pub(crate) fn new() -> Option<GroBatch> {
+        let mut frame = Vec::new();
+        frame.try_reserve_exact(SEND).ok()?;
+        Some(GroBatch { frame, pending: None })
+    }
+
+    fn flush(&mut self, ports: &Ports) {
+        let Some(g) = self.pending.take() else {
+            self.frame.clear();
+            return;
+        };
+        let to = |claim| For { group: Some(g.group), ip: Some(g.ip), claim: Some(claim) };
+        if g.segments == 1 {
+            if let Some(claim) = ports.judged(g.port, Dir::In, &self.frame, false) {
+                ports.deliver(g.port, &self.frame, to(claim));
+            }
+        } else {
+            let mut fallback = !offload::finish_gro(&mut self.frame, g.layout, g.last_flags);
+            if !fallback {
+                if ports.may_deliver_whole(g.port) {
+                    if let Some(claim) = ports.judged(g.port, Dir::In, &self.frame, true) {
+                        fallback = !ports.deliver_whole(g.port, &self.frame, g.layout, to(claim));
+                    }
+                } else {
+                    fallback = true;
+                }
+            }
+            if fallback {
+                let mut seg = [0u8; FRAME];
+                offload::segment_tcp4(&self.frame, g.layout, &mut seg, &mut |frame| {
+                    if let Some(claim) = ports.judged(g.port, Dir::In, frame, false) {
+                        ports.deliver(g.port, frame, to(claim));
+                    }
+                });
+            }
+        }
+        self.frame.clear();
+    }
+
+    fn push(&mut self, ports: &Ports, port: usize, group: u32, ip: u32, frame: &[u8]) {
+        let Some(part) = offload::parse_gro(frame) else {
+            self.flush(ports);
+            if let Some(claim) = ports.judged(port, Dir::In, frame, false) {
+                ports.deliver(port, frame, For { group: Some(group), ip: Some(ip), claim: Some(claim) });
+            }
+            return;
+        };
+        let last = offload::gro_last(part.flags);
+        let append = self.pending.filter(|g| {
+            g.port == port && g.full && self.frame.len() + part.payload.len() <= SEND
+                && offload::gro_appendable(&self.frame, g.layout, frame, &part, g.next_sequence, g.next_id)
+        });
+        if let Some(mut g) = append {
+            self.frame.extend_from_slice(part.payload);
+            g.next_sequence = part.sequence.wrapping_add(part.payload.len() as u32);
+            g.next_id = part.id.wrapping_add(1);
+            g.segments += 1;
+            g.full = part.payload.len() == g.layout.mss();
+            g.last_flags = part.flags;
+            g.ip = ip;
+            self.pending = Some(g);
+        } else {
+            self.flush(ports);
+            if last {
+                if let Some(claim) = ports.judged(port, Dir::In, frame, false) {
+                    ports.deliver(port, frame, For { group: Some(group), ip: Some(ip), claim: Some(claim) });
+                }
+                return;
+            }
+            self.frame.extend_from_slice(frame);
+            self.pending = Some(Gro {
+                port,
+                group,
+                ip,
+                layout: part.layout,
+                next_sequence: part.sequence.wrapping_add(part.payload.len() as u32),
+                next_id: part.id.wrapping_add(1),
+                segments: 1,
+                last_flags: part.flags,
+                full: true,
+            });
+        }
+        if last {
+            self.flush(ports);
+        }
     }
 }
 
@@ -1859,6 +1978,17 @@ impl Ports {
         Self::wake(p, &inbox);
     }
 
+    /// Whether it is worth judging a coalesced send as one frame. The room
+    /// and the receiver's features are checked again when it is delivered.
+    fn may_deliver_whole(&self, port: usize) -> bool {
+        let Some(p) = self.ports.get(port) else { return true };
+        if !p.takes_whole.load(Ordering::Relaxed) {
+            return false;
+        }
+        let inbox = p.inbox.lock();
+        inbox.owner.is_none() || inbox.whole_room()
+    }
+
     /// A send of TCP up to 64 KiB from a guest into a port's inbox whole,
     /// for the port's owner it is still for (`For`) whose NIC takes it so,
     /// and its VM woken: false where it does not, or there is no room for it
@@ -1874,9 +2004,7 @@ impl Ports {
         if inbox.owner.is_none() || !to.holds(p, &inbox) {
             return true;
         }
-        if !p.takes_whole.load(Ordering::Relaxed) || inbox.count == INBOX_FRAMES || inbox.free_sends == 0
-            || inbox.sends.len() < WHOLE_SENDS
-        {
+        if !p.takes_whole.load(Ordering::Relaxed) || !inbox.whole_room() {
             return false;
         }
         let w = inbox.free_sends.trailing_zeros() as usize;
@@ -2004,7 +2132,8 @@ impl Ports {
                     if span.active() {
                         span.set_id(netwire::trace_id(frame));
                     }
-                    let mut judge = |f: &[u8]| self.judged(from, Dir::Out, f, false).is_some();
+                    let allowed = self.judged(from, Dir::Out, frame, true).is_some();
+                    let mut judge = move |_: &[u8]| allowed;
                     c.carry_tcp4(vni, to, frame, layout, &mut judge);
                     return;
                 }
@@ -2266,6 +2395,10 @@ pub struct PortBackend {
 }
 
 impl hv::nic::Backend for PortBackend {
+    fn tx_ready(&mut self) -> bool {
+        self.ports.carrier_now().is_none_or(|c| c.tx_ready())
+    }
+
     fn send(&mut self, frame: &[u8]) {
         let mut span = VnetIoSpan::new(VnetIoStage::SwitchTx, 0,
             u32::try_from(frame.len()).unwrap_or(u32::MAX), 1, 0, u8::try_from(self.port).unwrap_or(u8::MAX));
@@ -2915,6 +3048,22 @@ impl Switch {
     /// address. Whether it was for a port here at all. The receive soft
     /// IRQ's: nothing waits, nothing allocates.
     pub fn from_tunnel(&self, vni: u32, packet: &[u8]) -> bool {
+        self.from_tunnel_impl(vni, packet, None)
+    }
+
+    /// The same through one receive batch's GRO state, allocated before the
+    /// batch began. Every call returns whether the packet was for a port here.
+    pub(crate) fn from_tunnel_gro(&self, vni: u32, packet: &[u8], gro: &mut GroBatch) -> bool {
+        self.from_tunnel_impl(vni, packet, Some(gro))
+    }
+
+    /// Everything not delivered by a batch's last call, coalesced where the
+    /// guest takes it, ordinary frames otherwise.
+    pub(crate) fn finish_tunnel_batch(&self, gro: &mut GroBatch) {
+        gro.flush(&self.ports);
+    }
+
+    fn from_tunnel_impl(&self, vni: u32, packet: &[u8], mut gro: Option<&mut GroBatch>) -> bool {
         use netwire::{eth, ip, ETH_HDR_LEN, ETH_TYPE_IP, IP_HDR_LEN};
         if packet.len() < IP_HDR_LEN || vni == 0 || vni > VNI_MASK {
             return false;
@@ -2927,6 +3076,9 @@ impl Switch {
          * still: carried on to where it is, once (its new host carries
          * nothing on for it) */
         if let Some(node) = ports.moved_to(vni, to) {
+            if let Some(g) = gro.as_deref_mut() {
+                g.flush(ports);
+            }
             if ports.carrier_now().is_some_and(|c| c.carry_to(node, vni, packet)) {
                 ports.relayed.fetch_add(1, Ordering::Relaxed);
             }
@@ -2940,8 +3092,13 @@ impl Switch {
         let mut frame = [0u8; FRAME];
         eth::write(&mut frame, &vnet_mac(to), &vnet_mac(from), ETH_TYPE_IP);
         frame[ETH_HDR_LEN..len].copy_from_slice(packet);
-        if let Some(claim) = ports.judged(q, Dir::In, &frame[..len], false) {
-            ports.deliver(q, &frame[..len], For { group: Some(group), ip: Some(to), claim: Some(claim) });
+        match gro {
+            Some(g) => g.push(ports, q, group, to, &frame[..len]),
+            None => {
+                if let Some(claim) = ports.judged(q, Dir::In, &frame[..len], false) {
+                    ports.deliver(q, &frame[..len], For { group: Some(group), ip: Some(to), claim: Some(claim) });
+                }
+            }
         }
         true
     }

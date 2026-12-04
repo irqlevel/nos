@@ -18,11 +18,13 @@ use crate::targets::Input;
 static CUT: AtomicU64 = AtomicU64::new(0);
 static CUT_FRAMES: AtomicU64 = AtomicU64::new(0);
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
+static GRO: AtomicU64 = AtomicU64::new(0);
 static REFUSED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 pub fn report() {
-    println!("  offload: {} sends cut into {} frames, {} checksums completed", CUT.load(Ordering::Relaxed),
-             CUT_FRAMES.load(Ordering::Relaxed), COMPLETED.load(Ordering::Relaxed));
+    println!("  offload: {} sends cut into {} frames, {} checksums completed, {} sends coalesced",
+             CUT.load(Ordering::Relaxed), CUT_FRAMES.load(Ordering::Relaxed), COMPLETED.load(Ordering::Relaxed),
+             GRO.load(Ordering::Relaxed));
     for (why, n) in REFUSED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         println!("  offload: refused, {}: {}", why, n);
     }
@@ -217,6 +219,36 @@ pub fn cut(frame: &[u8], mss: usize) -> Result<Vec<Vec<u8>>, Dropped> {
     Ok(out)
 }
 
+/// Contiguous valid segments joined as the model expects GRO to do it: the
+/// first headers and payloads in order, the last FIN/PSH, and the partial
+/// pseudo-header sum a guest taking sends whole expects.
+pub fn join(frames: &[Vec<u8>]) -> Vec<u8> {
+    let first = frames.first().expect("a segment to join");
+    let ihl = usize::from(first[ETH] & 0xF) * 4;
+    let thl = usize::from(first[ETH + ihl + 12] >> 4) * 4;
+    let headers = ETH + ihl + thl;
+    let mut out = first.clone();
+    for frame in &frames[1..] {
+        out.extend_from_slice(&frame[headers..]);
+    }
+    let total = (out.len() - ETH) as u16;
+    put16(&mut out, ETH + 2, total);
+    put16(&mut out, ETH + 10, 0);
+    let ip_sum = !fold_sum(&out[ETH..ETH + ihl], 0);
+    put16(&mut out, ETH + 10, ip_sum);
+    let tcp = ETH + ihl;
+    let first_flags = first[tcp + 13];
+    let last_flags = frames.last().expect("a last segment")[tcp + 13];
+    out[tcp + 13] = (first_flags & !0x09) | (last_flags & 0x09);
+    let pseudo_sum = pseudo(&out[ETH + 12..ETH + 16], &out[ETH + 16..ETH + 20], 6, out.len() - tcp);
+    let mut folded = pseudo_sum;
+    while folded > 0xFFFF {
+        folded = (folded & 0xFFFF) + (folded >> 16);
+    }
+    put16(&mut out, tcp + 16, folded as u16);
+    out
+}
+
 /// A TCP or UDP frame over IPv6 as a driver builds one: the extension
 /// headers `chain` names between its header and the transport's --
 /// hop-by-hop, routing and destination options of eight bytes, a first
@@ -328,6 +360,30 @@ fn check_frames(sent: &[u8], hdr: &TxHeader, frames: &[Vec<u8>]) {
     invariant!(joined == sent[hl..], "the cut frames' payloads are not the send's, in order");
 }
 
+fn gro_roundtrip(frames: &[Vec<u8>], seg: &mut [u8; offload::MAX_FRAME]) {
+    let Some(first) = offload::parse_gro(&frames[0]) else { return };
+    let mut whole = frames[0].clone();
+    let mut sequence = first.sequence.wrapping_add(first.payload.len() as u32);
+    let mut id = first.id.wrapping_add(1);
+    let mut last_flags = first.flags;
+    for frame in &frames[1..] {
+        let Some(part) = offload::parse_gro(frame) else { return };
+        if !offload::gro_appendable(&whole, first.layout, frame, &part, sequence, id) {
+            return;
+        }
+        whole.extend_from_slice(part.payload);
+        sequence = part.sequence.wrapping_add(part.payload.len() as u32);
+        id = part.id.wrapping_add(1);
+        last_flags = part.flags;
+    }
+    invariant!(offload::finish_gro(&mut whole, first.layout, last_flags), "a coalesced send not finished");
+    invariant!(whole == join(frames), "a coalesced send differs from the model's");
+    let mut cut = Vec::new();
+    let n = offload::segment_tcp4(&whole, first.layout, seg, &mut |frame| cut.push(frame.to_vec()));
+    invariant!(n == frames.len() && cut == frames, "a coalesced send does not cut back to its segments");
+    GRO.fetch_add(1, Ordering::Relaxed);
+}
+
 fn one(r: &mut Input, offloads: Offloads, seg: &mut [u8; offload::MAX_FRAME]) {
     let kind = r.u8();
     let (hdr, frame) = if kind < 128 {
@@ -427,6 +483,9 @@ fn one(r: &mut Input, offloads: Offloads, seg: &mut [u8; offload::MAX_FRAME]) {
                 }
             }
             check_frames(&frame, &hdr, &got_frames);
+            if hdr.gso_type == 1 && got_frames.len() > 1 {
+                gro_roundtrip(&got_frames, seg);
+            }
         }
         (Err(w), Err(g)) => {
             refused(g);

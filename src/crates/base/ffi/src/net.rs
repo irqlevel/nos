@@ -20,6 +20,16 @@ pub struct NatOn {
     pub outer: usize,
 }
 
+/// What `kernel_net_submit_tx_some` answers. The frames after `taken`
+/// remain the caller's; `queued` counts those accepted by the device, as
+/// distinct from malformed frames taken and refused.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TxSome {
+    pub taken: usize,
+    pub queued: usize,
+}
+
 /// What `kernel_net_rx_stats` answers: the counters that say whether the
 /// receive path is keeping up, summed over every device. They only grow,
 /// but for `pool_in_flight`, which is a level.
@@ -79,10 +89,13 @@ unsafe extern "C" {
     /// Queues frames to transmit, one lock and one doorbell for the lot, from
     /// any context. Takes every frame; returns how many were queued.
     pub fn kernel_net_submit_tx(dev: usize, frames: *const usize, count: usize) -> usize;
+    /// The same, but frames past `taken` stay with the caller for a retry.
+    pub fn kernel_net_submit_tx_some(dev: usize, frames: *const usize, count: usize) -> TxSome;
     /// How many more frames the device's transmit queue has room for right
     /// now. A sender that asks before it builds a batch loses nothing to a
-    /// full queue -- kernel_net_submit_tx releases what finds no room -- as
-    /// long as it is the only one sending; with others beside it the answer
+    /// full queue -- kernel_net_submit_tx releases what finds no room, while
+    /// kernel_net_submit_tx_some leaves it with the caller -- as long as it
+    /// is the only one sending; with others beside it the answer
     /// is a hint, and what it counts as failed is how far off the hint was.
     pub safe fn kernel_net_tx_room(dev: usize) -> usize;
     /// Where a frame to `ip` (host byte order) goes on the wire: the address

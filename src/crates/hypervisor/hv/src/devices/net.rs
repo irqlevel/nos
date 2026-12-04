@@ -30,6 +30,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use kcore::cpu::PreemptOff;
 use kcore::trace::{VnetIoSpan, VnetIoStage};
 
 use super::offload::{self, Offloads, Partial, Rx, Send as Sent, Takes, Tcp4, TxHeader};
@@ -41,6 +42,11 @@ use crate::{Error, Result};
 /// What carries a guest's frames: where what it sends goes, and where what
 /// it is to receive comes from.
 pub trait Backend: Send {
+    /// Whether the next guest send can be accepted without dropping it for
+    /// want of room. Nothing may wait; a backend with no such limit is ready.
+    fn tx_ready(&mut self) -> bool {
+        true
+    }
     /// A frame the guest sent, Ethernet header first.
     fn send(&mut self, frame: &[u8]);
     /// A frame whose checksum the guest left to finish: handed on so to a
@@ -141,6 +147,8 @@ const PASS: usize = QUEUE_SIZE as usize;
 /// is the most a pass overshoots by.
 pub const TX_PASS_FRAMES: usize = 1024;
 pub const TX_PASS_BYTES: usize = 1 << 20;
+/// How long a transmit pass waits before asking a full backend again.
+const TX_RETRY_NS: u64 = kcore::consts::NS_PER_MS;
 
 /// Features: the guest's checksums completed by the device, and checksums
 /// left partial handed to it; a MAC address of the device's; sends of TCP
@@ -262,10 +270,12 @@ pub struct Net {
     mtu: u16,
     /// Receive steering (`FLOWS`).
     flows: [u8; FLOWS],
-    /// Transmit passes that ended at their bound, with chains perhaps still
-    /// on the ring, a bit a pair: the next round of the devices goes on with
-    /// them.
+    /// Transmit passes that ended at their bound or found the backend full,
+    /// a bit a pair: the next round of the devices goes on with them.
     tx_more: u32,
+    /// When each pair may ask its backend again after it was full; zero for
+    /// an ordinary pass due at once.
+    tx_hold_until: [u64; MAX_PAIRS as usize],
     /// Receive interrupts, moderated (`set_rx_moderation`): no closer than
     /// this after the last -- 0, each at once; the next allowed at
     /// `rx_quiet_until`; and the pairs frames were delivered to since the
@@ -311,6 +321,7 @@ impl Net {
             active: 1,
             flows: [0; FLOWS],
             tx_more: 0,
+            tx_hold_until: [0; MAX_PAIRS as usize],
             rx_quiet_ns: 0,
             rx_quiet_until: 0,
             rx_owed: 0,
@@ -427,6 +438,7 @@ impl Net {
         self.held = None;
         let pairs = (1u32 << self.pairs) - 1;
         self.tx_more = pairs;
+        self.tx_hold_until = [0; MAX_PAIRS as usize];
         self.rx_owed = (1u32 << self.active) - 1;
         self.rx_quiet_until = 0;
         self.told = Takes::default();
@@ -488,11 +500,27 @@ impl Net {
         self.rx_quiet_until
     }
 
-    /// Whether a transmit pass ended at its bound: the next round goes on
-    /// with it, and is due at once -- a driver that kicks only when asked
-    /// (EVENT_IDX) gives the device no other reason to come back.
+    /// Whether a transmit pass has work left: the next round goes on with it
+    /// when `due` says -- at once after a bound, after `TX_RETRY_NS` when the
+    /// backend was full. A driver that kicks only when asked (EVENT_IDX)
+    /// gives the device no other reason to come back.
     pub fn more(&self) -> bool {
         self.tx_more != 0
+    }
+
+    /// The next device round this NIC asks for, transmit retries and
+    /// moderated receive interrupts included.
+    pub fn due(&self, now: u64) -> Option<u64> {
+        let mut due = self.rx_due(now);
+        for pair in 0..self.pairs {
+            if self.tx_more & (1 << pair) == 0 {
+                continue;
+            }
+            let held = self.tx_hold_until[usize::from(pair)];
+            let at = held.max(now);
+            due = Some(due.map_or(at, |old| old.min(at)));
+        }
+        due
     }
 
     fn config(&self) -> [u8; CFG_BYTES] {
@@ -558,7 +586,7 @@ impl Net {
             Asked::Notify(queue) if queue < 2 * self.data_pairs() && queue % 2 == 1 => {
                 self.stats.tx_notifies += 1;
                 let _span = VnetIoSpan::new(VnetIoStage::TxNotify, 0, 0, 1, queue / 2, 0);
-                self.send(mem, queue / 2)
+                self.send(mem, queue / 2, now)
             }
             /* Buffers posted for receiving: whatever is waiting can go. */
             Asked::Notify(queue) if queue < 2 * self.data_pairs() => {
@@ -571,6 +599,7 @@ impl Net {
                 self.active = 1;
                 self.flows = [0; FLOWS];
                 self.tx_more = 0;
+                self.tx_hold_until = [0; MAX_PAIRS as usize];
                 self.rx_owed = 0;
                 self.tell(Takes::default());
                 Raise::default()
@@ -582,11 +611,16 @@ impl Net {
     /// What the driver has queued to send on `pair`, to the backend: a
     /// pass's worth -- a queue's chains, and the frames and bytes of
     /// `TX_PASS_FRAMES` and `TX_PASS_BYTES`.
-    fn send(&mut self, mem: &GuestMemory, pair: u16) -> Raise {
+    fn send(&mut self, mem: &GuestMemory, pair: u16, now: u64) -> Raise {
         let mut span = VnetIoSpan::new(VnetIoStage::TxPass, 0, 0, 0, pair, 0);
         let queue = tx_queue(pair);
-        self.tx_more &= !(1 << pair);
+        let bit = 1 << pair;
+        self.tx_more &= !bit;
         if self.broken.is_some() {
+            return Raise::default();
+        }
+        if now < self.tx_hold_until[usize::from(pair)] {
+            self.tx_more |= bit;
             return Raise::default();
         }
         let mut sent = false;
@@ -608,6 +642,16 @@ impl Net {
                 self.segs = segs;
                 break;
             };
+            /* Readiness and the whole send use one CPU's tunnel batch: a
+             * migration in between would strand its remainder on the old one. */
+            let _pinned = PreemptOff::take();
+            if !self.backend.tx_ready() {
+                self.segs = segs;
+                self.tx_more |= bit;
+                self.tx_hold_until[usize::from(pair)] = now.saturating_add(TX_RETRY_NS);
+                break;
+            }
+            self.tx_hold_until[usize::from(pair)] = 0;
             let popped = q.pop(mem, &mut segs);
             let result = match popped {
                 Ok(Some(head)) => {
@@ -721,7 +765,7 @@ impl Net {
         let mut raised = Raise::default();
         for pair in 0..self.pairs {
             if self.tx_more & (1 << pair) != 0 {
-                raised = raised.or(self.send(mem, pair));
+                raised = raised.or(self.send(mem, pair, now));
             }
         }
         raised.or(self.deliver(mem, now))

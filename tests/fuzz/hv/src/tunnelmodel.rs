@@ -651,6 +651,7 @@ impl World {
         }
         let port = if bytes.len() >= ETH + IP + UDP { be16(&bytes, ETH + IP + 2) } else { 0 };
         let Some(listener) = underlay::listener(self.hosts[to].nic, port) else { return };
+        let mut held = self.hosts[to].tunnel.held();
         ipc::set_current(to);
         listener.on_frame(Lent::lend(&bytes), &mut RxContext::for_the_target());
         drop(listener);
@@ -660,6 +661,10 @@ impl World {
         let now = crate::time::peek();
         let carrying_on = self.away.iter().any(|a| a.0 == to && now <= a.3 + MARK_NS);
         for f in after.iter() {
+            if held != 0 {
+                held -= 1;
+                continue;
+            }
             let kind = f.get(ETH + IP + UDP).copied().and_then(Kind::of);
             invariant!(kind == Some(Kind::EchoAnswer) || carrying_on && kind == Some(Kind::PortToPort),
                        "{} sent a datagram of kind {:?} as it took one: from the tunnel into it", NAMES[to], kind);
@@ -787,8 +792,9 @@ impl World {
         let j = others[r.below(others.len() as u64) as usize];
         let to = PORTS[j].1;
         let to_host = self.at[j];
-        let payload = r.pick(&[4000usize, 20_000, 60_000]);
-        let mss = 1360;
+        let limited = r.bool();
+        let payload = if limited { 60_000 } else { r.pick(&[4000usize, 20_000, 60_000]) };
+        let mss = if limited && r.bool() { 256 } else { 1360 };
         let mut frame = crate::offloadmodel::build(r, 6, 20, 20, payload, 0x0800, 0x4000, 0x18, true);
         frame[..6].copy_from_slice(&mac_for(to));
         frame[6..12].copy_from_slice(&mac_for(src));
@@ -810,18 +816,52 @@ impl World {
         }
         self.warm();
         self.collect_all();
+        let mut status = String::new();
+        tunnel.report(&mut status);
+        if !status.lines().any(|line| line.trim_start().starts_with(NAMES[to_host]) && line.contains("key to it had")) {
+            return;
+        }
+        if let Some(u) = underlay::get(self.hosts[h].nic) {
+            u.room.store(256, std::sync::atomic::Ordering::Relaxed);
+        }
+        let drained = (0..40).any(|_| crate::net::Carrier::tx_ready(tunnel.as_ref()));
+        invariant!(drained, "the previous sends did not drain before a TCP burst");
+        drop(underlay::take_sent(self.hosts[h].nic));
+        if let Some(u) = underlay::get(self.hosts[h].nic) {
+            u.room.store(if limited { 33 } else { 256 }, std::sync::atomic::Ordering::Relaxed);
+        }
         let before = underlay::submissions(self.hosts[h].nic);
         ipc::set_current(h);
         invariant!(tunnel.elsewhere(vni, to).is_some(), "the model's remote port {:#x} is not elsewhere", to);
+        invariant!(crate::net::Carrier::tx_ready(tunnel.as_ref()), "a fresh TCP send is not accepted");
         crate::net::Carrier::carry_tcp4(tunnel.as_ref(), vni, to, &frame, layout, &mut |_| true);
-        let frames = underlay::take_sent(self.hosts[h].nic);
+        let mut frames = underlay::take_sent(self.hosts[h].nic);
+        if limited {
+            if let Some(u) = underlay::get(self.hosts[h].nic) {
+                u.room.store(32, std::sync::atomic::Ordering::Relaxed);
+            }
+            if frames.len() != 1 {
+                let mut out = String::new();
+                tunnel.report(&mut out);
+                panic!("invariant: one uplink slot sent {} frames of a held TCP burst, not one (mss {}, submissions {}): {}",
+                       frames.len(), mss, underlay::submissions(self.hosts[h].nic) - before, out);
+            }
+            invariant!(!crate::net::Carrier::tx_ready(tunnel.as_ref()), "a held TCP burst still lets the next guest send in");
+            invariant!(underlay::take_sent(self.hosts[h].nic).is_empty(), "a retry with no room sent a held frame");
+            if let Some(u) = underlay::get(self.hosts[h].nic) {
+                u.room.store(256, std::sync::atomic::Ordering::Relaxed);
+            }
+            let drained = (0..40).any(|_| crate::net::Carrier::tx_ready(tunnel.as_ref()));
+            invariant!(drained, "a drained TCP burst still holds the guest");
+            frames.extend(underlay::take_sent(self.hosts[h].nic));
+        }
         if frames.len() != expected.len() {
             let mut out = String::new();
             tunnel.report(&mut out);
             panic!("invariant: a TCP send of {} bytes made {} datagrams, the model's {}: {}", payload, frames.len(),
                    expected.len(), out);
         }
-        invariant!(underlay::submissions(self.hosts[h].nic) == before + 1,
+        invariant!(limited || underlay::submissions(self.hosts[h].nic) == before + 1,
                    "{} datagrams of a TCP burst took {} submissions, not one", frames.len(),
                    underlay::submissions(self.hosts[h].nic) - before);
         for (k, f) in frames.iter().enumerate() {
@@ -844,7 +884,10 @@ impl World {
             let Ok((_, packet)) = vnetwire::open(&RustCrypto, &key, &mut copy) else {
                 panic!("invariant: a batch's datagram does not open");
             };
-            invariant!(packet == &expected[k][ETH..], "segment {} of the batch differs from the model's cut", k);
+            let want = &expected[k][ETH..];
+            let at = packet.iter().zip(want.iter()).position(|(a, b)| a != b).unwrap_or(packet.len().min(want.len()));
+            invariant!(packet == want, "segment {} of the batch differs at byte {}: got {:02x?}, want {:02x?}", k, at,
+                       &packet[at..(at + 8).min(packet.len())], &want[at..(at + 8).min(want.len())]);
             invariant!(self.sealed.insert((key, header.counter)),
                        "a batch sealed counter {} under key {} twice", header.counter, header.key);
         }
@@ -1189,6 +1232,7 @@ impl World {
             let hosts = self.layout.hosts();
             ipc::set_current(h);
             self.hosts[h].tunnel.set_table(node(h), &hosts, &table, MTU);
+            self.hosts[h].tunnel.uplink(Nic::from_handle(self.hosts[h].nic));
             self.hosts[h].table = table;
         }
         /* A key lost on the way costs a host SILENT_S at most, and an

@@ -3108,11 +3108,11 @@ impl LinuxGuest {
                 /* When the devices' round has to come again on its own: a
                  * receive interrupt held, and frames that woke nobody while
                  * it is (`Net::rx_due`); a pass that ended at its bound, at
-                 * once (`more`) -- slept to, or armed before the guest is
+                 * once, or a full backend's retry, a millisecond later
+                 * (`Net::due`) -- slept to, or armed before the guest is
                  * entered, below. */
                 devices_due = p.pci_devs.iter().filter_map(|d| match d {
-                    PciDev::Nic(n) if n.more() => Some(now),
-                    PciDev::Nic(n) => n.rx_due(now),
+                    PciDev::Nic(n) => n.due(now),
                     PciDev::Disk(d) => d.more().then_some(now),
                 }).min();
                 pins |= sync_ioapic(&mut p, now);
