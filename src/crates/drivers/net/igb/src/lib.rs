@@ -59,7 +59,7 @@ use kcore::{dma, interrupt, io, msix, pci, softirq, klog};
 use net::device::ETH_NAME_MAX;
 use net::{Frame, FrameQueue, NetDriver, RxQueue, TxQueue};
 
-mod desc;
+pub mod desc;
 mod regs;
 
 use desc::{RxRing, RxView, TxRing, RING_PAGES, RING_SIZE, RX_BUF_SIZE};

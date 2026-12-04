@@ -431,6 +431,12 @@ impl FrameQueue {
         Some(Frame(raw))
     }
 
+    /// The first frame's bytes, left on the queue for a classifier that
+    /// decides which of several transmit lanes should take the run with it.
+    pub fn peek_bytes(&self) -> Option<&[u8]> {
+        self.head.map(|frame| unsafe { frame.as_ref() }.bytes())
+    }
+
     /// Everything, in one move, leaving this one empty.
     pub fn take(&mut self) -> FrameQueue {
         core::mem::replace(self, FrameQueue::new())

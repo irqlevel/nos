@@ -55,6 +55,17 @@ pub const RX_MASK: usize = (1 << kcore::softirq::TYPE_NET_RX)
     | (1 << kcore::softirq::TYPE_NET_RX_1)
     | (1 << kcore::softirq::TYPE_NET_RX_2)
     | (1 << kcore::softirq::TYPE_NET_RX_3);
+pub const TX_LANES: usize = RX_LANES;
+pub const TX_TYPES: [usize; TX_LANES] = [
+    kcore::softirq::TYPE_NET_TX,
+    kcore::softirq::TYPE_NET_TX_1,
+    kcore::softirq::TYPE_NET_TX_2,
+    kcore::softirq::TYPE_NET_TX_3,
+];
+pub const TX_MASK: usize = (1 << kcore::softirq::TYPE_NET_TX)
+    | (1 << kcore::softirq::TYPE_NET_TX_1)
+    | (1 << kcore::softirq::TYPE_NET_TX_2)
+    | (1 << kcore::softirq::TYPE_NET_TX_3);
 
 /// DHCP, DNS and the shell take three at boot; every block server takes one
 /// more.
@@ -430,8 +441,10 @@ pub struct Device {
     mask: AtomicU32,
     gw: AtomicU32,
 
-    /// Taken from a driver's interrupt handler, so interrupts go off with it
-    tx: IrqSpinLock<Tx>,
+    /// Taken from a driver's interrupt handler, so interrupts go off with it:
+    /// one software queue and hardware ring per transmit lane.
+    tx: [IrqSpinLock<Tx>; TX_LANES],
+    tx_lane_count: AtomicUsize,
 
     rx: [IrqSpinLock<FrameQueue>; RX_LANES],
     /// Each lane's queue length, left where the poll can see it without the
@@ -473,9 +486,12 @@ impl Device {
             ip: AtomicU32::new(0),
             mask: AtomicU32::new(0),
             gw: AtomicU32::new(0),
-            tx: IrqSpinLock::new(Tx {
-                queue: FrameQueue::new(), done: FrameQueue::new(), driver: None,
-            }),
+            tx: [const {
+                IrqSpinLock::new(Tx {
+                    queue: FrameQueue::new(), done: FrameQueue::new(), driver: None,
+                })
+            }; TX_LANES],
+            tx_lane_count: AtomicUsize::new(0),
             rx: [const { IrqSpinLock::new(FrameQueue::new()) }; RX_LANES],
             rx_waiting: [const { AtomicUsize::new(0) }; RX_LANES],
             rx_driver: Once::new(),
@@ -571,12 +587,14 @@ impl Device {
 impl Device {
     /// The finished frames, released with the lock down and interrupts on.
     pub fn release_tx_done(&self) {
-        loop {
-            let frame = self.tx.lock().done.pop();
-            match frame {
-                /* Outside the lock, always: see `tx_done` */
-                Some(frame) => drop(frame),
-                None => return,
+        for lane in 0..self.tx_lane_count.load(Ordering::Relaxed).max(1) {
+            loop {
+                let frame = self.tx[lane].lock().done.pop();
+                match frame {
+                    /* Outside the lock, always: see `tx_done` */
+                    Some(frame) => drop(frame),
+                    None => break,
+                }
             }
         }
     }
@@ -586,84 +604,83 @@ impl Device {
             return (0, 0, frames);
         }
 
-        /* A panic report has to leave through here, and the lock it needs
-         * may be held by a CPU that is never going to release it -- which is
-         * precisely the failure a panic most often reports. Blocking here
-         * means the report is never written, which is how a deadlocked
-         * transmit path produces a machine that dies in silence.
-         *
-         * So once a panic has begun, take the lock if it is free and go on
-         * without it if it is not. Going on without it can race the holder
-         * into the driver's ring; on a machine that is already dying, a
-         * corrupted ring costs nothing and the report is worth everything. */
-        let mut guard = if kcore::klog::panic_active() {
-            self.tx.try_lock()
-        } else {
-            Some(self.tx.lock())
-        };
-
+        let lane_count = self.tx_lane_count.load(Ordering::Relaxed).max(1);
         let mut taken = 0;
         let mut queued = 0;
-        {
-            let tx = match guard.as_mut() {
-                Some(guard) => &mut **guard,
-                /* The panic path, and the lock's holder is not coming back:
-                 * see above. */
-                None => unsafe { self.tx.steal() },
+        while !frames.is_empty() {
+            let lane = flow_lane(frames.peek_bytes().unwrap_or(&[]), lane_count);
+            /* A panic report has to leave through here, and the lock it needs
+             * may be held by a CPU that is never going to release it. Take it
+             * if it is free and go on without it if it is not: the report is
+             * worth more than the ring on a machine that is already dying. */
+            let mut guard = if kcore::klog::panic_active() {
+                self.tx[lane].try_lock()
+            } else {
+                Some(self.tx[lane].lock())
             };
-            while tx.queue.len() < TX_CAPACITY {
-                let Some(frame) = frames.pop() else { break };
-                taken += 1;
-                if keep {
-                    self.count_tx(&frame);
-                }
-                if !goes_anywhere(frame.bytes()) {
-                    tx.done.push(frame);
-                    self.tx_refused.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    tx.queue.push(frame);
-                    queued += 1;
-                }
-            }
 
-            /* The driver, with the queue and its own ring both lent out of
-             * what this lock guards. */
-            if queued != 0 {
-                tx.flush(&self.tx_sent);
-            }
-        }
+            let full = {
+                let tx = match guard.as_mut() {
+                    Some(guard) => &mut **guard,
+                    None => unsafe { self.tx[lane].steal() },
+                };
+                let mut run_queued = 0;
+                while tx.queue.len() < TX_CAPACITY {
+                    let Some(bytes) = frames.peek_bytes() else { break };
+                    if flow_lane(bytes, lane_count) != lane {
+                        break;
+                    }
+                    let Some(frame) = frames.pop() else { break };
+                    taken += 1;
+                    if keep {
+                        self.count_tx(&frame);
+                    }
+                    if !goes_anywhere(frame.bytes()) {
+                        tx.done.push(frame);
+                        self.tx_refused.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        tx.queue.push(frame);
+                        queued += 1;
+                        run_queued += 1;
+                    }
+                }
+                let full = tx.queue.len() >= TX_CAPACITY;
+                if run_queued != 0 {
+                    tx.flush(&self.tx_sent);
+                }
+                full
+            };
 
-        if keep {
-            drop(guard);
-        } else {
-            /* No room for the rest: released along with what the driver
-             * finishes -- or, with no lock to put them under, here. */
-            if !frames.is_empty() {
+            if keep {
+                drop(guard);
+                if full && !frames.is_empty() {
+                    break;
+                }
+            } else if full && !frames.is_empty() {
                 self.tx_full.fetch_add(frames.len(), Ordering::Relaxed);
-            }
-            match guard {
-                Some(mut guard) => {
-                    while let Some(frame) = frames.pop() {
-                        guard.done.push(frame);
+                match guard {
+                    Some(mut guard) => {
+                        while let Some(frame) = frames.pop() {
+                            guard.done.push(frame);
+                        }
+                    }
+                    None => {
+                        while let Some(frame) = frames.pop() {
+                            drop(frame);
+                        }
                     }
                 }
-                None => {
-                    while let Some(frame) = frames.pop() {
-                        drop(frame);
-                    }
-                }
+                break;
+            } else {
+                drop(guard);
             }
         }
 
-        /* Off the lock, always -- and only with interrupts on. A frame from
-         * the allocator goes back through a free whose TLB shootdown waits
-         * for every other CPU to answer, and a caller with interrupts off
-         * cannot answer one itself: two such CPUs would wait on each other
-         * for good. That caller leaves the release to the transmit softirq. */
+        /* Off the lock, always -- and only with interrupts on. */
         if kcore::cpu::interrupts_enabled() {
             self.release_tx_done();
         } else {
-            kcore::softirq::raise(kcore::softirq::TYPE_NET_TX);
+            kcore::softirq::raise_mask(TX_MASK);
         }
 
         (taken, queued, frames)
@@ -690,13 +707,18 @@ impl Device {
     /// How many more frames the queue has room for right now: what a sender
     /// that would rather wait than lose asks before it builds a batch.
     pub fn tx_room(&self) -> usize {
-        TX_CAPACITY.saturating_sub(self.tx.lock().queue.len())
+        let lanes = self.tx_lane_count.load(Ordering::Relaxed).max(1);
+        let mut room = 0;
+        for lane in 0..lanes {
+            room += TX_CAPACITY.saturating_sub(self.tx[lane].lock().queue.len());
+        }
+        room
     }
 
-    /// The transmit softirq: what a driver with nothing else to do owes.
-    pub fn drain_tx(&self) {
+    /// One lane's transmit softirq: what a driver with nothing else to do owes.
+    pub fn drain_tx_lane(&self, lane: usize) {
         {
-            let mut guard = self.tx.lock();
+            let mut guard = self.tx[lane].lock();
             if !guard.queue.is_empty() {
                 guard.flush(&self.tx_sent);
             }
@@ -761,6 +783,34 @@ fn goes_anywhere(data: &[u8]) -> bool {
     data.len() < ETH_HDR_LEN + IP_HDR_LEN
         || eth::ether_type(data) != ETH_TYPE_IP
         || crate::wire::deliverable(ip::dst(&data[ETH_HDR_LEN..]))
+}
+
+/// A flow's transmit lane. One connection never changes lane, so its packets
+/// keep their order; different connections can be sent on different CPUs.
+/// Non-IP and malformed frames take the first lane, as a one-queue NIC does.
+fn flow_lane(data: &[u8], lanes: usize) -> usize {
+    if lanes <= 1 || data.len() < ETH_HDR_LEN + IP_HDR_LEN || eth::ether_type(data) != ETH_TYPE_IP {
+        return 0;
+    }
+    let packet = &data[ETH_HDR_LEN..];
+    let header_len = ip::header_len(packet);
+    if header_len < IP_HDR_LEN || header_len > packet.len() {
+        return 0;
+    }
+
+    let mut hash = ip::src(packet) ^ ip::dst(packet).rotate_left(16);
+    let protocol = ip::protocol(packet);
+    if !ip::is_fragment(packet) && packet.len() >= header_len + 4
+        && matches!(protocol, IP_PROTO_TCP | IP_PROTO_UDP)
+    {
+        let ports = crate::wire::be16(packet, header_len) as u32
+            | (crate::wire::be16(packet, header_len + 2) as u32) << 16;
+        hash ^= ports.rotate_left(11);
+    }
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x045d_9f3b);
+    hash ^= hash >> 16;
+    (hash % lanes as u32) as usize
 }
 
 /* ---- receiving ---- */
@@ -1382,18 +1432,31 @@ impl DeviceTable {
     pub fn register_lanes<D: NetDriver>(
         &'static self, name: &str, mac: Mac, driver: &'static D, tx: D::Tx, rx: Vec<D::Rx>,
     ) -> Option<&'static Device> {
+        self.register_queues(name, mac, driver, alloc::vec![tx], rx)
+    }
+
+    /// Up to four independent transmit and receive queues. A flow stays on
+    /// one transmit lane, and different lanes may run on different CPUs.
+    pub fn register_queues<D: NetDriver>(
+        &'static self, name: &str, mac: Mac, driver: &'static D, tx: Vec<D::Tx>, rx: Vec<D::Rx>,
+    ) -> Option<&'static Device> {
+        assert!(!tx.is_empty() && tx.len() <= TX_LANES);
         assert!(!rx.is_empty() && rx.len() <= RX_LANES);
+        let lane_count = tx.len();
         /* Made before any lock is taken: nothing allocates under one. */
-        let tx_half: Box<dyn TxHalf> = Box::new(TxOf { driver, state: tx });
-        let mut states = rx.into_iter();
+        let mut tx_states = tx.into_iter();
+        let mut tx_halves: [Option<Box<dyn TxHalf>>; TX_LANES] = core::array::from_fn(|_| {
+            tx_states.next().map(|state| Box::new(TxOf { driver, state }) as Box<dyn TxHalf>)
+        });
+        let mut rx_states = rx.into_iter();
         let rx_half = RxOwned::from_fn(|| {
-            Box::new(RxOf { driver, state: states.next() }) as Box<dyn RxHalf>
+            Box::new(RxOf { driver, state: rx_states.next() }) as Box<dyn RxHalf>
         });
 
         let dev = match self.claim(name, mac) {
             Some(dev) => dev,
             None => {
-                core::mem::forget(tx_half);
+                core::mem::forget(tx_halves);
                 core::mem::forget(rx_half);
                 return None;
             }
@@ -1402,7 +1465,10 @@ impl DeviceTable {
         /* Both halves in before the device can be found: the count below is
          * what the softirq passes walk, and the transmit path starts from a
          * device somebody was handed. */
-        dev.tx.lock().driver = Some(tx_half);
+        for lane in 0..TX_LANES {
+            dev.tx[lane].lock().driver = tx_halves[lane].take();
+        }
+        dev.tx_lane_count.store(lane_count, Ordering::Release);
         if dev.rx_driver.set(rx_half).is_err() {
             /* The slot was this registration's alone: see `claim`. */
             return None;
@@ -1430,6 +1496,18 @@ impl DeviceTable {
                 kcore::softirq::TYPE_NET_TX, self, DeviceTable::process_all_tx) {
                 panic!("net: the transmit soft IRQ ({}) has a handler that is not the net layer's",
                     kcore::softirq::TYPE_NET_TX);
+            }
+            if !kcore::softirq::register_for(
+                kcore::softirq::TYPE_NET_TX_1, self, DeviceTable::process_tx_lane_1) {
+                panic!("net: transmit lane 1 has a handler that is not the net layer's");
+            }
+            if !kcore::softirq::register_for(
+                kcore::softirq::TYPE_NET_TX_2, self, DeviceTable::process_tx_lane_2) {
+                panic!("net: transmit lane 2 has a handler that is not the net layer's");
+            }
+            if !kcore::softirq::register_for(
+                kcore::softirq::TYPE_NET_TX_3, self, DeviceTable::process_tx_lane_3) {
+                panic!("net: transmit lane 3 has a handler that is not the net layer's");
             }
         }
 
@@ -1565,8 +1643,24 @@ impl DeviceTable {
     }
 
     pub fn process_all_tx(&'static self) {
+        self.process_tx_lane(0);
+    }
+
+    pub fn process_tx_lane_1(&'static self) {
+        self.process_tx_lane(1);
+    }
+
+    pub fn process_tx_lane_2(&'static self) {
+        self.process_tx_lane(2);
+    }
+
+    pub fn process_tx_lane_3(&'static self) {
+        self.process_tx_lane(3);
+    }
+
+    fn process_tx_lane(&'static self, lane: usize) {
         for dev in self.devices[..self.count()].iter() {
-            dev.drain_tx();
+            dev.drain_tx_lane(lane);
         }
     }
 
@@ -1803,6 +1897,8 @@ pub extern "C" fn kernel_net_rx_stats() -> ffi::net::RxStats {
 pub fn selftest() -> bool {
     if RX_TYPES.iter().any(|&typ| typ >= kcore::softirq::MAX_TYPES)
         || RX_TYPES.iter().enumerate().any(|(i, &typ)| RX_TYPES[..i].contains(&typ))
+        || TX_TYPES.iter().any(|&typ| typ >= kcore::softirq::MAX_TYPES)
+        || TX_TYPES.iter().enumerate().any(|(i, &typ)| TX_TYPES[..i].contains(&typ))
         || !kcore::net::selftest()
     {
         return false;

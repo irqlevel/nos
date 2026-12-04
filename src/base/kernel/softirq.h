@@ -51,7 +51,7 @@ public:
     static const ulong TYPE_NET_RX = 0;
     static const ulong TYPE_BLK_IO = 1;
     static const ulong TYPE_NET_TX = 2;
-    static const ulong MAX_TYPES = 8;
+    static const ulong MAX_TYPES = 9;
     static const ulong ALL_TYPES = (1UL << MAX_TYPES) - 1;
 
 private:

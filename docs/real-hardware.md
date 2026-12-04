@@ -598,4 +598,34 @@ which makes the partition, the GRUB entry and the one-shot flag that the
 sections above describe building by hand ([Install](install.md)).
 
 Other firmware, chipsets, NICs and disks are untested; treat bare-metal support
-as "works on the eight machines it was debugged on".
+as "works on the nine machines it was debugged on".
+
+
+## Dedic4 (Xeon D-1521, Intel X552)
+
+The `94.126.206.215` server has a two-port Intel X552 (`8086:15ac`) SFP+
+adapter and two Intel I210 ports. Its private link is the X552's first port,
+`etx1` under Linux at `10.0.0.2/24`, 10 Gb/s full duplex over direct-attach
+copper; the public link is an I210. The `ixgbe` driver has four
+advanced-descriptor receive queues, distributed by RSS, and four independent
+transmit queues, with MSI-X and no SR-IOV. Its register map and control bits are checked by
+`tests/ixgbe-test.py`. nos boots on this machine from a partition beside
+Ubuntu: the I210 is `eth0` with the public address, the X552's first port is
+`eth2` with `10.0.0.2/24`. It boots with `netframes=16384`, filling all four
+receive rings on all four NICs without an allocation miss. `MRQC` and
+`PSRTYPE` were read back after bring-up, and five of five ICMP replies came
+back from `10.0.0.1`, 0.5--2.7 ms. The receive path needs `SECRXCTRL.RX_DIS`
+cleared once `SECRXSTAT.SECRX_RDY` says the disabled security engine has
+settled; leaving it set gives a working TX path and no receive descriptors at
+all.
+
+On 2026-12-04 a second Xeon D-1521, `94.126.206.149`, joined the private link
+as `10.0.0.3/24`. ICMP went five for five in both directions, and all four RX
+and TX lanes carried traffic. Ten-second UDP runs with a 1400-byte payload
+delivered 852,796 packets a second in each direction, 9.838 Gbit/s, with every
+datagram accepted by the sender's NIC received at the peer. Four independent
+raw TCP flows reached 632 MB/s from `.149` to `.215` and 876 MB/s back, every
+byte checked. The X552 packs four IVAR entries per register: the queue pairs
+are `0x81818080` and `0x83838282`, held to those values by the host test.
+Writing one register per queue instead had left RX3 without a valid vector:
+its descriptors filled, but no interrupt came.

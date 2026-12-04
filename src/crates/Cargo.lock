@@ -569,6 +569,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ixgbe"
+version = "0.1.0"
+dependencies = [
+ "igb",
+ "kcore",
+ "net",
+]
+
+[[package]]
 name = "kcore"
 version = "0.1.0"
 dependencies = [
@@ -593,6 +602,7 @@ dependencies = [
  "hello",
  "igb",
  "ipc",
+ "ixgbe",
  "kcore",
  "mgmt",
  "mgmtwire",

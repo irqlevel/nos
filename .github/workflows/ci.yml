@@ -106,6 +106,12 @@ jobs:
       # The hypervisor's MMIO decoder turns a guest's bytes into the access
       # it performs for it, and a wrong decode looks like success: checked
       # against the encodings clang gives, on the host.
+      - name: Intel X552 register map test (host)
+        if: matrix.arch == 'x86_64'
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          python3 tests/ixgbe-test.py
+
       - name: MMIO decoder test (host)
         if: matrix.arch == 'x86_64'
         run: |
