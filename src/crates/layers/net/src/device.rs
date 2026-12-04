@@ -581,15 +581,9 @@ impl Device {
         }
     }
 
-    /// Queue frames and ring the doorbell once for the lot. Takes every
-    /// frame; answers how many were queued, the rest released.
-    ///
-    /// The caller has counted them -- `count_tx` -- on its way here: that is
-    /// bookkeeping, and the section below is the narrowest one on the
-    /// transmit path.
-    pub fn submit_tx(&self, mut frames: FrameQueue) -> usize {
+    fn submit_tx_impl(&self, mut frames: FrameQueue, keep: bool) -> (usize, usize, FrameQueue) {
         if frames.is_empty() {
-            return 0;
+            return (0, 0, frames);
         }
 
         /* A panic report has to leave through here, and the lock it needs
@@ -608,6 +602,7 @@ impl Device {
             Some(self.tx.lock())
         };
 
+        let mut taken = 0;
         let mut queued = 0;
         {
             let tx = match guard.as_mut() {
@@ -617,19 +612,17 @@ impl Device {
                 None => unsafe { self.tx.steal() },
             };
             while tx.queue.len() < TX_CAPACITY {
-                match frames.pop() {
-                    /* Whoever built it -- the stack, NAT, a module -- hears
-                     * the send failed, and the frame is released with what
-                     * the driver finishes. */
-                    Some(frame) if !goes_anywhere(frame.bytes()) => {
-                        tx.done.push(frame);
-                        self.tx_refused.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Some(frame) => {
-                        tx.queue.push(frame);
-                        queued += 1;
-                    }
-                    None => break,
+                let Some(frame) = frames.pop() else { break };
+                taken += 1;
+                if keep {
+                    self.count_tx(&frame);
+                }
+                if !goes_anywhere(frame.bytes()) {
+                    tx.done.push(frame);
+                    self.tx_refused.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    tx.queue.push(frame);
+                    queued += 1;
                 }
             }
 
@@ -640,18 +633,26 @@ impl Device {
             }
         }
 
-        /* No room for the rest: released along with what the driver
-         * finishes -- or, with no lock to put them under, here. */
-        if !frames.is_empty() {
-            self.tx_full.fetch_add(frames.len(), Ordering::Relaxed);
-        }
-        match guard {
-            Some(mut guard) => {
-                while let Some(frame) = frames.pop() {
-                    guard.done.push(frame);
+        if keep {
+            drop(guard);
+        } else {
+            /* No room for the rest: released along with what the driver
+             * finishes -- or, with no lock to put them under, here. */
+            if !frames.is_empty() {
+                self.tx_full.fetch_add(frames.len(), Ordering::Relaxed);
+            }
+            match guard {
+                Some(mut guard) => {
+                    while let Some(frame) = frames.pop() {
+                        guard.done.push(frame);
+                    }
+                }
+                None => {
+                    while let Some(frame) = frames.pop() {
+                        drop(frame);
+                    }
                 }
             }
-            None => drop(frames),
         }
 
         /* Off the lock, always -- and only with interrupts on. A frame from
@@ -665,7 +666,25 @@ impl Device {
             kcore::softirq::raise(kcore::softirq::TYPE_NET_TX);
         }
 
+        (taken, queued, frames)
+    }
+
+    /// Queue frames and ring the doorbell once for the lot. Takes every
+    /// frame; answers how many were queued, the rest released.
+    ///
+    /// The caller has counted them -- `count_tx` -- on its way here: that is
+    /// bookkeeping, and the section below is the narrowest one on the
+    /// transmit path.
+    pub fn submit_tx(&self, frames: FrameQueue) -> usize {
+        let (_, queued, _) = self.submit_tx_impl(frames, false);
         queued
+    }
+
+    /// The same, but what finds no room is returned rather than released:
+    /// how many frames were taken, how many of those queued, and the rest.
+    /// Only the taken frames are counted by `count_tx`.
+    pub fn submit_tx_some(&self, frames: FrameQueue) -> (usize, usize, FrameQueue) {
+        self.submit_tx_impl(frames, true)
     }
 
     /// How many more frames the queue has room for right now: what a sender
@@ -1707,6 +1726,39 @@ pub unsafe extern "C" fn kernel_net_submit_tx(
         }
     }
     queued
+}
+
+/// # Safety
+/// `frames` points at `count` frame references the caller owns. Only the
+/// first `taken` are given up; the rest stay the caller's for a retry.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_net_submit_tx_some(
+    dev: usize, frames: *const usize, count: usize,
+) -> ffi::net::TxSome {
+    let mut answer = ffi::net::TxSome { taken: 0, queued: 0 };
+    if frames.is_null() || count == 0 {
+        return answer;
+    }
+    let handles = unsafe { core::slice::from_raw_parts(frames, count) };
+    let Some(dev) = DEVICES.by_handle(dev) else { return answer };
+    for chunk in handles.chunks(HANDLE_CHUNK) {
+        let frames = unsafe { queue_of(chunk, |_| ()) };
+        let (taken, queued, mut left) = dev.submit_tx_some(frames);
+        answer.taken += taken;
+        answer.queued += queued;
+        let done = taken == chunk.len();
+        let mut at = taken;
+        while let Some(frame) = left.pop() {
+            let handle = frame.into_handle();
+            debug_assert_eq!(chunk[at], handle);
+            at += 1;
+        }
+        debug_assert_eq!(at, chunk.len());
+        if !done {
+            break;
+        }
+    }
+    answer
 }
 
 #[no_mangle]

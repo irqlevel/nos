@@ -36,6 +36,47 @@ impl core::fmt::Display for Error {
 
 pub type Result<T> = core::result::Result<T, Error>;
 
+/// The tunnel targets run serially; the platform targets never reach its
+/// per-CPU send batches.
+pub fn id() -> u32 {
+    0
+}
+
+pub fn irq_save() -> usize {
+    0
+}
+
+/// # Safety
+/// The flags came from `irq_save` above.
+pub unsafe fn irq_restore(_flags: usize) {}
+
+pub struct PreemptOff;
+
+thread_local! {
+    static PREEMPT_OFF: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl PreemptOff {
+    pub fn take() -> Self {
+        PREEMPT_OFF.with(|held| held.set(held.get() + 1));
+        Self
+    }
+}
+
+impl Drop for PreemptOff {
+    fn drop(&mut self) {
+        PREEMPT_OFF.with(|held| held.set(held.get() - 1));
+    }
+}
+
+pub fn preempt_off() -> bool {
+    PREEMPT_OFF.with(|held| held.get() != 0)
+}
+
+pub fn count() -> u32 {
+    1
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Vendor {
     Svm,

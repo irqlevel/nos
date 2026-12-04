@@ -100,7 +100,15 @@ pub fn dry() -> bool {
 
 /// What was sent out of the uplink `handle` names since last asked.
 pub fn take_sent(handle: usize) -> Vec<Vec<u8>> {
-    get(handle).map(|u| core::mem::take(&mut *locked(&u.sent))).unwrap_or_default()
+    get(handle).map(|u| {
+        let frames = core::mem::take(&mut *locked(&u.sent));
+        if !frames.is_empty() {
+            let done = frames.len();
+            let _ = u.room.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
+                                        |room| Some(room.saturating_add(done).min(256)));
+        }
+        frames
+    }).unwrap_or_default()
 }
 
 pub fn submissions(handle: usize) -> usize {

@@ -25,9 +25,9 @@
 //! The run loop's rounds are the first CPU's, and it is sure to make one when
 //! the disk's backend has served a request (its task rings that CPU), when a
 //! frame comes for the guest and its wake is not held back (`quiet_until`),
-//! when a receive interrupt is due (`rx_due`), and when a pass ended at its
-//! bound (`more`): those, and a notify -- which runs the device at once --
-//! are all the device is given here. The CPU's other exits make rounds too,
+//! when a receive interrupt or a full backend's retry is due (`due`), and
+//! when a pass ended at its bound (`more`): those, and a notify -- which runs
+//! the device at once -- are all the device is given here. The CPU's other exits make rounds too,
 //! and a held frame is looked at again in each -- but a guest that does not
 //! exit has none of them, and a device that waits on them is a guest's
 //! network that stalls for as long as it does not.
@@ -811,12 +811,18 @@ struct WireState {
     sent: u64,
     rx: VecDeque<Vec<u8>>,
     quiet_until: u64,
+    not_ready: bool,
 }
 
 struct Wire(Arc<Mutex<WireState>>);
 
 impl net::Backend for Wire {
+    fn tx_ready(&mut self) -> bool {
+        invariant!(crate::cpu::preempt_off(), "a NIC's readiness and send are not pinned to one CPU");
+        !self.0.lock().unwrap().not_ready
+    }
     fn send(&mut self, frame: &[u8]) {
+        invariant!(crate::cpu::preempt_off(), "a NIC's readiness and send are not pinned to one CPU");
         invariant!(frame.len() <= net::MAX_FRAME, "a frame of {} bytes sent", frame.len());
         self.0.lock().unwrap().sent += 1;
     }
@@ -946,7 +952,7 @@ impl NetWorld {
     /// else can only bring the round forward, the first CPU's timer armed
     /// for it whatever another CPU's notify does.
     fn keep_due(&mut self, round: bool) {
-        let next = self.nic.rx_due(time::peek());
+        let next = self.nic.due(time::peek());
         self.due = match (round, self.due, next) {
             (false, Some(due), Some(next)) => Some(due.min(next)),
             (false, due, next) => due.or(next),
@@ -1034,7 +1040,8 @@ impl NetWorld {
 
     /// Whether the round the device asked for is due by now.
     fn round_due(&self) -> bool {
-        self.nic.more() || self.due.is_some_and(|due| due <= time::peek())
+        let now = time::peek();
+        self.nic.due(now).is_some_and(|due| due <= now) || self.due.is_some_and(|due| due <= now)
     }
 
     fn kick(&mut self, queue: usize) {
@@ -1325,7 +1332,7 @@ impl NetWorld {
         for _ in 0..SETTLE_STEPS {
             let now = time::peek();
             let mut busy = false;
-            if self.nic.more() {
+            if self.round_due() {
                 self.round();
                 busy = true;
             } else if let Some(due) = self.due {
@@ -1347,6 +1354,39 @@ impl NetWorld {
         }
         panic!("invariant: the NIC never settled in {} steps", SETTLE_STEPS);
     }
+}
+
+/// A full backend leaves the available chain and its bytes untouched until
+/// the retry; once ready, the device sends and returns it exactly once.
+fn tx_backpressure(w: &mut NetWorld) {
+    let q = 1;
+    let hdr = w.hdr();
+    let len = 60u32;
+    let added = w.rings[q].add(&w.mem, &[(hdr, false), (len, false)]);
+    if let Some(addrs) = added {
+        w.mem.write(addrs[0], &vec![0u8; hdr as usize]).expect("a buffer in memory");
+        w.mem.write(addrs[1], &frame(0, true, len as usize)[..len as usize]).expect("a buffer in memory");
+    }
+    w.xmitted += 1;
+    w.wire.lock().unwrap().not_ready = true;
+    w.rings[q].kick_prepare(&w.mem);
+    let moved = w.mem.moved();
+    let used = Ring::word(&w.mem, w.rings[q].used() + 2);
+    w.kick(q);
+    invariant!(w.mem.moved() < moved + 16 && w.wire.lock().unwrap().sent == 0
+               && Ring::word(&w.mem, w.rings[q].used() + 2) == used,
+               "a full backend's transmit chain was read or returned before its retry: memory {} -> {}, sent {}, used {} -> {}",
+               moved, w.mem.moved(), w.wire.lock().unwrap().sent, used, Ring::word(&w.mem, w.rings[q].used() + 2));
+    w.round();
+    invariant!(w.wire.lock().unwrap().sent == 0 && Ring::word(&w.mem, w.rings[q].used() + 2) == used,
+               "a full backend's retry ran before its deadline");
+    time::advance(1_000_000);
+    w.round();
+    invariant!(w.wire.lock().unwrap().sent == 0, "a frame went to a backend still full");
+    w.wire.lock().unwrap().not_ready = false;
+    w.settle();
+    invariant!(w.wire.lock().unwrap().sent == 1 && Ring::word(&w.mem, w.rings[q].used() + 2) == used + 1,
+               "a held transmit chain was not sent and returned exactly once");
 }
 
 fn net_run(r: &mut Input) {
@@ -1429,6 +1469,7 @@ fn net_run(r: &mut Input) {
         event,
     };
     w.start(r);
+    tx_backpressure(&mut w);
     while let Some(op) = r.op(12) {
         vt!("op {}", op);
         match op {

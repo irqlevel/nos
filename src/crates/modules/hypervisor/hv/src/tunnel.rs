@@ -29,9 +29,10 @@
 //!   `rekey` seconds, the one before it kept to open by for `keylife`.
 //! - **Sending** is in the context of what sends -- a guest's CPU: the key
 //!   and a counter taken under the hosts' lock, the frame built and sealed
-//!   outside it, from the pool, only while the uplink keeps room for the
-//!   stack (`Nic::tx_room`); the next hop's MAC had beforehand, by the
-//!   tunnel's task, which nothing on the way waits for.
+//!   outside it, from the pool, into that CPU's batch. A full NIC leaves the
+//!   remainder there and holds the guest's next descriptor until it drains;
+//!   the stack's headroom stays untouched (`Nic::tx_room`). The next hop's
+//!   MAC is had beforehand, by the tunnel's task, which nothing waits for.
 //! - **Receiving** is a UDP listener on the uplink, in the receive soft IRQ:
 //!   under a key this host gave another that is known, with a counter its
 //!   window has not seen; then the frame is kept and
@@ -64,6 +65,7 @@
 //! damages, reorders and forges, their keys' messages lost and their tunnels
 //! started anew.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -73,6 +75,8 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use kcore::events::SharedEvent;
 use kcore::ipc::{Limits, Mailbox, Scope};
 use kcore::net::{Lent, NetFrame, Nic, RxContext, RxOwned, TxBatch, UdpHandler, UdpListener};
+use kcore::once::OnceBox;
+use kcore::percpu::{ConstInit, CpuLocal};
 use kcore::sync::{IrqSpinLock, Mutex};
 use kcore::time::Duration;
 use kcore::trace::{self, TunnelDrop, TunnelKey, TunnelKeyWhat, TunnelKind, TunnelWhy, VnetIoSpan, VnetIoStage};
@@ -264,6 +268,11 @@ pub struct Tunnel {
     port: AtomicU16,
     /// The device the tunnel goes out of, and is listened on.
     nic: IrqSpinLock<Option<Nic>>,
+    /// Frames sealed on each CPU, including what a full NIC has not taken.
+    out: CpuLocal<OnceBox<SendBatch>>,
+    /// The table's generation: a batch made before it changed is discarded,
+    /// never sent to the address a host or port had then.
+    generation: AtomicU64,
     switch: Arc<Switch>,
     /// What a datagram is sealed and opened by: ChaCha20-Poly1305.
     aead: &'static dyn vnetwire::Aead,
@@ -313,6 +322,7 @@ fn keyed(peer: u32, peer_port: u16, number: u32, what: TunnelKeyWhat) {
 /// What a packet sent into the tunnel came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sent {
+    /// Accepted by the tunnel, on the NIC already or held for its room.
     Sent,
     /// No such port elsewhere: the switch's to count.
     NotElsewhere,
@@ -358,9 +368,29 @@ impl OutPacket<'_> {
     }
 }
 
-/// One uplink's frames handed over together. `room` includes only what the
-/// tunnel may use, with the rest of the stack's headroom left alone.
-const SEND_BATCH: usize = 64;
+/// One peer and one counter range reserved for a whole large send, rather
+/// than a NIC lookup and a lock for every segment.
+#[derive(Clone, Copy)]
+struct SendPeer {
+    nic: Nic,
+    mac: [u8; 6],
+    addr: u32,
+    port: u16,
+    number: u32,
+    key: [u8; KEY],
+    next: u64,
+}
+
+impl SendPeer {
+    fn counter(&self, index: usize) -> u64 {
+        self.next.checked_add(index as u64).expect("a counter reserved for this batch")
+    }
+}
+
+/// Handles for even the most fragmented TCP send, on each CPU and boxed by
+/// `Tunnel::new`: a full NIC leaves the rest held, not dropped. `room`
+/// includes only what the tunnel may use, with the stack's headroom left.
+const SEND_BATCH: usize = hv::offload::MAX_SEND / hv::offload::MIN_SEGMENT + 1;
 
 struct SendBatch {
     nic: Option<Nic>,
@@ -368,31 +398,77 @@ struct SendBatch {
     bytes: u32,
     id: u64,
     room: usize,
-    sent: usize,
+    generation: u64,
+    stale: bool,
 }
 
 impl SendBatch {
-    fn new() -> Self {
-        Self { nic: None, frames: TxBatch::new(), bytes: 0, id: 0, room: 0, sent: 0 }
+    const fn new() -> Self {
+        Self { nic: None, frames: TxBatch::new(), bytes: 0, id: 0, room: 0, generation: 0, stale: false }
     }
 
-    fn flush(&mut self, counts: &Counts) {
+    fn try_boxed() -> Option<Box<Self>> {
+        let raw = unsafe { alloc::alloc::alloc(core::alloc::Layout::new::<Self>()) } as *mut Self;
+        if raw.is_null() {
+            return None;
+        }
+        unsafe {
+            /* Every field is initialized in place, before the Box exists:
+             * no 64 KiB SendBatch or handle array is made on the stack. */
+            core::ptr::addr_of_mut!((*raw).nic).write(None);
+            TxBatch::init(core::ptr::addr_of_mut!((*raw).frames));
+            core::ptr::addr_of_mut!((*raw).bytes).write(0);
+            core::ptr::addr_of_mut!((*raw).id).write(0);
+            core::ptr::addr_of_mut!((*raw).room).write(0);
+            core::ptr::addr_of_mut!((*raw).generation).write(0);
+            core::ptr::addr_of_mut!((*raw).stale).write(false);
+        }
+        Some(unsafe { Box::from_raw(raw) })
+    }
+
+    fn flush(&mut self, counts: &Counts, generation: u64) {
+        if self.frames.is_empty() {
+            self.generation = generation;
+        } else if self.generation != generation {
+            self.stale = true;
+            return;
+        }
         let Some(nic) = self.nic else { return };
+        self.room = nic.tx_room().saturating_sub(STACK_ROOM);
+        if self.room == 0 && !self.frames.is_empty() {
+            return;
+        }
         let count = self.frames.len();
         if count != 0 {
-            let queued = self.frames.send_with_id(&nic, self.id, self.bytes);
+            let (taken, queued) = self.frames.send_some_with_id(&nic, self.id, self.bytes);
             counts.sent.fetch_add(queued as u64, Ordering::Relaxed);
-            counts.no_room.fetch_add((count - queued) as u64, Ordering::Relaxed);
-            self.sent += queued;
+            counts.no_room.fetch_add((count - taken) as u64, Ordering::Relaxed);
+            self.bytes = self.frames.bytes();
+            if self.frames.is_empty() {
+                self.id = 0;
+            }
         }
-        self.bytes = 0;
-        self.id = 0;
         self.room = nic.tx_room().saturating_sub(STACK_ROOM);
     }
 
-    fn prepare(&mut self, nic: &Nic, counts: &Counts) -> bool {
+    fn prepare(&mut self, nic: &Nic, counts: &Counts, generation: u64) -> bool {
+        if !self.frames.is_empty() && self.generation != generation {
+            self.stale = true;
+            return false;
+        }
+        if self.frames.is_empty() {
+            self.generation = generation;
+        }
         if self.nic.is_some_and(|old| !old.is(nic)) {
-            self.flush(counts);
+            let old = self.nic.expect("the old uplink is still here");
+            let count = self.frames.len();
+            if count != 0 {
+                let queued = self.frames.send_with_id(&old, self.id, self.bytes);
+                counts.sent.fetch_add(queued as u64, Ordering::Relaxed);
+                counts.no_room.fetch_add((count - queued) as u64, Ordering::Relaxed);
+            }
+            self.bytes = 0;
+            self.id = 0;
             self.nic = None;
         }
         if self.nic.is_none() {
@@ -400,11 +476,11 @@ impl SendBatch {
             self.room = nic.tx_room().saturating_sub(STACK_ROOM);
         }
         if self.frames.is_full() || self.room == 0 && !self.frames.is_empty() {
-            self.flush(counts);
+            self.flush(counts, generation);
         } else if self.room == 0 {
             self.room = nic.tx_room().saturating_sub(STACK_ROOM);
         }
-        self.room != 0
+        !self.frames.is_full()
     }
 
     fn push(&mut self, frame: NetFrame, id: u64) -> bool {
@@ -412,16 +488,40 @@ impl SendBatch {
         if !self.frames.push(frame) {
             return false;
         }
-        self.room -= 1;
+        self.room = self.room.saturating_sub(1);
         self.bytes = self.bytes.saturating_add(bytes);
         self.id = id;
         true
     }
 
-    fn finish(&mut self, counts: &Counts) -> usize {
-        self.flush(counts);
-        self.sent
+    fn finish(&mut self, counts: &Counts, generation: u64) {
+        self.flush(counts, generation);
     }
+
+    fn drop_finish(&mut self, counts: &Counts) {
+        let Some(nic) = self.nic else { return };
+        let count = self.frames.len();
+        if count != 0 {
+            let queued = self.frames.send_with_id(&nic, self.id, self.bytes);
+            counts.sent.fetch_add(queued as u64, Ordering::Relaxed);
+            counts.no_room.fetch_add((count - queued) as u64, Ordering::Relaxed);
+        }
+        self.bytes = 0;
+        self.id = 0;
+        self.room = nic.tx_room().saturating_sub(STACK_ROOM);
+    }
+
+    fn take_stale(&mut self, counts: &Counts) -> bool {
+        if !self.stale {
+            return false;
+        }
+        counts.no_hop.fetch_add(self.frames.len() as u64, Ordering::Relaxed);
+        true
+    }
+}
+
+impl ConstInit for SendBatch {
+    const INIT: Self = SendBatch::new();
 }
 
 impl Tunnel {
@@ -440,17 +540,21 @@ impl Tunnel {
         packets.try_reserve_exact(INBOUND).ok()?;
         packets.resize(INBOUND, [0u8; PACKET_MAX]);
         let instance = kcore::random::random_u64()?;
-        Some(Arc::new(Tunnel {
+        let tunnel = Arc::new(Tunnel {
             instance, peers: IrqSpinLock::new(peers), remote: IrqSpinLock::new(Vec::new()),
             node: AtomicU64::new(0), me: AtomicU32::new(0), port: AtomicU16::new(PORT), nic: IrqSpinLock::new(None),
-            switch, aead,
+            out: CpuLocal::new(), generation: AtomicU64::new(1), switch, aead,
             counts: Counts::default(), rekey_ns: rekey_s.saturating_mul(NS_PER_SEC),
             keylife_ns: keylife_s.saturating_mul(NS_PER_SEC), mailbox: Mutex::new(None)?, listener: Mutex::new(None)?,
             wake: IrqSpinLock::new(None),
             inbound: IrqSpinLock::new(Inbound { packets, lens: [0; INBOUND], to: [(0, 0); INBOUND], head: 0, count: 0 }),
             misaddressed: AtomicBool::new(false), clash_said: AtomicBool::new(false), mtu: AtomicU32::new(0),
             rounds: AtomicU32::new(0),
-        }))
+        });
+        for cpu in 0..kcore::cpu::count() as usize {
+            tunnel.out.get(cpu)?.get_or_try_init(SendBatch::try_boxed)?;
+        }
+        Some(tunnel)
     }
 
     /* ---- what the table says ---- */
@@ -462,6 +566,26 @@ impl Tunnel {
     /// whichever the address's NAT forwards it to. Task context: allocates
     /// and logs outside the locks.
     pub fn set_table(&self, node: u64, hosts: &[TableHost], remote: &[RemotePort], mtu: u16) {
+        let mut changed = self.node.load(Ordering::Relaxed) != node || self.mtu.load(Ordering::Relaxed) != u32::from(mtu);
+        if let Some(me) = hosts.iter().find(|h| h.node == node) {
+            changed |= self.me.load(Ordering::Relaxed) != me.underlay || self.port.load(Ordering::Relaxed) != port_of(me);
+        }
+        changed |= {
+            let current = self.remote.lock();
+            current.len() != remote.len() || remote.iter().any(|r| !current.contains(r))
+        };
+        changed |= {
+            let peers = self.peers.lock();
+            let mut expected = hosts.iter().filter(|h| h.node != node && h.underlay != 0).take(HOSTS);
+            let count = expected.clone().count();
+            peers.len() != count || expected.any(|h| {
+                !peers.iter().any(|p| p.node == h.node && &*p.name == h.name.as_str()
+                    && p.addr == h.underlay && p.port == port_of(h))
+            })
+        };
+        if changed {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
         self.node.store(node, Ordering::Relaxed);
         self.mtu.store(u32::from(mtu), Ordering::Relaxed);
         if let Some(me) = hosts.iter().find(|h| h.node == node) {
@@ -542,30 +666,119 @@ impl Tunnel {
 
     /* ---- sending ---- */
 
+    fn with_batch<R>(&self, mut work: impl FnMut(&mut SendBatch, usize) -> R) -> Option<R> {
+        for _ in 0..2 {
+            let (result, cpu, stale) = self.out.with(|slot, cpu| {
+                let Some(batch) = slot.get_mut() else { return (None, cpu, None) };
+                let result = work(batch, cpu);
+                let stale = slot.get_mut().is_some_and(|batch| batch.stale);
+                let stale = if stale { slot.take() } else { None };
+                (Some(result), cpu, stale)
+            })?;
+            let Some(result) = result else {
+                self.out.get(cpu)?.get_or_try_init(SendBatch::try_boxed)?;
+                continue;
+            };
+            if let Some(stale) = stale {
+                drop(stale);
+                self.out.get(cpu)?.get_or_try_init(SendBatch::try_boxed)?;
+            }
+            return Some(result);
+        }
+        None
+    }
+
+    /// Sealed frames still waiting for this CPU's uplink to have room.
+    pub fn held(&self) -> usize {
+        self.with_batch(|batch, _| batch.frames.len()).expect("a tunnel send batch is not reentered")
+    }
+
     /// `packet`, an IPv4 packet of network `vni` from a port here, to the
+    /// Whether a guest's next send can be taken without dropping any of it:
+    /// the previous one on this CPU has drained, so the bounded batch is free.
+    fn uplink_ready(&self) -> bool {
+        let Some(nic) = *self.nic.lock() else { return false };
+        let generation = self.generation.load(Ordering::Acquire);
+        let (ready, _) = self.with_batch(|batch, _| {
+            batch.room = nic.tx_room().saturating_sub(STACK_ROOM);
+            batch.prepare(&nic, &self.counts, generation);
+            batch.flush(&self.counts, generation);
+            let stale = batch.take_stale(&self.counts);
+            (!stale && batch.frames.is_empty(), stale)
+        }).expect("a tunnel send batch is not reentered");
+        ready
+    }
+
     /// port at its destination on another host -- or what it came to.
     /// A guest's CPU's context: nothing waits, nothing is held across the
     /// seal or the transmit.
     pub fn send_packet(&self, kind: Kind, vni: u32, to: u32, packet: &[u8]) -> Sent {
         let Some(node) = self.elsewhere(vni, to) else { return Sent::NotElsewhere };
-        if self.send_to(node, kind, vni, packet) { Sent::Sent } else { Sent::Lost }
+        if self.send_to(node, kind, vni, packet, true) { Sent::Sent } else { Sent::Lost }
     }
 
-    /// `packet` sealed to host `node` and sent: whether it went.
-    fn send_to(&self, node: u64, kind: Kind, vni: u32, packet: &[u8]) -> bool {
-        let mut batch = SendBatch::new();
+    /// The peer and counter range for `count` datagrams, reserved under one
+    /// lock: no nonce is used twice, and the NIC and key are read once.
+    fn send_peer(&self, node: u64, count: usize, nic: Nic) -> Result<SendPeer, (u32, u16, TunnelWhy)> {
+        let mut peers = self.peers.lock();
+        let Some(p) = peers.iter_mut().find(|p| p.node == node) else {
+            return Err((0, 0, TunnelWhy::NoHop));
+        };
+        match (p.mac, p.send.as_mut()) {
+            (None, _) => Err((p.addr, p.port, TunnelWhy::NoHop)),
+            (_, None) => Err((p.addr, p.port, TunnelWhy::NoKey)),
+            (Some(mac), Some((number, key, next))) if count > 0
+                && next.checked_add(count as u64).is_some_and(|after| after <= u64::MAX) =>
+            {
+                let counter = *next;
+                *next += count as u64;
+                Ok(SendPeer { nic, mac, addr: p.addr, port: p.port, number: *number, key: *key, next: counter })
+            }
+            (Some(_), Some(_)) => Err((p.addr, p.port, TunnelWhy::NoKey)),
+        }
+    }
+
+    /// `packet` sealed to host `node` and accepted by this CPU's send batch:
+    /// immediately on the NIC, or held for when it has room.
+    fn send_to(&self, node: u64, kind: Kind, vni: u32, packet: &[u8], hold: bool) -> bool {
+        let Some(nic) = *self.nic.lock() else {
+            self.counts.no_hop.fetch_add(1, Ordering::Relaxed);
+            dropped(0, 0, None, TunnelWhy::NoHop);
+            return false;
+        };
+        let peer = match self.send_peer(node, 1, nic) {
+            Ok(peer) => peer,
+            Err((addr, port, why)) => {
+                let count = match why {
+                    TunnelWhy::NoHop => &self.counts.no_hop,
+                    TunnelWhy::NoKey => &self.counts.no_key,
+                    _ => unreachable!(),
+                };
+                count.fetch_add(1, Ordering::Relaxed);
+                dropped(addr, port, None, why);
+                return false;
+            }
+        };
         let mut accept = |_: &[u8]| true;
-        let built = self.send_to_gather(node, kind, vni, OutPacket::Ip(packet), &mut accept, &mut batch);
-        let sent = batch.finish(&self.counts);
-        built && sent == 1
+        let generation = self.generation.load(Ordering::Acquire);
+        let (built, stale) = self.with_batch(|batch, _| {
+            let built = self.send_to_gather(peer, 0, kind, vni, OutPacket::Ip(packet), &mut accept, batch, generation);
+            if hold {
+                batch.finish(&self.counts, generation);
+            } else {
+                batch.drop_finish(&self.counts);
+            }
+            (built, batch.take_stale(&self.counts))
+        }).expect("a tunnel send batch is not reentered");
+        built && !stale
     }
 
     /// `packet` made a frame of `batch`, which its caller hands over with the
     /// rest. A TCP segment is built in that frame and judged there, before it
     /// is sealed. False leaves it out; a failure of the NIC itself is counted
     /// when the batch goes, as for a frame sent on its own.
-    fn send_to_gather(&self, node: u64, kind: Kind, vni: u32, packet: OutPacket<'_>,
-                      judge: &mut dyn FnMut(&[u8]) -> bool, batch: &mut SendBatch) -> bool {
+    fn send_to_gather(&self, peer: SendPeer, index: usize, kind: Kind, vni: u32, packet: OutPacket<'_>,
+                      judge: &mut dyn FnMut(&[u8]) -> bool, batch: &mut SendBatch, generation: u64) -> bool {
         let Some(ip_len) = packet.ip_len() else { return false };
         let mut span = VnetIoSpan::new(VnetIoStage::TunnelTx, 0,
             u32::try_from(ip_len).unwrap_or(u32::MAX), 1, 0, 0);
@@ -578,40 +791,10 @@ impl Tunnel {
             0
         };
         span.set_id(id);
-        let Some(nic) = *self.nic.lock() else {
-            self.counts.no_hop.fetch_add(1, Ordering::Relaxed);
-            dropped(0, 0, None, TunnelWhy::NoHop);
-            return false;
-        };
-        /* The key and a counter of its own, under the lock */
-        let taken = {
-            let mut peers = self.peers.lock();
-            let Some(p) = peers.iter_mut().find(|p| p.node == node) else {
-                drop(peers);
-                self.counts.no_hop.fetch_add(1, Ordering::Relaxed);
-                dropped(0, 0, None, TunnelWhy::NoHop);
-                return false;
-            };
-            match (p.mac, p.send.as_mut()) {
-                (None, _) => Err((&self.counts.no_hop, p.addr, p.port, TunnelWhy::NoHop)),
-                (_, None) => Err((&self.counts.no_key, p.addr, p.port, TunnelWhy::NoKey)),
-                (Some(mac), Some((number, key, next))) if *next < u64::MAX => {
-                    let counter = *next;
-                    *next += 1;
-                    Ok((mac, p.addr, p.port, *number, *key, counter))
-                }
-                (Some(_), Some(_)) => Err((&self.counts.no_key, p.addr, p.port, TunnelWhy::NoKey)),
-            }
-        };
-        let (mac, addr, port, number, key, counter) = match taken {
-            Ok(t) => t,
-            Err((count, addr, port, why)) => {
-                count.fetch_add(1, Ordering::Relaxed);
-                dropped(addr, port, None, why);
-                return false;
-            }
-        };
-        if !batch.prepare(&nic, &self.counts) {
+        let (mac, addr, port, number, key) = (peer.mac, peer.addr, peer.port, peer.number, peer.key);
+        let counter = peer.counter(index);
+        let nic = peer.nic;
+        if !batch.prepare(&nic, &self.counts, generation) {
             self.counts.no_room.fetch_add(1, Ordering::Relaxed);
             dropped(addr, port, None, TunnelWhy::NoRoom);
             return false;
@@ -763,7 +946,7 @@ impl Tunnel {
             Kind::Echo => {
                 /* Answered as it asked: as large, so a full one tries the
                  * way back too */
-                self.send_to(node, Kind::EchoAnswer, 0, packet);
+                self.send_to(node, Kind::EchoAnswer, 0, packet, false);
             }
             Kind::EchoAnswer => {
                 self.counts.echoes.fetch_add(1, Ordering::Relaxed);
@@ -1039,7 +1222,7 @@ impl Tunnel {
             }
         }
         for node in echoes {
-            let _ = self.send_to(node, Kind::Echo, 0, &payload);
+            let _ = self.send_to(node, Kind::Echo, 0, &payload, false);
         }
     }
 
@@ -1066,10 +1249,10 @@ impl Tunnel {
                 _ => false,
             }
         };
+        *self.nic.lock() = nic;
         if same {
             return;
         }
-        *self.nic.lock() = nic;
         /* The old listener let go of with no lock held: its drop waits */
         let old = self.listener.lock().take();
         drop(old);
@@ -1147,7 +1330,7 @@ impl Tunnel {
                 ring.count -= 1;
                 (len, ring.to[at].0, ring.to[at].1)
             };
-            self.send_to(node, Kind::GatewayToPort, vni, &packet[..len]);
+            self.send_to(node, Kind::GatewayToPort, vni, &packet[..len], false);
         }
     }
 
@@ -1280,6 +1463,10 @@ impl crate::net::Carrier for Tunnel {
         Tunnel::elsewhere(self, vni, addr).is_some()
     }
 
+    fn tx_ready(&self) -> bool {
+        self.uplink_ready()
+    }
+
     fn carry(&self, vni: u32, to: u32, packet: &[u8]) -> bool {
         self.send_packet(Kind::PortToPort, vni, to, packet) == Sent::Sent
     }
@@ -1287,21 +1474,52 @@ impl crate::net::Carrier for Tunnel {
     fn carry_tcp4(&self, vni: u32, to: u32, frame: &[u8], layout: hv::offload::Tcp4,
                   judge: &mut dyn FnMut(&[u8]) -> bool) {
         let Some(node) = self.elsewhere(vni, to) else { return };
-        let mut batch = SendBatch::new();
+        let Some(nic) = *self.nic.lock() else {
+            self.counts.no_hop.fetch_add(1, Ordering::Relaxed);
+            dropped(0, 0, None, TunnelWhy::NoHop);
+            return;
+        };
         let count = layout.frames(frame.len().saturating_sub(layout.headers()));
+        let _pinned = kcore::cpu::PreemptOff::take();
+        let peer = match self.send_peer(node, count, nic) {
+            Ok(peer) => peer,
+            Err((addr, port, why)) => {
+                let counter = match why {
+                    TunnelWhy::NoHop => &self.counts.no_hop,
+                    TunnelWhy::NoKey => &self.counts.no_key,
+                    _ => unreachable!(),
+                };
+                for _ in 0..count {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    dropped(addr, port, None, why);
+                }
+                return;
+            }
+        };
         for index in 0..count {
             let packet = OutPacket::Tcp4 { frame, layout, index };
-            self.send_to_gather(node, Kind::PortToPort, vni, packet, judge, &mut batch);
+            let generation = self.generation.load(Ordering::Acquire);
+            let stale = self.with_batch(|batch, _| {
+                self.send_to_gather(peer, index, Kind::PortToPort, vni, packet, judge, batch, generation);
+                batch.take_stale(&self.counts)
+            }).expect("a tunnel send batch is not reentered");
+            if stale {
+                return;
+            }
         }
-        batch.finish(&self.counts);
+        let generation = self.generation.load(Ordering::Acquire);
+        self.with_batch(|batch, _| {
+            batch.finish(&self.counts, generation);
+            batch.take_stale(&self.counts)
+        }).expect("a tunnel send batch is not reentered");
     }
 
     fn carry_to(&self, node: u64, vni: u32, packet: &[u8]) -> bool {
-        self.send_to(node, Kind::PortToPort, vni, packet)
+        self.send_to(node, Kind::PortToPort, vni, packet, false)
     }
 
     fn carry_out(&self, node: u64, vni: u32, packet: &[u8]) -> bool {
-        self.send_to(node, Kind::PortToGateway, vni, packet)
+        self.send_to(node, Kind::PortToGateway, vni, packet, true)
     }
 
     fn carry_in(&self, node: u64, vni: u32, packet: &[u8]) -> bool {

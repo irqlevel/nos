@@ -316,6 +316,19 @@ impl Nic {
         }
         unsafe { net::kernel_net_submit_tx(self.handle, frames.as_ptr(), frames.len()) }
     }
+
+    /// The same, with frames past `taken` left to the caller.
+    ///
+    /// # Safety
+    /// Each is a frame handle the caller owns. Only the taken prefix is
+    /// given up here.
+    #[inline]
+    unsafe fn transmit_some_raw(&self, frames: &[usize]) -> net::TxSome {
+        if frames.is_empty() {
+            return net::TxSome { taken: 0, queued: 0 };
+        }
+        unsafe { net::kernel_net_submit_tx_some(self.handle, frames.as_ptr(), frames.len()) }
+    }
 }
 
 /// Why NAT would not go on.
@@ -505,6 +518,17 @@ impl<const N: usize> TxBatch<N> {
         Self { frames: [0; N], len: 0 }
     }
 
+    /// Initialize an already allocated batch without making an array on the
+    /// stack, for a large batch built in place on the heap. All zeroes are a
+    /// valid batch: no frame handles and length zero.
+    ///
+    /// # Safety
+    /// `ptr` is valid for writes and aligned, and no initialized batch exists
+    /// at that address yet.
+    pub unsafe fn init(ptr: *mut Self) {
+        unsafe { ptr.write_bytes(0, 1) }
+    }
+
     #[inline]
     pub fn is_full(&self) -> bool {
         self.len >= N
@@ -559,6 +583,39 @@ impl<const N: usize> TxBatch<N> {
         let _span = crate::trace::VnetIoSpan::new(crate::trace::VnetIoStage::NicTx, id, bytes,
             u16::try_from(self.len).unwrap_or(u16::MAX), 0, 0);
         self.send(nic)
+    }
+
+    /// As many as the device takes. Returns `(taken, queued)`: malformed
+    /// frames are taken and refused, while what found no room stays here in
+    /// order for the caller to offer again.
+    #[inline]
+    pub fn send_some(&mut self, nic: &Nic) -> (usize, usize) {
+        let count = self.len;
+        let answer = unsafe { nic.transmit_some_raw(&self.frames[..count]) };
+        assert!(answer.queued <= answer.taken && answer.taken <= count);
+        self.frames.copy_within(answer.taken..count, 0);
+        self.len = count - answer.taken;
+        (answer.taken, answer.queued)
+    }
+
+    /// `send_some`, timed as `send_with_id` times `send`.
+    #[inline]
+    pub fn send_some_with_id(&mut self, nic: &Nic, id: u64, bytes: u32) -> (usize, usize) {
+        if self.is_empty() {
+            return (0, 0);
+        }
+        let _span = crate::trace::VnetIoSpan::new(crate::trace::VnetIoStage::NicTx, id, bytes,
+            u16::try_from(self.len).unwrap_or(u16::MAX), 0, 0);
+        self.send_some(nic)
+    }
+
+    /// Bytes in the frames still held.
+    #[inline]
+    pub fn bytes(&self) -> u32 {
+        self.frames[..self.len].iter().fold(0u32, |total, &handle| {
+            let len = unsafe { net::kernel_netframe_len(handle) };
+            total.saturating_add(u32::try_from(len).unwrap_or(u32::MAX))
+        })
     }
 }
 

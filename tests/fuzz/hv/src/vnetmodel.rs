@@ -956,6 +956,38 @@ fn identity(r: &mut Input, n: usize, host: u32) -> Identity {
     who
 }
 
+/// A large send to a remote port is judged once and never reaches the
+/// carrier when its outbound firewall refuses it.
+fn remote_offloaded_denied(r: &mut Input, tunnel: &Arc<Tunnel>) {
+    network::reset();
+    let sw = Switch::new().expect("a switch for a refused remote send");
+    let mut rules = firewall::Rules::DEFAULT;
+    rules.inbound = firewall::Action::Deny;
+    rules.outbound = firewall::Action::Deny;
+    sw.install(DENY_ALL, &rules).expect("the denying place");
+    let who = Identity { ip: NETS[0].net + 250, vni: NETS[0].vni, net: NETS[0].net,
+                         prefix: NETS[0].prefix, mtu: NETS[0].mtu, out: true };
+    let vm = Arc::new(Shared::default());
+    let p = sw.claim_vnet(&vm, &who, DENY_ALL).expect("a remote-sending port");
+    let mut backend = sw.backend(p);
+    let to = REMOTE[0].1;
+    let mss = 1360;
+    let mut frame = crate::offloadmodel::build(r, 6, 20, 20, 4000, 0x0800, 0x4000, 0x18, true);
+    frame[..6].copy_from_slice(&mac_for(to));
+    frame[6..12].copy_from_slice(&mac_for(who.ip));
+    frame[ETH + 12..ETH + 16].copy_from_slice(&who.ip.to_be_bytes());
+    frame[ETH + 16..ETH + 20].copy_from_slice(&to.to_be_bytes());
+    let layout = offload::check_tcp4(&frame, mss).expect("a valid large send");
+    let before = sw.counts(p).denied_out;
+    sw.carrier(Some(tunnel.clone()));
+    backend.send_tcp4(&frame, layout);
+    invariant!(sw.counts(p).denied_out == before + 1, "a refused large send was not judged exactly once");
+    invariant!(tunnel.carried.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+               "a refused large send reached the remote carrier");
+    invariant!(tunnel.carried_on.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+               "a refused large send reached the public carrier");
+}
+
 /// The switch's cluster networks against the model.
 pub fn vnetswitch_target(r: &mut Input) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1242,6 +1274,7 @@ pub fn vnetswitch_target(r: &mut Input) {
         invariant!((arps, echoes) == (m.arps, m.echoes), "ARPs {} and echoes {} answered, the model {} and {}", arps,
                    echoes, m.arps, m.echoes);
     }
+    remote_offloaded_denied(r, &tunnel);
 }
 
 /// A send of port `p`'s guest that it left the switch to finish -- a
@@ -1351,23 +1384,22 @@ fn tunnel_gro(r: &mut Input, sw: &Switch, m: &mut Model, backends: &mut [Option<
     }
     sw.finish_tunnel_batch(&mut gro);
 
-    let mut accepted = true;
-    for frame in &expected {
-        accepted &= m.judged(q, false, frame);
-    }
-    if !accepted {
-        return;
-    }
-    seen(Seen::FromTunnel);
     let port = &m.ports[q];
     let wholes = port.queue.iter().filter(|(_, kind)| *kind == Kind::Whole).count();
     let whole = expected.len() > 1 && mode != 1 && mode != 2 && port.takes_whole && port.queue.len() < INBOX
         && wholes < WHOLE;
     if whole {
-        m.deliver(q, crate::offloadmodel::join(&expected), Kind::Whole);
+        let joined = crate::offloadmodel::join(&expected);
+        if m.judged(q, false, &joined) {
+            seen(Seen::FromTunnel);
+            m.deliver(q, joined, Kind::Whole);
+        }
     } else {
         for frame in expected {
-            m.deliver(q, frame, Kind::Done);
+            if m.judged(q, false, &frame) {
+                seen(Seen::FromTunnel);
+                m.deliver(q, frame, Kind::Done);
+            }
         }
     }
 }

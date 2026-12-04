@@ -2646,9 +2646,11 @@ without a temporary segmentation buffer. On receive, one preallocated GRO
 buffer per lane joins valid, contiguous TCP segments of one flow within one
 NIC batch: same headers, consecutive sequence numbers and IP IDs, FIN or PSH
 ending the batch's coalescing, and every batch flushed at its end. A guest
-that takes sends whole gets the joined send; everyone else, and a guest with
-no whole-send room, gets the original segments back, byte for byte. Nothing
-is allocated or held past the batch on the packet path.
+that takes sends whole gets the joined send, judged by its firewall once;
+everyone else, and a guest with no whole-send room, gets the original
+segments back, byte for byte, each judged as it was on the ordinary path. A
+joined send the firewall refuses is not cut and counted a second time.
+Nothing is allocated or held past the batch on the packet path.
 
 `nooffload` on `hv boot` or `hv start` offers the device without any of
 them. On the EX44 two guests of two CPUs, one serving a file of 100 MB five
@@ -3304,17 +3306,25 @@ Ethernet | IPv4, DF | UDP 39241 -> 39241 | kind 1, network 3, key 4, counter 8 |
   bytes to each, so 1440 fills a 1500-byte underlay.
 - **Its uplink** is the device that has this host's underlay address, or
   NAT's default-route device when that address is not a local one (a host
-  reached through NAT). The guests' own NAT stays on the default route. Sends
-  go only while the uplink keeps room for the stack's own; the next hop's MAC
-  is had beforehand, by the tunnel's task (`hv/tunnel`). A whole TCP send for
-  a remote unicast is built a segment at a time directly in its output frame
-  and sealed there, its counters and firewall checks as before, but the
-  frames go to the NIC in batches of at most 64: one transmit lock and
-  doorbell for the batch, bounded by the room left after the stack's
-  headroom. `sent` and `no_room` count what the NIC actually took and
-  refused; an uplink changed in the middle flushes the old one's batch first.
-  Receive coalescing and its fallback are as [Offloads, both
-  ways](#offloads-both-ways) describes.
+  reached through NAT). The guests' own NAT stays on the default route. The
+  stack's headroom on the uplink is left alone; the next hop's MAC is had
+  beforehand, by the tunnel's task (`hv/tunnel`). A whole TCP send for a
+  remote unicast is judged once and reserves its peer and counter range once;
+  each segment is then built directly in its output frame and sealed there.
+  Frames go to the NIC in batches, one transmit lock and doorbell for a chunk
+  rather than a segment, bounded by the room left after the stack's headroom.
+  Each CPU's batch has handles for even the most fragmented send. What a full
+  NIC has not taken stays there, in order; the guest's next descriptor is not
+  read or copied until the batch has drained, with a retry after 1 ms rather
+  than a spin or a dropped frame. A service packet with no guest to bring
+  that CPU back uses the old drop-on-full behavior rather than being held.
+  `sent` and `no_room` count what the NIC
+  actually took and refused on submission. An uplink changed in the middle
+  flushes the old one's batch first, with what it cannot take dropped and
+  counted as before. A batch made before the table changed is dropped and
+  counted as having no hop, never sent to the address a host or port had
+  then; an unchanged table does not invalidate it. Receive coalescing and
+  its fallback are as [Offloads, both ways](#offloads-both-ways) describes.
 
 ```
 $ hv tunnel
