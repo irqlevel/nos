@@ -366,26 +366,28 @@ disk_controller_problem() {
     esac
 }
 
-# The PCI addresses of the network cards nos drives, in the bus's order --
-# the order nos names them in, so the first is its eth0, which ip= is for.
-# The parts its drivers claim: drivers/net/r8168, drivers/net/r8125,
-# drivers/net/igb (82576, I210/I211, I350), drivers/net/e1000e, virtio-net
+# The PCI addresses of the network cards nos drives, in the order its drivers
+# probe them: r8168/r8125, igb, ixgbe, e1000e, virtio-net. The first is eth0,
+# which ip= is for; a PCI sort alone would put an X552 before an I210.
 nos_nics() {
-    local d id
+    local d id rank
     for d in /sys/bus/pci/devices/*; do
         [ -r "$d/vendor" ] || continue
         id=$(cat "$d/vendor"):$(cat "$d/device")
+        rank=
         case "$id" in
-            0x10ec:0x8168|0x10ec:0x8125|\
+            0x10ec:0x8168|0x10ec:0x8125) rank=10 ;;
             0x8086:0x10c9|0x8086:0x10e8|0x8086:0x150a|\
             0x8086:0x1533|0x8086:0x1536|0x8086:0x1537|0x8086:0x1538|\
-            0x8086:0x1539|0x8086:0x157b|0x8086:0x157c|\
-            0x8086:0x1521|\
-            0x8086:0x10d3|\
-            0x1af4:0x1000|0x1af4:0x1041)
-                basename "$d" ;;
+            0x8086:0x1539|0x8086:0x157b|0x8086:0x157c|0x8086:0x1521) rank=20 ;;
+            0x8086:0x15ac) rank=30 ;;
+            0x8086:0x10d3) rank=40 ;;
+            0x1af4:0x1000|0x1af4:0x1041) rank=50 ;;
         esac
-    done | sort
+        if [ -n "$rank" ]; then
+            printf '%02d %s\n' "$rank" "$(basename "$d")"
+        fi
+    done | sort | sed 's/^.. //'
 }
 
 # Warnings, not refusals: GRUB boots nos from anything the firmware reads,
@@ -406,7 +408,7 @@ check_hardware() {
     # The network is a server's only console
     found=$(nos_nics)
     [ -n "$found" ] ||
-        warn "no network card here that nos has a driver for (RTL8168, RTL8125, Intel 82576/I210/I211/I350, Intel 82574L, virtio-net): booted, nos cannot be reached"
+        warn "no network card here that nos has a driver for (RTL8168, RTL8125, Intel 82576/I210/I211/I350, Intel X552, Intel 82574L, virtio-net): booted, nos cannot be reached"
 
     if [ -d /sys/firmware/efi ]; then
         local sb

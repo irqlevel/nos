@@ -315,11 +315,12 @@ its rings as `type Tx` / `type Rx`.
 
 - The rings stay the init function's until `net::register(name, mac, dev,
   tx_ring, rx_ring)` hands them over, which comes last, because from there
-  on the driver is called. A multi-queue driver uses `net::register_lanes`
-  with up to four `Rx` values. If registration refuses, it leaks the rings
-  rather than dropping them -- the hardware is running on them -- and the
-  driver quiesces.
-- The transmit ring then lives *inside* the device's transmit lock, next to
+  on the driver is called. Several receive queues use `net::register_lanes`
+  with up to four `Rx` values and one `Tx`; several of both use
+  `net::register_queues` with up to four of each. A flow stays on one TX lane.
+  If registration refuses, it leaks the rings rather than dropping them --
+  the hardware is running on them -- and the driver quiesces.
+- Each transmit ring then lives *inside* its lane's transmit lock, next to
   the queue it drains. Each receive ring lives behind its own lane's
   `RxContext`: `flush_tx` and `process_rx` are lent them as `&mut`, nothing
   else can reach them, and the interrupt handler gets registers and atomics

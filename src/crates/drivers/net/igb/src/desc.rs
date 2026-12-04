@@ -1,4 +1,4 @@
-/* Descriptor rings for the igb family.
+/* Intel advanced descriptor rings, shared by igb and ixgbe.
  *
  * These work nothing like the Realtek rings next door. There is no OWN bit
  * the chip clears in place: ownership is expressed by two ring pointers the

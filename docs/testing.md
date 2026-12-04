@@ -295,6 +295,7 @@ how it works and what it found.
 | the editor: `src/crates/common/text/edit`, `modules/tools/edit`; the terminal a session lends the command it runs -- the pty-req's and window-changes' size in `ssh`, `Output::terminal`, `kernel_printer_terminal` | `edit-test.py` (host, in CI): the crate run as the module runs it, on a terminal of the test's own that does what xterm does -- key sessions held to what they leave in the file, at the cursor and on the screen; files read and saved back byte for byte; random sessions after every key of which the editor keeps its promises and the terminal has had nothing it would wrap, scroll or not know, the screen drawn a row at a time what a full redraw draws, and undoing everything the file as it was read. Then `sshd-test.py` (arm64), whose editor phase types at `edit` through `ssh -t` on a pty of its own: drawn at the pty's size, saved, a file changed meanwhile asked about, a resize drawn again whole, `<file>.save` when the connection goes; and `net-fuzz.py`, whose `term` command is told the size its client gave and changed |
 | the receive path, the frame pool, `modules/net/netload`, a module's UDP listener in `kcore::net`, the tick's receive poll (`rxpoll`) | `netload-test.py` (arm64; about seven minutes, by design), and `--arch x86_64`, its short form, after touching the module ABI |
 | `drivers/net/igb`, the driver seam in `layers/net/src/device.rs` | `tcp-test.py --nic igb` and `netload-test.py --nic igb`: QEMU's 82576, the only way a hardware NIC driver runs anywhere but on a server (QEMU 8.0 or later; CI's does not have it, so by hand); the I350's path -- its bring-up, its link not waited for, its negotiation said by `handle_link_event` when the link comes -- nothing emulates: the Supermicro X11SSD-F's two ports or Newton's |
+| `drivers/net/ixgbe` (Intel X552), the multi-TX API in `layers/net/src/device.rs` | `ixgbe-test.py` (host, in CI: the X552 register map and control bits, the four-lane RSS indirection table, hash fields and MSI-X mapping); `net-fuzz.py --target multi_tx` (independent TX lanes, flow ordering and single-TX compatibility); then the X552 server (`15ac`), both SFP+ ports, static IPv4, ARP, SSH, `net lanes` and TCP/UDP throughput, reboot and link-loss recovery -- nothing emulates |
 | `drivers/net/e1000e` (the 82574L), the net layer's `free_eth_name` | `sshd-test.py --arch x86_64 --nic e1000e` (a login and SFTP both ways over the card), `tcp-test.py --nic e1000e` and `netload-test.py --nic e1000e`: QEMU's 82574L model, by hand; two of them as a server board has them (`-machine q35`, each behind a `pcie-root-port`, the second's link off) for the names, by hand -- see [The hardware NIC drivers](#the-hardware-nic-drivers) |
 | `drivers/usb/` | `usb-test.py` (x86-64): types at the kernel through QEMU's monitor |
 | PCI config space and the scan (`drivers/pci.cpp`: a word or a byte written by itself -- `hal::pci_config_write16/8`, the port's own byte on x86-64, the field's address in the ECAM on arm64 -- functions past the first only where function 0 says there are any, the table of devices), an MSI-X table (`drivers/msix.cpp`, `arch/arm64/msix_its.cpp`: where the table is in a BAR somebody mapped, held to the mapping's length by `PageTable::mmio_mapped_span`; an entry enabled again given its new handler; x86-64's vectors taken and given back), a plain MSI (`drivers/msi.cpp`, `kernel_msi_create`: the capability held to the standard config space, off until its vector is enabled, masked across a change where the device can mask it), `Its::map_event` and `rebind_event`, `Idt::set_descriptor` (a live entry is written whole in one store, its upper half the same for every handler -- a BUG_ON otherwise) | the smoke boots: on x86-64 every disk and the NIC are PCI devices found by the scan, bus mastering and MSI-X turned on by word writes, the NVMe and the modern virtio devices on MSI-X vectors -- and by hand under `-machine q35`, and with a device of two functions (`-device virtio-rng-pci,addr=6.0,multifunction=on -device virtio-rng-pci,addr=6.1`), `pci` listing both. arm64 has no PCI device in any gate: by hand, a boot with `-device nvme` under HVF and under TCG -- the two take a word's store to the ECAM by different paths -- with the ITS -- the controller found, bus mastering and MSI-X turned on by word writes, its vector registered and its namespace a block device -- and with `its=off`, where the table is refused, the driver says it has no MSI-X and leaves the device, and the boot goes on; and with `-device ich9-ahci` and a disk on it, an MSI through the ITS -- `its MSI comes` -- and with `its=off` none to be had, the disk polled. x86-64's plain MSI is `ata-test.py --controller ahci`'s. `cpp-fuzz.py --target pagetable` holds `mmio_mapped_span` to its mappings. A table's destructor and an entry enabled twice are run by no gate: the drivers never let go of a table |
@@ -1208,6 +1209,15 @@ which makes the host's key, and everything else is the registry's
   alone after; the removed host's key refused when invited again;
 - nothing panicked.
 
+
+### `ixgbe-test.py` -- Intel X552's register map
+
+Compiles the driver's register declarations and RSS configuration as they are
+and checks the X552 queue, interrupt, filter, link and reset addresses and
+bits, the four-lane indirection table, hash fields and MSI-X mapping against
+Intel's published layout. The X552 has no emulator: the RX/TX path, both ports,
+static IPv4, ARP, SSH, `net lanes`, TCP/UDP throughput, reboot and link-loss
+recovery are the manual hardware checklist on the `15ac` server.
 
 ### `mlx4-test.py` -- ConnectX-3's formats and steering tables
 
@@ -2298,6 +2308,10 @@ own, TCP's flags in combinations that mean something. The targets:
   the search's prompt, its query and what it found, exactly. A search that
   skipped its newest candidate and an erase that left its character behind
   each failed the first input.
+- `multi_tx`: up to four independent transmit lanes, with a flow held to one
+  lane and different flows spread, non-IP on the first, a one-TX device held to
+  its old behaviour, and a full lane's remainder kept in order until it can go.
+  A completion wakes the lane that owns it, not every CPU.
 - `aead`: the crypto crate's ChaCha20-Poly1305 -- CRYPTOGAMS' assembly, the
   TLS suites' AEAD -- held to RustCrypto's on its portable code, which
   shares nothing with it but the RFC: messages of any length to three

@@ -4,7 +4,10 @@ pub const TYPE_NET_TX: usize = 2;
 pub const TYPE_NET_RX_1: usize = 3;
 pub const TYPE_NET_RX_2: usize = 4;
 pub const TYPE_NET_RX_3: usize = 5;
-pub const MAX_TYPES: usize = 8;
+pub const TYPE_NET_TX_1: usize = 6;
+pub const TYPE_NET_TX_2: usize = 7;
+pub const TYPE_NET_TX_3: usize = 8;
+pub const MAX_TYPES: usize = 9;
 
 /// Raise a soft IRQ type. Safe to call from a hard IRQ handler. One past
 /// the types is none.

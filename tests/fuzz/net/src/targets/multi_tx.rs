@@ -1,0 +1,188 @@
+//! Several independent transmit lanes, and one-queue compatibility.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use netwire::IP_PROTO_UDP;
+
+use crate::machine::{sched, ETH0_MAC};
+use crate::world::frames::{self, Ip, Sum};
+use crate::world::{ETH0_IP, GW_IP, GW_MAC};
+use crate::Input;
+
+struct LaneNic;
+
+static DRIVER: LaneNic = LaneNic;
+static OUT: Mutex<[VecDeque<Vec<u8>>; 4]> = Mutex::new([const { VecDeque::new() }; 4]);
+static STALL: AtomicBool = AtomicBool::new(false);
+
+impl net::NetDriver for LaneNic {
+    type Tx = usize;
+    type Rx = ();
+
+    fn flush_tx(&'static self, lane: &mut usize, queue: &mut net::TxQueue<'_>) {
+        if STALL.load(Ordering::Relaxed) {
+            return;
+        }
+        sched::harness(|| {
+            let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(frame) = queue.dequeue() {
+                out[*lane].push_back(frame.bytes().to_vec());
+                queue.done(frame);
+            }
+        });
+    }
+
+    fn process_rx(&'static self, _rx: &mut (), _queue: &mut net::RxQueue<'_>) {}
+}
+
+fn udp_frame(source_port: u16, destination_port: u16, marker: u8) -> net::Frame {
+    let payload = frames::udp(
+        ETH0_IP,
+        GW_IP,
+        source_port,
+        destination_port,
+        &[marker],
+        Sum::Right,
+    );
+    let bytes = frames::ipv4(
+        GW_MAC,
+        ETH0_MAC,
+        &Ip::new(ETH0_IP, GW_IP, IP_PROTO_UDP),
+        &payload,
+    );
+    let mut frame = net::Frame::alloc_tx(bytes.len()).expect("a TX frame");
+    assert!(frame.fill(&bytes));
+    frame
+}
+
+fn one(frame: net::Frame) -> net::FrameQueue {
+    let mut queue = net::FrameQueue::new();
+    queue.push(frame);
+    queue
+}
+
+fn drain(lane: usize) {
+    match lane {
+        0 => net::device::DEVICES.process_all_tx(),
+        1 => net::device::DEVICES.process_tx_lane_1(),
+        2 => net::device::DEVICES.process_tx_lane_2(),
+        3 => net::device::DEVICES.process_tx_lane_3(),
+        _ => unreachable!(),
+    }
+}
+
+fn drain_all() {
+    for lane in 0..4 {
+        drain(lane);
+    }
+}
+
+fn out_counts() -> [usize; 4] {
+    let out = OUT.lock().unwrap_or_else(|e| e.into_inner());
+    core::array::from_fn(|lane| out[lane].len())
+}
+
+pub fn multi_tx(_r: &mut Input) {
+    let mac = [2, 4, 6, 8, 10, 12];
+    let dev = net::register_queues(
+        "multi0",
+        mac,
+        &DRIVER,
+        alloc::vec![0, 1, 2, 3],
+        alloc::vec![()],
+    )
+    .expect("four TX lanes register");
+
+    let mut flow_lanes = BTreeMap::new();
+    for port in 1000..1032 {
+        let frame = udp_frame(port, 5000, port as u8);
+        assert_eq!(dev.submit_tx(one(frame)), 1);
+        let bytes = OUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .flatten()
+            .last()
+            .cloned()
+            .unwrap();
+        let lane = (0..4)
+            .find(|&lane| OUT.lock().unwrap_or_else(|e| e.into_inner())[lane].contains(&bytes))
+            .unwrap();
+        if let Some(previous) = flow_lanes.insert(port & !1, lane) {
+            assert_eq!(previous, lane, "a flow moved between TX lanes");
+        }
+    }
+    drain_all();
+    assert!(
+        out_counts().iter().filter(|&&count| count != 0).count() >= 3,
+        "independent flows were not spread over several TX lanes"
+    );
+    assert_eq!(out_counts().iter().sum::<usize>(), 32);
+
+    let arp = frames::arp(GW_MAC, ETH0_MAC, 1, ETH0_MAC, ETH0_IP, [0; 6], GW_IP);
+    let mut frame = net::Frame::alloc_tx(arp.len()).unwrap();
+    assert!(frame.fill(&arp));
+    assert_eq!(dev.submit_tx(one(frame)), 1);
+    let out = OUT.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(out[0].back(), Some(&arp));
+    drop(out);
+
+    let before_single = out_counts();
+    let single = net::register_queues(
+        "single0",
+        [2, 4, 6, 8, 10, 13],
+        &DRIVER,
+        alloc::vec![0],
+        alloc::vec![()],
+    )
+    .expect("one TX lane still registers");
+    for port in 2000..2016 {
+        assert_eq!(single.submit_tx(one(udp_frame(port, 5000, port as u8))), 1);
+    }
+    assert_eq!(out_counts()[0], before_single[0] + 16);
+    assert_eq!(out_counts()[1..], before_single[1..]);
+
+    let before_full = out_counts();
+    let dev = net::register_queues(
+        "full0",
+        [2, 4, 6, 8, 10, 14],
+        &DRIVER,
+        alloc::vec![0, 1, 2, 3],
+        alloc::vec![()],
+    )
+    .expect("a full multi-TX device registers");
+    STALL.store(true, Ordering::Relaxed);
+    let mut frames = net::FrameQueue::new();
+    for i in 0..300 {
+        frames.push(udp_frame(9000, 5000, i as u8));
+    }
+    let (taken, queued, left) = dev.submit_tx_some(frames);
+    assert_eq!((taken, queued, left.len()), (256, 256, 44));
+    assert_eq!(
+        left.peek_bytes().map(|bytes| *bytes.last().unwrap()),
+        Some(0)
+    );
+    assert!(dev.tx_room() != 0, "the other lanes still have room");
+
+    let (taken, queued, left_again) = dev.submit_tx_some(left);
+    assert_eq!((taken, queued, left_again.len()), (0, 0, 44));
+    STALL.store(false, Ordering::Relaxed);
+    drain_all();
+    assert_eq!(dev.submit_tx(left_again), 44);
+    dev.release_tx_done();
+    assert_eq!(
+        out_counts().iter().sum::<usize>(),
+        before_full.iter().sum::<usize>() + 300
+    );
+    let out = OUT.lock().unwrap_or_else(|e| e.into_inner());
+    let lane = out
+        .iter()
+        .position(|queue| queue.iter().any(|bytes| bytes.last() == Some(&43)))
+        .unwrap();
+    assert_eq!(out[lane].back().and_then(|bytes| bytes.last()), Some(&43));
+    drop(out);
+
+    super::audit();
+}

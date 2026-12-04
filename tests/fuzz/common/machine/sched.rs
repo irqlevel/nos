@@ -146,7 +146,7 @@ pub struct Sched {
     pub handoffs: u64,
 }
 
-const SOFTIRQS: usize = 8;
+const SOFTIRQS: usize = 9;
 
 static SCHED: Mutex<Option<Sched>> = Mutex::new(None);
 static NOW: AtomicU64 = AtomicU64::new(START);

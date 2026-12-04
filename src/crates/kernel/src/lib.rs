@@ -65,6 +65,7 @@ pub extern "C" fn rust_init() {
     r8168::init();
     r8125::init();
     igb::init();
+    ixgbe::init();
     mlx4::init();
     /* Its names, as igb's and mlx4's, are the lowest ethN the device table has free
        (net::free_eth_name): the order of the two says only which card is
