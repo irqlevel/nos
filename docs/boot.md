@@ -8,8 +8,9 @@ with the ordering constraints that are not obvious from reading it.
 Three markers divide the boot, and the smoke tests
 (`tests/smoke-test.sh`, `tests/smoke-arm64.sh`) assert all three in
 order: **`After test`** (the self-tests passed), **`Preempt is now on`**
-(the scheduler is live and the APs are up), **`boot: complete`** (the shell
-and the network services are running). A `PANIC:` anywhere fails the run.
+(the scheduler is live and the APs are up), **`boot: complete`** (the boot's
+initialization and network services are done; the interactive shell starts next).
+A `PANIC:` anywhere fails the run.
 
 ## x86-64: from GRUB to long mode
 
@@ -145,10 +146,12 @@ and take mutexes.
 - `Tcp::Init()`, then xHCI (unless `usb=off`) — on a laptop with no PS/2
   controller the USB keyboard is the only way in, so enumeration happens
   here, synchronously, while trace output still reaches the console.
-- The shell task starts, then netconsole and the UDP shell if their
-  parameters were given.
-- **`boot: complete`**, and the BSP drops into its idle loop, watching for a
-  `poweroff`/`reboot` request from the shell.
+- Netconsole and the UDP shell start if their parameters were given, the
+  page-zeroing tasks start, and `tracepoints=` enables its events.
+- **`boot: complete`**, then the shell task starts and the BSP drops into its
+  idle loop, watching for a `poweroff`/`reboot` request from the shell. The
+  order keeps the shell's console suppression from hiding the completion line
+  and the boot tracepoint report.
 
 ## x86-64: the application processors
 
@@ -348,8 +351,8 @@ not disappear mid-boot.
 `bp_startup_arm` sets up the generic timer (per-CPU by construction, so
 `set_per_cpu_timer` is unconditional), the PL011 interrupt, the virtio-mmio
 devices discovered from the DTB slots, then `start_all`, `preempt_on`, the
-self-tests, `rust_init`/`rust_test`, softirqs, TCP, the shell, netconsole
-and the UDP shell — and prints `boot: complete`.
+self-tests, `rust_init`/`rust_test`, softirqs, TCP, netconsole and the UDP
+shell — prints `boot: complete`, and only then starts the shell, as on x86.
 
 APs come up through PSCI `CPU_ON`, with the CPU index passed as the context
 argument, landing at `secondary_entry`. The BSP publishes the kernel

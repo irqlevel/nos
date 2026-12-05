@@ -424,12 +424,6 @@ static void bp_startup_arm(void* ctx)
         return;
     }
 
-    if (!cmd.start())
-    {
-        PANIC("Can't start cmd");
-        return;
-    }
-
     /* The netconsole, if the command line asked for one, and the shell over
        UDP: both on eth0, both the layer's to start. */
     rust_net_start_services(Parameters::get_instance().get_udp_shell_port());
@@ -443,6 +437,14 @@ static void bp_startup_arm(void* ctx)
     tp::boot_on(Parameters::get_instance().get_tracepoints());
 
     klog(0, "boot: complete");
+
+    /* The shell suppresses console output after its settling delay: the boot
+       report above must come before it can do that. */
+    if (!cmd.start())
+    {
+        PANIC("Can't start cmd");
+        return;
+    }
 
     for (;;)
     {
