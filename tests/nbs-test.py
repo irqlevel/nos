@@ -791,6 +791,9 @@ def main():
         turns = "\n".join(x.run("trace show 400 nbs_turn") for x in sh)
         check("the chunk's and volume's turns recorded from their wait to their release (nbs_turn)",
               all("stage=" + stage in turns for stage in ("wait", "acquire", "release")), turns[-2000:])
+        mds = a.run("trace show 200 nbs_cs_step")
+        check("the mds's checks recorded from their start to their answer (nbs_cs_step)",
+              all("stage=" + stage in mds for stage in ("mds_start", "mds_done")), mds[-2000:])
         queued = a.run("trace show 400 ipcnet_queue")
         check("a's requests queued for a peer by ipcnet under their ids (ipcnet_queue's reference)",
               any(re.search(r"ipcnet_queue: peer=\d+ bulk=\d reference=%s " % i, queued) for i in writes | flushes),
@@ -853,6 +856,19 @@ def main():
         # joins are done, and a read takes an active replica alone
         check("c's sets whole again, as the leader's controller keeps them: every chunk at three replicas",
               ipct.wait_for(lambda: whole(a), 300, 3), [x.run("nbs status") for x in sh])
+        for x in sh:
+            x.run("trace on nbs")
+        out = a.run("nbs replica bad 0 c")
+        check("c taken down to copy its chunks again, with tracing on", "taken down" in out, out)
+        check("the traced join whole again", ipct.wait_for(lambda: whole(a), 240, 3), [x.run("nbs status") for x in sh])
+        copies = c.run("trace show 400 nbs_cs_step")
+        check("the join's work, hash check and close recorded (nbs_cs_step)",
+              all("stage=" + stage in copies for stage in ("copy_work", "copy_check_done", "copy_close_done")), copies[-4000:])
+        hashes = c.run("trace show 400 nbs_cs_step")
+        check("SHA-256 starts and ends recorded (nbs_cs_step)",
+              all("stage=" + stage in hashes for stage in ("hash_start", "hash_done")), hashes[-4000:])
+        for x in sh:
+            x.run("trace off nbs")
         out = c.run("nbs io read disk1 0 8192")
         check("c's data kept: read on c, read-only now nobody writes, from its own replica",
               "from c: 0x77x4096 0x5ax4096" in out, out)
@@ -1066,6 +1082,17 @@ def main():
         check("rep's health through the bus: whole, no chunk short of three",
               js is not None and js.get("health") == "ok" and js.get("chunks_at_two") == 0
               and js.get("chunks_copying") == 0, js)
+        # Two closed chunks written at the set's current version: one will be
+        # changed while c is down, the other must be kept by its SHA-256 even
+        # though it was written at the version c was last active at.
+        out = a.run("nbs volume create edge 8")
+        need("a boundary volume made", re.search(r"volume edge \(\d+\), 8 MiB", out) is not None)
+        out = a.run("nbs io write edge 0 65536 0x41")
+        need("its first chunk written", "65536 bytes of 0x41 written" in out)
+        out = a.run("nbs io write edge %d 65536 0x43" % (CHUNK_MIB << 20))
+        need("and its second", "65536 bytes of 0x43 written" in out)
+        out = a.run("nbs io close edge")
+        check("both boundary chunks closed before the loss", "closed on its replicas" in out, out)
         # c's NBS log as it goes: kept on its root across the boot, with the
         # joins of its first return -- what its next joins did is what
         # follows (1 MiB a file: nothing moves along meanwhile)
@@ -1078,10 +1105,18 @@ def main():
         check("and out, %d s on (out_after=): its places for others' to take -- none can, a set's three on three "
               "hosts" % OUT_S, ipct.wait_for(lambda: any((health(x) or (0,) * 7)[6] == 1 for x in others), 60, 2),
               [x.run("nbs status") for x in others])
+        out = a.run("nbs io detach rep")
+        check("rep's writer detached while c is down", "detached" in out, out)
+        out = a.run("nbs io detach edge")
+        check("edge's writer detached while c is down", "detached" in out, out)
         out = a.run("nbs io write rep 65536 65536 0x32")
         check("written past c, to a's and b's replicas", "65536 bytes of 0x32 written" in out, out)
         out = a.run("nbs io close rep")
         check("and closed there", "closed on its replicas" in out, out)
+        out = a.run("nbs io write edge 65536 65536 0x42")
+        check("the first boundary chunk changed while c is down", "65536 bytes of 0x42 written" in out, out)
+        out = a.run("nbs io close edge")
+        check("and closed on the remaining replicas", "closed on its replicas" in out, out)
         js = json_of(a.run('mgmt call nbs volume {"name":"rep"}'))
         check("rep's health through the bus, c's replicas down: degraded, both its chunks at two replicas",
               js is not None and js.get("health") == "degraded" and js.get("chunks_at_two") == 2
@@ -1113,23 +1148,34 @@ def main():
                                       "chunks_unreachable", "copying", "no_leader", "stopped"} & set(kinds), js)
         out = a.run("nbs io detach rep")
         check("a lets rep go", "rep detached" in out, out)
+        out = a.run("nbs io detach edge")
+        check("a lets edge go", "edge detached" in out, out)
         out = c.run("nbs io read rep 0 131072")
         check("read on c, from its own replica: what was written while it was gone, which its join's copy took",
               "131072 bytes at 0 of rep, from c: 0x31x65536 0x32x65536" in out, out)
         out = c.run("nbs io read rep %d 65536" % (CHUNK_MIB << 20))
         check("and its second chunk, not written meanwhile, as it was",
               ("65536 bytes at %d of rep, from c: 0x33x65536" % (CHUNK_MIB << 20)) in out, out)
+        out = c.run("nbs io read edge 0 131072")
+        check("the changed boundary chunk read on c as written meanwhile",
+              "131072 bytes at 0 of edge, from c: 0x41x65536 0x42x65536" in out, out)
+        out = c.run("nbs io read edge %d 65536" % (CHUNK_MIB << 20))
+        check("and the unchanged boundary chunk kept as it was",
+              ("65536 bytes at %d of edge, from c: 0x43x65536" % (CHUNK_MIB << 20)) in out, out)
         # what c's copies did since it came back, each join's end in NBS's
         # log there
         ends = re.findall(r"cs: set \d+ joined: this cs is its member now(?: -- (\d+) chunks copied, (\d+) of them "
                           r"found as the source's, (\d+) bytes pulled)?", nbs_log(c))
         joined = [j for j in ends[joins_before:] if j[0]]
         copied, kept, pulled = (sum(int(j[k]) for j in joined) for k in range(3))
-        check("c's copies took only what it missed: the chunk written meanwhile pulled whole, the other found as "
-              "its source's (%d chunks, %d found, %d bytes pulled, by %d joins)" % (copied, kept, pulled, len(joined)),
-              copied == 2 and kept == 1 and pulled == CHUNK_MIB << 20, joined)
+        check("c's copies took only what it missed: chunks written meanwhile pulled whole, the others found as "
+              "its source's by SHA-256, including at the version c was last active at "
+              "(%d chunks, %d found, %d bytes pulled, by %d joins)" % (copied, kept, pulled, len(joined)),
+              copied == 4 and kept == 2 and pulled == 2 * (CHUNK_MIB << 20), joined)
         out = a.run("nbs volume delete rep")
         check("rep deleted", "deleted" in out, out)
+        out = a.run("nbs volume delete edge")
+        check("edge deleted", "deleted" in out, out)
 
         # -- the leader killed, and booted again --
         name = leader_of(a)

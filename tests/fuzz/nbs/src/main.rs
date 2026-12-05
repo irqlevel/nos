@@ -215,6 +215,10 @@ fn main() -> ExitCode {
                 ("tail", cluster::run_tail, GATE_TAIL_SEEDS, CLUSTER_STEPS),
             ];
             let mut failed = 0;
+            if let Err(e) = cluster::wait_trace() {
+                println!("FAIL: client wait -- {}", e);
+                failed += 1;
+            }
             for (name, run, seeds, steps) in targets {
                 failed += target(name, run, 1, seeds, steps, None, false);
                 if first && failed > 0 {

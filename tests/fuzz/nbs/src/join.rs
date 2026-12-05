@@ -40,7 +40,7 @@
 //! A tenth of the runs each set out to reach one race a random run seldom
 //! puts together (`Focus`): the power failing inside a close; a writer of a
 //! map before the join at the epoch a chunk just closed was left at; one
-//! between a member back's listing and its sums, at the epoch the sums of a
+//! between a member back's listing and its hashes, at the epoch the hashes of a
 //! join before left the chunk at; a write on the joiner whose delivery to
 //! the source is held past the copy, made before the copy began; and a
 //! chunk found open part copied as the join is given up.
@@ -50,9 +50,10 @@
 //! and, the join over, a writer taken over since, of a map from when a
 //! member back was still active, is refused every chunk the joiner holds,
 //! at every version before the join: the copy moved each one's epoch on,
-//! those its sums found the same among them (N13).
+//! those its hashes found the same among them (N13).
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use nbscs::{ChunkRef, Epoch, Identity, Store, SLOT};
@@ -104,14 +105,14 @@ struct Write {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
     None,
-    /// The power failing inside a close: armed two writes ahead as a sums
+    /// The power failing inside a close: armed two writes ahead as a hashes
     /// answer comes.
     Close,
     /// A writer of a map before the join at the epoch the source knows a
     /// chunk at, as the copy closes it: the pull is to have moved it on.
     Moved,
     /// A member back given up once it has held a chunk to its source's by
-    /// sums, and writers of maps before at the epochs the sums left, once
+    /// hashes, and writers of maps before at the epochs the hashes left, once
     /// the next copy has listed.
     Held,
     /// A write on the joiner before the next copy begins, held from the
@@ -121,6 +122,9 @@ enum Focus {
     /// pull: the next copy is to hold them all to the source's, what the
     /// cut lost among what differs.
     Suspect,
+    /// Closed chunks at the member's last version: their SHA-256 decides
+    /// whether they can be kept without a full pull.
+    Boundary,
 }
 
 struct World {
@@ -172,6 +176,7 @@ struct World {
     /// own so that the runs go as they did, and their numbers.
     zr: Rng,
     zseq: u64,
+    hash_asks: BTreeSet<u32>,
     stats: [u64; 8],
 }
 
@@ -318,7 +323,7 @@ impl World {
     /// the join: refused each time. The joiner is a member now, which the
     /// writer after it has not fenced yet; taken, such a write would be on
     /// it alone, the members fenced against that writer refusing it. A
-    /// member back held what its sums found the same at the epoch it last
+    /// member back held what its hashes found the same at the epoch it last
     /// knew, and took it there (found by the cluster target in N13, at one
     /// seed in a thousand: aimed here).
     fn zombie_after(&mut self) -> Result<(), String> {
@@ -429,11 +434,11 @@ impl World {
                     let what = match &req.op {
                         Op::Pull { chunk, offset, len, .. } => format!("pull of chunk {} sectors {}..{} at {}",
                             chunk.chunk, offset / 512, (offset + len) / 512, chunk.epoch.version),
-                        Op::Sums { chunk, .. } => format!("sums of chunk {} at {}", chunk.chunk, chunk.epoch.version),
+                        Op::Hashes { chunk, .. } => format!("hashes of chunk {} at {}", chunk.chunk, chunk.epoch.version),
                         other => format!("{:?}", other),
                     };
                     let said = match &reply {
-                        Reply::Data(_) => String::from("data"),
+                        Reply::Data(_) | Reply::Pulled { .. } => String::from("data"),
                         other => format!("{:?}", other),
                     };
                     eprintln!("source served {}: {}", what, said);
@@ -447,7 +452,7 @@ impl World {
             Msg::Answer(bytes) => {
                 let Some(a) = Answer::decode(&bytes) else { return Err(String::from("an answer that is none")) };
                 let summing = self.copy.as_ref().is_some_and(|c| c.summing().is_some() && c.sent(a.id));
-                if self.focus == Focus::Close && !self.injected && summing && matches!(a.reply, Reply::Sums { .. }) {
+                if self.focus == Focus::Close && !self.injected && summing && matches!(a.reply, Reply::Hashes { .. }) {
                     self.injected = true;
                     self.joiner_disk.borrow_mut().arm(2);
                 }
@@ -466,8 +471,11 @@ impl World {
             match o {
                 copy::Out::Send { bytes, .. } => {
                     let req = Request::decode(&bytes).expect("a copy's request");
+                    if let Op::Hashes { chunk, .. } = &req.op {
+                        self.hash_asks.insert(chunk.chunk);
+                    }
                     let key = match &req.op {
-                        Op::Pull { chunk, .. } | Op::Sums { chunk, .. } => u64::from(chunk.chunk),
+                        Op::Pull { chunk, .. } | Op::Hashes { chunk, .. } => u64::from(chunk.chunk),
                         Op::Holdings { set, .. } => u64::from(*set),
                         _ => 0,
                     };
@@ -674,12 +682,14 @@ pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
         2 => Focus::Held,
         3 => Focus::Marks,
         4 => Focus::Suspect,
+        5 => Focus::Boundary,
         _ => Focus::None,
     };
-    let own = matches!(focus, Focus::Held | Focus::Suspect)
+    let own = matches!(focus, Focus::Held | Focus::Suspect | Focus::Boundary)
         || (!matches!(focus, Focus::Marks | Focus::Close) && r.chance(33));
     let mut chunks: Vec<u32> = Vec::new();
-    while chunks.len() < 1 + r.below(3) as usize {
+    let wanted = if focus == Focus::Boundary { 2 + r.below(2) as usize } else { 1 + r.below(3) as usize };
+    while chunks.len() < wanted {
         let c = r.below(40) as u32;
         if !chunks.contains(&c) {
             chunks.push(c);
@@ -699,12 +709,19 @@ pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
             /* Every chunk written at the member's last version, six times:
                found open, and what the cut loses of it to be seen */
             Focus::Suspect if version == UNTIL - 1 => 6 * chunks.len() as u64,
+            Focus::Boundary if version == UNTIL => chunks.len() as u64,
+            Focus::Boundary if version > UNTIL => 1,
             _ if own && version >= UNTIL => r.range(0, 1),
             _ => r.range(1, 6),
         };
         for k in 0..writes {
-            let chunk = if focus == Focus::Suspect && version == UNTIL - 1 { chunks[k as usize % chunks.len()] }
-                        else { chunks[r.below(chunks.len() as u64) as usize] };
+            let chunk = if matches!(focus, Focus::Suspect | Focus::Boundary) && version == UNTIL - 1 {
+                chunks[k as usize % chunks.len()]
+            } else if focus == Focus::Boundary && version >= UNTIL {
+                chunks[if version == UNTIL { k as usize % chunks.len() } else { 0 }]
+            } else {
+                chunks[r.below(chunks.len() as u64) as usize]
+            };
             let first = r.below(SLOT / SECTOR - 8);
             let n = 1 + r.below(8);
             seq += 1;
@@ -712,7 +729,7 @@ pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
             let c = cref(chunk, version);
             nbscs::now(source.write(VOLUME, GEN, c, (first * SECTOR) as u32, &d, true))
                 .map_err(|e| format!("the source's history not written: {:?}", e))?;
-            if own && version < UNTIL {
+            if own && (version < UNTIL || (focus == Focus::Boundary && version == UNTIL)) {
                 nbscs::now(joiner.write(VOLUME, GEN, c, (first * SECTOR) as u32, &d, true))
                     .map_err(|e| format!("the joiner's history not written: {:?}", e))?;
             }
@@ -722,7 +739,9 @@ pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
         if own && version == UNTIL - 2 {
             nbscs::now(joiner.flush()).map_err(|e| format!("joiner not flushed: {:?}", e))?;
         }
-        if own && version == UNTIL - 1 && focus != Focus::Held && (focus == Focus::Suspect || r.chance(50)) {
+        if own && version == UNTIL - 1 && !matches!(focus, Focus::Held | Focus::Boundary)
+            && (focus == Focus::Suspect || r.chance(50))
+        {
             cut = true;
         }
     }
@@ -737,6 +756,14 @@ pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
                 nbscs::now(source.write(VOLUME, GEN, cref(chunk, SINCE - 1), at as u32, &d, true))
                     .map_err(|e| format!("the source's history not written: {:?}", e))?;
             }
+        }
+    }
+    if focus == Focus::Boundary {
+        for &chunk in &chunks {
+            nbscs::now(source.close(VOLUME, GEN, cref(chunk, SINCE - 1), true))
+                .map_err(|e| format!("the source's boundary chunk not closed: {:?}", e))?;
+            nbscs::now(joiner.close(VOLUME, GEN, cref(chunk, SINCE - 1), true))
+                .map_err(|e| format!("the joiner's boundary chunk not closed: {:?}", e))?;
         }
     }
     nbscs::now(source.flush()).map_err(|e| format!("source not flushed: {:?}", e))?;
@@ -765,20 +792,20 @@ pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
                         version: SINCE, since: SINCE, joining: true, own, chunks, copy: None, copy_at: None,
                         refresh_at: None, next_id: 1, net: Vec::new(), writes: Vec::new(), seq: 1 << 32, rotted: Vec::new(),
                         focus, release: false, last_working: None, closed: 0, closed_now: Vec::new(), missed: Vec::new(), injected: false,
-                        zr: Rng::new(mix(seed, 0x7a6f_6d62)), zseq: 0, stats: [0; 8] };
+                        zr: Rng::new(mix(seed, 0x7a6f_6d62)), zseq: 0, hash_asks: BTreeSet::new(), stats: [0; 8] };
     w.begin();
     let fuse_at = if focus == Focus::None && w.r.chance(33) { Some(w.r.range(20, 300)) } else { None };
-    /* Or, where it is not, armed a few writes ahead as a chunk's sums are
+    /* Or, where it is not, armed a few writes ahead as a chunk's hashes are
        asked: a cut inside its close -- which is durable only after its data */
     let mut close_fuse = fuse_at.is_none() && focus == Focus::None && w.r.chance(30);
     /* The random writes, but where they would move on the epoch the focus's
        race is at */
-    let writes_on = !matches!(focus, Focus::Moved | Focus::Held | Focus::Suspect | Focus::Close);
+    let writes_on = !matches!(focus, Focus::Moved | Focus::Held | Focus::Suspect | Focus::Close | Focus::Boundary);
     /* A member back with chunks found open: its join given up as its first
        pull lands, half the time -- the next copy is to hold them all to the
        source's the same, what the cut lost among what differs */
     let mut early = own && cut && (focus == Focus::Suspect || w.r.chance(50));
-    /* A member back given up once it has held a chunk by sums, or any
+    /* A member back given up once it has held a chunk by hashes, or any
        joiner once it has pulled: the focus's race is after it */
     let mut give_up = matches!(focus, Focus::Held | Focus::Marks);
     let faults = steps.min(FAULT_STEPS);
@@ -847,7 +874,7 @@ pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
                 w.deliver_write_at(at)?;
             }
         }
-        /* Writers of maps before, at the epochs the sums of the join before
+        /* Writers of maps before, at the epochs the hashes of the join before
            left, once the next copy has listed */
         if focus == Focus::Held && !w.injected && !give_up && w.copy.as_ref().is_some_and(|c| c.listed()) {
             w.injected = true;
@@ -958,6 +985,15 @@ pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
                 continue;
             }
             w.check().map_err(|e| format!("step {}: {}", step, e))?;
+            if focus == Focus::Boundary {
+                let stats = w.copy.as_ref().map(|c| c.stats).unwrap_or_default();
+                if stats.kept + 1 != w.chunks.len() as u64 || stats.bytes != SLOT {
+                    return Err(format!("boundary chunks not kept by SHA-256: {:?}, {} chunks", stats, w.chunks.len()));
+                }
+                if w.hash_asks.contains(&w.chunks[0]) || w.chunks[1..].iter().any(|c| !w.hash_asks.contains(c)) {
+                    return Err(format!("boundary hashes read at the source twice: {:?}", w.hash_asks));
+                }
+            }
             if w.r.chance(30) {
                 w.check_closed(jid).map_err(|e| format!("step {}: {}", step, e))?;
             }

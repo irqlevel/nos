@@ -106,6 +106,9 @@ pub enum Op<'a> {
     /// The CRC-32C of each `nbscs::GRANULE` of the chunk from `offset` for
     /// `len` bytes, its epoch moved on as a pull's.
     Sums { chunk: ChunkRef, joiner: u32, index: u64, offset: u32, len: u32 },
+    /// The SHA-256 of each `nbscs::GRANULE` of the chunk from `offset` for
+    /// `len` bytes, its epoch moved on as a pull's.
+    Hashes { chunk: ChunkRef, joiner: u32, index: u64, offset: u32, len: u32 },
     /// The leader's scrub (N9e): the chunk's record and the sums of all of
     /// it, no epoch moved on.
     Scrub { chunk: ChunkRef },
@@ -167,6 +170,9 @@ pub enum Reply<'a> {
     /// A write or a flush done.
     Done,
     Data(&'a [u8]),
+    /// Data of a pull, with the SHA-256 of each of its granules and the
+    /// generation the source's record is open at, if it is.
+    Pulled { data: &'a [u8], hashes: Vec<[u8; 32]>, open: Option<u64> },
     /// Whether the chunk was open.
     Closed(bool),
     /// The volume's chunks held open: number, incarnation, generation.
@@ -179,6 +185,9 @@ pub enum Reply<'a> {
     /// of the chunk is open at, if it is: what the joiner keeps open too
     /// (`Store::close_copy`).
     Sums { sums: Vec<u32>, open: Option<u64> },
+    /// A SHA-256 of each granule asked, and the generation the source's
+    /// record of the chunk is open at, if it is.
+    Hashes { hashes: Vec<[u8; 32]>, open: Option<u64> },
     /// What the scrub asked of a chunk: whether its record is open, the
     /// version it was last written at, and a sum of each granule.
     Scrub { open: bool, written: u32, sums: Vec<u32> },
@@ -516,6 +525,14 @@ impl Request<'_> {
                 w.u32(*offset);
                 w.u32(*len);
             }
+            Op::Hashes { chunk, joiner, index, offset, len } => {
+                w.u8(13);
+                chunk_ref(w, chunk);
+                w.u32(*joiner);
+                w.u64(*index);
+                w.u32(*offset);
+                w.u32(*len);
+            }
             Op::Scrub { chunk } => {
                 w.u8(11);
                 chunk_ref(w, chunk);
@@ -591,7 +608,7 @@ impl<'a> Request<'a> {
             6 => Op::Held { from: r.u32()? },
             7 => Op::Ping,
             8 => Op::Holdings { set: r.u32()?, from: r.u32()?, joiner: r.u32()?, version: r.u32()?, index: r.u64()? },
-            code @ (9 | 10) => {
+            code @ (9 | 10 | 13) => {
                 let pull = code == 9;
                 let chunk = read_chunk_ref(r)?;
                 let (joiner, index, offset, len) = (r.u32()?, r.u64()?, r.u32()?, r.u32()?);
@@ -601,8 +618,10 @@ impl<'a> Request<'a> {
                 }
                 if pull {
                     Op::Pull { chunk, joiner, index, offset, len }
-                } else {
+                } else if code == 10 {
                     Op::Sums { chunk, joiner, index, offset, len }
+                } else {
+                    Op::Hashes { chunk, joiner, index, offset, len }
                 }
             }
             11 => Op::Scrub { chunk: read_chunk_ref(r)? },
@@ -710,9 +729,22 @@ pub fn relay_on(req: &Request<'_>, relay: &Relay<'_>) -> Option<(String, Vec<u8>
 /// its id, its kind, a count, a refusal's fields.
 const ANSWER_HEAD_MAX: usize = 64;
 
+fn answer_body(reply: &Reply<'_>) -> usize {
+    match reply {
+        Reply::Data(d) => d.len(),
+        Reply::Pulled { data, hashes, .. } => data.len() + hashes.len() * 32,
+        Reply::Held(list) => list.len() * 16,
+        Reply::Chunks(list) => list.len() * 16,
+        Reply::Sums { sums, .. } => sums.len() * 4,
+        Reply::Hashes { hashes, .. } => hashes.len() * 32,
+        Reply::Scrub { sums, .. } => sums.len() * 4,
+        _ => 0,
+    }
+}
+
 impl Answer<'_> {
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::new();
+        let mut w = Writer { buf: Vec::with_capacity(ANSWER_HEAD_MAX + answer_body(&self.reply)) };
         self.encode_into(&mut w);
         w.buf
     }
@@ -721,14 +753,7 @@ impl Answer<'_> {
     /// the whole of it asked for first -- a read's carries a piece of up to
     /// `DATA_MAX`, more than a kernel's heap may have at once.
     pub fn try_encode(&self) -> Option<Vec<u8>> {
-        let body = match &self.reply {
-            Reply::Data(d) => d.len(),
-            Reply::Held(list) => list.len() * 16,
-            Reply::Chunks(list) => list.len() * 16,
-            Reply::Sums { sums, .. } => sums.len() * 4,
-            Reply::Scrub { sums, .. } => sums.len() * 4,
-            _ => 0,
-        };
+        let body = answer_body(&self.reply);
         let mut buf = Vec::new();
         buf.try_reserve_exact(ANSWER_HEAD_MAX + body).ok()?;
         let mut w = Writer { buf };
@@ -748,6 +773,22 @@ impl Answer<'_> {
                 w.u8(3);
                 w.u32(d.len() as u32);
                 w.fixed(d);
+            }
+            Reply::Pulled { data, hashes, open } => {
+                w.u8(11);
+                w.u32(data.len() as u32);
+                w.fixed(data);
+                w.u32(hashes.len() as u32);
+                for hash in hashes {
+                    w.fixed(hash);
+                }
+                match open {
+                    None => w.u8(0),
+                    Some(g) => {
+                        w.u8(1);
+                        w.u64(*g);
+                    }
+                }
             }
             Reply::Closed(c) => {
                 w.u8(4);
@@ -790,6 +831,20 @@ impl Answer<'_> {
                     }
                 }
             }
+            Reply::Hashes { hashes, open } => {
+                w.u8(10);
+                w.u32(hashes.len() as u32);
+                for hash in hashes {
+                    w.fixed(hash);
+                }
+                match open {
+                    None => w.u8(0),
+                    Some(g) => {
+                        w.u8(1);
+                        w.u64(*g);
+                    }
+                }
+            }
             Reply::Scrub { open, written, sums } => {
                 w.u8(9);
                 w.u8(u8::from(*open));
@@ -816,6 +871,29 @@ impl<'a> Answer<'a> {
                     return None;
                 }
                 Reply::Data(r.bytes(len as usize)?)
+            }
+            11 => {
+                let len = r.u32()? as usize;
+                if len > DATA_MAX as usize {
+                    return None;
+                }
+                let data = r.bytes(len)?;
+                let n = r.u32()? as usize;
+                if n > SUMS_MAX || n * 32 > r.remaining() || n != len.div_ceil(nbscs::GRANULE as usize) {
+                    return None;
+                }
+                let mut hashes = Vec::new();
+                for _ in 0..n {
+                    let mut hash = [0u8; 32];
+                    hash.copy_from_slice(r.bytes(32)?);
+                    hashes.push(hash);
+                }
+                let open = match r.u8()? {
+                    0 => None,
+                    1 => Some(r.u64()?),
+                    _ => return None,
+                };
+                Reply::Pulled { data, hashes, open }
             }
             4 => Reply::Closed(match r.u8()? {
                 0 => false,
@@ -879,6 +957,24 @@ impl<'a> Answer<'a> {
                     sums.push(r.u32()?);
                 }
                 Reply::Scrub { open, written, sums }
+            }
+            10 => {
+                let n = r.u32()? as usize;
+                if n > SUMS_MAX || n * 32 > r.remaining() {
+                    return None;
+                }
+                let mut hashes = Vec::new();
+                for _ in 0..n {
+                    let mut hash = [0u8; 32];
+                    hash.copy_from_slice(r.bytes(32)?);
+                    hashes.push(hash);
+                }
+                let open = match r.u8()? {
+                    0 => None,
+                    1 => Some(r.u64()?),
+                    _ => return None,
+                };
+                Reply::Hashes { hashes, open }
             }
             _ => return None,
         };

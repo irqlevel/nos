@@ -11,28 +11,29 @@
 //! - **Each chunk pulled whole** (`Op::Pull`) into the store
 //!   (`Store::copy_in`), where no client has written since the join began.
 //!   A member back pulls whole only what it may have missed: a chunk the
-//!   source last wrote at or after the version the member went down at, or
-//!   one the member does not hold. The others -- one it found open when its
-//!   devices were taken in among them, its last writes lost -- it holds to
-//!   the source's by sums all the same, copying only what differs: a sum
-//!   finds what a power cut lost as it finds a write it missed. Taken out,
-//!   it kept each chunk at the epoch
+//!   source last wrote after the version the member went down at, one at
+//!   that version still open here, or one the member does not hold. A closed
+//!   chunk at that version can be kept when its SHA-256 is the source's too.
+//!   The others -- one it found open when its devices were taken in among
+//!   them, its last writes lost -- it holds to the source's by SHA-256 all
+//!   the same, copying only what differs: a hash finds what a power cut lost
+//!   as it finds a write it missed. Taken out, it kept each chunk at the epoch
 //!   it last knew, and a writer since taken over, its view as old, could
 //!   write it there -- the members fenced against that writer refuse it,
 //!   the member out was not fenced (found by tests/fuzz/nbs's cluster target,
-//!   N9d). The sums move the chunk's epoch on at the source, so that no
+//!   N9d). The hashes move the chunk's epoch on at the source, so that no
 //!   writer of the map before the join writes it past them -- and closing
 //!   it moves it on here (`Store::close_copy`), so that none writes it here
 //!   once the join is done (N13).
-//! - **A chunk pulled is held to the source's** by sums (`Op::Sums`). A
-//!   granule whose sums differ is pulled again and held to the source's a
+//! - **A chunk pulled is held to the source's** by SHA-256 (`Op::Hashes`). A
+//!   granule whose hashes differ is pulled again and held to the source's a
 //!   sector at a time, the sectors a client has written since the join
-//!   began left out -- a sum alone cannot leave them out, and a granule
+//!   began left out -- a hash alone cannot leave them out, and a granule
 //!   with one of them would go unchecked. A sector that differs is copied
 //!   in and read back; one that does not read back as copied is a round,
 //!   and past `ROUNDS_MAX` rounds the join is given up, and said. A chunk
 //!   held to its source's is closed (`Store::close_copy`) -- or, one the
-//!   source held open as it summed it, kept open at its writer's
+//!   source held open as it hashed it, kept open at its writer's
 //!   generation, unless that writer has closed it here since: an open
 //!   chunk's replicas may differ, and the mark is what has the next
 //!   writer's reconcile make them the same, which the source taken out
@@ -53,10 +54,12 @@
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use ipcwire::bulk_id;
-use nbscs::{ChunkRef, Device, Epoch, SlotState, Store, GRANULE, SLOT};
+use nbscs::{ChunkRef, Device, Epoch, NbsCopyStage, SlotState, Store, Trace, GRANULE, SLOT};
 
 use crate::{JoinView, Op, Refusal, Reply, Request, DATA_MAX, PAGE};
 
@@ -64,6 +67,8 @@ use crate::{JoinView, Op, Refusal, Reply, Request, DATA_MAX, PAGE};
 const PULL: u32 = DATA_MAX;
 /// Pulls in flight at once.
 pub const WINDOW: usize = 4;
+/// Chunks worked on at once.
+pub const WORK_MAX: usize = 4;
 /// How long a request is waited for before everything in flight is sent
 /// again, and how many such waits in a row leave a source for another.
 pub const ANSWER_NS: u64 = 2_000_000_000;
@@ -106,7 +111,7 @@ pub enum State {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     /// Chunks copied and held to their source's; of them, chunks a member
-    /// back held that its sums found the source's.
+    /// back held that its hashes found the source's.
     pub chunks: u64,
     pub kept: u64,
     pub bytes: u64,
@@ -120,16 +125,26 @@ pub struct Stats {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ask {
     List,
-    Pull { offset: u32, len: u32, version: u32 },
+    Pull { chunk: u32, offset: u32, len: u32, version: u32 },
     /// A granule held to the source's a sector at a time.
-    Verify { offset: u32, len: u32, version: u32, rounds: u32 },
-    Sums,
+    Verify { chunk: u32, offset: u32, len: u32, version: u32, rounds: u32 },
+    Hashes { chunk: u32 },
+}
+
+impl Ask {
+    fn chunk(&self) -> Option<u32> {
+        match self {
+            Ask::Pull { chunk, .. } | Ask::Verify { chunk, .. } | Ask::Hashes { chunk } => Some(*chunk),
+            Ask::List => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Sent {
     ask: Ask,
     at: u64,
+    source: usize,
 }
 
 /// The chunk being copied.
@@ -137,20 +152,23 @@ struct Work {
     chunk: u32,
     incarnation: u32,
     volume: u32,
+    source: usize,
     /// Pulled up to `next`; ranges to pull again; granules to hold to the
     /// source's, each with its rounds so far.
     next: u32,
     again: Vec<(u32, u32)>,
     verify: Vec<(u32, u32, u32)>,
     /// A chunk a member back holds: not pulled, held to the source's by
-    /// its sums.
+    /// its hashes.
     held: bool,
-    /// Its sums compared: the granules that differed held to the source's
+    /// Its hashes compared: the granules that differed held to the source's
     /// a sector at a time, and then it is closed.
     summed: bool,
-    /// Its sums asked.
+    /// Its hashes asked.
     checking: bool,
-    /// The generation the source held it open at as it summed it, if it
+    /// The source's hashes of the pulled granules.
+    source_pulled: Vec<Option<[u8; 32]>>,
+    /// The generation the source held it open at as it hashed it, if it
     /// did: kept open here at it as the copy closes it (`close_copy`).
     open: Option<u64>,
 }
@@ -164,11 +182,12 @@ pub struct Copy {
     from: u32,
     listed: bool,
     page: VecDeque<(u32, u32, u32, u32)>,
-    work: Option<Work>,
+    works: BTreeMap<u32, Work>,
     sent: BTreeMap<u64, Sent>,
     hold_until: u64,
     progress_at: u64,
     state: State,
+    trace: Option<Arc<dyn Trace>>,
     pub stats: Stats,
 }
 
@@ -209,12 +228,27 @@ impl Copy {
     /// first (`Store::join`).
     pub fn new(view: JoinView, me: u32, now: u64) -> Copy {
         Copy { view, me, source: 0, silent: 0, from: 0, listed: false,
-               page: VecDeque::new(), work: None, sent: BTreeMap::new(), hold_until: 0, progress_at: now,
-               state: State::Copying, stats: Stats::default() }
+               page: VecDeque::new(), works: BTreeMap::new(), sent: BTreeMap::new(), hold_until: 0, progress_at: now,
+               state: State::Copying, trace: None, stats: Stats::default() }
     }
 
     pub fn set(&self) -> u32 {
         self.view.set
+    }
+
+    fn trace_since(&self) -> u64 {
+        self.trace.as_ref().filter(|t| t.copy_enabled()).map(|t| t.now()).unwrap_or(0)
+    }
+
+    fn trace_step(&self, chunk: u32, count: usize, stage: NbsCopyStage, since: u64) {
+        if let Some(t) = self.trace.as_ref().filter(|t| t.copy_enabled()) {
+            let source = if chunk == 0 {
+                self.view.sources.get(self.source).map(|s| s.0).unwrap_or(0)
+            } else {
+                self.works.get(&chunk).and_then(|w| self.view.sources.get(w.source).map(|s| s.0)).unwrap_or(0)
+            };
+            t.copy(self.view.set, chunk, source, u32::try_from(count).unwrap_or(u32::MAX), stage, since);
+        }
     }
 
     pub fn since(&self) -> u32 {
@@ -230,10 +264,11 @@ impl Copy {
         self.sent.contains_key(&id)
     }
 
-    /// The host of the source asked now: whose answers alone are this
-    /// copy's.
-    pub fn source_host(&self) -> Option<&str> {
-        self.view.sources.get(self.source).map(|(_, h)| h.as_str())
+    /// The host of the source request `id` was sent to: whose answer alone
+    /// is this copy's.
+    pub fn source_host(&self, id: u64) -> Option<&str> {
+        let sent = self.sent.get(&id)?;
+        self.view.sources.get(sent.source).map(|(_, h)| h.as_str())
     }
 
     /// Whether the set's chunks have all been listed.
@@ -241,15 +276,14 @@ impl Copy {
         self.listed
     }
 
-    /// The chunk being copied, if one is.
+    /// A chunk being copied, if any is.
     pub fn working(&self) -> Option<u32> {
-        self.work.as_ref().map(|w| w.chunk)
+        self.works.keys().next().copied()
     }
 
-    /// The chunk whose sums are asked, if one is: pulled whole, its check to
-    /// come.
+    /// A chunk whose hashes are asked: pulled whole, its check to come.
     pub fn summing(&self) -> Option<u32> {
-        self.work.as_ref().filter(|w| w.checking && !w.held && !w.summed).map(|w| w.chunk)
+        self.works.values().find(|w| w.next >= CHUNK && !w.held && !w.summed).map(|w| w.chunk)
     }
 
     /// Its view refreshed -- the same join, the set's version now and its
@@ -261,13 +295,22 @@ impl Copy {
         if self.source >= self.view.sources.len() {
             self.source = 0;
         }
+        for work in self.works.values_mut() {
+            if work.source >= self.view.sources.len() {
+                work.source = 0;
+            }
+        }
         if self.state == State::Stale && !self.view.sources.is_empty() {
             self.state = State::Copying;
         }
+        self.trace_step(0, self.works.len(), NbsCopyStage::Refresh, 0);
     }
 
     /// What it asks now: each turn, and after an answer.
     pub async fn step<D: Device>(&mut self, store: &Store<D>, now: u64, next_id: &mut u64, out: &mut Vec<Out>) {
+        if self.trace.is_none() {
+            self.trace = store.tracer().cloned();
+        }
         if !matches!(self.state, State::Copying | State::Stale) {
             return;
         }
@@ -282,7 +325,7 @@ impl Copy {
            again, and a source silent too often left for another */
         if self.sent.values().any(|s| now >= s.at + ANSWER_NS) {
             self.silent += 1;
-            self.requeue();
+            self.requeue_late(now);
             if self.silent >= SILENT_MAX {
                 self.next_source();
             }
@@ -290,54 +333,75 @@ impl Copy {
         if now < self.hold_until || self.state != State::Copying {
             return;
         }
-        if self.work.is_none() && !self.next_chunk(store) {
-            if !self.listed {
-                if !self.sent.values().any(|s| s.ask == Ask::List) {
-                    let op = Op::Holdings { set: self.view.set, from: self.from, joiner: self.me,
-                                            version: self.view.version, index: self.view.index };
-                    self.send(op, Ask::List, now, next_id, out);
-                }
-            } else if self.sent.is_empty() && self.sweep(store, out).await {
+        if self.works.len() < WORK_MAX {
+            self.next_chunk(store);
+        }
+        if !self.listed && self.page.is_empty() && !self.sent.values().any(|s| s.ask == Ask::List) {
+            let op = Op::Holdings { set: self.view.set, from: self.from, joiner: self.me,
+                                    version: self.view.version, index: self.view.index };
+            self.send(self.source, op, Ask::List, now, next_id, out);
+        }
+        if self.works.is_empty() {
+            if self.listed && self.sent.is_empty() && self.sweep(store, out).await {
+                self.trace_step(0, 0, NbsCopyStage::Done, 0);
                 self.state = State::Done;
             }
             return;
         }
-        /* The chunk's pulls, up to the window: granules to hold to the
-           source's first */
-        loop {
+        /* One range per chunk in turn, so that every chunk makes progress:
+           the window is shared, each chunk's requests keep their order. */
+        let mut requests = Vec::new();
+        let mut direct = Vec::new();
+        let mut closing = None;
+        for (&chunk, w) in self.works.iter_mut() {
             let pulls = self.sent.values().filter(|s| matches!(s.ask, Ask::Pull { .. } | Ask::Verify { .. })).count();
-            let Some(w) = self.work.as_mut() else { return };
             if pulls >= WINDOW {
                 break;
             }
+            let idle = !self.sent.values().any(|s| s.ask.chunk() == Some(chunk));
+            if idle && w.again.is_empty() && w.verify.is_empty() && w.next >= CHUNK {
+                if w.summed {
+                    closing.get_or_insert(chunk);
+                    continue;
+                }
+                if !w.checking {
+                    w.checking = true;
+                    /* A full pull carries the source's hashes already;
+                       the joiner's copy is still read back, rot included. */
+                    if !w.held && w.source_pulled.iter().all(|h| h.is_some()) {
+                        direct.push((chunk, w.source_pulled.iter().filter_map(|h| *h).collect::<Vec<_>>()));
+                    } else {
+                        let c = ChunkRef { chunk, incarnation: w.incarnation,
+                                           epoch: Epoch { set: self.view.set, version: self.view.version } };
+                        requests.push((w.source, Op::Hashes { chunk: c, joiner: self.me, index: self.view.index,
+                                                             offset: 0, len: CHUNK }, Ask::Hashes { chunk }));
+                    }
+                    continue;
+                }
+            }
             let version = self.view.version;
             let (offset, len, ask) = if let Some((offset, len, rounds)) = w.verify.pop() {
-                (offset, len, Ask::Verify { offset, len, version, rounds })
+                (offset, len, Ask::Verify { chunk, offset, len, version, rounds })
             } else if let Some((offset, len)) = w.again.pop() {
-                (offset, len, Ask::Pull { offset, len, version })
+                (offset, len, Ask::Pull { chunk, offset, len, version })
             } else if w.next < CHUNK {
                 let (offset, len) = (w.next, PULL.min(CHUNK - w.next));
                 w.next += len;
-                (offset, len, Ask::Pull { offset, len, version })
+                (offset, len, Ask::Pull { chunk, offset, len, version })
             } else {
-                break;
+                continue;
             };
-            let op = Op::Pull { chunk: self.chunk_ref(), joiner: self.me, index: self.view.index, offset, len };
-            self.send(op, ask, now, next_id, out);
+            let c = ChunkRef { chunk, incarnation: w.incarnation, epoch: Epoch { set: self.view.set, version } };
+            requests.push((w.source, Op::Pull { chunk: c, joiner: self.me, index: self.view.index, offset, len }, ask));
         }
-        /* Every range pulled -- none, for a chunk held -- its sums asked;
-           or, its sums compared and what differed held to the source's, it
-           is done */
-        let idle = self.sent.is_empty();
-        let Some(w) = self.work.as_mut() else { return };
-        if idle && w.again.is_empty() && w.verify.is_empty() && w.next >= CHUNK && w.summed {
-            self.close(store, out).await;
-            return;
+        for (source, op, ask) in requests {
+            self.send(source, op, ask, now, next_id, out);
         }
-        if idle && w.again.is_empty() && w.verify.is_empty() && w.next >= CHUNK && !w.checking {
-            w.checking = true;
-            let (chunk, joiner, index) = (self.chunk_ref(), self.me, self.view.index);
-            self.send(Op::Sums { chunk, joiner, index, offset: 0, len: CHUNK }, Ask::Sums, now, next_id, out);
+        for (chunk, hashes) in direct {
+            self.check(store, chunk, &hashes, out).await;
+        }
+        if let Some(chunk) = closing {
+            self.close(store, chunk, out).await;
         }
     }
 
@@ -363,38 +427,48 @@ impl Copy {
                     _ => self.listed = true,
                 }
             }
-            (Ask::Pull { offset, len, version }, Reply::Data(d)) if d.len() == len as usize => {
-                let Some(w) = self.work.as_ref() else { return };
-                let c = ChunkRef { chunk: w.chunk, incarnation: w.incarnation,
+            (Ask::Pull { chunk, offset, len, version }, Reply::Pulled { data: d, hashes, open })
+                if d.len() == len as usize =>
+            {
+                let Some(w) = self.works.get(&chunk) else { return };
+                let c = ChunkRef { chunk, incarnation: w.incarnation,
                                    epoch: Epoch { set: self.view.set, version } };
                 match store.copy_in(w.volume, c, offset, d).await {
                     Ok(()) => {
+                        let first = offset as usize / GRANULE as usize;
+                        let Some(w) = self.works.get_mut(&chunk) else { return };
+                        for (k, hash) in hashes.iter().enumerate() {
+                            w.source_pulled[first + k] = Some(*hash);
+                        }
+                        w.open = w.open.or(*open);
                         self.progress_at = now;
                         self.stats.bytes += u64::from(len);
                     }
                     /* A client wrote the chunk here at a newer version: the
                        range pulled again once the view has it */
                     Err(nbscs::Error::Epoch { .. }) => {
-                        self.again(offset, len);
+                        self.again(chunk, offset, len);
                         self.state = State::Stale;
                     }
                     Err(nbscs::Error::NoMemory) => {
-                        self.again(offset, len);
+                        self.again(chunk, offset, len);
                         self.hold_until = now + AGAIN_NS;
                     }
                     Err(e) => self.fail(alloc::format!("chunk {} not copied in: {:?}", c.chunk, e), out),
                 }
             }
-            (Ask::Verify { offset, len, version, rounds }, Reply::Data(d)) if d.len() == len as usize => {
+            (Ask::Verify { chunk, offset, len, version, rounds }, Reply::Pulled { data: d, .. })
+                if d.len() == len as usize =>
+            {
                 self.progress_at = now;
-                self.verify(store, offset, d, version, rounds, out).await;
+                self.verify(store, chunk, offset, d, version, rounds, out).await;
             }
-            (Ask::Sums, Reply::Sums { sums: theirs, open }) => {
+            (Ask::Hashes { chunk }, Reply::Hashes { hashes: theirs, open }) => {
                 self.progress_at = now;
-                if let Some(w) = self.work.as_mut() {
+                if let Some(w) = self.works.get_mut(&chunk) {
                     w.open = *open;
                 }
-                self.check(store, theirs, out).await;
+                self.check(store, chunk, theirs, out).await;
             }
             /* An answer that is not the request's: the source left */
             _ => {
@@ -411,41 +485,49 @@ impl Copy {
     /// The next chunk of the page taken up: whether there was one.
     fn next_chunk<D: Device>(&mut self, store: &Store<D>) -> bool {
         let Some((chunk, incarnation, volume, written)) = self.page.pop_front() else { return false };
-        let held = store.holding(chunk)
-            .is_some_and(|h| h.incarnation == incarnation && h.volume == volume && h.state != SlotState::Lost);
-        let held = self.view.own && written < self.view.until && held;
-        self.work = Some(Work { chunk, incarnation, volume, next: if held { CHUNK } else { 0 }, again: Vec::new(),
-                                verify: Vec::new(), held, summed: false, checking: false, open: None });
+        let held = store.holding(chunk).is_some_and(|h| {
+            h.incarnation == incarnation && h.volume == volume && h.state != SlotState::Lost
+                && (written < self.view.until || (written == self.view.until && h.state == SlotState::Written))
+        });
+        let held = self.view.own && held;
+        let source = if self.view.sources.is_empty() { 0 } else { chunk as usize % self.view.sources.len() };
+        self.works.insert(chunk, Work { chunk, incarnation, volume, source, next: if held { CHUNK } else { 0 },
+                                       again: Vec::new(), verify: Vec::new(), held, summed: false, checking: false,
+                                       source_pulled: vec![None; (SLOT / u64::from(GRANULE)) as usize], open: None });
+        self.trace_step(chunk, self.works.len(), NbsCopyStage::Work, 0);
         true
     }
 
-    fn chunk_ref(&self) -> ChunkRef {
-        let (chunk, incarnation) = self.work.as_ref().map_or((0, 0), |w| (w.chunk, w.incarnation));
+    fn chunk_ref(&self, chunk: u32) -> ChunkRef {
+        let incarnation = self.works.get(&chunk).map_or(0, |w| w.incarnation);
         ChunkRef { chunk, incarnation, epoch: Epoch { set: self.view.set, version: self.view.version } }
     }
 
-    /// The chunk pulled held to the source's sums `theirs`: closed where
+    /// The chunk pulled held to the source's hashes `theirs`: closed where
     /// every granule no client has written is the same, those that are
     /// not pulled again.
-    async fn check<D: Device>(&mut self, store: &Store<D>, theirs: &[u32], out: &mut Vec<Out>) {
-        let c = self.chunk_ref();
-        let mine = match store.own_sums(c, 0, CHUNK).await {
+    async fn check<D: Device>(&mut self, store: &Store<D>, chunk: u32, theirs: &[[u8; 32]], out: &mut Vec<Out>) {
+        let since = self.trace_since();
+        self.trace_step(chunk, 0, NbsCopyStage::CheckStart, 0);
+        let c = self.chunk_ref(chunk);
+        let mine = match store.own_hashes(c, 0, CHUNK).await {
             Ok(m) => m,
             Err(e) => return self.fail(alloc::format!("chunk {}'s copy not read back: {:?}", c.chunk, e), out),
         };
         if mine.len() != theirs.len() {
-            return self.fail(alloc::format!("chunk {}: {} sums from the source, {} here", c.chunk, theirs.len(),
+            return self.fail(alloc::format!("chunk {}: {} hashes from the source, {} here", c.chunk, theirs.len(),
                                             mine.len()), out);
         }
         let differ: Vec<(u32, u32, u32)> = mine.iter().zip(theirs.iter()).enumerate()
             .filter(|(_, (a, b))| a != b).map(|(k, _)| (k as u32 * GRANULE, GRANULE, 0)).collect();
-        let Some(w) = self.work.as_mut() else { return };
+        self.trace_step(chunk, differ.len(), NbsCopyStage::CheckDone, since);
+        let Some(w) = self.works.get_mut(&chunk) else { return };
         w.summed = true;
         if differ.is_empty() {
             if w.held {
                 self.stats.kept += 1;
             }
-            self.close(store, out).await;
+            self.close(store, chunk, out).await;
             return;
         }
         /* Held to the source's a sector at a time, and then closed */
@@ -481,14 +563,17 @@ impl Copy {
 
     /// The chunk copied and held to its source's: closed -- or kept open at
     /// the generation the source held it open at -- and the next one.
-    async fn close<D: Device>(&mut self, store: &Store<D>, out: &mut Vec<Out>) {
-        let c = self.chunk_ref();
-        let open = self.work.as_ref().and_then(|w| w.open);
+    async fn close<D: Device>(&mut self, store: &Store<D>, chunk: u32, out: &mut Vec<Out>) {
+        let since = self.trace_since();
+        self.trace_step(chunk, 0, NbsCopyStage::CloseStart, 0);
+        let c = self.chunk_ref(chunk);
+        let open = self.works.get(&chunk).and_then(|w| w.open);
         if let Err(e) = store.close_copy(c, open).await {
             return self.fail(alloc::format!("chunk {}'s copy not closed: {:?}", c.chunk, e), out);
         }
+        self.trace_step(chunk, 0, NbsCopyStage::CloseDone, since);
         self.stats.chunks += 1;
-        self.work = None;
+        self.works.remove(&chunk);
     }
 
     /// A granule of the chunk at `offset` held to the source's data `theirs`
@@ -496,14 +581,14 @@ impl Copy {
     /// left out: one that differs copied in and read back. One that does not
     /// read back as copied is a round, asked again; past `ROUNDS_MAX`, the
     /// join is given up.
-    async fn verify<D: Device>(&mut self, store: &Store<D>, offset: u32, theirs: &[u8], version: u32, rounds: u32,
-                               out: &mut Vec<Out>) {
-        let Some(w) = self.work.as_ref() else { return };
+    async fn verify<D: Device>(&mut self, store: &Store<D>, chunk: u32, offset: u32, theirs: &[u8], version: u32,
+                               rounds: u32, out: &mut Vec<Out>) {
+        let Some(w) = self.works.get(&chunk) else { return };
         let volume = w.volume;
-        let c = ChunkRef { chunk: w.chunk, incarnation: w.incarnation, epoch: Epoch { set: self.view.set, version } };
+        let c = ChunkRef { chunk, incarnation: w.incarnation, epoch: Epoch { set: self.view.set, version } };
         let mut mine = Vec::new();
         if mine.try_reserve_exact(theirs.len()).is_err() {
-            self.verify_again(offset, theirs.len() as u32, rounds);
+            self.verify_again(chunk, offset, theirs.len() as u32, rounds);
             return;
         }
         mine.resize(theirs.len(), 0);
@@ -520,12 +605,12 @@ impl Copy {
             /* A client wrote the chunk here at a newer version: held again
                once the view has it */
             Err(nbscs::Error::Epoch { .. }) => {
-                self.verify_again(offset, theirs.len() as u32, rounds);
+                self.verify_again(chunk, offset, theirs.len() as u32, rounds);
                 self.state = State::Stale;
                 return;
             }
             Err(nbscs::Error::NoMemory) => {
-                self.verify_again(offset, theirs.len() as u32, rounds);
+                self.verify_again(chunk, offset, theirs.len() as u32, rounds);
                 return;
             }
             Err(e) => return self.fail(alloc::format!("chunk {} not copied in again: {:?}", c.chunk, e), out),
@@ -536,13 +621,13 @@ impl Copy {
                 self.fail(alloc::format!("chunk {}: {} sectors at {} do not read back as copied, {} times", c.chunk,
                                          n, offset, ROUNDS_MAX), out);
             }
-            Ok(_) => self.verify_again(offset, theirs.len() as u32, rounds + 1),
+            Ok(_) => self.verify_again(chunk, offset, theirs.len() as u32, rounds + 1),
             Err(e) => self.fail(alloc::format!("chunk {}'s copy not read back: {:?}", c.chunk, e), out),
         }
     }
 
-    fn verify_again(&mut self, offset: u32, len: u32, rounds: u32) {
-        if let Some(w) = self.work.as_mut() {
+    fn verify_again(&mut self, chunk: u32, offset: u32, len: u32, rounds: u32) {
+        if let Some(w) = self.works.get_mut(&chunk) {
             w.verify.push((offset, len, rounds));
         }
     }
@@ -561,8 +646,10 @@ impl Copy {
                freed a chunk a copy-up had left, under the join) */
             Refusal::NotHeld | Refusal::StaleChunk { .. } if ask != Ask::List => {
                 self.progress_at = now;
-                self.work = None;
-                self.sent.retain(|_, s| s.ask == Ask::List);
+                if let Some(chunk) = ask.chunk() {
+                    self.works.remove(&chunk);
+                    self.sent.retain(|_, s| s.ask.chunk() != Some(chunk));
+                }
             }
             _ => {
                 out.push(Out::Say(alloc::format!("nbs-cs: set {}'s source refused the copy: {}", self.view.set,
@@ -572,8 +659,8 @@ impl Copy {
         }
     }
 
-    fn again(&mut self, offset: u32, len: u32) {
-        if let Some(w) = self.work.as_mut() {
+    fn again(&mut self, chunk: u32, offset: u32, len: u32) {
+        if let Some(w) = self.works.get_mut(&chunk) {
             w.again.push((offset, len));
         }
     }
@@ -581,10 +668,10 @@ impl Copy {
     /// An ask not answered put back, to be asked again.
     fn requeue_one(&mut self, ask: Ask) {
         match ask {
-            Ask::Pull { offset, len, .. } => self.again(offset, len),
-            Ask::Verify { offset, len, rounds, .. } => self.verify_again(offset, len, rounds),
-            Ask::Sums => {
-                if let Some(w) = self.work.as_mut() {
+            Ask::Pull { chunk, offset, len, .. } => self.again(chunk, offset, len),
+            Ask::Verify { chunk, offset, len, rounds, .. } => self.verify_again(chunk, offset, len, rounds),
+            Ask::Hashes { chunk } => {
+                if let Some(w) = self.works.get_mut(&chunk) {
                     w.checking = false;
                 }
             }
@@ -599,38 +686,55 @@ impl Copy {
         }
     }
 
+    /// Only the requests whose answers are late put back.
+    fn requeue_late(&mut self, now: u64) {
+        let late: Vec<Ask> = self.sent.values().filter(|s| now >= s.at + ANSWER_NS).map(|s| s.ask).collect();
+        self.sent.retain(|_, s| now < s.at + ANSWER_NS);
+        for ask in late {
+            self.requeue_one(ask);
+        }
+    }
+
     /// The next of the set's active members as the source; past the last,
     /// the view refreshed first.
     fn next_source(&mut self) {
         self.silent = 0;
         self.requeue();
         self.source += 1;
+        for work in self.works.values_mut() {
+            work.source += 1;
+            if work.source >= self.view.sources.len() {
+                work.source = 0;
+            }
+        }
         if self.source >= self.view.sources.len() {
             self.source = 0;
             self.state = State::Stale;
         }
+        self.trace_step(0, self.works.len(), NbsCopyStage::Source, 0);
     }
 
     fn fail(&mut self, why: String, out: &mut Vec<Out>) {
+        self.trace_step(0, 0, NbsCopyStage::Fail, 0);
         out.push(Out::Say(alloc::format!("nbs-cs: the join of set {} given up: {}", self.view.set, why)));
         self.sent.clear();
         self.state = State::Failed(why);
     }
 
-    fn send(&mut self, op: Op<'_>, ask: Ask, now: u64, next_id: &mut u64, out: &mut Vec<Out>) {
-        let Some((_, host)) = self.view.sources.get(self.source) else {
+    fn send(&mut self, source: usize, op: Op<'_>, ask: Ask, now: u64, next_id: &mut u64, out: &mut Vec<Out>) {
+        let Some((_, host)) = self.view.sources.get(source) else {
             self.state = State::Stale;
             return;
         };
         let key = match &op {
-            Op::Pull { chunk, .. } | Op::Sums { chunk, .. } => u64::from(chunk.chunk),
+            Op::Pull { chunk, .. } | Op::Hashes { chunk, .. } => u64::from(chunk.chunk),
             Op::Holdings { set, .. } => u64::from(*set),
             _ => 0,
         };
         let id = bulk_id(*next_id, key);
         *next_id = id + 1;
         let bytes = Request { id, volume: 0, generation: 0, op }.encode();
-        self.sent.insert(id, Sent { ask, at: now });
+        self.sent.insert(id, Sent { ask, at: now, source });
         out.push(Out::Send { host: host.clone(), bytes });
     }
 }

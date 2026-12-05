@@ -16,3 +16,4 @@ edition = "2021"
 [dependencies]
 crc = { path = "../../crc" }
 nbsmeta = { path = "../nbsmeta" }
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }

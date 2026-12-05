@@ -413,8 +413,10 @@ N9c's.
   done or dropped) or a cs went silent or came back -- proposing what the
   plan gives once what it proposed last is applied. After a proposal of its
   is refused it keeps to the ten seconds, saying each refusal. A cs's silence counts from when this leader began to watch it: a
-  new leader takes none for down at once. The registry's maintenance flag
-  is not read yet.
+  new leader takes none for down at once. A join takes a cs that has answered
+  continuously for at least a second: a ping from before its link went down is
+  not a reason to bring it back at once. The registry's maintenance flag is
+  not read yet.
 
 ### The copy
 
@@ -422,25 +424,33 @@ A joiner's cs copies the set (N9b): nbswire's `copy`, driven by nbs-cs's
 task, whose mds tells it its joins (`Question::Joins`) with its devices.
 
 - **From a source**, an active member: the set's chunks it holds a page at
-  a time (`Op::Holdings`, 4,096 a page), each pulled (`Op::Pull`) and summed
-  (`Op::Sums`). Each names the joiner and the set's version, which the
-  source's mds vouches for (`Question::VerifyJoin`). A pull and a sum move
+  a time (`Op::Holdings`, 4,096 a page), each pulled with the SHA-256 of
+  each of its 64 KiB granules (`Op::Pull`), or hashed separately
+  (`Op::Hashes`). Each names the joiner and the set's version, which the
+  source's mds vouches for (`Question::VerifyJoin`). A pull and a hash move
   the chunk's epoch on at the source, durable before they read: a write of
   the epoch before is refused there from then on, and its writer, its map
   read again, writes the joiner too. An epoch older than the one a chunk is
   known at is refused even where the cs's cache once vouched for it.
+- **Several chunks at once**: up to four, with 1 MiB of pulls in flight,
+  striped over the set's active sources. A pull's SHA-256 comes with the
+  data, so the source does not read the whole chunk again for the check;
+  the joiner always reads its own copy back. Only a request whose answer is
+  late is asked again, not every one in flight. An older cs knows neither
+  `Op::Hashes` nor `Reply::Pulled`: a copy may not finish until every cs is
+  upgraded.
 - **The listing waits, and is whole.** A source lists the set's chunks only
   once every request it took before the listing has ended
   (`Requests::mark`, `ended_before`): a chunk whose first write was still
   on its way into the source was left out, and the joiner made a member
   without it, reading zeros where the set had data. And only while it holds
   all it was given (`Store::whole`): a source with a device failed, or a
-  record lost, lists, pulls and sums nothing -- its list left out what it
+  record lost, lists, pulls and hashes nothing -- its list left out what it
   had lost, and the copy was done at once (both found by the review of
   2026-11).
 - **A chunk found open is no source**: restarted with it open at a writer's
   generation, the cs may have lost what that writer wrote since its last
-  flush, which a joiner would take as the set's. Its pulls and sums are
+  flush, which a joiner would take as the set's. Its pulls and hashes are
   refused as failed -- the copy takes another source, or waits for the
   writer to take this one out, or for a writer's reconcile to make the
   chunk the same, which ends the mark -- where the cs is its set's last
@@ -469,22 +479,24 @@ task, whose mds tells it its joins (`Question::Joins`) with its devices.
   alone, unasked, at the epoch the copy moved its chunks on to, the
   members refusing it (found by the cluster target, N13).
 - **A member back** pulls whole what it may have missed -- a chunk last
-  written at the version it went down at or after, or one it does not hold
-  -- and holds the rest to the source's by sums, copying only what differs:
-  one it found open when its devices were taken in among them, a sum
-  finding what a power cut lost as it finds a write missed. It trusts no
-  chunk it holds: taken out, it kept each at the epoch it last knew, and a
-  writer since taken over, its view as old, could write it there unfenced,
-  which the members fenced against that writer refused (found by the
-  cluster target, N9d; a touch, which moved the epoch on and kept the data,
-  did before). And as the copy closes a chunk, the joiner knows it at the
-  copy's epoch from then on, as the source does once pulled or summed --
-  those the sums found the same among them: kept at the epoch it last knew,
-  such a chunk took a write of that writer's once the join was done, the
-  member active and its new writer's fence never come to it (found by the
-  cluster target, N13: a chain passed the write on; sent directly, as
-  before N13, it would have been taken the same way).
-- **The check**: a chunk pulled is summed against the source's. A granule
+  written after the version it went down at, one at that version still open
+  here, or one it does not hold. A closed chunk at that version can be kept
+  when its SHA-256 is the source's too. The rest are held to the source's by
+  SHA-256, copying only what differs: one it found open when its devices
+  were taken in among them, a hash finding what a power cut lost as it finds
+  a write missed. It trusts no chunk it holds: taken out, it kept each at
+  the epoch it last knew, and a writer since taken over, its view as old,
+  could write it there unfenced, which the members fenced against that
+  writer refused (found by the cluster target, N9d; a touch, which moved
+  the epoch on and kept the data, did before). And as the copy closes a
+  chunk, the joiner knows it at the copy's epoch from then on, as the source
+  does once pulled or hashed -- those the hashes found the same among them:
+  kept at the epoch it last knew, such a chunk took a write of that
+  writer's once the join was done, the member active and its new writer's
+  fence never come to it (found by the cluster target, N13: a chain passed
+  the write on; sent directly, as before N13, it would have been taken the
+  same way).
+- **The check**: a chunk pulled is hashed against the source's. A granule
   that differs is pulled again and held to the source's a sector at a time,
   the marked sectors left out; a sector that does not read back as copied is
   a round, and past three the join is given up and said. The chunk is then
@@ -499,10 +511,10 @@ task, whose mds tells it its joins (`Question::Joins`) with its devices.
   written the chunk since the join began (found by the cluster target, N9d:
   kept, it made the chunk found open once the joiner crashed, and as its
   set's last member it was no source for the joiner after it).
-- **The source's open mark kept.** A chunk the source holds open as it sums
+- **The source's open mark kept.** A chunk the source holds open as it hashes
   it -- its writer's writes out, or the writer lost with some of them on
   some replicas alone -- the copy leaves open on the joiner at the same
-  generation (`Op::Sums` answers it with the sums), unless that writer, or
+  generation (`Op::Hashes` answers it with the hashes), unless that writer, or
   one after it, has closed the chunk on the joiner since the join began,
   which the joiner keeps in mind as it keeps the marks. An open chunk's
   replicas may differ, and the mark is what has the next writer's reconcile
@@ -572,7 +584,7 @@ does):
   down (`ReplicaBad`, at the set's version now; refused for a member down
   already, a set with a joiner and the set's last active member), and the
   controller has it join its own place again, a member back whose copy
-  holds every chunk to a source's by sums and pulls what differs.
+  holds every chunk to a source's by SHA-256 and pulls what differs.
 
 `nbs status` on the leader counts what its scrub has done since it began
 to lead -- chunks found alike, held by none, let be (open, moved on, an
@@ -994,7 +1006,7 @@ uses its 4 MiB map place, so that a chunk's every retry, relay and answer
 keeps one lane and one chunk server's arrival order, including across a
 copy-up. Different chunks may use all four lanes at once; volume-wide
 fences, held listings and flushes keep the first. A join copy's pulls and
-sums keep their chunk's lane too. An answer and a relayed write inherit
+hashes keep their chunk's lane too. An answer and a relayed write inherit
 their request's `TAG_STRIPE`, so a client from before striping still
 recognizes the answer while the modules are upgraded one at a time. A request
 carries 256 KiB at most. One to
@@ -1561,7 +1573,7 @@ only its metadata.
   its generation, not attaching anew, and writes the block once its memory
   is back (the `starved_past_deadline` end, a quarter of the seeds).
 
-  `--mutants` takes two hundred and seventy-five rules out one at a time --
+  `--mutants` takes two hundred and seventy-eight rules out one at a time --
   eighty-five of the metadata's, six of them the controller's; sixty of the
   cs's engine; sixty-two of the wire's, its `serve`'s, the mds's, the
   copy's and the scrub's; sixty-eight of the client's -- each caught but
@@ -1647,7 +1659,9 @@ only its metadata.
     took, and of the chunk not written meanwhile; and what its copies did,
     each join's end in NBS's log there (`/logs/nbs.log`, since c came back
     -- the file outlives its boots): the chunk written meanwhile pulled
-    whole, the other found as its source's, nothing more;
+    whole, the other found as its source's, nothing more. Two more closed
+    chunks written at the set's current version: one changed while c is
+    down, the other kept by SHA-256 even at the version c was last active at;
   - a fourth host, d, booted late, invited into the registry and added to
     the NBS cluster, its cs taking its device in; a volume's two chunks
     written on a, b and c; one of the three killed for good -- its cs down,

@@ -79,10 +79,11 @@ extern crate alloc;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use ipcwire::bulk_id;
-use nbscs::{ChunkRef, Epoch, SLOT};
+use nbscs::{ChunkRef, Epoch, NbsClientKind, NbsWaitReason, Trace, SLOT};
 use nbsmeta::Pieces;
 use nbswire::{Answer, Ask, Asking, Hop, Op, Refusal, Relay, Reply, ReplicaState, Request, Said, Saying, DATA_MAX,
               MAP_MAX};
@@ -138,6 +139,14 @@ pub const WINDOW_BYTES: u64 = 2 << 20;
 pub const WINDOW_BYTES: u64 = 8 * BLOCK;
 /// How long an operation may take before it fails.
 pub const DEADLINE_NS: u64 = 60_000_000_000;
+/// How long before that its wait is first recorded (`nbs_cs_step`).
+const WAIT_TRACE_NS: u64 = 5_000_000_000;
+const PIECE_WAITING_SHIFT: u32 = 2;
+const PIECE_SUBS_SHIFT: u32 = 8;
+const PIECE_COUNT_SHIFT: u32 = 14;
+const PIECE_STALE: u32 = 1 << 19;
+const PIECE_READING: u32 = 1 << 20;
+const PIECE_MDS: u32 = 1 << 21;
 /// How long the attach is asked for before the session fails: a session
 /// that could not attach in that long asks no more, so that an attach of
 /// its arriving late never takes the volume from a writer since.
@@ -358,6 +367,7 @@ struct OpState {
     out: bool,
     /// A close's places being closed, once its flush is done.
     closing: Option<BTreeSet<u32>>,
+    wait_reported: bool,
 }
 
 /// An operation's part inside one chunk, and at most what a request
@@ -594,6 +604,7 @@ pub struct Session {
     starve_until: u64,
     /// Its window, `WINDOW_BYTES` unless set (`set_window`).
     window: u64,
+    trace: Option<Arc<dyn Trace>>,
 }
 
 impl Session {
@@ -618,7 +629,12 @@ impl Session {
             #[cfg(feature = "starve")]
             starve_until: 0,
             window: WINDOW_BYTES,
+            trace: None,
         }
+    }
+
+    pub fn set_tracer(&mut self, tracer: Arc<dyn Trace>) {
+        self.trace = Some(tracer);
     }
 
     /// Its writes passed along their replicas from now on (N13), each
@@ -1995,6 +2011,23 @@ impl Session {
         }
     }
 
+    /// The mds is alive and answering this copy-up: its wait and the operations
+    /// queued behind it are not an unresponsive replica's failure.
+    fn copy_alive(&mut self, now: u64) {
+        for c in self.copies.values() {
+            for pid in &c.held {
+                if let Some(op) = self.pieces.get(pid).map(|p| p.op) {
+                    if let Some(o) = self.ops.get_mut(&op) {
+                        o.started = now;
+                    }
+                }
+            }
+        }
+        for o in self.ops.values_mut().filter(|o| !o.out) {
+            o.started = now;
+        }
+    }
+
     /// What the mds said of place `place`'s copy-up.
     fn on_copy_said(&mut self, place: u32, said: Said, now: u64, bufs: &mut dyn Buffers, out: &mut Vec<Out>) {
         let done = self.copies.get(&place).and_then(|c| c.ask.as_ref()).is_some_and(|a| a.done);
@@ -2015,6 +2048,7 @@ impl Session {
             }
             /* No leader, the mds behind, or the set being joined: asked again */
             Said::NotNow(_) | Said::Behind { .. } => {
+                self.copy_alive(now);
                 if let Some(a) = self.copies.get_mut(&place).and_then(|c| c.ask.as_mut()) {
                     a.again = Some(now + AGAIN_NS);
                 }
@@ -2270,7 +2304,7 @@ impl Session {
         let id = self.next_op;
         self.next_op += 1;
         self.ops.insert(id, OpState { tag, kind, offset, len, pieces: 0, waiting: BTreeSet::new(), ok: true,
-                                      started: now, out: false, closing: None });
+                                      started: now, out: false, closing: None, wait_reported: false });
         id
     }
 
@@ -3008,12 +3042,100 @@ impl Session {
 
     /* ---- time ---- */
 
+    fn wait_reason(&self, id: u64, kind: Kind, offset: u64, len: u32, launched: bool) -> (NbsWaitReason, u64) {
+        if !launched {
+            let earlier = self.ops.iter().find(|(&other, x)| {
+                other < id && match kind {
+                    Kind::Write => x.kind == Kind::Write && overlaps(x.offset, x.len, offset, len),
+                    Kind::Flush | Kind::Close => x.kind == Kind::Write,
+                    Kind::Read => false,
+                }
+            }).map(|(&other, _)| other);
+            if let Some(other) = earlier {
+                return (NbsWaitReason::Overlap, other);
+            }
+            if matches!(kind, Kind::Read | Kind::Write) {
+                let (flying, _) = self.in_flight();
+                if flying != 0 && flying + u64::from(len) > self.window() {
+                    return (NbsWaitReason::Window, 0);
+                }
+            }
+            return (NbsWaitReason::Queued, 0);
+        }
+        if self.reading.is_some() {
+            return (NbsWaitReason::Map, 0);
+        }
+        if let Some(m) = self.mds.as_ref() {
+            return (NbsWaitReason::Mds, m.id);
+        }
+        if self.pausing.is_some() {
+            return (NbsWaitReason::Copy, 0);
+        }
+        if self.copies.values().any(|c| !c.held.is_empty()) {
+            return (NbsWaitReason::Copy, 0);
+        }
+        let related = self.subs.iter().find(|(_, s)| match s.what {
+            What::Piece(pid) => self.pieces.get(&pid).is_some_and(|p| p.op == id),
+            What::Flush(op) => op == id,
+            What::Close(_) => kind == Kind::Close,
+            _ => false,
+        }).map(|(&sid, _)| sid);
+        if let Some(sid) = related {
+            return (NbsWaitReason::Cs, sid);
+        }
+        (NbsWaitReason::Answer, 0)
+    }
+
+    fn trace_wait(&mut self, now: u64) {
+        let Some((&id, o)) = self.ops.iter().min_by_key(|(_, o)| o.started) else { return };
+        if o.wait_reported || now.saturating_sub(o.started) < WAIT_TRACE_NS {
+            return;
+        }
+        let (kind, offset, len, launched, started) = (o.kind, o.offset, o.len, o.out, o.started);
+        let (reason, related) = self.wait_reason(id, kind, offset, len, launched);
+        if let Some(o) = self.ops.get_mut(&id) {
+            o.wait_reported = true;
+        }
+        if let Some(t) = self.trace.as_ref().filter(|t| t.client_wait_enabled()) {
+            let kind = match kind {
+                Kind::Read => NbsClientKind::Read,
+                Kind::Write => NbsClientKind::Write,
+                Kind::Flush => NbsClientKind::Flush,
+                Kind::Close => NbsClientKind::Close,
+            };
+            t.client_wait(id, related, u32::try_from(offset / SLOT).unwrap_or(u32::MAX), kind, reason, started);
+        }
+        if reason == NbsWaitReason::Answer {
+            self.trace_pieces(id);
+        }
+    }
+
+    /// Every pending piece of operation `id` for `client_answer`. The flags:
+    /// bit 0 parked, bit 1 left, bits 2-7 waiting replicas, bits 8-13 subs,
+    /// bits 14-18 pieces left, bit 19 a stale set, bit 20 a map being read,
+    /// bit 21 an mds request out.
+    fn trace_pieces(&self, id: u64) {
+        let Some(t) = self.trace.as_ref().filter(|t| t.client_wait_enabled()) else { return };
+        let Some(o) = self.ops.get(&id) else { return };
+        for (pid, p) in self.pieces.iter().filter(|(_, p)| p.op == id) {
+            let subs = self.subs.values().filter(|s| s.what == What::Piece(*pid)).count() as u32;
+            let stale = self.map.set_of(p.place).is_some_and(|(_, s)| s.stale);
+            let flags = u32::from(self.parked.contains(pid)) | (u32::from(p.left) << 1)
+                | ((p.waiting.len() as u32) << PIECE_WAITING_SHIFT) | (subs << PIECE_SUBS_SHIFT)
+                | (o.pieces << PIECE_COUNT_SHIFT) | (u32::from(stale) * PIECE_STALE)
+                | (u32::from(self.reading.is_some()) * PIECE_READING) | (u32::from(self.mds.is_some()) * PIECE_MDS);
+            let chunk = self.map.chunk(p.place).map_or(u32::MAX, |c| c.chunk);
+            t.client_piece(self.map.volume, chunk, u32::try_from(id).unwrap_or(u32::MAX), p.inside, flags);
+        }
+    }
+
     /// Time gone by: requests sent again, silent replicas asked out,
     /// operations past their deadline failed, idle chunks closed.
     pub fn tick(&mut self, now: u64, bufs: &mut dyn Buffers, out: &mut Vec<Out>) {
         if matches!(self.phase, Phase::Failed(_) | Phase::Detached) {
             return;
         }
+        self.trace_wait(now);
         /* Closes waiting for a map read (`close_moved`): one asked as soon
            as no other ask of the mds is out */
         if !self.close_moved.is_empty() {

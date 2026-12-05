@@ -596,6 +596,29 @@ names! {
         FlushDone = "flush_done",
         CommitStart = "commit_start",
         CommitDone = "commit_done",
+        HashStart = "hash_start",
+        HashDone = "hash_done",
+        ClientQueued = "client_queued",
+        ClientOverlap = "client_overlap",
+        ClientWindow = "client_window",
+        ClientMap = "client_map",
+        ClientMds = "client_mds",
+        ClientCs = "client_cs",
+        ClientCopy = "client_copy",
+        ClientAnswer = "client_answer",
+        ClientPiece = "client_piece",
+        Cancel = "cancel",
+        CopyWork = "copy_work",
+        CopyCheckStart = "copy_check_start",
+        CopyCheckDone = "copy_check_done",
+        CopyCloseStart = "copy_close_start",
+        CopyCloseDone = "copy_close_done",
+        CopySource = "copy_source",
+        CopyRefresh = "copy_refresh",
+        CopyFail = "copy_fail",
+        CopyDone = "copy_done",
+        MdsStart = "mds_start",
+        MdsDone = "mds_done",
     }
 
     /// A turn ticket's stage (`nbs_turn`).
@@ -604,6 +627,7 @@ names! {
         Acquire = "acquire",
         Release = "release",
     }
+
 
     /// Why a message came back to its sender (`nbs_bounce`'s `why`): ipc's
     /// `Bounce`

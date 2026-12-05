@@ -917,7 +917,12 @@ static_assert(sizeof(NbsCsStep) <= TraceRing::PAYLOAD_BYTES, "a payload fits a s
 static_assert(sizeof(NbsTurn) <= TraceRing::PAYLOAD_BYTES, "a payload fits a slot");
 
 const char* const NBS_CS_STEP_STAGES[] = { "zero_start", "zero_done", "put_start", "put_done", "write_start",
-                                           "write_done", "flush_start", "flush_done", "commit_start", "commit_done" };
+                                           "write_done", "flush_start", "flush_done", "commit_start", "commit_done",
+                                           "hash_start", "hash_done", "client_queued", "client_overlap", "client_window",
+                                           "client_map", "client_mds", "client_cs", "client_copy", "client_answer", "client_piece", "cancel",
+                                           "copy_work", "copy_check_start", "copy_check_done", "copy_close_start",
+                                           "copy_close_done", "copy_source", "copy_refresh", "copy_fail", "copy_done",
+                                           "mds_start", "mds_done" };
 const char* const NBS_TURN_STAGES[] = { "wait", "acquire", "release" };
 
 const Field NBS_CS_STEP_FIELDS[] = {

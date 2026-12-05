@@ -17,7 +17,7 @@ use core::cell::{Cell, RefCell};
 use core::future::{poll_fn, ready, Future};
 use core::task::Poll;
 
-use nbscs::{ChunkRef, Device, Error, Store};
+use nbscs::{ChunkRef, Device, Error, NbsMdsStage, Store};
 
 use crate::{Op, Question, Refusal, Relay, Reply, Request, Told, PAGE};
 
@@ -321,10 +321,12 @@ pub enum Done {
     Fenced { generation: u64 },
     Done,
     Data(Vec<u8>),
+    Pulled { data: Vec<u8>, hashes: Vec<[u8; 32]>, open: Option<u64> },
     Closed(bool),
     Held(Vec<(u32, u32, u64)>),
     Chunks(Vec<(u32, u32, u32, u32)>),
     Sums { sums: Vec<u32>, open: Option<u64> },
+    Hashes { hashes: Vec<[u8; 32]>, open: Option<u64> },
     Scrub { open: bool, written: u32, sums: Vec<u32> },
 }
 
@@ -335,10 +337,12 @@ impl Done {
             Done::Fenced { generation } => Reply::Fenced { generation: *generation },
             Done::Done => Reply::Done,
             Done::Data(d) => Reply::Data(d),
+            Done::Pulled { data, hashes, open } => Reply::Pulled { data, hashes: hashes.clone(), open: *open },
             Done::Closed(c) => Reply::Closed(*c),
             Done::Held(h) => Reply::Held(h.clone()),
             Done::Chunks(c) => Reply::Chunks(c.clone()),
             Done::Sums { sums, open } => Reply::Sums { sums: sums.clone(), open: *open },
+            Done::Hashes { hashes, open } => Reply::Hashes { hashes: hashes.clone(), open: *open },
             Done::Scrub { open, written, sums } => Reply::Scrub { open: *open, written: *written, sums: sums.clone() },
         }
     }
@@ -493,7 +497,7 @@ async fn serve_noting<D: Device, A: Asker>(store: &Store<D>, vouched: &Requests,
            out (the same review) */
         Op::Holdings { set, from, joiner, version, index } => {
             let mark = vouched.mark();
-            joined(vouched, ask, set, joiner, version, index).await?;
+            joined(store, vouched, ask, set, joiner, version, index).await?;
             vouched.ended_before(mark).await;
             if !store.whole() {
                 return Err(Refusal::Failed);
@@ -501,7 +505,7 @@ async fn serve_noting<D: Device, A: Asker>(store: &Store<D>, vouched: &Requests,
             Ok(Done::Chunks(store.holdings_in(set, from, PAGE)))
         }
         Op::Pull { chunk, joiner, index, offset, len } => {
-            joined(vouched, ask, chunk.epoch.set, joiner, chunk.epoch.version, index).await?;
+            joined(store, vouched, ask, chunk.epoch.set, joiner, chunk.epoch.version, index).await?;
             if !store.whole() {
                 return Err(Refusal::Failed);
             }
@@ -510,15 +514,22 @@ async fn serve_noting<D: Device, A: Asker>(store: &Store<D>, vouched: &Requests,
                 return Err(Refusal::NotReady);
             }
             buf.resize(len as usize, 0);
-            store.pull(chunk, offset, &mut buf).await.map_err(Refusal::of)?;
-            Ok(Done::Data(buf))
+            let (hashes, open) = store.pull(chunk, offset, &mut buf).await.map_err(Refusal::of)?;
+            Ok(Done::Pulled { data: buf, hashes, open })
         }
         Op::Sums { chunk, joiner, index, offset, len } => {
-            joined(vouched, ask, chunk.epoch.set, joiner, chunk.epoch.version, index).await?;
+            joined(store, vouched, ask, chunk.epoch.set, joiner, chunk.epoch.version, index).await?;
             if !store.whole() {
                 return Err(Refusal::Failed);
             }
             store.sums(chunk, offset, len).await.map(|(sums, open)| Done::Sums { sums, open }).map_err(Refusal::of)
+        }
+        Op::Hashes { chunk, joiner, index, offset, len } => {
+            joined(store, vouched, ask, chunk.epoch.set, joiner, chunk.epoch.version, index).await?;
+            if !store.whole() {
+                return Err(Refusal::Failed);
+            }
+            store.hashes(chunk, offset, len).await.map(|(hashes, open)| Done::Hashes { hashes, open }).map_err(Refusal::of)
         }
         /* The leader's scrub (N9e): sums and a record, nothing moved on and
            no data -- answered as a ping is, unvouched */
@@ -583,13 +594,21 @@ async fn copied<D: Device, A: Asker>(store: &Store<D>, ask: &A, volume: u32, gen
 /// Cs `joiner` as set `set`'s joiner at its version `version`, vouched for
 /// by the host's mds -- asked once, then kept: a version gone stale is
 /// refused by the store, which knows the chunk's.
-async fn joined<A: Asker>(vouched: &Requests, ask: &A, set: u32, joiner: u32, version: u32, index: u64)
-    -> Result<(), Refusal> {
+async fn joined<D: Device, A: Asker>(store: &Store<D>, vouched: &Requests, ask: &A, set: u32, joiner: u32,
+                                     version: u32, index: u64) -> Result<(), Refusal> {
     let key = Join { set, joiner, version };
     if vouched.has_join(&key) {
         return Ok(());
     }
-    match ask.ask(Question::VerifyJoin { set, joiner, version, index }).await {
+    let since = store.tracer().filter(|t| t.mds_enabled()).map(|t| t.now()).unwrap_or(0);
+    if let Some(t) = store.tracer().filter(|t| t.mds_enabled()) {
+        t.mds(index, set, NbsMdsStage::Start, 0);
+    }
+    let answered = ask.ask(Question::VerifyJoin { set, joiner, version, index }).await;
+    if let Some(t) = store.tracer().filter(|t| t.mds_enabled()) {
+        t.mds(index, set, NbsMdsStage::Done, since);
+    }
+    match answered {
         Some(Told::Verified) => {
             vouched.add_join(key);
             Ok(())
@@ -631,7 +650,15 @@ async fn verify<D: Device, A: Asker>(store: &Store<D>, vouched: &Requests, ask: 
                            epoch: nbscs::Epoch { set: check.set, version: check.version } };
     let question = Question::Verify { volume: check.volume, generation: check.generation, chunk, position, index,
                                       writing };
-    match ask.ask(question).await {
+    let since = store.tracer().filter(|t| t.mds_enabled()).map(|t| t.now()).unwrap_or(0);
+    if let Some(t) = store.tracer().filter(|t| t.mds_enabled()) {
+        t.mds(index, check.chunk, NbsMdsStage::Start, 0);
+    }
+    let answered = ask.ask(question).await;
+    if let Some(t) = store.tracer().filter(|t| t.mds_enabled()) {
+        t.mds(index, check.chunk, NbsMdsStage::Done, since);
+    }
+    match answered {
         Some(told @ (Told::Verified | Told::VerifiedJoining { .. })) => {
             if let Told::VerifiedJoining { since } = told {
                 store.join(check.set, since);
