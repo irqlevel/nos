@@ -51,6 +51,9 @@ impl Default for After {
     }
 }
 
+/// How long a cs must answer without a silence before a join: a ping from
+/// before its link went down is not a reason to bring it back at once.
+pub const JOIN_STABLE_MS: u64 = 1_000;
 /// Joins one cs is the joiner of at once, at most.
 pub const JOINS_PER_CS: usize = 2;
 /// How long a join may stand, as the leader has seen it, before it is
@@ -84,6 +87,10 @@ pub struct Seen {
     pub cs: u32,
     /// Answering the leader now.
     pub answering: bool,
+    /// How long ago it last answered, in ms: 0 just now.
+    pub answered_ms: u64,
+    /// For how long it has answered without a silence, in ms: 0 just back.
+    pub stable_ms: u64,
     /// For how long it has not answered, in ms: 0 when it does.
     pub silent_ms: u64,
     /// Its host in maintenance (the registry's flag), which holds off
@@ -143,10 +150,11 @@ pub fn plan(s: &State, seen: &[Seen], joining: &[Joining], after: After) -> Vec<
         return out;
     }
 
-    /* A cs a join can have: up, its host a member, answering the leader now,
-       not drained */
+    /* A cs a join can have: up, its host a member, answering the leader for
+       at least JOIN_STABLE_MS, not drained */
     let usable = |c: &Cs| {
-        c.state == CsState::Up && s.member(&c.host).is_some() && view(c).is_some_and(|v| v.answering) && !c.draining()
+        c.state == CsState::Up && s.member(&c.host).is_some()
+            && view(c).is_some_and(|v| v.answering && v.stable_ms >= JOIN_STABLE_MS) && !c.draining()
     };
     let mut joins = vec![0usize; s.cs().len()];
     for set in s.sets().iter() {

@@ -208,7 +208,7 @@ pub fn run(shared: Arc<Shared>) {
         return;
     }
     let mut store = Store::new();
-    store.set_tracer(Rc::new(nbstrace::Tracer));
+    store.set_tracer(Arc::new(nbstrace::Tracer));
     let cs = Rc::new(Cs {
         shared, mb, store, requests: Requests::new(), moves: Rc::new(Cell::new(0)), next_id: Cell::new(1),
         told: RefCell::new(BTreeMap::new()), copy_answers: RefCell::new(VecDeque::new()), cluster: Cell::new([0; 16]),
@@ -269,6 +269,20 @@ pub fn run(shared: Arc<Shared>) {
     }
 }
 
+struct Cancel<'a> {
+    from: u16,
+    req: &'a Request<'a>,
+    armed: bool,
+}
+
+impl Drop for Cancel<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            nbstrace::cancel(self.from, self.req);
+        }
+    }
+}
+
 /// A request, served by nbswire's `serve` and answered.
 async fn request(cs: Rc<Cs>, m: Message) {
     let Some((req, relay)) = Request::decode_relayed(&m.data) else {
@@ -279,18 +293,20 @@ async fn request(cs: Rc<Cs>, m: Message) {
     let from = m.from.host();
     let taken = nbstrace::taking();
     nbstrace::taken(from, &req);
+    let mut cancel = Cancel { from, req: &req, armed: true };
     /* A write passed along its chain answers its client by name (N13) */
     let to = relay.as_ref().map(|r| r.answer);
     if !cs.serving.get() {
         let reply = Reply::Refused(Refusal::NotReady);
         nbstrace::done(from, &req, &reply, taken);
         cs.answer(&m, to, Answer { id: req.id, reply });
+        cancel.armed = false;
         return;
     }
     if matches!(req.op, Op::Fence { .. } | Op::Close { .. } | Op::CopyUp { .. }) {
         cs.changed.set(true);
     }
-    match serve_relayed(&cs.store, &cs.requests, &req, relay.as_ref(), &*cs).await {
+    let answer = match serve_relayed(&cs.store, &cs.requests, &req, relay.as_ref(), &*cs).await {
         Ok(done) => {
             let reply = done.reply();
             nbstrace::done(from, &req, &reply, taken);
@@ -304,7 +320,9 @@ async fn request(cs: Rc<Cs>, m: Message) {
             nbstrace::done(from, &req, &reply, taken);
             cs.answer(&m, to, Answer { id: req.id, reply })
         }
-    }
+    };
+    cancel.armed = false;
+    answer
 }
 
 /// The cs's devices: taken in as the mds says, every few seconds; and what
@@ -841,7 +859,7 @@ impl Joins {
         /* From the source it was asked of, and no other host: an id is a
            count (the review of 2026-11) */
         let from = kcore::ipc::peer_name(m.from);
-        if let Some(c) = self.copies.iter_mut().find(|c| c.sent(a.id) && from.as_deref() == c.source_host()) {
+        if let Some(c) = self.copies.iter_mut().find(|c| c.sent(a.id) && from.as_deref() == c.source_host(a.id)) {
             c.answer(&cs.store, a.id, &a.reply, now, &mut out).await;
             c.step(&cs.store, now, &mut self.copy_id, &mut out).await;
         }

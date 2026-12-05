@@ -835,15 +835,16 @@ each new gate.
       another `since` drops them, as the source may have newer data than
       they kept. A joiner never resumes a join: one found as nbs-cs starts
       is given up (`Question::GiveUp`).
-    - **A member back** pulls a chunk the source last wrote at or after the
-      version it went down at, one it does not hold, and one it found open
-      (taken as the copy begins, before a write clears it). It touches the
-      rest: the touch moves the epoch on and tells, with the move, the
-      version the chunk was last written at, so a write the member missed
-      since the listing has it pulled after all (found designing the
-      `join` target: decided at the listing, it would have been lost).
-    - **The check**: a chunk pulled is summed against the source's. A
-      granule that differs is pulled again and held to the source's a
+    - **A member back** pulls a chunk the source last wrote after the
+      version it went down at, one at that version still open here, or one
+      it does not hold. A closed chunk at that version can be kept when its
+      SHA-256 is the source's too. Every chunk's epoch moves on before its
+      data or hashes are read, so a write the member missed since the
+      listing has it pulled after all (found designing the `join` target:
+      decided at the listing, it would have been lost).
+    - **The check**: a chunk pulled is held to the source's by SHA-256 of
+      each 64 KiB granule; the hashes come with the pull, or are asked
+      separately (`Op::Hashes`). A granule that differs is pulled again and held to the source's a
       sector at a time, the marked sectors left out. A sector that differs
       is copied in and read back, and one that does not read back as
       copied is a round; past three, the join is given up and said. (Found

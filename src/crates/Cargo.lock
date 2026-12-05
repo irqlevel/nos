@@ -930,6 +930,7 @@ version = "0.1.0"
 dependencies = [
  "crc",
  "nbsmeta",
+ "sha2",
 ]
 
 [[package]]

@@ -23,6 +23,14 @@ fn chunk(r: &mut Rng) -> ChunkRef {
                epoch: Epoch { set: r.below(1 << 32) as u32, version: r.below(1 << 32) as u32 } }
 }
 
+fn hash(r: &mut Rng) -> [u8; 32] {
+    let mut hash = [0u8; 32];
+    for b in hash.iter_mut() {
+        *b = r.below(256) as u8;
+    }
+    hash
+}
+
 fn len(r: &mut Rng, max: u64) -> usize {
     match r.below(10) {
         0 => 0,
@@ -164,8 +172,10 @@ fn message(r: &mut Rng, data: &[u8]) -> (u8, Vec<u8>, bool) {
                 /* A copy-up's copy (N10) */
                 9 => Op::CopyUp { from: chunk(r), to: chunk(r), position: r.below(1 << 32) as u32,
                                   index: r.below(u64::MAX) },
-                _ => Op::Sums { chunk: chunk(r), joiner: r.below(1 << 32) as u32, index: r.below(u64::MAX),
-                                offset: r.below(1 << 32) as u32, len: r.below(nbscs::SLOT + 1) as u32 },
+                10 => Op::Sums { chunk: chunk(r), joiner: r.below(1 << 32) as u32, index: r.below(u64::MAX),
+                                 offset: r.below(1 << 32) as u32, len: r.below(nbscs::SLOT + 1) as u32 },
+                _ => Op::Hashes { chunk: chunk(r), joiner: r.below(1 << 32) as u32, index: r.below(u64::MAX),
+                                  offset: r.below(1 << 32) as u32, len: r.below(nbscs::SLOT + 1) as u32 },
             };
             let m = Request { id, volume: r.below(1 << 32) as u32, generation: r.below(u64::MAX), op };
             (0, m.encode(), true)
@@ -196,6 +206,14 @@ fn message(r: &mut Rng, data: &[u8]) -> (u8, Vec<u8>, bool) {
                     Reply::Scrub { open: r.chance(50), written: r.below(1 << 32) as u32,
                                    sums: (0..k).map(|_| r.below(1 << 32) as u32).collect() }
                 }
+                8 => {
+                    let k = len(r, nbswire::SUMS_MAX as u64);
+                    Reply::Hashes { hashes: (0..k).map(|_| hash(r)).collect(),
+                                    open: r.chance(50).then(|| r.below(u64::MAX)) }
+                }
+                9 => Reply::Pulled { data: &data[..n],
+                                     hashes: (0..n.div_ceil(nbscs::GRANULE as usize)).map(|_| hash(r)).collect(),
+                                     open: r.chance(50).then(|| r.below(u64::MAX)) },
                 _ => Reply::Refused(refusal(r)),
             };
             (1, Answer { id, reply }.encode(), true)

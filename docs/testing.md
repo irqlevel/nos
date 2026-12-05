@@ -4840,7 +4840,11 @@ little and now and then past a silence.
     scrub says now, and a person takes a member down;
   - in the copy, a member back's touch keeping a write a writer taken over
     had made on it while it was out and not fenced: it holds every chunk to
-    its source's by sums now, and `Op::Touch` is gone.
+    its source's by SHA-256 now, and `Op::Touch` is gone. The trace checks
+    cover an mds check's start and answer, a join's work, hash check and
+    close, and the SHA-256 stages. A host-side check drives a client
+    operation five seconds old and holds the wait record to its operation id,
+    chunk and reason.
 
   With snapshots and copy-ups in it (N10c) it found, each fixed with its
   mutant:
@@ -4869,7 +4873,7 @@ little and now and then past a silence.
     longer.
 
 `--mutants` runs `tests/fuzz/nbs/mutants.py`, which takes out one rule at a time.
-Each of its two hundred and seventy-five must fail the gate -- but the three
+Each of its two hundred and seventy-eight must fail the gate -- but the three
 `KNOWN_GAPS` names, said as known gaps (below) -- run as
 `nbs-fuzz gate --first`, stopped at the first target that fails: the gate's
 verdict, sooner.

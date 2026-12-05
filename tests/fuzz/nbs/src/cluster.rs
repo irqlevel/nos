@@ -90,10 +90,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use nbsclient::{Buffers, Out, Phase, Session, To, UserOp, BLOCK, DEADLINE_NS, LOST_LAST, PAUSE_NS};
-use nbscs::{ChunkRef, Epoch, Identity, SlotState, Store, SLOT};
+use nbscs::{ChunkRef, Epoch, Identity, NbsClientKind, NbsCopyStage, NbsCsStepStage, NbsMdsStage, NbsTurnStage,
+            NbsWaitReason, SlotState, Store, Trace, SLOT};
 use nbsmeta::repair::{self, Seen};
 use nbsmeta::{Answer, Command, Replica, State};
 use nbswire::copy::{self, Copy};
@@ -276,6 +278,9 @@ struct Host {
     garbage: Option<Pin<Box<dyn Future<Output = Collected>>>>,
     /// When it went down, if it is: what the leader counts its silence from.
     down_since: Option<u64>,
+    /// When it came up, if it is: a join before it has answered stably for
+    /// JOIN_STABLE_MS is a finding.
+    up_since: Option<u64>,
     /// Its cs's copies -- one a join it is the joiner of -- as nbs-cs's;
     /// whether it has looked at its joins since it started -- at the first
     /// look it gives up every join it finds, as a joiner never resumes one
@@ -430,6 +435,87 @@ impl Buffers for Bufs {
     }
 }
 
+#[derive(Default)]
+struct WaitTrace(Mutex<Vec<(u64, u64, u32, NbsClientKind, NbsWaitReason, u64)>>);
+
+impl Trace for WaitTrace {
+    fn now(&self) -> u64 {
+        0
+    }
+
+    fn step_enabled(&self) -> bool {
+        false
+    }
+
+    fn step(&self, _: u32, _: u32, _: u32, _: u32, _: NbsCsStepStage, _: u64) {}
+
+    fn turn_enabled(&self) -> bool {
+        false
+    }
+
+    fn turn(&self, _: u64, _: u32, _: bool, _: NbsTurnStage, _: u64) {}
+
+    fn client_wait_enabled(&self) -> bool {
+        true
+    }
+
+    fn client_wait(&self, id: u64, related: u64, chunk: u32, kind: NbsClientKind, reason: NbsWaitReason, since: u64) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push((id, related, chunk, kind, reason, since));
+    }
+
+    fn client_piece(&self, _: u32, _: u32, _: u32, _: u32, _: u32) {}
+
+    fn copy_enabled(&self) -> bool {
+        false
+    }
+
+    fn copy(&self, _: u32, _: u32, _: u32, _: u32, _: NbsCopyStage, _: u64) {}
+
+    fn mds_enabled(&self) -> bool {
+        false
+    }
+
+    fn mds(&self, _: u64, _: u32, _: NbsMdsStage, _: u64) {}
+}
+
+/// A live `NotNow` from the mds holds the copy-up's write and the operations
+/// queued behind it past 60 s, rather than turning a healthy join into EIO.
+fn copy_deadline(cl: &mut Client, elapsed: u64) -> Result<(), String> {
+    let now = elapsed + 59_000_000_000;
+    let mut out = Vec::new();
+    let id = cl.copy_ask.ok_or_else(|| String::from("no copy-up ask to answer"))?;
+    let said = Saying { id, said: Said::NotNow(String::from("the set is being joined")) };
+    cl.s.on_mds(&said.encode(), now, &mut cl.bufs, &mut out);
+    let mut late = Vec::new();
+    cl.s.tick(elapsed + 61_000_000_000, &mut cl.bufs, &mut late);
+    if late.iter().any(|o| matches!(o, Out::Done { ok: false, .. }))
+        || matches!(cl.s.phase(), Phase::Failed(_) | Phase::Detached) {
+        return Err(format!("a live copy-up answer did not hold the deadline: {}", cl.s.report()));
+    }
+    Ok(())
+}
+
+pub fn wait_trace() -> Result<(), String> {
+    let tracer = Arc::new(WaitTrace::default());
+    let mut session = Session::new("wait", "a", true, false, 1);
+    session.set_tracer(tracer.clone());
+    let mut bufs = Bufs::default();
+    bufs.0.insert(7, vec![0x5a; 4096]);
+    let mut out = Vec::new();
+    session.submit(UserOp::Write { tag: 7, offset: 0, len: 4096 }, 0, &mut bufs, &mut out);
+    session.tick(5_000_000_000, &mut bufs, &mut out);
+    let got = tracer.0.lock().unwrap_or_else(|e| e.into_inner());
+    if got.len() != 1 {
+        return Err(format!("{} client waits recorded", got.len()));
+    }
+    let (id, related, chunk, kind, reason, since) = got[0];
+    if id != 1 || related != 0 || chunk != 0 || kind != NbsClientKind::Write || reason != NbsWaitReason::Queued || since != 0 {
+        return Err(format!("unexpected wait: id {} related {} chunk {} kind {:?} reason {:?} since {}", id, related,
+                           chunk, kind, reason, since));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum K {
     Read,
@@ -456,6 +542,9 @@ struct MOp {
 struct Client {
     host: usize,
     s: Session,
+    wait: Arc<WaitTrace>,
+    copy_ask: Option<u64>,
+    copy_tested: bool,
     bufs: Bufs,
     ops: BTreeMap<u64, MOp>,
     next_tag: u64,
@@ -591,6 +680,7 @@ impl Blocks {
 
 struct World {
     r: Rng,
+    seed: u64,
     /// The joins the model's leader has seen, each from when it first did
     /// (the controller's `Joining`).
     joins_seen: BTreeMap<(u32, u32), u64>,
@@ -727,6 +817,9 @@ impl World {
         for o in out {
             match o {
                 Out::Send { to: To::Mds, id, bytes } => {
+                    if matches!(Asking::decode(&bytes).map(|a| a.ask), Some(Ask::CopyUp { .. })) {
+                        self.clients[c].copy_ask = Some(id);
+                    }
                     if self.trace {
                         if let Some(a @ (Ask::CopyUp { .. } | Ask::CopyDone { .. })) = Asking::decode(&bytes).map(|a| a.ask) {
                             eprintln!("  [{}] client {} asks #{}: {:?}", self.step, c, id, a);
@@ -1469,6 +1562,8 @@ impl World {
         let seen: Vec<Seen> = self.hosts.iter().map(|h| Seen {
             cs: h.cs,
             answering: h.store.is_some(),
+            answered_ms: 0,
+            stable_ms: h.up_since.map_or(0, |at| now.saturating_sub(at) / MS),
             silent_ms: h.down_since.map_or(0, |at| now.saturating_sub(at) / MS),
             maintenance: false,
         }).collect();
@@ -1489,6 +1584,12 @@ impl World {
                 Command::Unjoin { .. } => "the controller's joins given up for their time",
                 _ => "the controller's other proposals",
             };
+            if let Command::Join { cs, .. } = &cmd {
+                let host = self.hosts.iter().find(|h| h.cs == *cs);
+                if host.is_some_and(|h| h.up_since.is_some_and(|at| now < at + repair::JOIN_STABLE_MS * MS)) {
+                    return Err(format!("the controller joined cs {} before it answered stably for a second", cs));
+                }
+            }
             let answer = self.apply(cmd.clone());
             if self.trace {
                 eprintln!("  [{}] the leader proposes {:?}: {:?}", self.step, cmd, answer);
@@ -2290,6 +2391,21 @@ impl World {
             let cl = &mut self.clients[c];
             let was = cl.s.phase().clone();
             cl.s.tick(now, &mut cl.bufs, &mut out);
+            if !cl.copy_tested && self.seed == 20 && self.mib == VOLUME_MIB && self.step == 837 && cl.copy_ask.is_some() {
+                cl.copy_tested = true;
+                copy_deadline(cl, now)?;
+            }
+            if std::env::var_os("NBS_WAIT_ANSWER").is_some() {
+                let answer = {
+                    let mut seen = cl.wait.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let answer = seen.iter().any(|(_, _, _, _, reason, _)| *reason == NbsWaitReason::Answer);
+                    seen.clear();
+                    answer
+                };
+                if answer {
+                    eprintln!("WAIT_ANSWER step={} host={} view={} report={}", self.step, cl.host, cl.s.view(), cl.s.report());
+                }
+            }
             quiet_once_over(c, matches!(was, Phase::Detached | Phase::Failed(_)), &out)?;
             self.outs(c, out)?;
             self.served(c, was)?;
@@ -3185,6 +3301,7 @@ impl World {
         self.down = Some(h);
         self.scrub_q.retain(|&(x, _, _)| x != h);
         self.hosts[h].down_since = Some(self.now);
+        self.hosts[h].up_since = None;
         self.hosts[h].copies.clear();
         let writers: Vec<usize> = (0..self.clients.len()).filter(|&c| self.clients[c].host == h && !self.clients[c].dead)
             .collect();
@@ -3244,6 +3361,7 @@ impl World {
         self.hosts[h].store = Some(Rc::new(store));
         self.hosts[h].vouched = Rc::new(Requests::new());
         self.hosts[h].down_since = None;
+        self.hosts[h].up_since = Some(self.now);
         self.hosts[h].joins_seen = false;
         self.hosts[h].joins_at = 0;
         self.down = None;
@@ -3273,6 +3391,10 @@ impl World {
         let token = 1 + self.r.below(u64::MAX - 1);
         let mut s = Session::new(VOLUME, HOSTS[h], true, true, token);
         s.set_window(self.window);
+        let wait = Arc::new(WaitTrace::default());
+        if std::env::var_os("NBS_WAIT_ANSWER").is_some() {
+            s.set_tracer(wait.clone());
+        }
         /* Its writes passed along their replicas (N13), now and then: the
            rest to each replica directly, as `nbs io`'s go */
         if Rng::new(mix(token, 0x6368_6169_6e)).chance(70) {
@@ -3280,7 +3402,7 @@ impl World {
         }
         let mut out = Vec::new();
         s.start(self.now, &mut out);
-        self.clients.push(Client { host: h, s, bufs: Bufs::default(), ops: BTreeMap::new(), next_tag: 1, zombie: false,
+        self.clients.push(Client { host: h, s, wait, copy_ask: None, copy_tested: false, bufs: Bufs::default(), ops: BTreeMap::new(), next_tag: 1, zombie: false,
                                    dead: false, served: false, unflushed: Vec::new(), quiet: false,
                                    shown: Phase::Attaching, failed: 0, failed_tags: BTreeSet::new(), closes_refused: 0,
                                    stop_done: false,
@@ -4021,7 +4143,7 @@ impl World {
 }
 
 fn setup(r: &mut Rng, mib: u64) -> Result<World, String> {
-    let mut w = World { r: Rng::new(r.below(u64::MAX)), mib, now: 0, step: 0, trace: false, state: State::new(), index: 0,
+    let mut w = World { r: Rng::new(r.below(u64::MAX)), seed: 0, mib, now: 0, step: 0, trace: false, state: State::new(), index: 0,
                         hosts: Vec::new(), links: BTreeMap::new(), clients: Vec::new(), blocks: Blocks::default(),
                         seq: 1, down: None, served: 0, rest: None, owed: None, plan_at: 0, drained: None,
                         scrub: Scrub::new(SCRUB_EVERY), scrub_q: Vec::new(), scrub_r: Rng::new(0), scrub_id: 1,
@@ -4064,7 +4186,7 @@ fn setup(r: &mut Rng, mib: u64) -> Result<World, String> {
         w.hosts.push(Host { name: h, cs: cs.0, disk, identity, store: Some(Rc::new(store)),
                             vouched: Rc::new(Requests::new()), flights: Vec::new(), asks: Rc::new(Asks::default()),
                             garbage: None,
-                            down_since: None, copies: Vec::new(), joins_seen: false, joins_at: 0, copy_id: 1 });
+                            down_since: None, up_since: Some(0), copies: Vec::new(), joins_seen: false, joins_at: 0, copy_id: 1 });
     }
     Ok(w)
 }
@@ -4095,6 +4217,7 @@ fn window_for(seed: u64) -> u64 {
 fn run_sized(seed: u64, steps: u64, trace: bool, mib: u64) -> Result<(), String> {
     let mut r = Rng::new(mix(seed, 0x636c_7573));
     let mut w = setup(&mut r, mib)?;
+    w.seed = seed;
     w.trace = trace;
     /* The scrub's randomness of its own, so that the run goes as it would
        without it */
@@ -4104,6 +4227,9 @@ fn run_sized(seed: u64, steps: u64, trace: bool, mib: u64) -> Result<(), String>
     w.clone_r = Rng::new(mix(seed, 0x636c_6f6e));
     w.anew_r = Rng::new(mix(seed, 0x616e_6577));
     w.window = window_for(seed);
+    if std::env::var_os("NBS_WAIT_ANSWER").is_some() {
+        eprintln!("WAIT_ANSWER seed={}", seed);
+    }
     let first = w.r.below(HOSTS.len() as u64) as usize;
     w.writer(first)?;
     let mut back_at = 0u64;

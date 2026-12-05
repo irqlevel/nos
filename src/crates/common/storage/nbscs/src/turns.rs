@@ -9,7 +9,7 @@
 //! the executor polls again for.
 
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 use core::cell::{Cell, RefCell};
 use core::future::poll_fn;
 use core::task::Poll;
@@ -22,7 +22,7 @@ pub(crate) struct Turns {
     queues: RefCell<BTreeMap<u32, VecDeque<(u64, bool)>>>,
     next: Cell<u64>,
     released: Cell<u64>,
-    trace: Option<Rc<dyn Trace>>,
+    trace: Option<Arc<dyn Trace>>,
 }
 
 /// A turn held, or waited for: let go when dropped.
@@ -49,7 +49,7 @@ impl Drop for Turn<'_> {
 }
 
 impl Turns {
-    pub(crate) fn set_tracer(&mut self, tracer: Rc<dyn Trace>) {
+    pub(crate) fn set_tracer(&mut self, tracer: Arc<dyn Trace>) {
         self.trace = Some(tracer);
     }
 

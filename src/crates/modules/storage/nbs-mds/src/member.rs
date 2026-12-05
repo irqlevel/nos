@@ -91,6 +91,12 @@ pub type Scrubbed = Arc<Locked<Scrubs>>;
 /// How many of the scrub's findings the shell is shown.
 const FOUND_KEPT: usize = 16;
 
+struct Watch {
+    since: u64,
+    ok_at: u64,
+    stable_since: u64,
+}
+
 /// NBS's half of the member.
 pub struct Mds {
     /// This host's member file, and the hosts said to have lost their state.
@@ -105,13 +111,13 @@ pub struct Mds {
     verdicts: BTreeMap<u32, (bool, u64)>,
     next_probe: u64,
     /// The controller's (N9c), as the leader: what it has seen of each cs --
-    /// since when it watches it, when it last answered and served -- when it
-    /// looks next; when it last planned, the entry it had applied then, and
-    /// when it plans next at the latest; whether a proposal of its was
-    /// refused since; when a silent cs is down and out (`out_after=`); and
-    /// how many of its proposals are still to be applied: no plan is made
-    /// while one is.
-    watch: BTreeMap<u32, (u64, u64)>,
+    /// since when it watches it, when it last answered and served, and since
+    /// when it has answered without a silence -- when it looks next; when it
+    /// last planned, the entry it had applied then, and when it plans next at
+    /// the latest; whether a proposal of its was refused since; when a silent
+    /// cs is down and out (`out_after=`); and how many of its proposals are
+    /// still to be applied: no plan is made while one is.
+    watch: BTreeMap<u32, Watch>,
     watch_at: u64,
     planned: u64,
     planned_index: u64,
@@ -528,6 +534,15 @@ impl App for Mds {
 }
 
 impl Mds {
+    fn watch_answer(&mut self, cs: u32, now: u64) {
+        if let Some(w) = self.watch.get_mut(&cs) {
+            if w.ok_at == 0 || now >= w.ok_at + ANSWERED_NS {
+                w.stable_since = now;
+            }
+            w.ok_at = now;
+        }
+    }
+
     /// The controller's turn, as the leader: every cs looked at once a
     /// second, and a plan made every ten -- sooner where the state moved on
     /// or a cs went silent or came back -- and proposed, once what it
@@ -536,7 +551,7 @@ impl Mds {
         let ids: Vec<u32> = core.state().cs().iter().map(|c| c.id).collect();
         self.watch.retain(|cs, _| ids.contains(cs));
         for &cs in &ids {
-            self.watch.entry(cs).or_insert((now, 0));
+            self.watch.entry(cs).or_insert(Watch { since: now, ok_at: 0, stable_since: 0 });
         }
         if now >= self.watch_at {
             self.watch_at = now + WATCH_NS;
@@ -544,10 +559,12 @@ impl Mds {
                 self.probe(core, cs);
             }
         }
-        let seen: Vec<Seen> = self.watch.iter().map(|(&cs, &(since, ok_at))| {
-            let answering = ok_at != 0 && now < ok_at + ANSWERED_NS;
-            let silent_ns = if answering { 0 } else { now.saturating_sub(ok_at.max(since)) };
-            Seen { cs, answering, silent_ms: silent_ns / 1_000_000, maintenance: false }
+        let seen: Vec<Seen> = self.watch.iter().map(|(&cs, w)| {
+            let answering = w.ok_at != 0 && now < w.ok_at + ANSWERED_NS;
+            let silent_ns = if answering { 0 } else { now.saturating_sub(w.ok_at.max(w.since)) };
+            Seen { cs, answering, answered_ms: now.saturating_sub(w.ok_at) / 1_000_000,
+                   stable_ms: if answering { now.saturating_sub(w.stable_since) / 1_000_000 } else { 0 },
+                   silent_ms: silent_ns / 1_000_000, maintenance: false }
         }).collect();
         /* Planned now, a second after the last plan at the soonest: where the
            state moved on since -- a cs changed, a join done or dropped, so
@@ -672,9 +689,7 @@ impl Mds {
            verdict for a take-out is made of it: decision 6's 250 ms stands */
         if let Some((cs, _)) = self.late.remove(&a.id) {
             if matches!(a.reply, nbswire::Reply::Done) {
-                if let Some(w) = self.watch.get_mut(&cs) {
-                    w.1 = boot_time_ns();
-                }
+                self.watch_answer(cs, boot_time_ns());
             }
             return;
         }
@@ -684,9 +699,7 @@ impl Mds {
         let now = boot_time_ns();
         self.verdicts.insert(p.cs, (serving, now));
         if serving {
-            if let Some(w) = self.watch.get_mut(&p.cs) {
-                w.1 = now;
-            }
+            self.watch_answer(p.cs, now);
         }
     }
 

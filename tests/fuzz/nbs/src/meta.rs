@@ -2143,7 +2143,10 @@ fn command(r: &mut Rng, s: &State, m: &Model, fresh: &mut u64) -> Command {
             let seen: Vec<Seen> = (0..s.cs().len() as u32).map(|cs| {
                 let answering = r.chance(70);
                 let silent_ms = if answering { 0 } else { r.pick(&[1_000u64, 6_000, 700_000]).unwrap_or(6_000) };
-                Seen { cs, answering, silent_ms, maintenance: r.chance(10) }
+                Seen { cs, answering, answered_ms: 0,
+                       stable_ms: if answering { r.pick(&[0, repair::JOIN_STABLE_MS, repair::JOIN_STABLE_MS]).unwrap_or(0) }
+                       else { 0 },
+                       silent_ms, maintenance: r.chance(10) }
             }).collect();
             /* The joins standing, as the leader has seen them: some past
                their time, given up */
@@ -2184,7 +2187,8 @@ fn settle(s: &State, gone: &[bool]) -> Option<String> {
     let mut t = s.clone();
     let seen: Vec<Seen> = (0..t.cs().len() as u32).map(|cs| {
         let g = gone.get(cs as usize).copied().unwrap_or(false);
-        Seen { cs, answering: !g, silent_ms: if g { repair::OUT_AFTER_MS } else { 0 }, maintenance: false }
+        Seen { cs, answering: !g, answered_ms: 0, stable_ms: if g { 0 } else { repair::JOIN_STABLE_MS },
+               silent_ms: if g { repair::OUT_AFTER_MS } else { 0 }, maintenance: false }
     }).collect();
     let turns = 4 * (t.sets().len() + 4);
     let mut index = 2_000_000u64;

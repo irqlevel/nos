@@ -2,7 +2,9 @@
 //! its client sends it -- `nbs_req`, and back, `nbs_ans`, or bounced,
 //! `nbs_bounce` -- and as a chunk server takes it and answers it,
 //! `nbs_cs_req` and `nbs_cs_done`, each naming it by its session's id;
-//! storage's stages (`nbs_cs_step`) and turns (`nbs_turn`) within it.
+//! storage's stages (`nbs_cs_step`) and turns (`nbs_turn`) within it, including
+//! an operation's wait past five seconds, a dropped request, a join copy's
+//! stages and an mds check's start and answer.
 //!
 //! The one place nbswire's requests and answers are said as the kernel's
 //! events' values: what a request asks (`NbsOp`, nbswire's `Op`) and what an
@@ -23,7 +25,7 @@ use kcore::time::boot_time_ns;
 use kcore::trace::{self, BounceWhy, NbsAns, NbsBounce, NbsCsDone, NbsCsReq, NbsCsStep,
                    NbsCsStepStage as KernelStepStage, NbsOp, NbsReq, NbsStatus, NbsTurn,
                    NbsTurnStage as KernelTurnStage};
-use nbscs::{NbsCsStepStage, NbsTurnStage};
+use nbscs::{NbsClientKind, NbsCopyStage, NbsCsStepStage, NbsMdsStage, NbsTurnStage, NbsWaitReason};
 use nbswire::{Answer, Op, Refusal, Reply, Request};
 
 /// A count in a record's 32 bits: what is past them said as their most.
@@ -50,6 +52,7 @@ fn op_of(op: &Op<'_>) -> (NbsOp, u32, u32, u32) {
         Op::Holdings { from, .. } => (NbsOp::Holdings, *from, 0, 0),
         Op::Pull { chunk, offset, len, .. } => (NbsOp::Pull, chunk.chunk, *offset, *len),
         Op::Sums { chunk, offset, len, .. } => (NbsOp::Sums, chunk.chunk, *offset, *len),
+        Op::Hashes { chunk, offset, len, .. } => (NbsOp::Sums, chunk.chunk, *offset, *len),
         Op::Scrub { chunk } => (NbsOp::Scrub, chunk.chunk, 0, 0),
         /* The chunk a copy-up makes */
         Op::CopyUp { to, .. } => (NbsOp::CopyUp, to.chunk, 0, 0),
@@ -221,6 +224,30 @@ fn record_done(from: u16, req: &Request<'_>, reply: &Reply<'_>, since: u64) {
     });
 }
 
+/// `nbs_cs_step`, stage `cancel`: request `req` dropped before its answer.
+#[inline]
+pub fn cancel(from: u16, req: &Request<'_>) {
+    if trace::on::<NbsCsStep>() {
+        record_cancel(from, req);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_cancel(_from: u16, req: &Request<'_>) {
+    let (op, chunk, _, _) = op_of(&req.op);
+    trace::emit(&NbsCsStep {
+        volume: req.volume,
+        chunk,
+        offset: u32::try_from(req.id).unwrap_or(u32::MAX),
+        len: op as u32,
+        ns: 0,
+        pid: trace::pid(),
+        stage: KernelStepStage::Cancel as u8,
+        _pad: [0; 3],
+    });
+}
+
 /// The chunk server engine's operations, as the kernel's events.
 pub struct Tracer;
 
@@ -246,6 +273,29 @@ impl nbscs::Trace for Tracer {
             NbsCsStepStage::FlushDone => KernelStepStage::FlushDone,
             NbsCsStepStage::CommitStart => KernelStepStage::CommitStart,
             NbsCsStepStage::CommitDone => KernelStepStage::CommitDone,
+            NbsCsStepStage::HashStart => KernelStepStage::HashStart,
+            NbsCsStepStage::HashDone => KernelStepStage::HashDone,
+            NbsCsStepStage::ClientQueued => KernelStepStage::ClientQueued,
+            NbsCsStepStage::ClientOverlap => KernelStepStage::ClientOverlap,
+            NbsCsStepStage::ClientWindow => KernelStepStage::ClientWindow,
+            NbsCsStepStage::ClientMap => KernelStepStage::ClientMap,
+            NbsCsStepStage::ClientMds => KernelStepStage::ClientMds,
+            NbsCsStepStage::ClientCs => KernelStepStage::ClientCs,
+            NbsCsStepStage::ClientCopy => KernelStepStage::ClientCopy,
+            NbsCsStepStage::ClientAnswer => KernelStepStage::ClientAnswer,
+            NbsCsStepStage::ClientPiece => KernelStepStage::ClientPiece,
+            NbsCsStepStage::Cancel => KernelStepStage::Cancel,
+            NbsCsStepStage::CopyWork => KernelStepStage::CopyWork,
+            NbsCsStepStage::CopyCheckStart => KernelStepStage::CopyCheckStart,
+            NbsCsStepStage::CopyCheckDone => KernelStepStage::CopyCheckDone,
+            NbsCsStepStage::CopyCloseStart => KernelStepStage::CopyCloseStart,
+            NbsCsStepStage::CopyCloseDone => KernelStepStage::CopyCloseDone,
+            NbsCsStepStage::CopySource => KernelStepStage::CopySource,
+            NbsCsStepStage::CopyRefresh => KernelStepStage::CopyRefresh,
+            NbsCsStepStage::CopyFail => KernelStepStage::CopyFail,
+            NbsCsStepStage::CopyDone => KernelStepStage::CopyDone,
+            NbsCsStepStage::MdsStart => KernelStepStage::MdsStart,
+            NbsCsStepStage::MdsDone => KernelStepStage::MdsDone,
         };
         trace::emit(&NbsCsStep { volume, chunk, offset, len, ns: elapsed(since), pid: trace::pid(), stage: stage as u8,
                                  _pad: [0; 3] });
@@ -264,5 +314,96 @@ impl nbscs::Trace for Tracer {
         };
         trace::emit(&NbsTurn { id, key, alone: u8::from(alone), stage: stage as u8, ns: elapsed(since),
                                pid: trace::pid(), _pad: [0; 2] });
+    }
+
+    fn client_wait_enabled(&self) -> bool {
+        trace::on::<NbsCsStep>()
+    }
+
+    #[cold]
+    fn client_wait(&self, id: u64, related: u64, chunk: u32, kind: NbsClientKind, reason: NbsWaitReason, since: u64) {
+        let kind = match kind {
+            NbsClientKind::Read => NbsOp::Read,
+            NbsClientKind::Write => NbsOp::Write,
+            NbsClientKind::Flush => NbsOp::Flush,
+            NbsClientKind::Close => NbsOp::Close,
+        };
+        let stage = match reason {
+            NbsWaitReason::Queued => KernelStepStage::ClientQueued,
+            NbsWaitReason::Overlap => KernelStepStage::ClientOverlap,
+            NbsWaitReason::Window => KernelStepStage::ClientWindow,
+            NbsWaitReason::Map => KernelStepStage::ClientMap,
+            NbsWaitReason::Mds => KernelStepStage::ClientMds,
+            NbsWaitReason::Cs => KernelStepStage::ClientCs,
+            NbsWaitReason::Copy => KernelStepStage::ClientCopy,
+            NbsWaitReason::Answer => KernelStepStage::ClientAnswer,
+        };
+        trace::emit(&NbsCsStep {
+            volume: u32::try_from(related).unwrap_or(u32::MAX),
+            chunk,
+            offset: u32::try_from(id).unwrap_or(u32::MAX),
+            len: kind as u32,
+            ns: elapsed(since),
+            pid: trace::pid(),
+            stage: stage as u8,
+            _pad: [0; 3],
+        });
+    }
+
+    #[cold]
+    fn client_piece(&self, volume: u32, chunk: u32, op: u32, inside: u32, flags: u32) {
+        trace::emit(&NbsCsStep {
+            volume,
+            chunk,
+            offset: op,
+            len: inside,
+            ns: flags,
+            pid: trace::pid(),
+            stage: KernelStepStage::ClientPiece as u8,
+            _pad: [0; 3],
+        });
+    }
+
+    fn copy_enabled(&self) -> bool {
+        trace::on::<NbsCsStep>()
+    }
+
+    #[cold]
+    fn copy(&self, set: u32, chunk: u32, source: u32, count: u32, stage: NbsCopyStage, since: u64) {
+        let stage = match stage {
+            NbsCopyStage::Work => KernelStepStage::CopyWork,
+            NbsCopyStage::CheckStart => KernelStepStage::CopyCheckStart,
+            NbsCopyStage::CheckDone => KernelStepStage::CopyCheckDone,
+            NbsCopyStage::CloseStart => KernelStepStage::CopyCloseStart,
+            NbsCopyStage::CloseDone => KernelStepStage::CopyCloseDone,
+            NbsCopyStage::Source => KernelStepStage::CopySource,
+            NbsCopyStage::Refresh => KernelStepStage::CopyRefresh,
+            NbsCopyStage::Fail => KernelStepStage::CopyFail,
+            NbsCopyStage::Done => KernelStepStage::CopyDone,
+        };
+        trace::emit(&NbsCsStep { volume: set, chunk, offset: source, len: count, ns: elapsed(since), pid: trace::pid(),
+                                   stage: stage as u8, _pad: [0; 3] });
+    }
+
+    fn mds_enabled(&self) -> bool {
+        trace::on::<NbsCsStep>()
+    }
+
+    #[cold]
+    fn mds(&self, id: u64, chunk: u32, stage: NbsMdsStage, since: u64) {
+        let stage = match stage {
+            NbsMdsStage::Start => KernelStepStage::MdsStart,
+            NbsMdsStage::Done => KernelStepStage::MdsDone,
+        };
+        trace::emit(&NbsCsStep {
+            volume: chunk,
+            chunk: u32::try_from(id).unwrap_or(u32::MAX),
+            offset: 0,
+            len: 0,
+            ns: elapsed(since),
+            pid: trace::pid(),
+            stage: stage as u8,
+            _pad: [0; 3],
+        });
     }
 }

@@ -31,7 +31,9 @@ pub use exec::now;
 pub use format::{device_slots, holds, layout, Decoded, Epoch, Holds, Identity, Layout, Record, SlotState, Super,
                  FENCES_MAX};
 pub use store::{ChunkRef, DeviceInfo, Error, Holding, OpenError, Repairs, Store, PAGE_OF_CHUNKS};
-pub use trace::{NbsCsStepStage, NbsTurnStage, Trace};
+pub use trace::{NbsClientKind, NbsCopyStage, NbsCsStepStage, NbsMdsStage, NbsTurnStage, NbsWaitReason, Trace};
+
+use sha2::{Digest as _, Sha256};
 
 /// A chunk's slot: 4 MiB, as the metadata's chunks are.
 pub const SLOT: u64 = (nbsmeta::CHUNK_MIB as u64) << 20;
@@ -41,8 +43,13 @@ pub const PAGE: u64 = 4096;
 /// The smallest sector a device has.
 pub const SECTOR: u64 = 512;
 /// What a sum covers (N9): a joiner holds its copy to its source's by one
-/// CRC-32C of each.
+/// CRC-32C or SHA-256 of each.
 pub const GRANULE: u32 = 64 << 10;
+
+/// The SHA-256 of a granule, computed once by the copy's two sides.
+pub fn granule_hash(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
 
 /// A copy-up's piece (N10): a chunk read and written this much at a time,
 /// a buffer the kernel's heap gives at once.

@@ -58,6 +58,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -190,7 +191,7 @@ struct Dev<D> {
     d: D,
     layout: Layout,
     sup: Super,
-    trace: Option<Rc<dyn Trace>>,
+    trace: Option<Arc<dyn Trace>>,
     st: RefCell<DevState>,
 }
 
@@ -213,7 +214,7 @@ struct DevState {
 
 impl<D> Dev<D> {
     fn new(d: D, layout: Layout, sup: Super, records: Pieces<Record>, free: Pieces<u32>, lost: u32,
-           trace: Option<Rc<dyn Trace>>) -> Dev<D> {
+           trace: Option<Arc<dyn Trace>>) -> Dev<D> {
         Dev { d, layout, sup, trace,
               st: RefCell::new(DevState { records, free, lost, writes: 0, flushed: 0, flushing: None, ended: 0,
                                           failed: false, active: true }) }
@@ -432,7 +433,7 @@ pub struct Store<D: Device> {
     chunk_turns: Turns,
     volume_turns: Turns,
     commits: RefCell<Commits>,
-    trace: Option<Rc<dyn Trace>>,
+    trace: Option<Arc<dyn Trace>>,
 }
 
 /// The records and fences on their way to the devices: the pages marked
@@ -592,10 +593,14 @@ impl<D: Device> Store<D> {
     }
 
     /// Tracing for the store, its turns and devices taken in after this call.
-    pub fn set_tracer(&mut self, tracer: Rc<dyn Trace>) {
+    pub fn set_tracer(&mut self, tracer: Arc<dyn Trace>) {
         self.chunk_turns.set_tracer(tracer.clone());
         self.volume_turns.set_tracer(tracer.clone());
         self.trace = Some(tracer);
+    }
+
+    pub fn tracer(&self) -> Option<&Arc<dyn Trace>> {
+        self.trace.as_ref()
     }
 
     /// Turns held or waited for, and rounds running: none once every
@@ -1605,15 +1610,27 @@ impl<D: Device> Store<D> {
         Ok((dv, slot))
     }
 
-    /// Chunk `c`'s data at `offset`, into `buf`, for its set's joiner: its
-    /// epoch moved on first (`advance`). The caller has had the joiner
-    /// vouched for by its host's mds.
-    pub async fn pull(&self, c: ChunkRef, offset: u32, buf: &mut [u8]) -> Result<(), Error> {
-        let _chunk = self.chunk_turns.take(c.chunk, true).await;
-        self.not_found_open(&c)?;
-        let (dv, slot) = self.advance(&c).await?;
-        self.span(Some(dv), offset, buf.len())?;
-        self.read_at(dv, slot, offset, buf).await
+    /// Chunk `c`'s data at `offset`, into `buf`, and each granule's SHA-256:
+    /// for its set's joiner, its epoch moved on first (`advance`), and the
+    /// generation its record is open at, if it is. The caller has had the
+    /// joiner vouched for by its host's mds.
+    pub async fn pull(&self, c: ChunkRef, offset: u32, buf: &mut [u8]) -> Result<(Vec<[u8; 32]>, Option<u64>), Error> {
+        let since = trace::step_since(self.trace.as_ref());
+        trace::step(self.trace.as_ref(), 0, c.chunk, offset, u32::try_from(buf.len()).unwrap_or(u32::MAX),
+                    NbsCsStepStage::HashStart, 0);
+        let result = async {
+            let _chunk = self.chunk_turns.take(c.chunk, true).await;
+            self.not_found_open(&c)?;
+            let (dv, slot) = self.advance(&c).await?;
+            self.span(Some(dv), offset, buf.len())?;
+            let r = self.record(dv, slot);
+            let open = (r.state == SlotState::Open).then_some(r.generation);
+            self.read_at(dv, slot, offset, buf).await?;
+            Ok((buf.chunks(GRANULE as usize).map(crate::granule_hash).collect(), open))
+        }.await;
+        trace::step(self.trace.as_ref(), 0, c.chunk, offset, u32::try_from(buf.len()).unwrap_or(u32::MAX),
+                    NbsCsStepStage::HashDone, since);
+        result
     }
 
     /// The CRC-32C of each `GRANULE` of chunk `c` from `offset` for `len`
@@ -1628,6 +1645,25 @@ impl<D: Device> Store<D> {
         let r = self.record(dv, slot);
         let open = (r.state == SlotState::Open).then_some(r.generation);
         Ok((self.sums_at(dv, slot, offset, len).await?, open))
+    }
+
+    /// The SHA-256 of each `GRANULE` of chunk `c` from `offset` for `len`
+    /// bytes -- the last shorter where `len` ends inside one -- for its set's
+    /// joiner, its epoch moved on first as a pull's is; and the generation
+    /// its record is open at, if it is.
+    pub async fn hashes(&self, c: ChunkRef, offset: u32, len: u32) -> Result<(Vec<[u8; 32]>, Option<u64>), Error> {
+        let since = trace::step_since(self.trace.as_ref());
+        trace::step(self.trace.as_ref(), 0, c.chunk, offset, len, NbsCsStepStage::HashStart, 0);
+        let result = async {
+            let _chunk = self.chunk_turns.take(c.chunk, true).await;
+            self.not_found_open(&c)?;
+            let (dv, slot) = self.advance(&c).await?;
+            let r = self.record(dv, slot);
+            let open = (r.state == SlotState::Open).then_some(r.generation);
+            Ok((self.hashes_at(dv, slot, offset, len).await?, open))
+        }.await;
+        trace::step(self.trace.as_ref(), 0, c.chunk, offset, len, NbsCsStepStage::HashDone, since);
+        result
     }
 
     /// Chunk `c` no source of a copy where it was found open: it may lack
@@ -1650,6 +1686,19 @@ impl<D: Device> Store<D> {
         let _chunk = self.chunk_turns.take(c.chunk, true).await;
         let Some((dv, slot, _)) = self.find(&c)? else { return Err(Error::NotHeld) };
         self.sums_at(dv, slot, offset, len).await
+    }
+
+    /// The SHA-256 of each `GRANULE` of this cs's own copy of chunk `c`.
+    pub async fn own_hashes(&self, c: ChunkRef, offset: u32, len: u32) -> Result<Vec<[u8; 32]>, Error> {
+        let since = trace::step_since(self.trace.as_ref());
+        trace::step(self.trace.as_ref(), 0, c.chunk, offset, len, NbsCsStepStage::HashStart, 0);
+        let result = async {
+            let _chunk = self.chunk_turns.take(c.chunk, true).await;
+            let Some((dv, slot, _)) = self.find(&c)? else { return Err(Error::NotHeld) };
+            self.hashes_at(dv, slot, offset, len).await
+        }.await;
+        trace::step(self.trace.as_ref(), 0, c.chunk, offset, len, NbsCsStepStage::HashDone, since);
+        result
     }
 
     /// What the leader's scrub holds chunk `c`'s replicas alike by (N9e):
@@ -1679,7 +1728,8 @@ impl<D: Device> Store<D> {
         self.read_at(dv, slot, offset, buf).await
     }
 
-    async fn sums_at(&self, dv: usize, slot: u32, offset: u32, len: u32) -> Result<Vec<u32>, Error> {
+    async fn granules<T>(&self, dv: usize, slot: u32, offset: u32, len: u32, hash: fn(&[u8]) -> T)
+        -> Result<Vec<T>, Error> {
         self.span(Some(dv), offset, len as usize)?;
         let mut sums = Vec::new();
         sums.try_reserve_exact(len.div_ceil(GRANULE) as usize).map_err(|_| Error::NoMemory)?;
@@ -1691,10 +1741,18 @@ impl<D: Device> Store<D> {
             let n = GRANULE.min(end - at);
             buf.resize(n as usize, 0);
             self.read_at(dv, slot, at, &mut buf).await?;
-            sums.push(crc::crc32c::checksum(&buf));
+            sums.push(hash(&buf));
             at += n;
         }
         Ok(sums)
+    }
+
+    async fn sums_at(&self, dv: usize, slot: u32, offset: u32, len: u32) -> Result<Vec<u32>, Error> {
+        self.granules(dv, slot, offset, len, crc::crc32c::checksum).await
+    }
+
+    async fn hashes_at(&self, dv: usize, slot: u32, offset: u32, len: u32) -> Result<Vec<[u8; 32]>, Error> {
+        self.granules(dv, slot, offset, len, crate::granule_hash).await
     }
 
     /// `data` copied into chunk `c` at `offset` for the join of its set,

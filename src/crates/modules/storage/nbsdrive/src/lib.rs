@@ -27,6 +27,7 @@ extern crate alloc;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use kcore::events::SharedEvent;
@@ -232,6 +233,7 @@ impl Drive {
                 .ok_or_else(|| failed(String::from("no randomness for the session's token")))?,
         };
         let mut s = Session::new(name, me, writable, force, token);
+        s.set_tracer(Arc::new(nbstrace::Tracer));
         if expect != 0 {
             s.expect_writer(expect);
         }
