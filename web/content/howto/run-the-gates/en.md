@@ -2,7 +2,7 @@
 title: "Run the gates: test a change the way nos does"
 description: "What to run after changing nos, and how to read the result: boot self-tests, smoke boots on both architectures, UB-checked builds, subsystem gates, fuzzers."
 order: 9
-updated: 2026-10-22
+updated: 2026-12-09
 ---
 
 nos has no test runner and no separate test binary. Instead, a change goes through layers of checks, called gates. From the most often run to the least:
@@ -58,8 +58,8 @@ SMOKE_HVF=1 ./tests/smoke-arm64.sh
 What the scripts do:
 
 - **They build first**, incrementally, in the `nos-builder` Docker image: `make rust && make nocheck` for x86-64 and `make nocheck ARCH=aarch64` for arm64. With `--skip-build` they boot what is already built. `make smoke` runs the x86-64 script.
-- **They boot without a display.** The x86-64 boot runs under TCG, QEMU's software CPU emulation, with virtio-blk (modern), virtio-scsi (legacy), NVMe, virtio-net and two virtio-rng devices attached. This covers the Rust drivers and the MSI-X path, along with the C++ beneath them. The arm64 boot runs QEMU `virt` with virtio-mmio block, net and rng devices. It also uses TCG, so that it runs anywhere. On Apple Silicon, `SMOKE_HVF=1` uses HVF (Apple's hardware virtualization) instead, which is about four times as fast. Both boot an ext2 root with 1 KiB blocks and `fstest=on`.
-- **They wait for markers**, lines the script expects in the serial log. The boot passes only when every marker has appeared. On x86-64 the markers are `After test`, `Preempt is now on`, `MountRootFs: mounted ext2 on /`, `fstest: passed`, `EntropySource registered: rng0` and `rng1`, and `boot: complete`. On arm64 they are `Self test passed`, `Cpus started`, `After test`, `MountRootFs: mounted ext2 on /`, `fstest: passed`, `EntropySource registered: rng0` and `boot: complete`.
+- **They boot without a display.** The x86-64 boot runs under TCG, QEMU's software CPU emulation, with virtio-blk (modern), virtio-scsi (legacy), NVMe, virtio-net and two virtio-rng devices attached. This covers the Rust drivers and the MSI-X path, along with the C++ beneath them. The arm64 boot runs QEMU `virt` with virtio-mmio block, net and rng devices. It also uses TCG, so that it runs anywhere. On Apple Silicon, `SMOKE_HVF=1` uses HVF (Apple's hardware virtualization) instead, which is about four times as fast. Both boot an ext4 root with 1 KiB blocks and `fstest=on`.
+- **They wait for markers**, lines the script expects in the serial log. The boot passes only when every marker has appeared. On x86-64 the markers are `After test`, `Preempt is now on`, `MountRootFs: mounted ext4 on /`, `fstest: passed`, `EntropySource registered: rng0` and `rng1`, and `boot: complete`. On arm64 they are `Self test passed`, `Cpus started`, `After test`, `MountRootFs: mounted ext4 on /`, `fstest: passed`, `EntropySource registered: rng0` and `boot: complete`. On both architectures the smoke test also requires `a sparse file past 4 GiB` and `two mounts at once: a call on the other went through`.
 - **They fail fast.** The run stops at the first sign of trouble: `PANIC:`, `fstest: FAILED`, an entropy source that registered but gave no data, QEMU exiting early, or a timeout. It then prints `SMOKE FAIL: <reason>` (or `SMOKE-ARM64 FAIL:`) and the last 30 lines of the log. On success it prints `smoke: OK (<seconds>s)` or `smoke-arm64: OK (<seconds>s)`.
 
 `SMOKE_TIMEOUT` sets how many seconds to wait (300 by default), and `SMOKE_LOG` sets where the serial log goes.
@@ -86,6 +86,7 @@ What a smoke boot cannot notice has a test of its own in `tests/`. Each one exis
 
 | After changing | Run | Where |
 |---|---|---|
+| the documented ISO launcher (`scripts/qemu.sh`) | `qemu-launcher-test.py` | x86-64, in CI |
 | code that maps memory | `wx-test.sh [--arch x86_64\|aarch64]` | both |
 | the panic path, `panic=N`, a reset | `panic-test.sh [--arch x86_64\|aarch64]` | both |
 | the block layer, the partition tables | `parttest.py [--arch aarch64\|x86_64]` | both, in CI |

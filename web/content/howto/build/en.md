@@ -2,7 +2,7 @@
 title: "Build nos"
 description: "Build the kernel, its modules and the boot images for x86-64 and arm64, in Docker on macOS or natively on Linux with the pinned Rust nightly."
 order: 1
-updated: 2026-10-22
+updated: 2026-12-09
 ---
 
 This guide takes you from a clone of the repository to a built nos. You will get the x86-64 ISO and kernel, the arm64 kernel image and the loadable modules. If you want it, you can also build a disk image for QEMU and the KVM clouds.
@@ -57,7 +57,7 @@ docker run --platform linux/amd64 --rm -v "$PWD:/src" -w /src nos-builder \
 ./scripts/build-disk.sh
 ```
 
-This builds the kernel in the container (`make clean && make nocheck`) and then writes `nos.qcow2`. It's an MBR disk with GRUB in the boot sector and one ext2 partition labelled `nos`. That partition holds `/boot/kernel64.elf`, and nos mounts it read-write as its root filesystem. The script doesn't need `--privileged`. Two variables change what it builds:
+This builds the kernel in the container (`make clean && make nocheck`) and then writes `nos.qcow2`. It's an MBR disk with GRUB in the boot sector and one ext4 partition labelled `nos`. That partition holds `/boot/kernel64.elf`, and nos mounts it read-write as its root filesystem. The script doesn't need `--privileged`. Two variables change what it builds:
 
 ```sh
 SIZE_MB=4096 ROOTFS=my-root ./scripts/build-disk.sh

@@ -7,25 +7,28 @@ see [Real hardware](real-hardware.md).
 
 ## QEMU, x86-64
 
+Give the ISO boot 1 GiB of RAM: QEMU's default 128 MiB is not enough for
+the boot-time memory allocator self-test.
+
 With KVM (Linux):
 
 ```sh
-qemu-system-x86_64 -enable-kvm -smp 8 -cdrom nos.iso -serial file:nos.log \
+qemu-system-x86_64 -enable-kvm -smp 8 -m 1G -cdrom nos.iso -serial file:nos.log \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04
 ```
 
 Without KVM (macOS with TCG):
 
 ```sh
-qemu-system-x86_64 -smp 2 -cdrom nos.iso -serial file:nos.log -s -vga std
+qemu-system-x86_64 -smp 2 -m 1G -cdrom nos.iso -serial file:nos.log -s -vga std
 ```
 
 The repository scripts wrap the common cases (serial console goes to `nos.log`):
 
 ```sh
-./scripts/qemu.sh        # ISO boot, 2 CPUs, virtio-net, GDB stub on :1234
+./scripts/qemu.sh        # ISO boot, 2 CPUs, 1 GiB, virtio-net, GDB stub on :1234
 ./scripts/qemu-disk.sh   # disk boot with virtio-blk/scsi/nvme/net/rng attached
-./scripts/run.sh         # Linux/KVM, all host CPUs, isa-debug-exit device
+./scripts/run.sh         # Linux/KVM, all host CPUs, 1 GiB, isa-debug-exit device
 ./tests/smoke-test.sh  # headless boot smoke test, gate on its exit code
 ```
 

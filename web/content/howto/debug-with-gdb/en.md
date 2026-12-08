@@ -2,7 +2,7 @@
 title: "Debug nos with GDB"
 description: "Attach GDB to QEMU, read a panic and its backtrace, raise trace levels, bisect a failing boot, and get the log off a machine with no serial port."
 order: 4
-updated: 2026-10-22
+updated: 2026-12-09
 ---
 
 This guide shows you how to stop a running nos in GDB and see where every CPU is. You will also learn to read a panic report, turn up logging for one subsystem, narrow down a failing boot with kernel parameters, and get the log out of a machine that has no serial port.
@@ -47,7 +47,7 @@ The C++ is compiled with full debug information (`-g3`). The Rust code is a stat
 To debug from the very first instruction, add QEMU's `-S` next to `-s`. QEMU then waits for GDB before it runs anything. `qemu.sh` doesn't take extra arguments, so run its QEMU command yourself:
 
 ```sh
-qemu-system-x86_64 -smp 2 -cdrom nos.iso -serial file:nos.log -s -S
+qemu-system-x86_64 -smp 2 -m 1G -cdrom nos.iso -serial file:nos.log -s -S
 ```
 
 ### arm64

@@ -2,7 +2,7 @@
 title: "Run nos in QEMU"
 description: "Boot nos in QEMU on x86-64 (from the ISO, from a disk image or under KVM) and on arm64 (with HVF on Apple Silicon), and tell a good boot from a bad one."
 order: 2
-updated: 2026-10-22
+updated: 2026-12-09
 ---
 
 By the end of this guide you will have nos running in QEMU, with its shell in front of you and its serial log in a file. You will also know which log lines mean the boot went well, and which kernel parameters to change when it didn't.
@@ -18,9 +18,9 @@ You need:
 
 | Script | Boots | Machine | Console |
 |---|---|---|---|
-| `scripts/qemu.sh` | `nos.iso` | 2 CPUs, virtio-net | the QEMU window; serial port to `nos.log` |
+| `scripts/qemu.sh` | `nos.iso` | 2 CPUs, 1 GiB, virtio-net | the QEMU window; serial port to `nos.log` |
 | `scripts/qemu-disk.sh` | `nos.qcow2` | 4 CPUs, 8 GB, virtio-blk, virtio-scsi with three disks, NVMe, virtio-net, virtio-rng | serial port on your terminal |
-| `scripts/run.sh` | `nos.iso` under KVM | every host CPU, virtio-scsi, `isa-debug-exit` | VNC display `:0`; serial port to `nos.log` |
+| `scripts/run.sh` | `nos.iso` under KVM | every host CPU, 1 GiB, virtio-scsi, `isa-debug-exit` | VNC display `:0`; serial port to `nos.log` |
 | `scripts/qemu-arm64.sh` | `nos-arm64.img` on `virt` | 4 CPUs, 1 GB, GICv3, virtio-mmio blk, net and rng | serial port to `nos-arm64.log` |
 
 `qemu.sh`, `qemu-disk.sh` and `qemu-arm64.sh` forward host TCP port 2222 to the guest's port 22 for [SSH](/howto/connect). `qemu-disk.sh` and `qemu-arm64.sh` also forward UDP port 9000 for the UDP shell. `qemu.sh`, `qemu-disk.sh` and `run.sh` start QEMU with `-s`, which opens its GDB stub (a debugging server built into QEMU) on port 1234. `qemu-arm64.sh` passes any extra arguments on to QEMU, so on arm64 `./scripts/qemu-arm64.sh -s` does the same.
@@ -31,7 +31,7 @@ You need:
 ./scripts/qemu.sh
 ```
 
-GRUB boots the kernel with the command line from [`build/grub.cfg`](https://github.com/irqlevel/nos/blob/master/build/grub.cfg): `dhcp=auto dns=on root=auto fstest=on`. No disk is attached, so `/` is a ramfs (a filesystem kept in memory), and nothing you write survives a reboot. `fstest=on` runs the filesystem self-test on it. The script doesn't enable KVM, so QEMU emulates the CPU with TCG and the boot is slow. The smoke test gives it up to 300 seconds. For KVM on Linux, use `run.sh` (see below).
+The script gives the guest 1 GiB of RAM: QEMU's default 128 MiB is not enough for the boot-time memory allocator self-test. GRUB boots the kernel with the command line from [`build/grub.cfg`](https://github.com/irqlevel/nos/blob/master/build/grub.cfg): `dhcp=auto dns=on root=auto fstest=on`. No disk is attached, so `/` is a ramfs (a filesystem kept in memory), and nothing you write survives a reboot. `fstest=on` runs the filesystem self-test on it. The script doesn't enable KVM, so QEMU emulates the CPU with TCG and the boot is slow. The smoke test gives it up to 300 seconds. For KVM on Linux, use `run.sh` (see below).
 
 To use the shell, click into the QEMU window and type. Everything the shell prints also goes to the serial port, and this script writes the serial port to `nos.log` along with the boot log. To follow the log from another terminal:
 
@@ -39,17 +39,17 @@ To use the shell, click into the QEMU window and type. Everything the shell prin
 tail -f nos.log
 ```
 
-To keep files across reboots, attach a disk with a root filesystem: an ext2 image labelled `nos`. `root=auto` finds it and mounts it read-write (see [Making a root filesystem](/docs/filesystems#making-a-root-filesystem)). Here is the `qemu.sh` machine with that disk added:
+To keep files across reboots, attach a disk with a root filesystem: an ext4 image labelled `nos`. `root=auto` finds it and mounts it read-write (see [Making a root filesystem](/docs/filesystems#making-a-root-filesystem)). Here is the `qemu.sh` machine with that disk added:
 
 ```sh
 ./scripts/mkrootfs.sh root.img 256
-qemu-system-x86_64 -smp 2 -cdrom nos.iso -serial file:nos.log -vga std \
+qemu-system-x86_64 -smp 2 -m 1G -cdrom nos.iso -serial file:nos.log -vga std \
     -drive file=root.img,format=raw,if=virtio \
     -device virtio-net-pci,netdev=net0,disable-legacy=on,disable-modern=off \
     -netdev user,id=net0,hostfwd=tcp::2222-:22
 ```
 
-If e2fsprogs is installed, `mkrootfs.sh` runs `mkfs.ext2` directly. Otherwise it runs it inside the `nos-builder` image.
+If `mke2fs` (from e2fsprogs) is available on the host, `mkrootfs.sh` runs it directly with `-t ext4`. Otherwise it runs it inside the `nos-builder` image. To make an ext2 root instead, set `FSTYPE=ext2` when running `mkrootfs.sh`.
 
 ### Boot under UEFI
 
@@ -71,7 +71,7 @@ qemu-system-x86_64 -smp 2 -m 1G -cdrom nos.iso -serial file:nos.log \
 
 `qemu-disk.sh` boots `nos.qcow2` from virtio-blk. It also attaches the other devices that nos has drivers for: a legacy virtio-scsi controller with three disks, an NVMe disk, virtio-net and virtio-rng. The guest gets 4 CPUs and 8 GB of memory. On the first run the script creates the scratch disks `scsi-disk0.qcow2`, `scsi-disk1.qcow2`, `scsi-disk2.qcow2` and `nvme-disk0.qcow2` in the repository root. Later runs reuse them.
 
-The disk's GRUB entry ([`build/grub-disk.cfg`](https://github.com/irqlevel/nos/blob/master/build/grub-disk.cfg)) boots the kernel with `console=serial dhcp=auto dns=on root=auto`. The script runs QEMU with `-nographic`, so GRUB and then the shell appear in your terminal. The root is the disk's ext2 partition, mounted read-write, so whatever you write from the shell is still there after a reboot. To end the session, run `poweroff` in the shell, or press QEMU's escape sequence: Ctrl-A, then X.
+The disk's GRUB entry ([`build/grub-disk.cfg`](https://github.com/irqlevel/nos/blob/master/build/grub-disk.cfg)) boots the kernel with `console=serial dhcp=auto dns=on root=auto`. The script runs QEMU with `-nographic`, so GRUB and then the shell appear in your terminal. The root is the disk's ext4 partition, mounted read-write, so whatever you write from the shell is still there after a reboot. To end the session, run `poweroff` in the shell, or press QEMU's escape sequence: Ctrl-A, then X.
 
 ## Boot x86-64 under KVM
 
@@ -81,10 +81,10 @@ On Linux with KVM:
 ./scripts/run.sh
 ```
 
-The script gives the guest KVM, every host CPU and a small virtio-scsi scratch disk (`scsi-disk.img`, zeroed on every run). It writes the serial port to `nos.log` and shows the screen on VNC display `:0`. To type at the shell, connect a VNC viewer to that display. The script prints each command as it runs it. It adds no virtio-net device, so in this boot nos has no network card it can drive. It does attach QEMU's `isa-debug-exit` device, which `poweroff` falls back to when ACPI doesn't turn the machine off. Here is the shortest equivalent command, from [Run](/docs/run):
+The script gives the guest KVM, every host CPU, 1 GiB of RAM and a small virtio-scsi scratch disk (`scsi-disk.img`, zeroed on every run). It writes the serial port to `nos.log` and shows the screen on VNC display `:0`. To type at the shell, connect a VNC viewer to that display. The script prints each command as it runs it. It adds no virtio-net device, so in this boot nos has no network card it can drive. It does attach QEMU's `isa-debug-exit` device, which `poweroff` falls back to when ACPI doesn't turn the machine off. Here is the shortest equivalent command, from [Run](/docs/run):
 
 ```sh
-qemu-system-x86_64 -enable-kvm -smp 8 -cdrom nos.iso -serial file:nos.log \
+qemu-system-x86_64 -enable-kvm -smp 8 -m 1G -cdrom nos.iso -serial file:nos.log \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04
 ```
 
@@ -102,7 +102,7 @@ NOS_TCG=1 ./scripts/qemu-arm64.sh
 
 QEMU loads the kernel with `-kernel nos-arm64.img` and the command line `dhcp=auto dns=on root=auto`. There is no display, and the serial port goes to `nos-arm64.log`. You can read the log, but you can't type at the kernel through it. To use the shell, turn on the UDP shell (`NOS_UDPSHELL=9000 ./scripts/qemu-arm64.sh`) or log in over SSH, as described in [Connect to a running nos](/howto/connect). The script `exec`s QEMU, so Ctrl-C in its terminal stops the machine.
 
-The guest's virtio disk is `nos-arm64.qcow2`. The script creates it empty (256 MB) on the first run, and with no filesystem on that disk, `/` is a ramfs. For a root that keeps what you write, replace the disk with an ext2 image:
+The guest's virtio disk is `nos-arm64.qcow2`. The script creates it empty (256 MB) on the first run, and with no filesystem on that disk, `/` is a ramfs. For a root that keeps what you write, replace the disk with an ext4 image:
 
 ```sh
 ./scripts/mkrootfs.sh root-arm64.img 256

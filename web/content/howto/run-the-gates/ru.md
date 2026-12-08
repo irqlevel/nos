@@ -2,7 +2,7 @@
 title: "Гейты: как проверять изменения в nos"
 description: "Что запускать после изменения в nos и как читать результат: самотесты при загрузке, smoke-загрузки, сборки с проверками UB, гейты подсистем и фаззеры."
 order: 9
-updated: 2026-10-22
+updated: 2026-12-09
 ---
 
 В nos нет ни тестового раннера, ни отдельного тестового бинарника. Вместо этого изменение проходит несколько уровней проверок, которые в проекте называют гейтами. От самых частых к самым редким:
@@ -58,8 +58,8 @@ SMOKE_HVF=1 ./tests/smoke-arm64.sh
 Что делают скрипты:
 
 - **Сначала собирают.** Сборка инкрементальная, в Docker-образе `nos-builder`: `make rust && make nocheck` для x86-64 и `make nocheck ARCH=aarch64` для arm64. С `--skip-build` скрипты загружают то, что уже собрано. `make smoke` запускает скрипт для x86-64.
-- **Загружаются без экрана.** На x86-64 загрузка идёт под TCG, программной эмуляцией процессора в QEMU, с подключёнными virtio-blk (modern), virtio-scsi (legacy), NVMe, virtio-net и двумя устройствами virtio-rng. Так она покрывает драйверы на Rust и путь MSI-X, а заодно и C++ под ними. На arm64 загружается QEMU `virt` с устройствами virtio-mmio block, net и rng. Здесь тоже TCG, чтобы скрипт работал где угодно. На Apple Silicon `SMOKE_HVF=1` включает вместо него HVF (аппаратную виртуализацию Apple), и это примерно вчетверо быстрее. Обе загрузки идут с корнем ext2 на блоках по 1 КиБ и с `fstest=on`.
-- **Ждут маркеров.** Маркеры — это строки, которые скрипт ожидает увидеть в последовательном логе. Загрузка считается успешной, только когда появились все маркеры. На x86-64 это `After test`, `Preempt is now on`, `MountRootFs: mounted ext2 on /`, `fstest: passed`, `EntropySource registered: rng0` и `rng1`, а также `boot: complete`. На arm64 это `Self test passed`, `Cpus started`, `After test`, `MountRootFs: mounted ext2 on /`, `fstest: passed`, `EntropySource registered: rng0` и `boot: complete`.
+- **Загружаются без экрана.** На x86-64 загрузка идёт под TCG, программной эмуляцией процессора в QEMU, с подключёнными virtio-blk (modern), virtio-scsi (legacy), NVMe, virtio-net и двумя устройствами virtio-rng. Так она покрывает драйверы на Rust и путь MSI-X, а заодно и C++ под ними. На arm64 загружается QEMU `virt` с устройствами virtio-mmio block, net и rng. Здесь тоже TCG, чтобы скрипт работал где угодно. На Apple Silicon `SMOKE_HVF=1` включает вместо него HVF (аппаратную виртуализацию Apple), и это примерно вчетверо быстрее. Обе загрузки идут с корнем ext4 на блоках по 1 КиБ и с `fstest=on`.
+- **Ждут маркеров.** Маркеры — это строки, которые скрипт ожидает увидеть в последовательном логе. Загрузка считается успешной, только когда появились все маркеры. На x86-64 это `After test`, `Preempt is now on`, `MountRootFs: mounted ext4 on /`, `fstest: passed`, `EntropySource registered: rng0` и `rng1`, а также `boot: complete`. На arm64 это `Self test passed`, `Cpus started`, `After test`, `MountRootFs: mounted ext4 on /`, `fstest: passed`, `EntropySource registered: rng0` и `boot: complete`. На обеих архитектурах smoke-тест также ждёт `a sparse file past 4 GiB` и `two mounts at once: a call on the other went through`.
 - **Падают сразу.** Прогон останавливается при первом признаке сбоя: `PANIC:`, `fstest: FAILED`, источник энтропии, который зарегистрировался, но не дал данных, досрочный выход QEMU или тайм-аут. Тогда скрипт печатает `SMOKE FAIL: <reason>` (или `SMOKE-ARM64 FAIL:`) и последние 30 строк лога. При успехе он печатает `smoke: OK (<seconds>s)` или `smoke-arm64: OK (<seconds>s)`.
 
 `SMOKE_TIMEOUT` задаёт, сколько секунд ждать (по умолчанию 300), а `SMOKE_LOG` — куда писать последовательный лог.
@@ -86,6 +86,7 @@ make nocheck ARCH=aarch64 UBSAN=1 RUSTUB=1
 
 | После изменений в | Запускайте | Где |
 |---|---|---|
+| скрипте запуска ISO (`scripts/qemu.sh`) | `qemu-launcher-test.py` | x86-64, в CI |
 | пути отображения памяти | `wx-test.sh [--arch x86_64\|aarch64]` | обе |
 | пути паники, `panic=N`, сбросе | `panic-test.sh [--arch x86_64\|aarch64]` | обе |
 | блочном слое, таблицах разделов | `parttest.py [--arch aarch64\|x86_64]` | обе, в CI |

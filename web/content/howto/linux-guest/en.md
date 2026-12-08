@@ -2,7 +2,7 @@
 title: "Boot a Linux guest under the nos hypervisor"
 description: "Build a small Linux kernel and a BusyBox initramfs, load hv.ko into nos, and run Linux guests: type commands into them, network them, stop them."
 order: 6
-updated: 2026-10-25
+updated: 2026-12-09
 ---
 
 nos's hypervisor is a loadable module, `hv.ko`. By the end of this guide, it will run real Linux guests inside nos, with nos itself running in QEMU:
@@ -112,7 +112,7 @@ cd nos && ./scripts/build-iso-docker.sh && cd ..
 
 Instead, you can take `nos.iso`, `hv-x86_64.ko` and `sshd-x86_64.ko` from a single [release](https://github.com/irqlevel/nos/releases). Copy the modules in as `hv.ko` and `sshd.ko`, and use that release's `nos.iso` in the QEMU command below.
 
-Collect what nos needs in `rootdir/` and make an ext2 image of it:
+Collect what nos needs in `rootdir/` and make an ext4 image of it:
 
 ```sh
 mkdir -p rootdir
@@ -121,7 +121,7 @@ cp linux/arch/x86/boot/bzImage guest/initrd rootdir/
 nos/scripts/mkrootfs.sh root.img 256 rootdir
 ```
 
-`mkrootfs.sh` labels the filesystem `nos`. The ISO boots nos with `root=auto`, which mounts the filesystem with that label read-write on `/`. On a Mac, the script runs `mkfs.ext2` in the `nos-builder` container that `build-iso-docker.sh` created. Everything the guests use must be in `rootdir/` when you make the image. The disk and Alpine sections below add files: put them in `rootdir/` and run `mkrootfs.sh` again before the next boot. You can also download a file from inside nos with `wget <url> <path>`, even a disk image of several gigabytes.
+`mkrootfs.sh` labels the filesystem `nos`. The ISO boots nos with `root=auto`, which mounts the filesystem with that label read-write on `/`. If `mke2fs` is not available on the host, the script runs `mke2fs -t ext4` in the `nos-builder` container that `build-iso-docker.sh` created. Everything the guests use must be in `rootdir/` when you make the image. The disk and Alpine sections below add files: put them in `rootdir/` and run `mkrootfs.sh` again before the next boot. You can also download a file from inside nos with `wget <url> <path>`, even a disk image of several gigabytes.
 
 ## 4. Boot nos
 

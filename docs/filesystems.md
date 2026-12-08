@@ -810,7 +810,8 @@ bind mount serves no extended attributes). Attach it to QEMU as a raw disk
 and the ISO boot mounts it:
 
 ```sh
-qemu-system-x86_64 ... -cdrom nos.iso -drive file=root.img,format=raw,if=virtio
+qemu-system-x86_64 -smp 2 -m 1G -cdrom nos.iso -serial file:nos.log \
+    -drive file=root.img,format=raw,if=virtio
 ```
 
 `scripts/build-disk.sh` makes `nos.qcow2` the same way — one MBR partition,

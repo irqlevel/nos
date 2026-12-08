@@ -2,7 +2,7 @@
 title: "Make a VM from a cloud image"
 description: "Give nos a distribution's cloud image by its URL and get a VM that boots its own kernel, is set up by cloud-init with your SSH key, and starts again after nos reboots."
 order: 7
-updated: 2026-10-25
+updated: 2026-12-09
 ---
 
 `hv create <name> <url>` makes a VM out of a distribution's cloud image the way a cloud does, and nothing is done on any other machine. nos downloads the image over HTTPS, converts it from qcow2 to a raw disk and grows the disk. It writes a cloud-init seed with your SSH key, then a `vm.toml` that boots the image's own kernel. The VM lives in a folder on nos's disk, so it is still there after nos reboots. By the end of this guide, Debian 13 will be running under nos, nos itself in QEMU, and you will log into the guest over SSH from your machine.
@@ -31,7 +31,7 @@ nos/scripts/mkrootfs.sh root.img 8192 rootdir
 
 - **`/lib/hvboot`** is the kernel that `hv create` writes into the VM's `vm.toml`. hvboot is a small program that runs inside the guest and boots the kernel that the guest's own GRUB would boot ([A guest's own kernel](/docs/hypervisor#a-guests-own-kernel-pvh-and-hvboot)).
 - **`/etc/ssh/authorized_keys`** does two jobs. nos's sshd lets these keys in, and `hv create` gives them to the guest's default user through cloud-init.
-- **The size.** While `hv create` runs, the root holds the download and the converted disk at the same time. Debian's image is 326 MiB and its disk takes 907 MiB, so 8 GiB leaves room for the guest to grow. `mkrootfs.sh` makes a sparse file, which takes up only what is written into it. On a Mac it runs `mkfs.ext2` in the `nos-builder` container that the build created.
+- **The size.** While `hv create` runs, the root holds the download and the converted disk at the same time. Debian's image is 326 MiB and its disk takes 907 MiB, so 8 GiB leaves room for the guest to grow. `mkrootfs.sh` makes a sparse file, which takes up only what is written into it. The root is ext4; if `mke2fs` is not available on the host, the script runs `mke2fs -t ext4` in the `nos-builder` container that the build created.
 
 ## 2. Boot nos
 
