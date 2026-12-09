@@ -73,10 +73,11 @@ before the scheduler preempts, before any other CPU runs. Both ends check:
 `BUG_ON(preempt_can_move())`, a panic at the first call made by a caller
 that could be moved, whether or not a move happened to cut it.
 
-The last 64 are a slot for each CPU, and serve one thing: a copy into or
-out of a frame -- a page handed out by address and mapped nowhere, what a
-guest's memory is made of (`kcore::frame`) -- which is every read and write
-of a guest's memory but its devices' rings, which are mapped through
+The last 64 give each CPU a slot for a RAM frame. The page-table allocator
+uses it to initialize child tables, and a failed MMIO mapping uses it to
+clear its private leaf entries even when the shared slots are full. The
+hypervisor uses it to copy into or out of a guest frame, except for device
+rings, which are mapped through
 `mm::map_pages` while a queue is up (`kcore::frame::Mapped`). `map_frame_slot(phys)` maps this CPU's slot and
 `unmap_frame_slot` clears it, with interrupts off from one to the other,
 which makes the slot the copy's alone: no lock, no slot to search for, no

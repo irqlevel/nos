@@ -1,5 +1,6 @@
 #include "lapic.h"
 #include "percpu.h"
+#include "cpuid.h"
 #include <kernel/time.h>
 #include <drivers/acpi.h>
 
@@ -147,7 +148,15 @@ void Lapic::eoi(u8 vector)
 
 u8 Lapic::get_apic_id()
 {
-    return read_reg(APIC_ID_INDEX) >> 24;
+    static constexpr u32 ID_SHIFT = 24;
+    /* Early page-table work uses the BSP's frame slot before ACPI has
+       mapped the LAPIC. CPUID.1:EBX[31:24] supplies its initial xAPIC ID. */
+    if (Acpi::get_instance().get_lapic_address() == nullptr)
+    {
+        static constexpr u32 FEATURES_LEAF = 1;
+        return static_cast<u8>(cpuid(FEATURES_LEAF).ebx >> ID_SHIFT);
+    }
+    return read_reg(APIC_ID_INDEX) >> ID_SHIFT;
 }
 
 void Lapic::send_init(u32 apic_id)

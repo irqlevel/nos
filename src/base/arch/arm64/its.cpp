@@ -360,8 +360,10 @@ bool Its::map_device(u32 device_id, u32 num_events)
                 return false;
             if (device.mapped)
                 return true;
-            entry = &device;
-            break;
+            /* MAPD was posted. Its ITT stays owned even if the SYNC timed out. */
+            stdlib::AutoLock commands(command_lock_);
+            device.mapped = wait_commands();
+            return device.mapped;
         }
         if (entry == nullptr && device.event_bits == 0)
             entry = &device;
@@ -369,34 +371,38 @@ bool Its::map_device(u32 device_id, u32 num_events)
     if (entry == nullptr)
         return false;
 
-    if (entry->event_bits == 0)
-    {
-        u32 bits = 1;
-        while ((1ULL << bits) < num_events)
-            bits++;
-        const ulong bytes = stdlib::max<ulong>((1UL << bits) * itt_entry_size_, 256);
-        if (!alloc_zero_pages(bytes, &entry->itt_phys))
-            return false;
-        entry->event_bits = bits;
-        entry->device_id = device_id;
-    }
-
-    /* A timed-out batch still belongs to the ITS. Keep its ITT and wait
-       for the same SYNC on retry, without replacing the device mapping. */
-    stdlib::AutoLock commands(command_lock_);
-    if (!wait_commands())
+    u32 bits = 1;
+    while ((1ULL << bits) < num_events)
+        bits++;
+    /* MAPD needs a 256-byte aligned ITT. Keep the allocation's base so
+       setup can give it back if the queue never accepts this device. */
+    const ulong bytes = stdlib::max<ulong>((1UL << bits) * itt_entry_size_, 256);
+    ulong itt_phys;
+    void* itt = mm::alloc_map_pages(stdlib::size_in_pages(bytes), &itt_phys);
+    if (itt == nullptr)
         return false;
-    if (!entry->submitted)
+    stdlib::mem_set(itt, 0, bytes);
+
     {
-        cmd_mapd(device_id, entry->itt_phys, entry->event_bits, true);
-        cmd_sync(boot_rd_base_);
-        entry->submitted = true;
-        if (!wait_commands())
-            return false;
+        stdlib::AutoLock commands(command_lock_);
+        if (wait_commands())
+        {
+            cmd_mapd(device_id, itt_phys, bits, true);
+            cmd_sync(boot_rd_base_);
+            entry->device_id = device_id;
+            entry->event_bits = bits;
+            entry->mapped = wait_commands();
+        }
     }
-    entry->mapped = true;
+    /* A timeout before MAPD leaves both resources ours. After MAPD the
+       device record holds the ITT for the hardware and any retry. */
+    if (entry->event_bits == 0)
+        mm::unmap_free_pages(itt);
+    if (!entry->mapped)
+        return false;
+
     klog(0, "Its: mapped device 0x%lX itt 0x%lX eventbits %u",
-        (ulong)device_id, entry->itt_phys, entry->event_bits);
+        (ulong)device_id, itt_phys, bits);
     return true;
 }
 

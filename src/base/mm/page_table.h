@@ -571,6 +571,7 @@ private:
     Page* source_page(const MapSource& src, size_t index);
 
     PtePage* walk_to_l1_locked(ulong virt_addr, bool create);
+    ulong clear_mmio_leaves_locked(ulong va, ulong count);
     bool map_range_locked(ulong virt_addr, size_t count, const MapSource& src);
 
     bool change_range_protection(ulong virt_addr, ulong size_bytes, bool writable,
@@ -689,11 +690,11 @@ private:
     bool huge_pool_find_on(const ulong* bits, ulong node, ulong& block);
     /* The blocks whose first page is in [base, end): [first, last) */
     static void huge_pool_blocks_of(ulong base, ulong end, ulong& first, ulong& last);
-    /* A page of the pool zeroed, and read, through this CPU's frame slot,
+    /* A page zeroed, and read, through this CPU's frame slot,
        as kernel_frame_read copies: interrupts off for that page's stores
        and no longer, and no tmp_map_lock_ for each of the 512 */
-    void zero_huge_page(ulong phy_addr);
-    void check_huge_page_zeroed(ulong phy_addr);
+    void zero_frame_page(ulong phy_addr);
+    void check_frame_page_zeroed(ulong phy_addr);
 
     /* Where the window is: a top-level entry of its own, 64 TiB into the
        kernel's half -- far past the image, page_array_ and the allocators'

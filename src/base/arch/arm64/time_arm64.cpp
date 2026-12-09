@@ -67,6 +67,11 @@ void time_init()
     }
 }
 
+bool boot_clock_is_tick_driven()
+{
+    return false; /* CNTVCT advances independently of timer interrupts. */
+}
+
 stdlib::Time get_boot_time()
 {
     if (freq_hz == 0)

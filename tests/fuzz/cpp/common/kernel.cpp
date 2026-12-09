@@ -374,20 +374,22 @@ bool RawSpinLock::try_lock()
 
 ulong RawSpinLock::lock_irq_save()
 {
+    const ulong flags = hal::irq_save();
     lock();
-    return 0;
+    return flags;
 }
 
 void RawSpinLock::unlock_irq_restore(ulong flags)
 {
-    (void)flags;
     unlock();
+    hal::irq_restore(flags);
 }
 
 ulong RawSpinLock::try_lock_irq_save(bool& acquired)
 {
+    const ulong flags = hal::irq_save();
     acquired = try_lock();
-    return 0;
+    return flags;
 }
 
 SpinLock::SpinLock()

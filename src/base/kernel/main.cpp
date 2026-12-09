@@ -651,7 +651,9 @@ void bp_startup(void* ctx)
            Calibration needs a clock, which is why this sits after time_init,
            and it must precede start_all so an AP can arm its timer as it comes
            up. arm64 has worked this way from the start (GenericTimer). */
-        lapic_timer_ok = Lapic::calibrate_timer();
+        /* A one-shot deadline needs a clock that advances between ticks.
+           When PIT interrupts are the only clock, keep their broadcast. */
+        lapic_timer_ok = !boot_clock_is_tick_driven() && Lapic::calibrate_timer();
         if (lapic_timer_ok)
         {
             Lapic::start_timer(CpuTable::TIMER_VECTOR);

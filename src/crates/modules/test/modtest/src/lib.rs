@@ -144,7 +144,20 @@ fn left_task() {
 
 // Exercise a worker that needs longer than the loader's first ten-second wait.
 fn slow_left_task() {
+    let vnic = kcore::vnic::Vnic::open("modtest0", [2, 0, 0, 0, 0, 1], 0, 0);
+    // Establish that both registrations work while the module is live.
+    let live = vnic.is_some_and(|v| {
+        v.attach(Arc::new(Ignore)).is_some()
+            && v.nic().is_some_and(|nic| nic.listen(LEFT_PORT, Arc::new(Ignore)).is_ok())
+    });
     left_task();
+    if live && vnic.is_some_and(|v| {
+        v.attach(Arc::new(Ignore)).is_none() && v.nic().is_some_and(|nic| {
+            matches!(nic.listen(LEFT_PORT, Arc::new(Ignore)), Err(kcore::net::ListenError::Invalid))
+        })
+    }) {
+        kcore::klog!(0, "modtest: late network callbacks refused");
+    }
     kcore::task::sleep_ms(15_000);
     kcore::klog!(0, "modtest: slow task finished");
 }
@@ -184,6 +197,10 @@ const LEFT_TCP_PORT: u16 = 7098;
 
 /// What the left listener does with a datagram: nothing.
 struct Ignore;
+
+impl kcore::vnic::VnicSink for Ignore {
+    fn on_frame(&self, _frame: &[u8]) {}
+}
 
 impl kcore::net::UdpHandler for Ignore {
     fn on_frame(&self, _frame: kcore::net::Lent<'_>, _rx: &mut kcore::net::RxContext) {}

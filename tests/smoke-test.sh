@@ -26,7 +26,8 @@
 #   SMOKE_MARKER="interrupts remapped, the IO-APIC's from" tests/smoke-test.sh --skip-build
 # -- the NVMe's DMA through QEMU's unit (virtio's goes around it), and every
 # interrupt through its table; with intremap=off and SMOKE_MARKER="passed
-# through, queued invalidation", none.
+# through, queued invalidation", none. With SMOKE_MACHINE=q35,hpet=off the
+# same boot exercises VT-d before IRQ 0 starts the PIT clock.
 #
 # Exit codes: 0 = all markers seen, 1 = panic/timeout/build failure.
 set -u

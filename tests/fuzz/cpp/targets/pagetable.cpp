@@ -971,10 +971,8 @@ void map(fuzz::Input& in)
 
 /* The tmp_map window all but full -- device pages, which take no page's
    reference -- and a map across an L1 table's end made in what is left.
-   A walk holds two slots at most, a table and the next, and allocating a
-   table on the way takes the second; with fewer the kernel says so and
-   stops (zero_page's panic), which is what the window being full of leaked
-   slots should do. With two, every map must go as it would with all. */
+   A walk holds two shared slots at most, a table and the next. With
+   two, every map must go as it would with all. */
 void crowd(fuzz::Input& in)
 {
     std::vector<ulong> held = held_pages();
@@ -1186,6 +1184,38 @@ void frame(fuzz::Input& in)
             phys);
     pages[index(phys)].frame = false;
     fuzz::reached("a frame copied");
+}
+
+/* A private prefix at the end of an L1 table. Hold every shared slot
+   throughout rollback, as another CPU can between mapping two chunks. */
+void crowded_mmio_rollback()
+{
+    auto& pt = tested_pt();
+    const ulong at = PageTable::MMIO_WINDOW + PageTable::HUGE_PAGE_SIZE - PAGE_BYTES;
+    const ulong device = (machine.pages + 4096) * PAGE_BYTES;
+    const ulong flags = hal::irq_save();
+    {
+        stdlib::AutoLock lock(pt.lock_);
+        auto* l1 = pt.walk_to_l1_locked(at, true);
+        INVARIANT(l1 != nullptr, "no L1 for the private MMIO prefix");
+        Pte& leaf = l1->entry[Pte::l1_index(at)];
+        leaf.set_address(device);
+        leaf.set_present();
+        pt.tmp_unmap_page(reinterpret_cast<ulong>(l1));
+    }
+
+    const ulong slots = PageTable::TMP_MAP_SHARED_COUNT;
+    const ulong held = pt.tmp_map_range(device + PAGE_BYTES, slots * PAGE_BYTES);
+    INVARIANT(held != 0, "could not occupy the shared tmp_map window");
+    {
+        stdlib::AutoLock lock(pt.lock_);
+        INVARIANT(pt.clear_mmio_leaves_locked(at, 2) == 1, "rollback crossed the L1 boundary");
+    }
+    for (ulong i = 0; i < slots; i++)
+        pt.tmp_unmap_page(held + i * PAGE_BYTES);
+    hal::irq_restore(flags);
+    INVARIANT(!leaf_of(at).present(), "rollback left a private MMIO leaf");
+    fuzz::reached("MMIO rollback with the shared window full");
 }
 
 void map_mmio(fuzz::Input& in)
@@ -1765,6 +1795,8 @@ void boot(fuzz::Input& in)
 void run(fuzz::Input& in)
 {
     boot(in);
+    if (in.chance(2) && tested_pt().free_pages_count_ >= 3)
+        crowded_mmio_rollback();
     check("the boot");
     for (int ops = 0; ops < 64 && in.more(); ops++)
     {

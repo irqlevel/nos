@@ -7,6 +7,8 @@ namespace kernel
     void time_init();
 
     stdlib::Time get_boot_time();
+    /* Whether boot time advances only when a periodic interrupt is handled. */
+    bool boot_clock_is_tick_driven();
 
     /* Nanoseconds spanned by a hal::read_cycle_counter() delta, or 0 while
        the counter's rate is still unknown (x86 before TSC calibration).

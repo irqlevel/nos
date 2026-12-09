@@ -38,7 +38,7 @@ pub enum ListenError {
     PortTaken,
     /// The device's listener table is full.
     TableFull,
-    /// Port 0.
+    /// Port 0 or a callback from a module being unloaded.
     Invalid,
 }
 

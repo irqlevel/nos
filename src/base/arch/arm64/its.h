@@ -120,9 +120,7 @@ private:
     struct DeviceEntry
     {
         u32 device_id;
-        u32 event_bits;  /* zero until the ITT has been allocated */
-        ulong itt_phys;
-        bool submitted;
+        u32 event_bits;  /* zero until MAPD has been submitted */
         bool mapped;
     };
     Mutex device_lock_; /* setup context, held across ITT allocation */

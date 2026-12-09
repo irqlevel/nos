@@ -245,11 +245,11 @@ private:
 
     /* GCMD written whole -- the states GSTS says are on, with bit set or
        cleared -- and GSTS waited on to say so; false, said, where it does
-       not within WAIT_NS. A one-shot command (setting the root table's
+       not before the poll times out. A one-shot command (setting the root table's
        pointer) is set, and its status waited on to come. */
     bool command(Unit& unit, u32 bit, bool on);
 
-    /* Whether read32(offset) & mask comes to be value within WAIT_NS */
+    /* Whether read32(offset) & mask reaches value before the poll times out */
     bool wait_register(Unit& unit, ulong offset, u32 mask, u32 value);
 
     /* The write buffer flushed, for a unit that asks for it (CAP.RWBF)
@@ -258,7 +258,7 @@ private:
 
     /* The descriptor lo/hi, and a wait behind it, through the queue, and
        the wait waited for: false, said, on a queue error or a unit that
-       does not answer within WAIT_NS */
+       times out */
     bool invalidate(Unit& unit, u64 lo, u64 hi);
 
     /* Write the lines of [va, va + bytes) back to memory where the unit
@@ -395,11 +395,6 @@ private:
 
     /* `<bus>:<dev>.<fn>` in hex, as `pci` and the faults name a device */
     static bool parse_bdf(const char* s, u8& bus, u8& dev, u8& fn);
-
-    /* How long a unit has to answer a command or an invalidation: it takes
-       microseconds, and one that takes a second is broken */
-    static const ulong WAIT_NS = 1000UL * 1000 * 1000;
-    static const ulong WAIT_STEP_NS = 1000;
 
     /* What is said of faults: so many lines a second a unit, and past so
        many faults a second its interrupt masked (a device that DMAs where

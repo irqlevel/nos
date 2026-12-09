@@ -1002,8 +1002,15 @@ Page* PageTable::alloc_page_no_lock()
 {
     bool zeroed = false;
     Page* page = take_free_page_no_lock(local_node(), false, zeroed);
-    if (page)
-        zero_unless_zeroed(page, zeroed);
+    /* The walk holds a shared tmp_map slot and may hold the last one.
+       Initialize the child table through the CPU's own slot. */
+    if (page != nullptr)
+    {
+        if (!zeroed)
+            zero_frame_page(page->get_phy_address());
+        else if (zero_check_)
+            check_frame_page_zeroed(page->get_phy_address());
+    }
     return page;
 }
 
@@ -1658,7 +1665,7 @@ void PageTable::get_node_huge_pool(ulong node, ulong& blocks, ulong& free)
     }
 }
 
-void PageTable::zero_huge_page(ulong phy_addr)
+void PageTable::zero_frame_page(ulong phy_addr)
 {
     ulong flags = preempt_irq_save();
     ulong va = map_frame_slot(phy_addr);
@@ -1667,7 +1674,7 @@ void PageTable::zero_huge_page(ulong phy_addr)
     preempt_irq_restore(flags);
 }
 
-void PageTable::check_huge_page_zeroed(ulong phy_addr)
+void PageTable::check_frame_page_zeroed(ulong phy_addr)
 {
     ulong flags = preempt_irq_save();
     ulong va = map_frame_slot(phy_addr);
@@ -1770,9 +1777,9 @@ ulong PageTable::alloc_huge_frame_on(ulong node)
     for (ulong i = zero_check_ ? 0 : done; i < HUGE_FRAME_PAGES; i++)
     {
         if (i < done)
-            check_huge_page_zeroed(phys + i * consts::PAGE_SIZE);
+            check_frame_page_zeroed(phys + i * consts::PAGE_SIZE);
         else
-            zero_huge_page(phys + i * consts::PAGE_SIZE);
+            zero_frame_page(phys + i * consts::PAGE_SIZE);
     }
     return phys;
 }
@@ -1813,7 +1820,7 @@ bool PageTable::zero_free_huge_page()
        allocation of it ends that (alloc_huge_frame) */
     BUG_ON(!huge_pool_test(huge_pool_free_bits_, huge_zero_block_) ||
         huge_pool_test(huge_pool_zeroed_bits_, huge_zero_block_));
-    zero_huge_page(huge_zero_block_ * HUGE_FRAME_SIZE + huge_zero_next_ * consts::PAGE_SIZE);
+    zero_frame_page(huge_zero_block_ * HUGE_FRAME_SIZE + huge_zero_next_ * consts::PAGE_SIZE);
     huge_zero_next_++;
     if (huge_zero_next_ == HUGE_FRAME_PAGES)
     {
@@ -2511,6 +2518,30 @@ ulong PageTable::mmio_mapped_span(ulong virt_addr)
     return 0;
 }
 
+/* The private prefix already has every intermediate table. Roll it back
+   through this CPU's slot even if every shared tmp_map slot is occupied.
+   lock_ keeps IRQs off and the tables stable for this L1 chunk. */
+ulong PageTable::clear_mmio_leaves_locked(ulong va, ulong count)
+{
+    ulong phys = root_;
+    const ulong indices[] = {Pte::l4_index(va), Pte::l3_index(va), Pte::l2_index(va)};
+    for (ulong index : indices)
+    {
+        auto* table = reinterpret_cast<PtePage*>(map_frame_slot(phys));
+        Pte child = table->entry[index];
+        unmap_frame_slot(reinterpret_cast<ulong>(table));
+        BUG_ON(!child.present() || child.huge());
+        phys = child.address();
+    }
+    auto* l1 = reinterpret_cast<PtePage*>(map_frame_slot(phys));
+    const ulong first = Pte::l1_index(va);
+    const ulong n = stdlib::min<ulong>(count, stdlib::array_size(l1->entry) - first);
+    for (ulong i = 0; i < n; i++)
+        l1->entry[first + i].clear();
+    unmap_frame_slot(reinterpret_cast<ulong>(l1));
+    return n;
+}
+
 ulong PageTable::map_mmio_region(ulong phys_addr, ulong size_bytes, MmioCachePolicy policy)
 {
     static_assert(MMIO_WINDOW == MemoryMap::KERNEL_SPACE_BASE + 48 * 1024 * consts::GB,
@@ -2616,13 +2647,7 @@ ulong PageTable::map_mmio_region(ulong phys_addr, ulong size_bytes, MmioCachePol
         {
             stdlib::AutoLock lock(lock_);
             const ulong page_va = va + undone * consts::PAGE_SIZE;
-            PtePage* l1_page = walk_to_l1_locked(page_va, false);
-            if (l1_page == nullptr)
-                PANIC("mm: cannot roll back private MMIO mapping at 0x%lX", page_va);
-            for (ulong index = Pte::l1_index(page_va);
-                undone < done && index < stdlib::array_size(l1_page->entry); index++, undone++)
-                l1_page->entry[index].clear();
-            tmp_unmap_page((ulong)l1_page);
+            undone += clear_mmio_leaves_locked(page_va, done - undone);
         }
         hal::pte_made_valid();
         return 0;

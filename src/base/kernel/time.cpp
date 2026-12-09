@@ -165,6 +165,11 @@ void time_init()
     klog(0, "Time: boot time %lu ns", get_boot_time().get_value());
 }
 
+bool boot_clock_is_tick_driven()
+{
+    return active_source == ClockPit && !Hpet::get_instance().is_available();
+}
+
 stdlib::Time get_boot_time()
 {
     bool primary = false;

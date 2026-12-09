@@ -9,6 +9,7 @@
 #include <hal/barrier.h>
 #include <hal/irqchip.h>
 #include <hal/context.h>
+#include <hal/cpu.h>
 #include <include/const.h>
 #include <kernel/klog.h>
 #include <kernel/parameters.h>
@@ -24,6 +25,30 @@ namespace kernel
 
 namespace
 {
+
+/* The boot clock may still be the interrupt-driven PIT when VT-d starts,
+   or when the BSP polls with IRQs off. Bound a stationary clock as well. */
+class PollTimeout
+{
+public:
+    bool expired()
+    {
+        cpu_relax();
+        const ulong now = get_boot_time().get_value();
+        if (now != last_)
+        {
+            last_ = now;
+            stationary_polls_ = 0;
+        }
+        return now - start_ >= consts::NANO_SECS_IN_SEC || ++stationary_polls_ >= MAX_STATIONARY_POLLS;
+    }
+
+private:
+    static constexpr ulong MAX_STATIONARY_POLLS = 1000000;
+    const ulong start_ = get_boot_time().get_value();
+    ulong last_ = start_;
+    ulong stationary_polls_ = 0;
+};
 
 /* The registers (11.4), at their offsets from a unit's base */
 const ulong REG_VER = 0x00;
@@ -270,12 +295,12 @@ void Vtd::write64(Unit& unit, ulong offset, u64 value)
 
 bool Vtd::wait_register(Unit& unit, ulong offset, u32 mask, u32 value)
 {
-    for (ulong waited = 0; waited < WAIT_NS; waited += WAIT_STEP_NS)
+    PollTimeout timeout;
+    do
     {
         if ((read32(unit, offset) & mask) == value)
             return true;
-        busy_wait(WAIT_STEP_NS);
-    }
+    } while (!timeout.expired());
     return (read32(unit, offset) & mask) == value;
 }
 
@@ -285,8 +310,8 @@ bool Vtd::command(Unit& unit, u32 bit, bool on)
     write32(unit, REG_GCMD, on ? (states | bit) : (states & ~bit));
     if (wait_register(unit, REG_GSTS, bit, on ? bit : 0))
         return true;
-    klog(0, "vtd: dmar%lu: GCMD 0x%lX not done in %lu ms, GSTS 0x%lX", (ulong)unit.index, (ulong)bit,
-        WAIT_NS / (1000 * 1000), (ulong)read32(unit, REG_GSTS));
+    klog(0, "vtd: dmar%lu: GCMD 0x%lX timed out, GSTS 0x%lX", (ulong)unit.index, (ulong)bit,
+        (ulong)read32(unit, REG_GSTS));
     return false;
 }
 
@@ -298,7 +323,7 @@ bool Vtd::flush_write_buffer(Unit& unit)
     write32(unit, REG_GCMD, states | GS_WBF);
     if (wait_register(unit, REG_GSTS, GS_WBF, 0))
         return true;
-    klog(0, "vtd: dmar%lu: its write buffer not flushed in %lu ms", (ulong)unit.index, WAIT_NS / (1000 * 1000));
+    klog(0, "vtd: dmar%lu: write buffer flush timed out", (ulong)unit.index);
     return false;
 }
 
@@ -345,7 +370,8 @@ bool Vtd::invalidate(Unit& unit, u64 lo, u64 hi)
     hal::dma_wmb();
     write64(unit, REG_IQT, static_cast<u64>(unit.queue_tail) << QUEUE_INDEX_SHIFT);
 
-    for (ulong waited = 0; waited <= WAIT_NS; waited += WAIT_STEP_NS)
+    PollTimeout timeout;
+    do
     {
         if (*unit.status == seq)
         {
@@ -361,10 +387,9 @@ bool Vtd::invalidate(Unit& unit, u64 lo, u64 hi)
             unit.broken = true;
             return false;
         }
-        busy_wait(WAIT_STEP_NS);
-    }
-    klog(0, "vtd: dmar%lu: an invalidation not done in %lu ms (head %lu, tail %lu)", (ulong)unit.index,
-        WAIT_NS / (1000 * 1000), (ulong)(read64(unit, REG_IQH) >> QUEUE_INDEX_SHIFT), unit.queue_tail);
+    } while (!timeout.expired());
+    klog(0, "vtd: dmar%lu: invalidation timed out (head %lu, tail %lu)", (ulong)unit.index,
+        (ulong)(read64(unit, REG_IQH) >> QUEUE_INDEX_SHIFT), unit.queue_tail);
     unit.broken = true;
     return false;
 }

@@ -306,6 +306,17 @@ enum Sink {
     },
 }
 
+impl Sink {
+    fn has_callback(self, matches: impl Fn(usize) -> bool) -> bool {
+        match self {
+            Self::Handler { .. } => false,
+            Self::Callback { frame_cb, batch_end, .. } => {
+                matches(frame_cb as usize) || batch_end.is_some_and(|f| matches(f as usize))
+            }
+        }
+    }
+}
+
 /// What the receive path hands a datagram to.
 #[derive(Clone, Copy)]
 struct Listener {
@@ -1112,6 +1123,10 @@ impl Device {
         }
 
         let mut listeners = self.listeners.lock();
+        // Serialize publication with the unload sweep, including the optional batch callback.
+        if sink.has_callback(|addr| ffi::system::kernel_module_unloading_at(addr) != 0) {
+            return Err(ListenError::Invalid);
+        }
         let count = listeners.count;
 
         if listeners.table[..count].iter().any(|listener| listener.port == port) {
@@ -1202,12 +1217,7 @@ impl Device {
             let mut at = 0;
             while at < count {
                 let listener = listeners.table[at];
-                let left = match listener.sink {
-                    Some(Sink::Callback { frame_cb, batch_end, .. }) => {
-                        in_image(frame_cb as usize) || batch_end.is_some_and(|f| in_image(f as usize))
-                    }
-                    _ => false,
-                };
+                let left = listener.sink.is_some_and(|sink| sink.has_callback(in_image));
                 if left {
                     ports[taken] = listener.port;
                     taken += 1;

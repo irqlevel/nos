@@ -162,6 +162,8 @@ def main():
 
         if not pt.check("the loader waited for the slow task", wait_module_log("modtest still unloading")):
             return 1
+        pt.check("the unloading task cannot publish network callbacks",
+                 "modtest: late network callbacks refused" in sh.run("dmesg 40 modtest"))
         pending = sh.run("lsmod")
         pt.check("the module is listed as unloading", any("modtest" in line and "unloading" in line
                  for line in pending.splitlines()), pending)

@@ -299,7 +299,8 @@ one order (`ModuleTable::take_down`), whatever module it is:
    next load refused the lot;
 
 A task still running after ten seconds keeps the normal unload job waiting.
-Its image and name stay listed as unloading, with registration closed. Once
+Its image and name stay listed as unloading. A UDP listener and a virtual
+NIC sink both check the module phase under their registration lock. Once
 the task exits, the same job finishes cleanup. At shutdown the kernel can
 leave a stalled module in that state and continue shutting down.
 

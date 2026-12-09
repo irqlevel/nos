@@ -153,7 +153,7 @@ impl Vnic {
 
     fn attach(&self, sink: Sink) -> bool {
         let mut guard = self.sink.lock();
-        if guard.is_some() {
+        if guard.is_some() || ffi::system::kernel_module_unloading_at(sink.handler as usize) != 0 {
             return false;
         }
         *guard = Some(sink);
