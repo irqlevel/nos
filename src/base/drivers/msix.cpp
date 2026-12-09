@@ -106,7 +106,7 @@ MsixTable::~MsixTable()
 
     table_ = nullptr;
     count_ = 0;
-    dev_ = nullptr;
+    release_device();
     cap_offset_ = 0;
     pci_msix_enabled_ = false;
     msi_ = false;
@@ -124,11 +124,6 @@ bool MsixTable::map_msi_device()
     for (u16 i = 0; i < count_; i++)
         entry_handle_[i] = NO_HANDLE;
     return true;
-}
-
-u16 MsixTable::requester_id() const
-{
-    return static_cast<u16>((static_cast<u16>(dev_->bus) << 8) | ((dev_->slot & 0x1F) << 3) | (dev_->func & 0x7));
 }
 
 bool MsixTable::map_bar_for_table(Pci::DeviceInfo* dev, u8 bar, ulong offset_in_bar,
@@ -200,10 +195,8 @@ bool MsixTable::map_bar_for_table(Pci::DeviceInfo* dev, u8 bar, ulong offset_in_
 
 bool MsixTable::setup(Pci::DeviceInfo* dev, const ulong* mapped_bars)
 {
-    if (!dev || !dev->valid)
+    if (!claim_device(dev))
         return false;
-
-    dev_ = dev;
 
     auto& pci = Pci::get_instance();
     u8 cap = pci.find_capability(dev->bus, dev->slot, dev->func, PCI_CAP_ID_MSIX);

@@ -38,9 +38,29 @@ static const u32 MSI_MASK_VECTOR0 = 1;
 static const ulong MSI_CAP_LONGEST = 24;
 static const ulong PCI_CONFIG_STANDARD = 256;
 
+u16 MsixTable::requester_id() const
+{
+    return static_cast<u16>((static_cast<u16>(dev_->bus) << 8) | ((dev_->slot & 0x1F) << 3) | (dev_->func & 0x7));
+}
+
+bool MsixTable::claim_device(Pci::DeviceInfo* dev)
+{
+    if (!dev || !dev->valid || dev_ || __atomic_test_and_set(&dev->msi_claimed, __ATOMIC_ACQUIRE))
+        return false;
+    dev_ = dev;
+    return true;
+}
+
+void MsixTable::release_device()
+{
+    if (dev_)
+        __atomic_clear(&dev_->msi_claimed, __ATOMIC_RELEASE);
+    dev_ = nullptr;
+}
+
 bool MsixTable::setup_msi(Pci::DeviceInfo* dev)
 {
-    if (!dev || !dev->valid)
+    if (!claim_device(dev))
         return false;
 
     auto& pci = Pci::get_instance();
@@ -58,7 +78,6 @@ bool MsixTable::setup_msi(Pci::DeviceInfo* dev)
         return false;
     }
 
-    dev_ = dev;
     cap_offset_ = cap;
     msi_ = true;
     count_ = 1;
@@ -67,24 +86,15 @@ bool MsixTable::setup_msi(Pci::DeviceInfo* dev)
     msi_64_ = (control & MSI_CONTROL_64BIT) != 0;
     msi_maskable_ = (control & MSI_CONTROL_PER_VECTOR_MASK) != 0;
 
-    /* Off, and one message, until a vector is enabled: firmware may have
-       left it otherwise */
-    control = (u16)(control & ~(MSI_CONTROL_ENABLE | MSI_CONTROL_MME_MASK));
-    pci.write_word(dev->bus, dev->slot, dev->func, (u16)(cap + MSI_CONTROL), control);
-
     entry_vector_ = (u8*)mm::alloc((size_t)count_, 0);
     if (!entry_vector_)
     {
         msi_ = false;
         count_ = 0;
         cap_offset_ = 0;
-        dev_ = nullptr;
         return false;
     }
     stdlib::mem_set(entry_vector_, 0, (size_t)count_);
-
-    if (msi_maskable_)
-        msi_set_masked(true);
 
     if (!map_msi_device())
     {
@@ -93,9 +103,16 @@ bool MsixTable::setup_msi(Pci::DeviceInfo* dev)
         msi_ = false;
         count_ = 0;
         cap_offset_ = 0;
-        dev_ = nullptr;
         return false;
     }
+
+    /* Off, and one message, until a vector is enabled: firmware may have
+       left it otherwise */
+    control = (u16)(control & ~(MSI_CONTROL_ENABLE | MSI_CONTROL_MME_MASK));
+    pci.write_word(dev->bus, dev->slot, dev->func, (u16)(cap + MSI_CONTROL), control);
+
+    if (msi_maskable_)
+        msi_set_masked(true);
 
     klog(0, "MsixTable: MSI at cap 0x%lx of %02lx:%02lx.%lx, %s, %s", (ulong)cap, (ulong)dev->bus,
         (ulong)dev->slot, (ulong)dev->func, msi_64_ ? "64-bit" : "32-bit",

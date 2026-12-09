@@ -74,7 +74,7 @@ MsixTable::~MsixTable()
     {
         if (dev_)
         {
-            const u32 device_id = ((u32)dev_->bus << 8) | ((u32)dev_->slot << 3) | dev_->func;
+            const u32 device_id = requester_id();
             for (u16 i = 0; i < count_; i++)
             {
                 if (entry_vector_[i] != 0)
@@ -86,7 +86,7 @@ MsixTable::~MsixTable()
     }
     table_ = nullptr;
     count_ = 0;
-    dev_ = nullptr;
+    release_device();
     cap_offset_ = 0;
     pci_msix_enabled_ = false;
     msi_ = false;
@@ -96,8 +96,17 @@ MsixTable::~MsixTable()
    one event -- no ITS, or no room in it, and the device has no MSI */
 bool MsixTable::map_msi_device()
 {
-    const u32 device_id = ((u32)dev_->bus << 8) | ((u32)dev_->slot << 3) | dev_->func;
-    if (!Its::get_instance().map_device(device_id, count_))
+    const u32 device_id = requester_id();
+    /* ITTs stay mapped across a change from plain MSI to MSI-X. */
+    u32 events = count_;
+    if (msi_)
+    {
+        auto& pci = Pci::get_instance();
+        const u8 cap = pci.find_capability(dev_->bus, dev_->slot, dev_->func, PCI_CAP_ID_MSIX);
+        if (cap)
+            events = (pci.read_word(dev_->bus, dev_->slot, dev_->func, cap + 2) & 0x7FFu) + 1;
+    }
+    if (!Its::get_instance().map_device(device_id, events))
     {
         klog(0, "MsixTable(its): the ITS did not take dev 0x%lX, no MSI for it", (ulong)device_id);
         return false;
@@ -117,23 +126,22 @@ bool MsixTable::map_bar_for_table(Pci::DeviceInfo* dev, u8 bar, ulong offset_in_
         return false;
     }
 
-    ulong map_bytes = offset_in_bar + table_bytes;
-    map_bytes = (map_bytes + consts::PAGE_SIZE - 1) & ~(consts::PAGE_SIZE - 1);
-
-    ulong va = mm::PageTable::get_instance().map_mmio_region(phys_addr, map_bytes);
+    if (offset_in_bar > ~0UL - phys_addr)
+        return false;
+    const ulong table_phys = phys_addr + offset_in_bar;
+    const ulong in_page = table_phys % consts::PAGE_SIZE;
+    const ulong va = mm::PageTable::get_instance().map_mmio_region(table_phys - in_page, in_page + table_bytes);
     if (va == 0)
         return false;
 
-    table_ = (volatile u8*)(va + offset_in_bar);
+    table_ = (volatile u8*)(va + in_page);
     return true;
 }
 
 bool MsixTable::setup(Pci::DeviceInfo* dev, const ulong* mapped_bars)
 {
-    if (!dev || !dev->valid)
+    if (!claim_device(dev))
         return false;
-
-    dev_ = dev;
 
     auto& pci = Pci::get_instance();
     u8 cap = pci.find_capability(dev->bus, dev->slot, dev->func, PCI_CAP_ID_MSIX);
@@ -180,10 +188,8 @@ bool MsixTable::setup(Pci::DeviceInfo* dev, const ulong* mapped_bars)
        back ready, and each vector asked of it later sent the ITS a MAPTI for
        a device it had never been given -- a command error, on an ITS that
        then stalls its queue for every device after this one. */
-    u32 device_id = ((u32)dev->bus << 8) | ((u32)dev->slot << 3) | dev->func;
-    if (!Its::get_instance().map_device(device_id, count_))
+    if (!map_msi_device())
     {
-        klog(0, "MsixTable(its): the ITS did not take dev 0x%lX, no MSI-X for it", (ulong)device_id);
         mm::free(entry_vector_);
         entry_vector_ = nullptr;
         table_ = nullptr;
@@ -192,7 +198,7 @@ bool MsixTable::setup(Pci::DeviceInfo* dev, const ulong* mapped_bars)
     }
 
     klog(0, "MsixTable(its): %lu entries cap 0x%lX dev 0x%lX",
-        (ulong)count_, (ulong)cap, (ulong)device_id);
+        (ulong)count_, (ulong)cap, (ulong)requester_id());
     return true;
 }
 
@@ -214,7 +220,7 @@ u8 MsixTable::enable_vector(u16 index, InterruptHandler& handler)
 {
     if (!is_ready() || !dev_ || index >= count_ || cap_offset_ == 0)
         return 0;
-    u32 device_id = ((u32)dev_->bus << 8) | ((u32)dev_->slot << 3) | dev_->func;
+    u32 device_id = requester_id();
 
     if (entry_vector_[index] != 0)
     {
@@ -304,7 +310,7 @@ void MsixTable::disable_vector(u16 index)
     mask(index);
     if (msi_ && !msi_maskable_)
         msi_set_enabled(false);
-    const u32 device_id = ((u32)dev_->bus << 8) | ((u32)dev_->slot << 3) | dev_->func;
+    const u32 device_id = requester_id();
     Its::get_instance().park_event(device_id, index);
 }
 

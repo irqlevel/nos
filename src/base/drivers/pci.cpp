@@ -617,6 +617,7 @@ void Pci::scan()
                     d.valid = true;
                     d.kept = kernel::Parameters::get_instance().is_guest_pci((u16)bus, (u16)slot, (u16)function);
                     d.driven = false;
+                    d.msi_claimed = false;
                     if (d.kept)
                         klog(0, "pci: %02lx:%02lx.%lx kept for guests (guestpci=): no driver of the host's takes it",
                             (ulong)bus, (ulong)slot, (ulong)function);

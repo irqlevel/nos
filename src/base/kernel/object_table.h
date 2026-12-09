@@ -81,7 +81,7 @@ public:
     ObjectTable();
     ~ObjectTable();
 
-    ulong insert(Object *object);
+    bool insert(Object *object, ObjectId& id);
 
     void remove(ulong object_id);
 

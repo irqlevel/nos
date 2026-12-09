@@ -64,13 +64,15 @@ private:
     MsixTable& operator=(const MsixTable& other) = delete;
     MsixTable& operator=(MsixTable&& other) = delete;
 
+    bool claim_device(Pci::DeviceInfo* dev);
+    void release_device();
     bool map_bar_for_table(Pci::DeviceInfo* dev, u8 bar, ulong offset_in_bar, ulong table_bytes);
     u8 alloc_vector();
     static void free_vector(u8 vector);
     static void disable_legacy_intx(Pci::DeviceInfo* dev);
 
-    /* MSI (setup_msi): the arch's part of taking the device -- arm64 maps it
-       with the ITS for one event, x86 has nothing to do -- and the
+    /* MSI (setup_msi): the arch's part of taking the device -- an ITS mapping
+       on arm64, space for remapping handles on x86 -- and the
        capability's own fields, written in config space (drivers/msi.cpp,
        both arches). The message is written with MSI off or the entry
        masked; enabling turns INTx off, as MSI-X's does. */

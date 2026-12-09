@@ -958,12 +958,8 @@ bool TaskTable::insert(Task *task, Task::Func func)
     if (ModuleTable::get_instance().unloading_at(reinterpret_cast<ulong>(func)))
         return false;
 
-    ObjectId pid = task_object_table_.insert(task);
-    if (pid == INVALID_OBJECT_ID)
-    {
+    if (!task_object_table_.insert(task, task->pid_))
         return false;
-    }
-    task->pid_ = pid;
 
     task->get();
     BUG_ON(!task->table_list_entry_.is_empty());
@@ -1105,8 +1101,8 @@ bool sweep_module_tasks(ulong lo, ulong hi, const char* name)
             return true;
         if (get_boot_time() >= deadline)
         {
-            klog(0, "module: %s: %lu of its tasks still running after %lu s -- its image kept, not freed "
-                "under them", name, (ulong)left, WAIT_NS / consts::NANO_SECS_IN_SEC);
+            klog(0, "module: %s still unloading: %lu tasks running after a %lu s wait",
+                name, (ulong)left, WAIT_NS / consts::NANO_SECS_IN_SEC);
             return false;
         }
 

@@ -225,7 +225,7 @@ def make_mods(files):
     """An ext4 with the build's blkload.ko on it, made as every gate makes
     nos an ext4 (scripts/mkrootfs.sh: the features nos's driver mounts): None
     where it could be, what went wrong where not."""
-    ko = os.path.join(ROOT, "out", "x86_64", "modules", "blkload.ko")
+    ko = pt.module_path("x86_64", "blkload")
     if not os.path.exists(ko):
         return "no %s -- build the kernel first" % ko
     os.mkdir(files["modsdir"])

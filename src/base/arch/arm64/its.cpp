@@ -294,7 +294,7 @@ bool Its::wait_commands()
     /* Command processed when CREADR catches up to CWRITER */
     for (ulong spin = 0; spin < 1000000; spin++)
     {
-        if ((read64(its_base_ + GITS_CREADR) & ~0x1FULL) == cmd_write_off_)
+        if (read64(its_base_ + GITS_CREADR) == cmd_write_off_)
             return true;
         asm volatile("yield");
     }
@@ -347,43 +347,56 @@ void Its::cmd_sync(u64 rd_base)
 
 bool Its::map_device(u32 device_id, u32 num_events)
 {
-    if (!ready_)
+    if (!ready_ || num_events == 0 || static_cast<u64>(num_events) > (1ULL << event_id_bits_))
         return false;
 
-    for (u32 i = 0; i < MAX_DEVICES; i++)
-        if (devices_[i].used && devices_[i].device_id == device_id)
-            return true; /* already mapped */
-
-    u32 free = MAX_DEVICES;
-    for (u32 i = 0; i < MAX_DEVICES; i++)
-        if (!devices_[i].used) { free = i; break; }
-    if (free == MAX_DEVICES)
+    stdlib::AutoLock devices_lock(device_lock_);
+    DeviceEntry* entry = nullptr;
+    for (auto& device : devices_)
+    {
+        if (device.event_bits != 0 && device.device_id == device_id)
+        {
+            if (num_events > (1ULL << device.event_bits))
+                return false;
+            if (device.mapped)
+                return true;
+            entry = &device;
+            break;
+        }
+        if (entry == nullptr && device.event_bits == 0)
+            entry = &device;
+    }
+    if (entry == nullptr)
         return false;
 
-    /* ITT: num_events entries, itt_entry_size_ bytes each, 256-byte aligned */
-    u32 event_bits = 1;
-    while ((1u << event_bits) < num_events)
-        event_bits++;
-    if (event_bits < 1)
-        event_bits = 1;
+    if (entry->event_bits == 0)
+    {
+        u32 bits = 1;
+        while ((1ULL << bits) < num_events)
+            bits++;
+        const ulong bytes = stdlib::max<ulong>((1UL << bits) * itt_entry_size_, 256);
+        if (!alloc_zero_pages(bytes, &entry->itt_phys))
+            return false;
+        entry->event_bits = bits;
+        entry->device_id = device_id;
+    }
 
-    ulong itt_bytes = ((ulong)1 << event_bits) * itt_entry_size_;
-    if (itt_bytes < 256)
-        itt_bytes = 256;
-    ulong itt_phys;
-    ulong itt_va = alloc_zero_pages(itt_bytes, &itt_phys);
-    if (itt_va == 0)
-        return false;
-
-    cmd_mapd(device_id, itt_phys, event_bits, true);
-    cmd_sync(boot_rd_base_);
+    /* A timed-out batch still belongs to the ITS. Keep its ITT and wait
+       for the same SYNC on retry, without replacing the device mapping. */
+    stdlib::AutoLock commands(command_lock_);
     if (!wait_commands())
-        return false; /* the ITT allocation is leaked by design (never freed) */
-
-    devices_[free].device_id = device_id;
-    devices_[free].used = true;
+        return false;
+    if (!entry->submitted)
+    {
+        cmd_mapd(device_id, entry->itt_phys, entry->event_bits, true);
+        cmd_sync(boot_rd_base_);
+        entry->submitted = true;
+        if (!wait_commands())
+            return false;
+    }
+    entry->mapped = true;
     klog(0, "Its: mapped device 0x%lX itt 0x%lX eventbits %u",
-        (ulong)device_id, itt_phys, event_bits);
+        (ulong)device_id, entry->itt_phys, entry->event_bits);
     return true;
 }
 
@@ -433,14 +446,16 @@ u32 Its::map_event(u32 device_id, u32 event_id, InterruptHandler& handler,
     if (!ready_)
         return 0;
 
-    stdlib::AutoLock lock(event_lock_);
+    stdlib::AutoLock lock(command_lock_);
     for (u32 slot = 0; slot < next_lpi_; slot++)
     {
         LpiHandler& h = lpi_handlers_[slot];
         InterruptHandler* old = __atomic_load_n(&h.handler, __ATOMIC_ACQUIRE);
         if (h.device_id != device_id || h.event_id != event_id)
             continue;
-        if (old != &parked_lpi())
+        /* A null handler here is a submitted MAPTI whose SYNC timed out.
+           It owns this LPI. Publish the binding when the queue drains. */
+        if (old != &parked_lpi() && (old != nullptr || !wait_commands()))
             return 0;
         __atomic_store_n(&h.handler, &handler, __ATOMIC_RELEASE);
         msi_addr = its_phys_ + GITS_TRANSLATER;
@@ -448,6 +463,8 @@ u32 Its::map_event(u32 device_id, u32 event_id, InterruptHandler& handler,
         return event_id;
     }
 
+    if (!wait_commands())
+        return 0;
     u32 lpi = alloc_lpi();
     if (lpi == 0)
     {
@@ -458,8 +475,6 @@ u32 Its::map_event(u32 device_id, u32 event_id, InterruptHandler& handler,
     u32 slot = lpi - LPI_INT_ID_BASE;
     lpi_handlers_[slot].device_id = device_id;
     lpi_handlers_[slot].event_id = event_id;
-    __atomic_store_n(&lpi_handlers_[slot].handler, &handler, __ATOMIC_RELEASE);
-
     /* Enable this LPI in the config table + invalidate the cached copy */
     *reinterpret_cast<volatile u8*>(lpi_config_va_ + slot) = LPI_PRIORITY | 1;
     asm volatile("dsb sy" ::: "memory");
@@ -468,12 +483,8 @@ u32 Its::map_event(u32 device_id, u32 event_id, InterruptHandler& handler,
     cmd_inv(device_id, event_id);
     cmd_sync(boot_rd_base_);
     if (!wait_commands())
-    {
-        /* Don't hand the driver a dead interrupt: report failure (the
-           LPI id and config-table slot stay burned, which is fine) */
-        __atomic_store_n(&lpi_handlers_[slot].handler, static_cast<InterruptHandler*>(nullptr), __ATOMIC_RELEASE);
         return 0;
-    }
+    __atomic_store_n(&lpi_handlers_[slot].handler, &handler, __ATOMIC_RELEASE);
 
     /* The device DMA-writes the event_id to the ITS translate register; hand
        back its PHYSICAL address. (virt_to_phys can't resolve its_base_: it lives
@@ -489,7 +500,7 @@ u32 Its::map_event(u32 device_id, u32 event_id, InterruptHandler& handler,
 
 void Its::park_event(u32 device_id, u32 event_id)
 {
-    stdlib::AutoLock lock(event_lock_);
+    stdlib::AutoLock lock(command_lock_);
     for (u32 slot = 0; slot < next_lpi_; slot++)
     {
         LpiHandler& h = lpi_handlers_[slot];
@@ -504,7 +515,7 @@ void Its::park_event(u32 device_id, u32 event_id)
 
 bool Its::rebind_event(u32 device_id, u32 event_id, InterruptHandler& handler)
 {
-    stdlib::AutoLock lock(event_lock_);
+    stdlib::AutoLock lock(command_lock_);
     for (u32 slot = 0; slot < next_lpi_; slot++)
     {
         LpiHandler& h = lpi_handlers_[slot];

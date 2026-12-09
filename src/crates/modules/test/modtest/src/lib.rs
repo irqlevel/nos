@@ -142,9 +142,16 @@ fn left_task() {
     LEFT_TASK.store(2, Ordering::Release);
 }
 
-/// `modtest task`: the task started, seen running, and left.
-fn task(out: &mut Output) {
-    let Some(handle) = kcore::task::spawn("modtest-left", left_task) else {
+// Exercise a worker that needs longer than the loader's first ten-second wait.
+fn slow_left_task() {
+    left_task();
+    kcore::task::sleep_ms(15_000);
+    kcore::klog!(0, "modtest: slow task finished");
+}
+
+/// The task started, seen running, and left.
+fn task(out: &mut Output, entry: fn()) {
+    let Some(handle) = kcore::task::spawn("modtest-left", entry) else {
         let _ = writeln!(out, "modtest task: no task to be had");
         return;
     };
@@ -352,7 +359,11 @@ fn init(params: &kmod::Params, out: &mut Output) -> Result<Box<dyn kmod::Module>
             return;
         }
         if args.trim() == "task" {
-            task(out);
+            task(out, left_task);
+            return;
+        }
+        if args.trim() == "task slow" {
+            task(out, slow_left_task);
             return;
         }
         if args.trim() == "tcp" {

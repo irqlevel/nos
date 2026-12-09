@@ -11,7 +11,7 @@ ObjectTable::ObjectTable()
     }
 }
 
-ulong ObjectTable::insert(Object *object)
+bool ObjectTable::insert(Object *object, ObjectId& id)
 {
     object->get();
     {
@@ -20,13 +20,14 @@ ulong ObjectTable::insert(Object *object)
         {
             if (object_array_[object_id] == nullptr)
             {
+                id = object_id;
                 object_array_[object_id] = object;
-                return object_id;
+                return true;
             }
         }
     }
     object->put();
-    return INVALID_OBJECT_ID;
+    return false;
 }
 
 void ObjectTable::remove(ulong object_id)

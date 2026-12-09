@@ -2,6 +2,7 @@
 
 #include <include/types.h>
 #include <kernel/spin_lock.h>
+#include <kernel/mutex.h>
 
 namespace kernel
 {
@@ -98,7 +99,8 @@ private:
 
     /* LPI allocation + config table */
     static const u32 MAX_LPIS = 64;
-    SpinLock event_lock_;
+    /* Serializes command batches and LPI bindings; never taken by dispatch. */
+    SpinLock command_lock_;
     u32 next_lpi_ = 0;
     ulong lpi_config_va_ = 0;
 
@@ -118,8 +120,12 @@ private:
     struct DeviceEntry
     {
         u32 device_id;
-        bool used;
+        u32 event_bits;  /* zero until the ITT has been allocated */
+        ulong itt_phys;
+        bool submitted;
+        bool mapped;
     };
+    Mutex device_lock_; /* setup context, held across ITT allocation */
     DeviceEntry devices_[MAX_DEVICES];
 };
 

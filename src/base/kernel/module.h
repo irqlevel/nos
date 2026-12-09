@@ -191,7 +191,7 @@ private:
 
     /* A module made Unloading taken down, its exit run if it has an
        instance (live), and freed: the order is module.cpp's */
-    void take_down(LoadedModule* module, bool live);
+    bool take_down(LoadedModule* module, bool live);
 
     /* Guards List and each module's phase. Held only for a lookup or a
        change of phase: never across a module's init or exit, an allocation,

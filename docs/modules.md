@@ -298,7 +298,12 @@ one order (`ModuleTable::take_down`), whatever module it is:
    by a file, a port taken and NAT busy for the uptime, and the module's
    next load refused the lot;
 
-and only then are its pages unmapped and freed. `rmmod` must not be run from
+A task still running after ten seconds keeps the normal unload job waiting.
+Its image and name stay listed as unloading, with registration closed. Once
+the task exits, the same job finishes cleanup. At shutdown the kernel can
+leave a stalled module in that state and continue shutting down.
+
+Only then, after cleanup, are its pages unmapped and freed. `rmmod` must not be run from
 the module's own command, which would wait for itself.
 
 Loads and unloads run in task context: a module's init and exit may sleep,

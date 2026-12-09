@@ -1192,10 +1192,10 @@ void ModuleTable::remove(LoadedModule* module)
       and left open -- a TCP listener or connection and NAT
       (rust_net_close_range), a device queue and a claim, an image and a
       file, an event -- closed (rust_*_module_gone);
-   and then it is off the list and its code freed -- or, with a task of it
-   still running, kept and said, as freed it would be run in. An init that
+   then its name is released and its code freed. During halt an image
+   with a task still running stays listed as Unloading. An init that
    failed has no instance: steps 2 and 4 are not its. */
-void ModuleTable::take_down(LoadedModule* module, bool live)
+bool ModuleTable::take_down(LoadedModule* module, bool live)
 {
     const ulong lo = module->image.base;
     const ulong hi = lo + module->image_size;
@@ -1223,7 +1223,18 @@ void ModuleTable::take_down(LoadedModule* module, bool live)
        code. */
     rust_net_close_range(lo, hi, module->name, len);
     sweep_module_slots(lo, hi, module->name);
-    const bool tasks_gone = sweep_module_tasks(lo, hi, module->name);
+    while (!sweep_module_tasks(lo, hi, module->name))
+    {
+        /* The shell job can keep waiting. During halt keep the image and
+           the Unloading entry together, with registration still closed. */
+        const ulong flags = lock_.lock_irq_save();
+        const bool halting = halting_;
+        if (halting)
+            images_kept_++;
+        lock_.unlock_irq_restore(flags);
+        if (halting)
+            return false;
+    }
     /* Registration was closed before the sweep. A concurrent unregister
        may already have cleared its slot's handler while an IRQ still has
        the old callback on its stack. Wait out those contexts before the
@@ -1237,14 +1248,8 @@ void ModuleTable::take_down(LoadedModule* module, bool live)
     rust_events_module_gone(module->name, len);
 
     remove(module);
-    if (tasks_gone)
-    {
-        release_module(module);
-        return;
-    }
-    const ulong flags = lock_.lock_irq_save();
-    images_kept_++;
-    lock_.unlock_irq_restore(flags);
+    release_module(module);
+    return true;
 }
 
 ulong ModuleTable::images_kept()
@@ -1422,7 +1427,11 @@ stdlib::Error ModuleTable::unload(const char* name, stdlib::Printer& out)
     }
 
     /* Nothing is held meanwhile: this may take a while */
-    take_down(module, true);
+    if (!take_down(module, true))
+    {
+        out.printf("module: %s still unloading: tasks remain at shutdown\n", name);
+        return make_error(stdlib::Error::INVALID_STATE);
+    }
 
     klog(0, "module: %s unloaded", name);
     out.printf("module: %s unloaded\n", name);
@@ -1462,8 +1471,10 @@ void ModuleTable::unload_all()
         {
             char name[NAME_LEN_MAX + 1];
             stdlib::mem_cpy(name, module->name, sizeof(name));
-            take_down(module, true);
-            klog(0, "module: %s unloaded", name);
+            if (take_down(module, true))
+                klog(0, "module: %s unloaded", name);
+            else
+                klog(0, "module: %s still unloading: tasks remain at shutdown", name);
             continue;
         }
 

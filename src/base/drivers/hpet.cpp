@@ -63,6 +63,12 @@ bool Hpet::setup()
     period_fs_ = gcap >> GCAP_PERIOD_SHIFT;
     ulong num_timers = (ulong)((gcap & GCAP_NUM_TIM_MASK) >> GCAP_NUM_TIM_SHIFT) + 1;
 
+    /* Firmware may have left timer 0 in place of the PIT on IRQ 0.
+       Give the line back before any capability check can select the PIT. */
+    u64 conf = read_reg(REG_GEN_CONF);
+    conf &= ~(CONF_ENABLE_CNF | CONF_LEG_RT_CNF);
+    write_reg(REG_GEN_CONF, conf);
+
     /* get_time assumes a full-width 64-bit main counter. A 32-bit counter
        (COUNT_SIZE_CAP == 0) wraps ~every 43s and breaks TSC calibration and
        the get_boot_time fallback. Use the PIT on hardware with a 32-bit counter. */
@@ -97,11 +103,6 @@ bool Hpet::setup()
         mmio_ = nullptr;
         return false;
     }
-
-    /* Disable counter while we configure */
-    u64 conf = read_reg(REG_GEN_CONF);
-    conf &= ~CONF_ENABLE_CNF;
-    write_reg(REG_GEN_CONF, conf);
 
     /* Reset main counter to 0 */
     write_reg(REG_MAIN_CNT, 0);

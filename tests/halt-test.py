@@ -142,6 +142,36 @@ def main():
                         loaded):
             return 1
 
+        # A normal unload stays listed through the task sweep's timeout,
+        # then finishes in the original job, so the name can be loaded again.
+        if not pt.check("the slow module task started", "left running" in sh.run("modtest task slow")):
+            return 1
+        if not pt.check("its unload continues in the background", "background" in sh.run("rmmod modtest")):
+            return 1
+        refused = sh.run("insmod /modtest.ko")
+        pt.check("the old image keeps its name", "modtest is being unloaded" in refused, refused)
+
+        # An active console keeps klog output in dmesg.
+        def wait_module_log(marker):
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if marker in sh.run("dmesg 40 modtest"):
+                    return True
+                time.sleep(0.5)
+            return False
+
+        if not pt.check("the loader waited for the slow task", wait_module_log("modtest still unloading")):
+            return 1
+        pending = sh.run("lsmod")
+        pt.check("the module is listed as unloading", any("modtest" in line and "unloading" in line
+                 for line in pending.splitlines()), pending)
+        if not pt.check("the original unload completes", wait_module_log("rmmod modtest, done in the background")):
+            return 1
+        pt.check("the task finished before the unload", "modtest: slow task finished" in sh.run("dmesg 40 modtest")
+                 and "modtest" not in sh.run("lsmod"))
+        if not pt.check("the name can be loaded again", "modtest loaded" in sh.run("insmod /modtest.ko")):
+            return 1
+
         # The console's shell into a call that only modtest's stop ends
         p.stdin.write(b"\nmodtest hold\n")
         p.stdin.flush()

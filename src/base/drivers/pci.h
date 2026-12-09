@@ -33,6 +33,8 @@ public:
         /* A driver of the host's has taken it (take): a guest is given it
            no more. An atomic: set by a driver's probe, read by hv's. */
         bool driven;
+        /* Held by one MSI or MSI-X table through its final hardware update. */
+        bool msi_claimed;
     };
 
     void dump(stdlib::Printer& printer);
