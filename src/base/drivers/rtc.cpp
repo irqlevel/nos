@@ -129,7 +129,12 @@ ulong Rtc::to_unix_epoch(const RtcTime& t)
         0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334
     };
 
-    if (t.year < UNIX_EPOCH_YEAR || t.month < 1 || t.month > MONTHS_PER_YEAR || t.day < 1)
+    static const u8 DAYS_IN_MONTH[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (t.year < UNIX_EPOCH_YEAR || t.month < 1 || t.month > MONTHS_PER_YEAR || t.day < 1 ||
+        t.hour >= 24 || t.minute >= 60 || t.second >= 60)
+        return 0;
+    const bool leap = (t.year % 4 == 0 && t.year % 100 != 0) || t.year % 400 == 0;
+    if (t.day > DAYS_IN_MONTH[t.month - 1] + (t.month == 2 && leap))
         return 0;
 
     ulong y = t.year;

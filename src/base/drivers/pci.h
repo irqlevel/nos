@@ -64,6 +64,9 @@ public:
     ulong get_extended_bus_count() const { return extended_buses_; }
 
     u32 get_bar(u16 bus, u16 slot, u16 func, u8 bar);
+    /* Probe a memory BAR with decoding paused, restoring config before
+       releasing the lock. Only use during device setup. */
+    bool probe_mmio_bar(const DeviceInfo& dev, u8 bar, ulong& base, ulong& size);
     u8 get_interrupt_line(u16 bus, u16 slot, u16 func);
     u8 get_interrupt_pin(u16 bus, u16 slot, u16 func);
     /* Bus mastering on, for a driver of the host's: the function taken

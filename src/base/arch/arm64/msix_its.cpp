@@ -108,20 +108,14 @@ bool MsixTable::map_msi_device()
 bool MsixTable::map_bar_for_table(Pci::DeviceInfo* dev, u8 bar, ulong offset_in_bar,
     ulong table_bytes)
 {
-    if (bar >= 6)
+    ulong phys_addr, bar_size;
+    if (!Pci::get_instance().probe_mmio_bar(*dev, bar, phys_addr, bar_size))
         return false;
-
-    auto& pci = Pci::get_instance();
-    u32 bar_val = pci.get_bar(dev->bus, dev->slot, dev->func, bar);
-    if (bar_val & 1)
+    if (offset_in_bar > bar_size || table_bytes > bar_size - offset_in_bar)
+    {
+        klog(0, "MsixTable(its): table past BAR end");
         return false;
-
-    ulong phys_addr = bar_val & ~0xFUL;
-    bool is64 = ((bar_val & 0x6) == 0x4) && (bar + 1 < 6);
-    if (is64)
-        phys_addr |= ((ulong)pci.get_bar(dev->bus, dev->slot, dev->func, (u8)(bar + 1)) << 32);
-    if (phys_addr == 0)
-        return false;
+    }
 
     ulong map_bytes = offset_in_bar + table_bytes;
     map_bytes = (map_bytes + consts::PAGE_SIZE - 1) & ~(consts::PAGE_SIZE - 1);
@@ -164,20 +158,10 @@ bool MsixTable::setup(Pci::DeviceInfo* dev, const ulong* mapped_bars)
         return false;
     stdlib::mem_set(entry_vector_, 0, (size_t)count_);
 
-    bool mapped = false;
-    if (mapped_bars && bir < 6 && mapped_bars[bir] != 0)
-    {
-        /* The driver's mapping of the BAR, where the table is inside what
-           it mapped (drivers/msix.cpp). A span of 0 is the arch's premapped
-           device window, which is mapped whole. */
-        const ulong span = mm::PageTable::get_instance().mmio_mapped_span(mapped_bars[bir]);
-        if (span == 0 || (off_in_bar <= span && table_bytes <= span - off_in_bar))
-        {
-            table_ = (volatile u8*)(mapped_bars[bir] + off_in_bar);
-            mapped = true;
-        }
-    }
-    if (!mapped && !map_bar_for_table(dev, bir, off_in_bar, table_bytes))
+    /* PageTable reuses a compatible existing mapping; only BAR size
+       validation can establish the device's actual resource boundary. */
+    (void)mapped_bars;
+    if (!map_bar_for_table(dev, bir, off_in_bar, table_bytes))
     {
         mm::free(entry_vector_);
         entry_vector_ = nullptr;

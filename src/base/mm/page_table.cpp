@@ -2555,14 +2555,13 @@ ulong PageTable::map_mmio_region(ulong phys_addr, ulong size_bytes, MmioCachePol
     if (pages == 0)
         pages = 1;
 
-    ulong va = 0;
+    stdlib::AutoLock mapping_lock(mmio_map_lock_);
+    ulong va;
     {
         stdlib::AutoLock lock(lock_);
-
         if (root_ == 0)
             return 0;
 
-        /* Mapped already, all of it and as asked: that mapping */
         for (ulong i = 0; i < mmio_mapping_count_; i++)
         {
             const MmioMapping& m = mmio_mappings_[i];
@@ -2573,43 +2572,36 @@ ulong PageTable::map_mmio_region(ulong phys_addr, ulong size_bytes, MmioCachePol
                 return m.va + (phys_addr - m.phys);
         }
 
-        /* Its pages and one more, left unmapped. The addresses are taken
-           whether or not all of it is then mapped: nobody is handed them
-           again, so no later mapping finds a leaf of this one in its way. */
         const ulong left = MMIO_WINDOW + TOP_ENTRY_SPAN - mmio_next_;
         if (pages >= left / consts::PAGE_SIZE)
             return 0;
         va = mmio_next_;
-        mmio_next_ += (pages + 1) * consts::PAGE_SIZE;
     }
 
-    /* An L1 table's worth under the lock at a time: a framebuffer is tens of
-       thousands of pages, and the lock keeps interrupts off */
-    for (ulong done = 0; done < pages;)
+    /* The range is private until the whole mapping succeeds. Empty page
+       tables created during a failed attempt remain available for the next
+       allocation at this same VA. MMIO leaves have no Page references. */
+    ulong done = 0;
+    while (done < pages)
     {
         stdlib::AutoLock lock(lock_);
-
         const ulong page_va = va + done * consts::PAGE_SIZE;
         PtePage* l1_page = walk_to_l1_locked(page_va, true);
         if (l1_page == nullptr)
-            return 0;
+            break;
 
         for (ulong l1_index = Pte::l1_index(page_va);
             done < pages && l1_index < stdlib::array_size(l1_page->entry); done++, l1_index++)
         {
             Pte* l1_entry = &l1_page->entry[l1_index];
-            /* The window's addresses are handed out once each */
             BUG_ON(l1_entry->present());
 
-            /* Built aside and stored whole, so the walker never sees half
-               of it */
             Pte e;
             e.set_address(phys_addr + done * consts::PAGE_SIZE);
             if (write_combining)
                 e.set_write_combining();
             else
-                e.set_cache_disabled();   /* device memory: uncached */
-            /* Nothing is ever executed out of MMIO */
+                e.set_cache_disabled();
             e.set_no_execute();
             e.set_writable();
             e.set_present();
@@ -2618,21 +2610,35 @@ ulong PageTable::map_mmio_region(ulong phys_addr, ulong size_bytes, MmioCachePol
         tmp_unmap_page((ulong)l1_page);
     }
 
-    /* Not present before, so no TLB holds anything of them: only the stores
-       to make the walker's */
-    hal::pte_made_valid();
-
+    if (done != pages)
     {
-        stdlib::AutoLock lock(lock_);
-
-        if (mmio_mapping_count_ < MMIO_MAPPINGS_MAX)
+        for (ulong undone = 0; undone < done;)
         {
-            MmioMapping& m = mmio_mappings_[mmio_mapping_count_++];
-            m.phys = phys_addr;
-            m.pages = pages;
-            m.va = va;
-            m.write_combining = write_combining;
+            stdlib::AutoLock lock(lock_);
+            const ulong page_va = va + undone * consts::PAGE_SIZE;
+            PtePage* l1_page = walk_to_l1_locked(page_va, false);
+            if (l1_page == nullptr)
+                PANIC("mm: cannot roll back private MMIO mapping at 0x%lX", page_va);
+            for (ulong index = Pte::l1_index(page_va);
+                undone < done && index < stdlib::array_size(l1_page->entry); index++, undone++)
+                l1_page->entry[index].clear();
+            tmp_unmap_page((ulong)l1_page);
         }
+        hal::pte_made_valid();
+        return 0;
+    }
+
+    hal::pte_made_valid();
+    stdlib::AutoLock lock(lock_);
+    mmio_next_ += (pages + 1) * consts::PAGE_SIZE;
+
+    if (mmio_mapping_count_ < MMIO_MAPPINGS_MAX)
+    {
+        MmioMapping& m = mmio_mappings_[mmio_mapping_count_++];
+        m.phys = phys_addr;
+        m.pages = pages;
+        m.va = va;
+        m.write_combining = write_combining;
     }
 
     return va;

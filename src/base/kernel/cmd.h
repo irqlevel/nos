@@ -135,6 +135,12 @@ private:
        and again */
     static const ulong DYNAMIC_REPORT_NS = 10 * consts::NANO_SECS_IN_SEC;
 
+    struct DynamicCall
+    {
+        Task* task;
+        DynamicCall* next;
+    };
+
     struct DynamicCmd
     {
         ulong handle;       /* 0: the slot is free */
@@ -143,7 +149,7 @@ private:
         DynamicHandler handler;
         void* ctx;
         ulong running;      /* calls in progress */
-        ulong caller;       /* the pid of the task the latest of them began on */
+        DynamicCall* calls; /* active calls, newest first, under dynamic_lock_ */
         bool removing;      /* no call may start */
     };
 

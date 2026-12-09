@@ -3,6 +3,7 @@
 #include <lib/stdlib.h>
 #include <lib/printer.h>
 #include <kernel/spin_lock.h>
+#include <kernel/mutex.h>
 #include <kernel/panic.h>
 #include <hal/pte.h>
 
@@ -211,6 +212,7 @@ public:
     };
 
     /* Map a physical MMIO range into kernel virtual space.
+       Called during single-CPU boot or from task context.
        phys_addr must be page-aligned.
        Returns kernel virtual address, or 0 on failure.
 
@@ -713,9 +715,9 @@ private:
     static_assert(MMIO_WINDOW + TOP_ENTRY_SPAN <= HUGE_POOL_WINDOW, "the two windows apart");
     static_assert(IMAGE_ENTRY_END % TOP_ENTRY_SPAN == 0, "the image's entry ends where the next starts");
     static_assert(IMAGE_ENTRY_END <= MMIO_WINDOW, "the windows above the image's entry");
-    /* The window's next address (map_mmio_region): only ever forward, under
-       Lock. What a mapping cut short for want of a table leaves mapped
-       stays, where nothing reaches it. */
+    /* Serialize MMIO transactions without holding IRQs off across a large
+       range. The cursor advances only after all leaves are installed. */
+    Mutex mmio_map_lock_;
     ulong mmio_next_;
     /* What is mapped there, for the same range asked for again: under Lock.
        A machine has a few dozen -- a BAR or two a device, the HPET, the

@@ -22,7 +22,7 @@ public:
     }
 
     static void early_init(ulong virt_base);
-    static void put_char(char c);
+    static bool put_char(char c);
 
     /* Serialized against concurrent CPUs; IRQs off while held */
     static void print_string(const char* s);

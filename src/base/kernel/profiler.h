@@ -48,7 +48,7 @@ public:
     static const ulong MAX_DEPTH = 8;
 
     /* Cheap enough to call from every tick: one read of a flag. */
-    bool is_active() { return active_; }
+    bool is_active() { return __atomic_load_n(&active_, __ATOMIC_ACQUIRE); }
 
     /* Called from the per-CPU tick, interrupts already off. Arms and disarms
        this CPU's performance counter, and takes the sample itself when there
@@ -117,7 +117,7 @@ private:
 
     bool allocate();
 
-    volatile bool active_;
+    bool active_;
 
     /* A run has an owner: taken by start(), given back by finish() */
     Atomic owned_;

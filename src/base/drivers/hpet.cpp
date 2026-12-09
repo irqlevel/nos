@@ -65,9 +65,13 @@ bool Hpet::setup()
 
     /* get_time assumes a full-width 64-bit main counter. A 32-bit counter
        (COUNT_SIZE_CAP == 0) wraps ~every 43s and breaks TSC calibration and
-       the get_boot_time fallback. QEMU's HPET is 64-bit; warn on anything else. */
+       the get_boot_time fallback. Use the PIT on hardware with a 32-bit counter. */
     if (!(gcap & GCAP_COUNT_SIZE_CAP))
-        klog(0, "HPET: 32-bit main counter -- timekeeping wraps ~43s (unsupported hardware)");
+    {
+        klog(0, "HPET: 32-bit main counter, using PIT");
+        mmio_ = nullptr;
+        return false;
+    }
 
     if (period_fs_ == 0 || period_fs_ > 0x05F5E100ULL /* 100 ns max per spec */)
     {

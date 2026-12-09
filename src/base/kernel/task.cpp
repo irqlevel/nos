@@ -12,6 +12,7 @@
 #include "mutex.h"
 #include "stack_trace.h"
 #include "symtab.h"
+#include "module.h"
 #include "tracepoint.h"
 #include <mm/new.h>
 #include <mm/page_table.h>
@@ -621,14 +622,15 @@ bool Task::prepare_start(Func func, void* ctx)
         return false;
     }
 
-    if (!TaskTable::get_instance().insert(this))
+    function_ = func;
+    ctx_ = ctx;
+    if (!TaskTable::get_instance().insert(this, func))
     {
+        function_ = nullptr;
+        ctx_ = nullptr;
         free_stack();
         return false;
     }
-
-    function_ = func;
-    ctx_ = ctx;
 
     return true;
 }
@@ -948,8 +950,14 @@ TaskTable::~TaskTable()
     }
 }
 
-bool TaskTable::insert(Task *task)
+bool TaskTable::insert(Task *task, Task::Func func)
 {
+    size_t i = stdlib::hash_ptr(task) % stdlib::array_size(task_list_);
+    stdlib::AutoLock lock(lock_[i]);
+
+    if (ModuleTable::get_instance().unloading_at(reinterpret_cast<ulong>(func)))
+        return false;
+
     ObjectId pid = task_object_table_.insert(task);
     if (pid == INVALID_OBJECT_ID)
     {
@@ -958,9 +966,6 @@ bool TaskTable::insert(Task *task)
     task->pid_ = pid;
 
     task->get();
-    size_t i = stdlib::hash_ptr(task) % stdlib::array_size(task_list_);
-    stdlib::AutoLock lock(lock_[i]);
-
     BUG_ON(!task->table_list_entry_.is_empty());
     task_list_[i].insert_tail(&task->table_list_entry_);
 
@@ -1027,9 +1032,10 @@ bool Task::entry_in(ulong lo, ulong hi)
     return entry >= lo && entry < hi;
 }
 
-size_t TaskTable::running_in(ulong lo, ulong hi, ulong* pids, size_t max)
+size_t TaskTable::stop_running_in(ulong lo, ulong hi, Task** tasks, size_t max)
 {
     size_t n = 0;
+    size_t named = 0;
     for (size_t i = 0; i < stdlib::array_size(task_list_); i++)
     {
         stdlib::AutoLock lock(lock_[i]);
@@ -1049,8 +1055,15 @@ size_t TaskTable::running_in(ulong lo, ulong hi, ulong* pids, size_t max)
             Task* task = CONTAINING_RECORD(curr_entry, Task, table_list_entry_);
             if (task->state_.get() == Task::STATE_EXITED || !task->entry_in(lo, hi))
                 continue;
-            if (n < max)
-                pids[n] = task->pid_;
+            if (!task->is_stopping())
+            {
+                task->set_stopping();
+                if (named < max)
+                {
+                    task->get();
+                    tasks[named++] = task;
+                }
+            }
             n++;
         }
     }
@@ -1069,19 +1082,25 @@ size_t TaskTable::running_in(ulong lo, ulong hi, ulong* pids, size_t max)
    an unload is, from a task, with no lock held. */
 bool sweep_module_tasks(ulong lo, ulong hi, const char* name)
 {
-    /* How many are named and asked at a time: a scan again asks the rest */
+    /* Report a bounded number of tasks, but ask every task in each scan. */
     static const size_t ASKED_MAX = 8;
     static const ulong WAIT_NS = 10 * consts::NANO_SECS_IN_SEC;
     static const ulong POLL_NS = 10 * consts::NANO_SECS_IN_MS;
 
     auto& table = TaskTable::get_instance();
-    ulong pids[ASKED_MAX];
     const stdlib::Time deadline = get_boot_time() + stdlib::Time(WAIT_NS);
-    bool said = false;
 
     for (;;)
     {
-        const size_t left = table.running_in(lo, hi, pids, ASKED_MAX);
+        Task* tasks[ASKED_MAX] = {};
+        const size_t left = table.stop_running_in(lo, hi, tasks, ASKED_MAX);
+        for (Task* task : tasks)
+        {
+            if (task == nullptr)
+                break;
+            klog(0, "module: %s left task %lu (%s) running: asked to stop", name, task->pid_, task->get_name());
+            task->put();
+        }
         if (left == 0)
             return true;
         if (get_boot_time() >= deadline)
@@ -1091,16 +1110,6 @@ bool sweep_module_tasks(ulong lo, ulong hi, const char* name)
             return false;
         }
 
-        for (size_t i = 0; i < left && i < ASKED_MAX; i++)
-        {
-            ObjectPtr<Task> task(table.lookup(pids[i]));
-            if (!task)
-                continue;
-            if (!said)
-                klog(0, "module: %s left task %lu (%s) running: asked to stop", name, pids[i], task->get_name());
-            task->set_stopping();
-        }
-        said = true;
         sleep(POLL_NS);
     }
 }

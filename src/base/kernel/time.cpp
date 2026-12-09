@@ -150,7 +150,12 @@ void time_init()
     RtcTime rtc;
     if (Rtc::get_instance().read_time(rtc))
     {
-        rtc_epoch_secs = Rtc::to_unix_epoch(rtc) - get_boot_time().get_secs();
+        const ulong epoch = Rtc::to_unix_epoch(rtc);
+        const ulong uptime = get_boot_time().get_secs();
+        if (epoch > uptime)
+            rtc_epoch_secs = epoch - uptime;
+        else
+            klog(0, "Time: invalid RTC date");
         klog(0, "Time: RTC epoch %lu", rtc_epoch_secs);
     }
 

@@ -2223,13 +2223,6 @@ static const ulong SCRIPT_TAG = 'Rc  ';
 static char* read_script(const char* path, ulong& size, bool& whole, stdlib::Printer& out)
 {
     const ulong path_len = stdlib::str_len(path);
-    const long total = kernel_file_size(path, path_len);
-    if (total < 0)
-    {
-        out.printf("rc: cannot open %s\n", path);
-        return nullptr;
-    }
-
     char* text = static_cast<char*>(mm::alloc(SCRIPT_SIZE_MAX + 1, SCRIPT_TAG));
     if (text == nullptr)
     {
@@ -2237,7 +2230,7 @@ static char* read_script(const char* path, ulong& size, bool& whole, stdlib::Pri
         return nullptr;
     }
 
-    const long got = kernel_file_read(path, path_len, text, SCRIPT_SIZE_MAX);
+    const long got = kernel_file_read(path, path_len, text, SCRIPT_SIZE_MAX + 1);
     if (got < 0)
     {
         mm::free(text);
@@ -2245,14 +2238,14 @@ static char* read_script(const char* path, ulong& size, bool& whole, stdlib::Pri
         return nullptr;
     }
     size = (ulong)got;
-    whole = ((ulong)total <= size);
+    whole = (size <= SCRIPT_SIZE_MAX);
     if (!whole)
     {
-        ulong keep = size;
+        ulong keep = SCRIPT_SIZE_MAX;
         while (keep > 0 && text[keep - 1] != '\n')
             keep--;
-        out.printf("rc: %s is %lu bytes; only its whole lines in the first %lu are read\n",
-            path, total, size);
+        out.printf("rc: %s exceeds %lu bytes; only whole lines within the limit are read\n",
+            path, SCRIPT_SIZE_MAX);
         size = keep;
     }
 
@@ -2491,14 +2484,6 @@ static bool rc_rewrite(ulong skip, const char* add, stdlib::Printer& con)
     }
 
     ulong add_len = (add != nullptr) ? stdlib::str_len(add) : 0;
-    if (size + add_len + 1 > SCRIPT_SIZE_MAX)
-    {
-        if (old != nullptr)
-            mm::free(old);
-        con.printf("rc: %s would pass %lu bytes\n", RC_PATH, SCRIPT_SIZE_MAX);
-        return false;
-    }
-
     char* text = static_cast<char*>(mm::alloc(SCRIPT_SIZE_MAX + 1, SCRIPT_TAG));
     if (text == nullptr)
     {
@@ -2521,6 +2506,13 @@ static bool rc_rewrite(ulong skip, const char* add, stdlib::Printer& con)
             number++;
             if (number == skip)
                 continue;
+            if (len >= SCRIPT_SIZE_MAX - pos)
+            {
+                mm::free(old);
+                mm::free(text);
+                con.printf("rc: %s would pass %lu bytes\n", RC_PATH, SCRIPT_SIZE_MAX);
+                return false;
+            }
             stdlib::mem_cpy(text + pos, line, len);
             pos += len;
             text[pos++] = '\n';
@@ -2529,21 +2521,15 @@ static bool rc_rewrite(ulong skip, const char* add, stdlib::Printer& con)
     }
     if (add_len != 0)
     {
+        if (add_len >= SCRIPT_SIZE_MAX - pos)
+        {
+            mm::free(text);
+            con.printf("rc: %s would pass %lu bytes\n", RC_PATH, SCRIPT_SIZE_MAX);
+            return false;
+        }
         stdlib::mem_cpy(text + pos, add, add_len);
         pos += add_len;
         text[pos++] = '\n';
-    }
-
-    /* Held to the limit as it is written, not as it was read: a last line
-       that had no newline has one now, a byte the look above did not count.
-       At the limit that byte was written -- within the buffer, which has
-       one to spare -- and left a script one byte longer than `rc` will
-       read whole, which no `rc add` or `rc del` would touch again. */
-    if (pos > SCRIPT_SIZE_MAX)
-    {
-        mm::free(text);
-        con.printf("rc: %s would pass %lu bytes\n", RC_PATH, SCRIPT_SIZE_MAX);
-        return false;
     }
 
     bool ok = kernel_file_write(RC_PATH, stdlib::str_len(RC_PATH), text, pos) == 0;
@@ -2737,9 +2723,9 @@ bool Cmd::dispatch_dynamic(const char* cmd, stdlib::Printer& out)
     void* ctx = nullptr;
     const char* args = "";
     ulong slot = 0;
-    /* Who calls, for what an unload waiting on the call says (drain_range) */
-    Task* task = Task::try_get_current_task();
-    const ulong caller = (task != nullptr) ? task->pid_ : 0;
+    /* A stack record for each invocation, including nested calls. It stays
+       linked until the handler returns. */
+    DynamicCall call = {Task::try_get_current_task(), nullptr};
 
     {
         stdlib::AutoLock lock(dynamic_lock_);
@@ -2757,8 +2743,9 @@ bool Cmd::dispatch_dynamic(const char* cmd, stdlib::Printer& out)
             else
                 continue;
 
+            call.next = entry.calls;
+            entry.calls = &call;
             entry.running++;
-            entry.caller = caller;
             handler = entry.handler;
             ctx = entry.ctx;
             slot = i;
@@ -2775,7 +2762,15 @@ bool Cmd::dispatch_dynamic(const char* cmd, stdlib::Printer& out)
     handler(ctx, args, stdlib::str_len(args), &out);
 
     stdlib::AutoLock lock(dynamic_lock_);
-    dynamic_[slot].running--;
+    DynamicCmd& entry = dynamic_[slot];
+    DynamicCall** link = &entry.calls;
+    while (*link != &call)
+    {
+        BUG_ON(*link == nullptr);
+        link = &(*link)->next;
+    }
+    *link = call.next;
+    entry.running--;
     return true;
 }
 
@@ -2849,7 +2844,7 @@ ulong Cmd::register_dynamic(const char* name, ulong name_len, const char* help, 
     entry->handler = handler;
     entry->ctx = ctx;
     entry->running = 0;
-    entry->caller = 0;
+    entry->calls = nullptr;
     entry->removing = false;
     dynamic_generation_++;
     entry->handle = (dynamic_generation_ << DYNAMIC_SLOT_BITS) | (slot + 1);
@@ -2864,17 +2859,15 @@ void Cmd::unregister_dynamic(ulong handle)
 
     DynamicCmd& entry = dynamic_[index - 1];
     Task* me = Task::try_get_current_task();
-    const ulong my_pid = (me != nullptr) ? me->pid_ : 0;
     {
         stdlib::AutoLock lock(dynamic_lock_);
         if (entry.handle != handle)
             return;
-        /* The one call running began on this task, which is here: the
-           handler is dropping its own command, and the wait below would be
-           for itself, for good and without a word. Said as the bus's
-           unregister says it (layers/mgmt). */
-        if (my_pid != 0 && entry.running == 1 && entry.caller == my_pid)
-            PANIC("cmd: %s unregistered from its own handler: the unregister would wait for itself", entry.name);
+        for (DynamicCall* call = entry.calls; call != nullptr; call = call->next)
+        {
+            if (me != nullptr && call->task == me)
+                PANIC("cmd: %s unregistered from its own handler: the unregister would wait for itself", entry.name);
+        }
         entry.removing = true;
     }
 
@@ -2887,6 +2880,7 @@ void Cmd::unregister_dynamic(ulong handle)
     {
         ulong running = 0;
         ulong caller = 0;
+        char name[DYNAMIC_NAME_MAX + 1];
         {
             stdlib::AutoLock lock(dynamic_lock_);
 
@@ -2901,7 +2895,8 @@ void Cmd::unregister_dynamic(ulong handle)
                 return;
             }
             running = entry.running;
-            caller = entry.caller;
+            caller = entry.calls->task != nullptr ? entry.calls->task->pid_ : 0;
+            stdlib::mem_cpy(name, entry.name, sizeof(name));
         }
         sleep(DYNAMIC_POLL_NS);
 
@@ -2909,7 +2904,7 @@ void Cmd::unregister_dynamic(ulong handle)
         if (now - said_at >= DYNAMIC_REPORT_NS)
         {
             said_at = now;
-            klog(0, "cmd: %s: its unregister has waited %lu s for %lu call(s), the latest on pid %lu", entry.name,
+            klog(0, "cmd: %s: its unregister has waited %lu s for %lu call(s), the latest on pid %lu", name,
                 (now - from) / consts::NANO_SECS_IN_SEC, running, caller);
         }
     }
@@ -2955,7 +2950,7 @@ void Cmd::count_draining(ulong lo, ulong hi, Draining& d)
         if (d.named < Draining::NAMED_MAX)
         {
             stdlib::mem_cpy(d.names[d.named], entry.name, sizeof(entry.name));
-            d.callers[d.named] = entry.caller;
+            d.callers[d.named] = entry.calls->task != nullptr ? entry.calls->task->pid_ : 0;
             d.named++;
         }
     }

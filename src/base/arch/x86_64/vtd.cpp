@@ -1269,7 +1269,7 @@ bool Vtd::write_context(Unit& unit, u16 sid, u64 lo, u64 hi, u16 old_did)
     entry[1] = 0;
     flush(unit, entry, ENTRY_WORDS * sizeof(u64));
     if (!invalidate(unit, inv_context_device(old_did, sid), 0) || !invalidate(unit, inv_iotlb_domain(old_did), 0))
-        return false;
+        PANIC("vtd: context invalidation failed for sid 0x%lX, did %lu", (ulong)sid, (ulong)old_did);
     if (!(lo & ENTRY_PRESENT))
         return true;
 
@@ -1281,7 +1281,9 @@ bool Vtd::write_context(Unit& unit, u16 sid, u64 lo, u64 hi, u16 old_did)
     entry[0] = lo;
     flush(unit, entry, ENTRY_WORDS * sizeof(u64));
     const u16 did = static_cast<u16>((hi >> CONTEXT_DID_SHIFT) & CONTEXT_DID_MASK);
-    return invalidate(unit, inv_context_device(did, sid), 0) && invalidate(unit, inv_iotlb_domain(did), 0);
+    if (!invalidate(unit, inv_context_device(did, sid), 0) || !invalidate(unit, inv_iotlb_domain(did), 0))
+        PANIC("vtd: context publication failed for sid 0x%lX, did %lu", (ulong)sid, (ulong)did);
+    return true;
 }
 
 Vtd::Domain* Vtd::domain_of(ulong handle)
@@ -1504,9 +1506,11 @@ bool Vtd::domain_detach(ulong handle, u16 sid)
     {
         if (domain->devices[k] != sid)
             continue;
-        /* Out of the domain whatever the unit says: the entry is not present
-           either way, and a unit that did not take the change has said so */
+        /* Keep ownership until the unit confirms that the context and
+           translations have been invalidated. */
         const bool ok = write_context(*domain->unit, sid, 0, 0, domain->did);
+        if (!ok)
+            PANIC("vtd: cannot detach sid 0x%lX from domain %lu", (ulong)sid, (ulong)domain->did);
         domain->devices[k] = domain->devices[--domain->device_count];
         klog(0, "vtd: %02lx:%02lx.%lu out of domain %lu, blocked", (ulong)sid_bus(sid), (ulong)sid_dev(sid),
             (ulong)sid_fn(sid), (ulong)domain->did);
@@ -1522,10 +1526,16 @@ void Vtd::domain_destroy(ulong handle)
     if (domain == nullptr)
         return;
     while (domain->device_count > 0)
-        (void)write_context(*domain->unit, domain->devices[--domain->device_count], 0, 0, domain->did);
+    {
+        const u16 sid = domain->devices[domain->device_count - 1];
+        if (!write_context(*domain->unit, sid, 0, 0, domain->did))
+            PANIC("vtd: cannot detach sid 0x%lX from domain %lu", (ulong)sid, (ulong)domain->did);
+        domain->device_count--;
+    }
     /* Nothing names the table now, and no unit holds anything of it: the
        IOTLB of the domain dropped once more, then the pages let go of */
-    (void)invalidate(*domain->unit, inv_iotlb_domain(domain->did), 0);
+    if (!invalidate(*domain->unit, inv_iotlb_domain(domain->did), 0))
+        PANIC("vtd: cannot invalidate domain %lu before destruction", (ulong)domain->did);
     free_table(domain->root, domain->levels - 1u);
     domain->unit->dids[domain->did / 64] &= ~(1ULL << (domain->did % 64));
     klog(0, "vtd: dmar%lu: domain %lu gone", (ulong)domain->unit->index, (ulong)domain->did);

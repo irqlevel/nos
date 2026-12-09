@@ -94,19 +94,19 @@ bool Profiler::start()
        a hybrid CPU do agree about. */
     use_pmu_ = hal::pmu_available();
 
-    active_ = true;
+    __atomic_store_n(&active_, true, __ATOMIC_RELEASE);
     return true;
 }
 
 void Profiler::finish()
 {
-    active_ = false;
+    __atomic_store_n(&active_, false, __ATOMIC_RELEASE);
     owned_.set(0);
 }
 
 void Profiler::stop()
 {
-    active_ = false;
+    __atomic_store_n(&active_, false, __ATOMIC_RELEASE);
     CpuTable::get_instance().synchronize("profiler stop");
 
     /* Each CPU disarms its own counter on its next tick -- the control
@@ -124,7 +124,7 @@ void Profiler::tick(Context* ctx)
 
     PerCpu& cpu = cpu_[index];
 
-    if (!active_)
+    if (!__atomic_load_n(&active_, __ATOMIC_ACQUIRE))
     {
         if (cpu.pmu_armed)
         {
@@ -150,7 +150,7 @@ void Profiler::tick(Context* ctx)
 
 void Profiler::sample(Context* ctx)
 {
-    if (!active_)
+    if (!__atomic_load_n(&active_, __ATOMIC_ACQUIRE))
         return;
 
     ulong index = hal::get_current_cpu_hw_id();

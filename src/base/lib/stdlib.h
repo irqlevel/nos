@@ -259,7 +259,7 @@ static inline size_t round_up(size_t value, size_t align)
 
 static inline size_t size_in_pages(size_t size)
 {
-    return round_up(size, consts::PAGE_SIZE) / consts::PAGE_SIZE;
+    return size / consts::PAGE_SIZE + (size % consts::PAGE_SIZE != 0);
 }
 
 void *mem_add(void *ptr, unsigned long len);

@@ -1224,6 +1224,11 @@ void ModuleTable::take_down(LoadedModule* module, bool live)
     rust_net_close_range(lo, hi, module->name, len);
     sweep_module_slots(lo, hi, module->name);
     const bool tasks_gone = sweep_module_tasks(lo, hi, module->name);
+    /* Registration was closed before the sweep. A concurrent unregister
+       may already have cleared its slot's handler while an IRQ still has
+       the old callback on its stack. Wait out those contexts before the
+       module's image can be released. */
+    CpuTable::get_instance().synchronize("module callbacks drained");
     /* After its tasks: none of them is mid-call on what these close. The
        queues and images first, which wait for their devices, then what was
        made on them (an event) */

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <include/types.h>
+#include <kernel/spin_lock.h>
 
 namespace kernel
 {
@@ -97,6 +98,7 @@ private:
 
     /* LPI allocation + config table */
     static const u32 MAX_LPIS = 64;
+    SpinLock event_lock_;
     u32 next_lpi_ = 0;
     ulong lpi_config_va_ = 0;
 

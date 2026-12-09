@@ -391,6 +391,68 @@ u32 Pci::get_bar(u16 bus, u16 slot, u16 func, u8 bar)
     return read_dword(bus, slot, func, 0x10 + bar * 4);
 }
 
+bool Pci::probe_mmio_bar(const DeviceInfo& dev, u8 bar, ulong& base, ulong& size)
+{
+    static constexpr u16 COMMAND = 0x04;
+    static constexpr u16 MEM_DECODE = 1u << 1;
+    static constexpr u16 BAR_BASE = 0x10;
+    static constexpr u16 HEADER = 0x0c;
+    static constexpr u8 ENDPOINT_BARS = 6;
+    static constexpr u8 BRIDGE_BARS = 2;
+    if (bar >= ENDPOINT_BARS)
+        return false;
+
+    const ulong flags = config_lock().lock_irq_save();
+    const u32 header = (config_read_dword_raw(dev.bus, dev.slot, dev.func, HEADER) >> 16) & 0x7fu;
+    const u8 count = header == 0 ? ENDPOINT_BARS : header == 1 ? BRIDGE_BARS : 0;
+    if (bar >= count)
+    {
+        config_lock().unlock_irq_restore(flags);
+        return false;
+    }
+
+    /* A BIR must name the first dword of a BAR. The upper half of a 64-bit
+       BAR has no type bits of its own. */
+    u8 index = 0;
+    while (index < bar)
+    {
+        const u32 value = config_read_dword_raw(dev.bus, dev.slot, dev.func, BAR_BASE + index * sizeof(u32));
+        index += (value & 0x7u) == 0x4u ? 2 : 1;
+    }
+    const u16 reg = BAR_BASE + bar * sizeof(u32);
+    const u32 low = config_read_dword_raw(dev.bus, dev.slot, dev.func, reg);
+    const bool wide = (low & 0x6u) == 0x4u;
+    if (index != bar || (low & 1u) || (low & 0x6u) == 0x6u || (wide && bar == count - 1))
+    {
+        config_lock().unlock_irq_restore(flags);
+        return false;
+    }
+
+    const u32 high = wide ? config_read_dword_raw(dev.bus, dev.slot, dev.func, reg + 4) : 0;
+    base = (static_cast<ulong>(high) << 32) | (low & ~0xFu);
+    if (base == 0)
+    {
+        config_lock().unlock_irq_restore(flags);
+        return false;
+    }
+
+    const u16 command = static_cast<u16>(config_read_dword_raw(dev.bus, dev.slot, dev.func, COMMAND));
+    hal::pci_config_write16(dev.bus, dev.slot, dev.func, COMMAND, command & ~MEM_DECODE);
+    config_write_dword_raw(dev.bus, dev.slot, dev.func, reg, ~0u);
+    if (wide)
+        config_write_dword_raw(dev.bus, dev.slot, dev.func, reg + 4, ~0u);
+    const u32 low_mask = config_read_dword_raw(dev.bus, dev.slot, dev.func, reg);
+    const u32 high_mask = wide ? config_read_dword_raw(dev.bus, dev.slot, dev.func, reg + 4) : ~0u;
+    if (wide)
+        config_write_dword_raw(dev.bus, dev.slot, dev.func, reg + 4, high);
+    config_write_dword_raw(dev.bus, dev.slot, dev.func, reg, low);
+    hal::pci_config_write16(dev.bus, dev.slot, dev.func, COMMAND, command);
+    config_lock().unlock_irq_restore(flags);
+
+    size = ~((static_cast<ulong>(high_mask) << 32) | (low_mask & ~0xFu)) + 1;
+    return size != 0 && (size & (size - 1)) == 0;
+}
+
 u8 Pci::get_interrupt_line(u16 bus, u16 slot, u16 func)
 {
     return read_word(bus, slot, func, 0x3C) & 0xFF;

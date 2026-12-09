@@ -288,7 +288,7 @@ void Serial::print_string(const char *str)
         /* A full ring waits for room, the lock let go of: nothing dropped */
         if (c == '\n')
         {
-            if (buf_.is_full())
+            while (buf_.is_full())
             {
                 lock_.unlock(flags);
                 make_room();
@@ -297,7 +297,7 @@ void Serial::print_string(const char *str)
             buf_.put('\r');
         }
 
-        if (buf_.is_full())
+        while (buf_.is_full())
         {
             lock_.unlock(flags);
             make_room();

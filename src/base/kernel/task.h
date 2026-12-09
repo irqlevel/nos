@@ -447,7 +447,7 @@ public:
         return instance;
     }
 
-    bool insert(Task *task);
+    bool insert(Task *task, Task::Func func);
     void remove(Task *task);
 
     Task* lookup(ulong pid);
@@ -493,10 +493,10 @@ public:
 
     size_t snapshot(TaskSnapshot* out, size_t max);
 
-    /* The tasks not exited that were started on a function in [lo, hi) --
-       a module's image: how many there are, and the pids of the first max
-       of them in pids, read under the bucket locks */
-    size_t running_in(ulong lo, ulong hi, ulong* pids, size_t max);
+    /* Request stop for all tasks whose entry point is in the module image.
+       Return the number still present and take references to up to max newly
+       stopped tasks for reporting. The caller releases those references. */
+    size_t stop_running_in(ulong lo, ulong hi, Task** tasks, size_t max);
 
 private:
     TaskTable(const TaskTable& other) = delete;

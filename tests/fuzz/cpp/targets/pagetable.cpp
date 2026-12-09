@@ -1198,10 +1198,15 @@ void map_mmio(fuzz::Input& in)
     const bool ask_wc = in.boolean();
     const bool wc = ask_wc && hal::write_combining;
     const ulong size = (pages - 1) * PAGE_BYTES + 1 + in.below(PAGE_BYTES);
-    ulong got = tested_pt().map_mmio_region(pa, size, ask_wc ? PageTable::MmioWriteCombining
-                                                             : PageTable::MmioUncached);
+    auto& pt = tested_pt();
+    const ulong before = pt.mmio_next_;
+    ulong got = pt.map_mmio_region(pa, size, ask_wc ? PageTable::MmioWriteCombining
+                                                  : PageTable::MmioUncached);
     if (got == 0)
     {
+        INVARIANT(pt.mmio_next_ == before, "failed MMIO map consumed virtual addresses");
+        for (ulong i = 0; i < pages; i++)
+            INVARIANT(!leaf_of(before + i * PAGE_BYTES).present(), "failed MMIO map left a leaf behind");
         fuzz::reached("an MMIO map that failed on the way");
         return;
     }

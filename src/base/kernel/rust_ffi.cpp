@@ -1774,6 +1774,11 @@ unsigned long kernel_interrupt_register_level(
         return 0;
 
     ulong flags = rust_irq_lock.write_lock_irq_save();
+    if (kernel::ModuleTable::get_instance().unloading_at(reinterpret_cast<ulong>(handler)))
+    {
+        rust_irq_lock.write_unlock_irq_restore(flags);
+        return 0;
+    }
     for (ulong i = 0; i < RUST_IRQ_SLOT_COUNT; i++)
     {
         if (!rust_irq_slots[i].used)
@@ -1943,6 +1948,11 @@ unsigned long kernel_timer_start(
         return 0;
 
     ulong flags = rust_timer_lock.write_lock_irq_save();
+    if (kernel::ModuleTable::get_instance().unloading_at(reinterpret_cast<ulong>(handler)))
+    {
+        rust_timer_lock.write_unlock_irq_restore(flags);
+        return 0;
+    }
     for (ulong i = 0; i < RUST_TIMER_SLOT_COUNT; i++)
     {
         if (!rust_timer_slots[i].active)
@@ -2165,6 +2175,20 @@ unsigned long kernel_msix_register_handler(
             rust_msix_stub_count, RUST_MSIX_SLOT_COUNT);
 
     ulong flags = rust_msix_lock.write_lock_irq_save();
+    if (kernel::ModuleTable::get_instance().unloading_at(reinterpret_cast<ulong>(handler)))
+    {
+        rust_msix_lock.write_unlock_irq_restore(flags);
+        return 0;
+    }
+    auto* t = reinterpret_cast<kernel::MsixTable*>(msix_handle);
+    for (const auto& slot : rust_msix_slots)
+    {
+        if (slot.used && slot.table == t && slot.index == msix_index)
+        {
+            rust_msix_lock.write_unlock_irq_restore(flags);
+            return 0;
+        }
+    }
     for (ulong i = 0; i < RUST_MSIX_SLOT_COUNT; i++)
     {
         if (!rust_msix_slots[i].used)
@@ -2177,7 +2201,6 @@ unsigned long kernel_msix_register_handler(
             auto& mh = get_msix_slot_handler(i);
             mh.slot_index_ = i;
 
-            auto* t = reinterpret_cast<kernel::MsixTable*>(msix_handle);
             u8 vector = t->enable_vector(msix_index, mh);
             if (vector == 0)
             {
@@ -2224,7 +2247,6 @@ void kernel_msix_unregister_handler(unsigned long handle)
        the look and the use, and in the order register takes its locks */
     if (rust_msix_slots[i].table != nullptr)
         rust_msix_slots[i].table->disable_vector(rust_msix_slots[i].index);
-    rust_msix_slots[i].table = nullptr;
     rust_msix_lock.write_unlock_irq_restore(flags);
 
     /* Wait out an ISR mid-call on another CPU (see kernel_interrupt_unregister),
@@ -2233,6 +2255,7 @@ void kernel_msix_unregister_handler(unsigned long handle)
         cpu_relax();
 
     flags = rust_msix_lock.write_lock_irq_save();
+    rust_msix_slots[i].table = nullptr;
     rust_msix_slots[i].stopping = false;
     rust_msix_slots[i].used = false;
     rust_msix_lock.write_unlock_irq_restore(flags);

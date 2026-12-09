@@ -69,6 +69,11 @@ void Task::put()
     fuzz::host_hal_unreachable("Task::put");
 }
 
+void yield_to_runnable()
+{
+    fuzz::host_hal_unreachable("yield_to_runnable");
+}
+
 void sleep(ulong nano_secs)
 {
     (void)nano_secs;

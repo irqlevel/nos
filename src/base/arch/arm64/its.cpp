@@ -394,11 +394,59 @@ u32 Its::alloc_lpi()
     return LPI_INT_ID_BASE + next_lpi_++;
 }
 
+namespace
+{
+
+/* What a parked LPI is given (Its::park_event) */
+class ParkedLpi final : public InterruptHandler
+{
+public:
+    void on_interrupt_register(u8 irq, u8 vector) override
+    {
+        (void)irq;
+        (void)vector;
+    }
+
+    InterruptHandlerFn get_handler_fn() override
+    {
+        return nullptr;
+    }
+
+    void on_interrupt(Context* ctx) override
+    {
+        (void)ctx;
+    }
+};
+
+ParkedLpi& parked_lpi()
+{
+    static ParkedLpi parked;
+    return parked;
+}
+
+}
+
 u32 Its::map_event(u32 device_id, u32 event_id, InterruptHandler& handler,
     u64& msi_addr)
 {
+    msi_addr = 0;
     if (!ready_)
         return 0;
+
+    stdlib::AutoLock lock(event_lock_);
+    for (u32 slot = 0; slot < next_lpi_; slot++)
+    {
+        LpiHandler& h = lpi_handlers_[slot];
+        InterruptHandler* old = __atomic_load_n(&h.handler, __ATOMIC_ACQUIRE);
+        if (h.device_id != device_id || h.event_id != event_id)
+            continue;
+        if (old != &parked_lpi())
+            return 0;
+        __atomic_store_n(&h.handler, &handler, __ATOMIC_RELEASE);
+        msi_addr = its_phys_ + GITS_TRANSLATER;
+        handler.on_interrupt_register(0, 0);
+        return event_id;
+    }
 
     u32 lpi = alloc_lpi();
     if (lpi == 0)
@@ -439,41 +487,10 @@ u32 Its::map_event(u32 device_id, u32 event_id, InterruptHandler& handler,
     return event_id; /* MSI data = event_id */
 }
 
-namespace
-{
-
-/* What a parked LPI is given (Its::park_event) */
-class ParkedLpi final : public InterruptHandler
-{
-public:
-    void on_interrupt_register(u8 irq, u8 vector) override
-    {
-        (void)irq;
-        (void)vector;
-    }
-
-    InterruptHandlerFn get_handler_fn() override
-    {
-        return nullptr;
-    }
-
-    void on_interrupt(Context* ctx) override
-    {
-        (void)ctx;
-    }
-};
-
-ParkedLpi& parked_lpi()
-{
-    static ParkedLpi parked;
-    return parked;
-}
-
-}
-
 void Its::park_event(u32 device_id, u32 event_id)
 {
-    for (u32 slot = 0; slot < MAX_LPIS; slot++)
+    stdlib::AutoLock lock(event_lock_);
+    for (u32 slot = 0; slot < next_lpi_; slot++)
     {
         LpiHandler& h = lpi_handlers_[slot];
         if (__atomic_load_n(&h.handler, __ATOMIC_ACQUIRE) == nullptr ||
@@ -487,13 +504,16 @@ void Its::park_event(u32 device_id, u32 event_id)
 
 bool Its::rebind_event(u32 device_id, u32 event_id, InterruptHandler& handler)
 {
-    for (u32 slot = 0; slot < MAX_LPIS; slot++)
+    stdlib::AutoLock lock(event_lock_);
+    for (u32 slot = 0; slot < next_lpi_; slot++)
     {
         LpiHandler& h = lpi_handlers_[slot];
         if (__atomic_load_n(&h.handler, __ATOMIC_ACQUIRE) == nullptr ||
             h.device_id != device_id || h.event_id != event_id)
             continue;
 
+        if (__atomic_load_n(&h.handler, __ATOMIC_ACQUIRE) != &parked_lpi())
+            return false;
         __atomic_store_n(&h.handler, &handler, __ATOMIC_RELEASE);
         return true;
     }

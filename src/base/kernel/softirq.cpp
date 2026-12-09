@@ -23,7 +23,7 @@ SoftIrq::SoftIrq()
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
         cpu_states_[i].pending.set(0);
-        cpu_states_[i].task_ptr = nullptr;
+        __atomic_store_n(&cpu_states_[i].task_ptr, nullptr, __ATOMIC_RELEASE);
         for (ulong type = 0; type < MAX_TYPES; type++)
             cpu_states_[i].raised_at[type] = 0;
         stopped_[i] = nullptr;
@@ -72,7 +72,7 @@ bool SoftIrq::init()
             return false;
         }
 
-        cpu_states_[i].task_ptr = task;
+        __atomic_store_n(&cpu_states_[i].task_ptr, task, __ATOMIC_RELEASE);
     }
 
     ready_.set(1);
@@ -86,7 +86,7 @@ bool SoftIrq::init()
        wakes. */
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        Task* task = cpu_states_[i].task_ptr;
+        Task* task = __atomic_load_n(&cpu_states_[i].task_ptr, __ATOMIC_ACQUIRE);
         if (task == nullptr || cpu_states_[i].pending.get() == 0)
             continue;
 
@@ -107,7 +107,7 @@ void SoftIrq::stop()
        on its way out from under it. */
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        Task* task = cpu_states_[i].task_ptr;
+        Task* task = __atomic_load_n(&cpu_states_[i].task_ptr, __ATOMIC_ACQUIRE);
         if (task == nullptr)
             continue;
 
@@ -122,7 +122,7 @@ void SoftIrq::stop()
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        Task* task = cpu_states_[i].task_ptr;
+        Task* task = __atomic_load_n(&cpu_states_[i].task_ptr, __ATOMIC_ACQUIRE);
         if (task != nullptr)
             task->wait();
     }
@@ -137,11 +137,11 @@ void SoftIrq::stop()
        finds it neither blocking nor asleep, and does nothing. */
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        Task* task = cpu_states_[i].task_ptr;
+        Task* task = __atomic_load_n(&cpu_states_[i].task_ptr, __ATOMIC_ACQUIRE);
         if (task == nullptr)
             continue;
 
-        cpu_states_[i].task_ptr = nullptr;
+        __atomic_store_n(&cpu_states_[i].task_ptr, nullptr, __ATOMIC_RELEASE);
         BUG_ON(stopped_[i] != nullptr);
         stopped_[i] = task;
     }
@@ -210,7 +210,7 @@ void SoftIrq::raise_mask(ulong mask)
        of the scheduler's walk while still being the current task, so a raise
        landing in that window would take the early return below and leave the
        work to sit until the tick repaired it. */
-    Task* target = state.task_ptr;
+    Task* target = __atomic_load_n(&state.task_ptr, __ATOMIC_ACQUIRE);
     bool was_blocked = (target != nullptr) && target->is_blocked();
 
     /* The raise's records before the hand-off: from the unblock on, the task
@@ -365,7 +365,7 @@ void SoftIrq::tick_kick(ulong cpu)
     if (cpu_states_[cpu].pending.get() == 0)
         return;
 
-    Task* target = cpu_states_[cpu].task_ptr;
+    Task* target = __atomic_load_n(&cpu_states_[cpu].task_ptr, __ATOMIC_ACQUIRE);
     if (target != nullptr)
         target->unblock();
 }
@@ -437,7 +437,7 @@ void SoftIrq::run(CpuState& state)
                    uses: that CPU's task may be sitting out of the scheduler's
                    walk, and an IPI alone would not put it back in -- the work
                    would then wait for the tick to repair it. */
-                Task* other = cpu_states_[c].task_ptr;
+                Task* other = __atomic_load_n(&cpu_states_[c].task_ptr, __ATOMIC_ACQUIRE);
                 if (other != nullptr)
                     other->unblock();
 

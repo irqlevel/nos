@@ -138,8 +138,7 @@ void Watchdog::check()
     {
         auto& list_lock = spin_lock_list_lock_[i];
         auto& list = spin_lock_list_[i];
-
-        if (list.is_empty())
+        if (bucket_nonempty_[i].get() == 0)
             continue;
 
         /* The locks found held too long, said once the bucket's lock is
@@ -201,6 +200,7 @@ void Watchdog::register_spin_lock(RawSpinLock& lock)
 
     ulong flags = list_lock.lock_irq_save();
     list.insert_tail(&lock.watchdog_list_entry_);
+    bucket_nonempty_[i].set(1);
     spin_lock_counter_.inc();
     list_lock.unlock_irq_restore(flags);
 }
@@ -221,6 +221,8 @@ void Watchdog::unregister_spin_lock(RawSpinLock& lock)
     if (!lock.watchdog_list_entry_.is_empty())
     {
         lock.watchdog_list_entry_.remove_init();
+        if (spin_lock_list_[i].is_empty())
+            bucket_nonempty_[i].set(0);
         spin_lock_counter_.dec();
     }
     list_lock.unlock_irq_restore(flags);

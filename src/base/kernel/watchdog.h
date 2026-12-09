@@ -56,6 +56,7 @@ private:
 
     stdlib::ListEntry spin_lock_list_[SPIN_LOCK_HASH_SIZE];
     ListLock spin_lock_list_lock_[SPIN_LOCK_HASH_SIZE];
+    Atomic bucket_nonempty_[SPIN_LOCK_HASH_SIZE];
 
     /* The slice of the bucket table each CPU walks, for Dump: its rank
        among the running CPUs, where its slice starts at a tick whose number

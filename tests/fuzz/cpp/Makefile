@@ -40,7 +40,7 @@ COMMON := tests/fuzz/cpp/common/runner.cpp tests/fuzz/cpp/common/kernel.cpp \
 HEAP := tests/fuzz/cpp/common/heap.cpp
 # The stand-in CPU table and scheduler; a task and a queue hold what EEVDF
 # keeps of them, whose constructors are kernel/eevdf.cpp's
-CPU := tests/fuzz/cpp/common/cpu.cpp src/base/kernel/eevdf.cpp
+CPU := tests/fuzz/cpp/common/cpu.cpp src/base/kernel/eevdf.cpp src/base/kernel/mutex.cpp
 
 TARGETS := fdt memmap grubenv module pagetable heap allocsites cmdline multiboot acpi format ucode eevdf lineedit trace \
            tracewin

@@ -44,21 +44,29 @@ void Pl011::early_init(ulong virt_base)
     mmio_write32(base_ + CR, CR_UARTEN | CR_TXE | CR_RXE);
 }
 
-void Pl011::put_char(char c)
+bool Pl011::put_char(char c)
 {
-    while (mmio_read32(base_ + FR) & FR_TXFF)
+    static constexpr ulong POLL_LIMIT = 1000000;
+    for (ulong i = 0; i < POLL_LIMIT; i++)
     {
+        if (!(mmio_read32(base_ + FR) & FR_TXFF))
+        {
+            mmio_write32(base_ + DR, (u32)(u8)c);
+            return true;
+        }
+        cpu_relax();
     }
-    mmio_write32(base_ + DR, (u32)(u8)c);
+    return false;
 }
 
 void Pl011::panic_print_string(const char* s)
 {
     while (*s != '\0')
     {
-        if (*s == '\n')
-            put_char('\r');
-        put_char(*s);
+        if (*s == '\n' && !put_char('\r'))
+            return;
+        if (!put_char(*s))
+            return;
         s++;
     }
 }

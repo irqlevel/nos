@@ -112,9 +112,17 @@ MsixTable::~MsixTable()
     msi_ = false;
 }
 
-/* MSI on x86 is the LAPIC's address and a vector: nothing to map first */
+/* Allocate the remapping bookkeeping in setup, in task/boot context.
+   Registering a handler may hold a spinlock with interrupts disabled. */
 bool MsixTable::map_msi_device()
 {
+    if (!iommu::remapping())
+        return true;
+    entry_handle_ = (u16*)mm::alloc((size_t)count_ * sizeof(u16), 0);
+    if (entry_handle_ == nullptr)
+        return false;
+    for (u16 i = 0; i < count_; i++)
+        entry_handle_[i] = NO_HANDLE;
     return true;
 }
 
@@ -266,6 +274,9 @@ bool MsixTable::setup(Pci::DeviceInfo* dev, const ulong* mapped_bars)
         return false;
     }
 
+    if (!map_msi_device())
+        return false;
+
     for (u16 i = 0; i < count_; i++)
         mask(i);
 
@@ -344,15 +355,9 @@ u8 MsixTable::enable_vector(u16 index, InterruptHandler& handler)
     {
         if (entry_handle_ == nullptr)
         {
-            entry_handle_ = (u16*)mm::alloc((size_t)count_ * sizeof(u16), 0);
-            if (entry_handle_ == nullptr)
-            {
-                free_vector(vector);
-                klog(0, "MsixTable: no memory for its entries' handles");
-                return 0;
-            }
-            for (u16 i = 0; i < count_; i++)
-                entry_handle_[i] = NO_HANDLE;
+            free_vector(vector);
+            klog(0, "MsixTable: remapping handles were not allocated at setup");
+            return 0;
         }
         const long handle = iommu::remap_alloc(requester_id(), vector, apic_id, false);
         if (handle < 0)

@@ -27,13 +27,19 @@ bool TimerTable::start_timer(TimerCallback& callback, stdlib::Time period)
         return false;
 
     ulong flags = lock_.lock_irq_save();
+    auto now = get_boot_time();
+    if (period.get_value() > ~0UL - now.get_value())
+    {
+        lock_.unlock_irq_restore(flags);
+        return false;
+    }
     for (size_t i = 0; i < stdlib::array_size(timer_); i++)
     {
         auto& timer = timer_[i];
         if (timer.callback == nullptr)
         {
             timer.period = period;
-            timer.expired = get_boot_time() + period;
+            timer.expired = now + period;
             timer.callback = &callback;
             lock_.unlock_irq_restore(flags);
             return true;
@@ -79,8 +85,6 @@ void TimerTable::stop_timer(TimerCallback& callback)
 
 void TimerTable::process_timers()
 {
-    auto now = get_boot_time();
-
     for (size_t i = 0; i < stdlib::array_size(timer_); i++)
     {
         auto& timer = timer_[i];
@@ -93,6 +97,9 @@ void TimerTable::process_timers()
             continue;
         }
 
+        auto now = get_boot_time();
+        const auto next = stdlib::Time(timer.period.get_value() > ~0UL - now.get_value()
+            ? ~0UL : now.get_value() + timer.period.get_value());
         if (now < timer.expired)
         {
             /* A deadline further out than one period cannot have been set
@@ -100,8 +107,8 @@ void TimerTable::process_timers()
                clock source switch, a migrated VM). Re-anchor it rather
                than let the callback go quiet until the new clock catches
                up with the old one's reading. */
-            if (timer.expired > now + timer.period)
-                timer.expired = now + timer.period;
+            if (timer.expired > next)
+                timer.expired = next;
 
             lock_.unlock_irq_restore(flags);
             continue;
@@ -109,7 +116,7 @@ void TimerTable::process_timers()
 
         /* Skip missed ticks: += Period after a long delay would fire
            the callback on every tick until it catches up */
-        timer.expired = now + timer.period;
+        timer.expired = next;
         timer.running = callback;
         timer.running_cpu = CpuTable::get_instance().get_current_cpu_id();
         lock_.unlock_irq_restore(flags);
