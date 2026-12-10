@@ -1072,8 +1072,8 @@ def phase_v3(args, tmp):
         run = ping(a, "pa", PB)
         pt.check("over a link that takes nothing past 1450 bytes small echoes go on", run == (3, 3, 0, 0), run)
         pt.check("and a says the way to b does not carry the networks' MTU",
-                 ipct.wait_for(lambda: "the way to b does not carry a packet of 1400 bytes" in a.run("dmesg 4000 hv:"),
-                               120, 3), a.run("dmesg 4000 hv:")[-1500:])
+                 ipct.wait_for(lambda: "the way to b does not carry a packet of 1400 bytes" in a.run("cat /logs/hv.log"),
+                               120, 3), a.run("cat /logs/hv.log")[-1500:])
         hub.impair(0, 1)
 
         # -- c killed, and booted again --
@@ -1081,8 +1081,8 @@ def phase_v3(args, tmp):
         run = ping(a, "pa", PC, secs=3)
         pt.check("c killed: a's pings to pc unanswered", run is not None and run[1] == 0, run)
         pt.check("a says c answers no echo",
-                 ipct.wait_for(lambda: "c answered no echo" in a.run("dmesg 4000 hv:"), 90, 3),
-                 a.run("dmesg 4000 hv:")[-1500:])
+                 ipct.wait_for(lambda: "c answered no echo" in a.run("cat /logs/hv.log"), 90, 3),
+                 a.run("cat /logs/hv.log")[-1500:])
         log = boot_host(2)
         need("c boots again", up(2, log))
         time.sleep(1)

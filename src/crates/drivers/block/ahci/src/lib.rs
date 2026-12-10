@@ -468,7 +468,7 @@ fn take(dev: &PciDevice) {
         klog!(0, "ahci: {:02x}:{:02x}.{}: ABAR {:#x} would not map", dev.bus, dev.slot, dev.func, phys);
         return;
     };
-    let regs = MmioRegion::new(mapping.as_mut_ptr().wrapping_add(offset), pages * PAGE_SIZE - offset);
+    let regs = mapping.region().window(offset).expect("ABAR lies in its mapping");
     /* For good: the ports' registers are windows of it */
     let mapping: &'static PhysMapping = Box::leak(Box::new(mapping));
     let _ = mapping;

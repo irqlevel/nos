@@ -335,7 +335,7 @@ impl TcoWatchdog {
         let Some(mapping) = crate::dma::PhysMapping::map(page, 1) else {
             return NoReboot::Left;
         };
-        let regs = crate::io::MmioRegion::new(mapping.as_mut_ptr(), mapping.len());
+        let regs = mapping.region();
         let at = (gcs - page) as usize;
 
         let value = regs.read32(at);

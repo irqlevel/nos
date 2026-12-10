@@ -76,6 +76,17 @@ fn test_dma() {
     if slro[0] != 0xAB || slro[n - 1] != 0xCD {
         fail("a DMA buffer's bytes not as written");
     }
+    #[repr(C, align(8192))]
+    struct Overaligned(kcore::dma::Volatile<u32>);
+    // A descriptor of one integer cell with alignment beyond a page.
+    unsafe impl kcore::dma::Descriptor for Overaligned {}
+    if dma.leak_ring::<Overaligned>(1).is_some() {
+        fail("DMA ring accepted alignment beyond the page guarantee");
+    }
+    let overflowing_pages = usize::MAX / kcore::consts::PAGE_SIZE + 1;
+    if kcore::dma::PhysMapping::map(0, overflowing_pages).is_some() {
+        fail("MMIO mapping accepted an overflowing byte length");
+    }
 }
 
 fn test_random() {
@@ -97,6 +108,11 @@ pub fn test() {
     test_sync();
     test_task();
     test_dma();
+    if let Some(dev) = kcore::pci::get_any(0) {
+        // A whole config space past the vendor ID must not alias that ID.
+        assert_eq!(dev.read_config16(4096), u16::MAX);
+        assert_eq!(dev.read_config32(4096), u32::MAX);
+    }
     test_random();
     kcore::klog!(0, "rust_test: passed");
 }

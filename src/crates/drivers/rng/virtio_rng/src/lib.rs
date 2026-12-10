@@ -217,7 +217,7 @@ pub fn init() {}
 /// it has already looked at.
 ///
 /// # Safety
-/// `slots` points at `count` slots, each naming a mapped register window.
+/// `slots` points at `count` slots, each naming a permanently mapped device register window.
 #[cfg(not(target_arch = "x86_64"))]
 #[no_mangle]
 pub unsafe extern "C" fn rust_virtio_rng_init_mmio(slots: *const Slot, count: usize) {
@@ -239,7 +239,7 @@ pub unsafe extern "C" fn rust_virtio_rng_init_mmio(slots: *const Slot, count: us
             None => continue,
         };
 
-        klog!(0, "virtio-rng: virtio-mmio at {:#x}", slot.base);
+        klog!(0, "virtio-rng: virtio-mmio at {:#x}", slot.base());
 
         if let Some(rng) = Rng::start(Box::new(transport), DEVICES.load(Ordering::Acquire)) {
             register(rng);

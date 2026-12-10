@@ -1,4 +1,5 @@
 #include "softirq.h"
+#include "module.h"
 #include "task.h"
 #include "klog.h"
 #include "sched.h"
@@ -298,18 +299,46 @@ bool SoftIrq::register_handler(ulong type, void (*handler)(void* ctx), void* ctx
     if (type >= MAX_TYPES || handler == nullptr)
         return false;
 
-    /* The type taken, by one registration at most: the pair is then
-       written, and only then published -- a pass on any CPU reads it only
-       after it sees it ready (ready_handler) */
+    stdlib::AutoLock lock(handler_lock_);
     Handler& h = handlers_[type];
-    ulong expected = HANDLER_FREE;
-    if (!__atomic_compare_exchange_n(&h.state, &expected, HANDLER_WRITING, false,
-            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    auto& modules = ModuleTable::get_instance();
+    if (__atomic_load_n(&h.state, __ATOMIC_RELAXED) != HANDLER_FREE ||
+        modules.unloading_at(reinterpret_cast<ulong>(handler)) ||
+        modules.unloading_at(reinterpret_cast<ulong>(ctx)))
         return false;
     h.func = handler;
     h.ctx = ctx;
     __atomic_store_n(&h.state, HANDLER_READY, __ATOMIC_RELEASE);
     return true;
+}
+
+void SoftIrq::remove_range(ulong lo, ulong hi)
+{
+    for (ulong type = 0; type < MAX_TYPES; type++)
+    {
+        Handler& h = handlers_[type];
+        {
+            stdlib::AutoLock lock(handler_lock_);
+            if (__atomic_load_n(&h.state, __ATOMIC_RELAXED) == HANDLER_FREE || !h.refers_to(lo, hi))
+                continue;
+            __atomic_store_n(&h.state, HANDLER_DRAINING, __ATOMIC_RELEASE);
+        }
+        // Every dispatch holds this bit from before ready_handler until it returns.
+        while (running_.set_bit(type))
+            sleep(consts::NANO_SECS_IN_MS);
+        {
+            stdlib::AutoLock lock(handler_lock_);
+            // The code and the context can belong to different modules.
+            // Another teardown may already have returned this slot.
+            if (h.refers_to(lo, hi))
+            {
+                h.func = nullptr;
+                h.ctx = nullptr;
+                __atomic_store_n(&h.state, HANDLER_FREE, __ATOMIC_RELEASE);
+            }
+        }
+        running_.clear_bit(type);
+    }
 }
 
 const SoftIrq::Handler* SoftIrq::ready_handler(ulong type) const
@@ -339,7 +368,7 @@ void SoftIrq::run_handler(CpuState& state, ulong type, u64 raised)
         tp::emit_softirq_entry(type, wait_ns);
     }
 
-    /* The caller found it ready (ready_handler), and a ready one stays */
+    /* The caller holds the running bit. Teardown can close admission before this read. */
     const Handler* h = ready_handler(type);
     if (h != nullptr)
         h->func(h->ctx);

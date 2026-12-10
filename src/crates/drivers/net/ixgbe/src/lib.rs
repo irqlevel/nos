@@ -9,7 +9,7 @@ use alloc::{boxed::Box, vec::Vec};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use igb::desc::{RxRing, RxView, TxRing, DESC_BYTES, RING_PAGES, RING_SIZE, RX_BUF_SIZE};
+use igb::desc::{RxRing, TxRing, DESC_BYTES, RING_PAGES, RING_SIZE, RX_BUF_SIZE};
 use kcore::cmd::{Command, Output};
 use kcore::once::Once;
 use kcore::sync::IrqSpinLock;
@@ -27,7 +27,6 @@ static DEVICES: [Once<&'static IxgbeDevice>; MAX_DEVICES] = [const { Once::new()
 static DEVICE_COUNT: AtomicU32 = AtomicU32::new(0);
 
 const BAR_MAP_PAGES: usize = 512;
-const PAGE_SIZE: usize = 4096;
 const RX_BUDGET: u32 = 64;
 const MAX_POLLS: u32 = 8;
 const TX_RS_EVERY: u32 = 32;
@@ -57,7 +56,7 @@ struct IxgbeDevice {
     name: [u8; ETH_NAME_MAX],
     name_len: usize,
     link_event: AtomicU32,
-    rx_views: [RxView; QUEUES],
+    rx_head_status: [AtomicU32; QUEUES],
     tx_packets: AtomicU64,
     rx_packets: AtomicU64,
     rx_dropped: AtomicU64,
@@ -82,7 +81,8 @@ impl IxgbeDevice {
 
     fn quiesce(&self) {
         stop_engines(&self.regs);
-        self.irqs.lock().take();
+        let irqs = self.irqs.lock().take();
+        drop(irqs);
     }
 
     fn handle_link_event(&self) {
@@ -327,6 +327,7 @@ impl NetDriver for IxgbeDevice {
 
     fn process_rx(&'static self, lane: &mut RxLane, up: &mut RxQueue<'_>) {
         self.poll_rx(lane.lane, &mut lane.ring, up);
+        self.rx_head_status[lane.lane].store(lane.ring.head_status(), Ordering::Relaxed);
     }
 }
 
@@ -420,7 +421,7 @@ fn init_device(pci_dev: &pci::PciDevice) {
         klog!(0, "ixgbe: could not map BAR {:#x}", bar_phys);
         return;
     };
-    let regs = io::MmioRegion::new(bar_mapping.as_mut_ptr(), BAR_MAP_PAGES * PAGE_SIZE);
+    let regs = bar_mapping.region();
     klog!(
         0,
         "ixgbe: X552 at {:02x}:{:02x}.{}, BAR {:#x}",
@@ -464,7 +465,7 @@ fn init_device(pci_dev: &pci::PciDevice) {
         tx_lanes.push(TxLane { ring, lane });
     }
     let mut rx_lanes = Vec::new();
-    let mut rx_views = Vec::new();
+    let rx_head_status = [const { AtomicU32::new(0) }; QUEUES];
     for lane in 0..QUEUES {
         let Some(rx_dma) = dma::DmaBuffer::new(RING_PAGES) else {
             stop_engines(&regs);
@@ -496,13 +497,9 @@ fn init_device(pci_dev: &pci::PciDevice) {
                 }
             }
         }
-        rx_views.push(ring.view());
+        rx_head_status[lane].store(ring.head_status(), Ordering::Relaxed);
         rx_lanes.push(RxLane { ring, lane });
     }
-    let Ok(rx_views) = rx_views.try_into() else {
-        stop_engines(&regs);
-        return;
-    };
 
     for (lane, rx) in rx_lanes.iter_mut().enumerate() {
         let at = lane * QUEUE_STRIDE;
@@ -606,7 +603,7 @@ fn init_device(pci_dev: &pci::PciDevice) {
         name: name_buf,
         name_len,
         link_event: AtomicU32::new(0),
-        rx_views,
+        rx_head_status,
         tx_packets: AtomicU64::new(0),
         rx_packets: AtomicU64::new(0),
         rx_dropped: AtomicU64::new(0),
@@ -701,13 +698,13 @@ fn dump(args: &str, out: &mut Output) {
         let clean = regs.read32(RDH0 + at) as usize;
         let _ = writeln!(
             out,
-            "rx{}: rxdctl {:#x} srrctl {:#x} rdh {} rdt {} status {:#x} interrupts {}",
+            "rx{}: rxdctl {:#x} srrctl {:#x} rdh {} rdt {} poll head status {:#x} interrupts {}",
             lane,
             regs.read32(RXDCTL0 + at),
             regs.read32(SRRCTL0 + lane * 4),
             clean,
             regs.read32(RDT0 + at),
-            dev.rx_views[lane].status(clean),
+            dev.rx_head_status[lane].load(Ordering::Relaxed),
             dev.isr_queue[lane].load(Ordering::Relaxed)
         );
     }

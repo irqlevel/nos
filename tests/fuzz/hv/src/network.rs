@@ -260,6 +260,13 @@ pub mod net {
         pub outer: usize,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct NatRule {
+        pub id: u64,
+        pub code: i32,
+    }
+
     /// What `kernel_net_nat_enable` answers in its `code`: ffi's numbers,
     /// which the net crate's export reads from `ffi::net` (here, this).
     pub const NAT_ON: i32 = 0;
@@ -306,6 +313,7 @@ pub mod net {
     /// `kcore::net::OneToOne`: unmapped when dropped.
     pub struct OneToOne {
         inner: usize,
+        id: u64,
         public: u32,
     }
 
@@ -317,20 +325,19 @@ pub mod net {
 
     impl Drop for OneToOne {
         fn drop(&mut self) {
-            crate::nat::kernel_net_nat_unmap(self.inner, self.public);
+            crate::nat::kernel_net_nat_unmap(self.inner, self.id);
         }
     }
 
     /// `kcore::net::Inside`: behind the inner device no longer when dropped.
     pub struct Inside {
         inner: usize,
-        net: u32,
-        mask: u32,
+        id: u64,
     }
 
     impl Drop for Inside {
         fn drop(&mut self) {
-            crate::nat::kernel_net_nat_outside(self.inner, self.net, self.mask);
+            crate::nat::kernel_net_nat_outside(self.inner, self.id);
         }
     }
 
@@ -459,14 +466,16 @@ pub mod net {
         }
         pub fn map(&self, public: u32, inner_ip: u32, mac: [u8; 6], mtu: u16) -> Result<OneToOne, MapError> {
             let word = u64::from_be_bytes([0, 0, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]);
-            match crate::nat::kernel_net_nat_map(self.inner, public, inner_ip, word, u32::from(mtu)) {
-                NAT_MAPPED => Ok(OneToOne { inner: self.inner, public }),
+            let rule = crate::nat::kernel_net_nat_map(self.inner, public, inner_ip, word, u32::from(mtu));
+            match rule.code {
+                NAT_MAPPED => Ok(OneToOne { inner: self.inner, public, id: rule.id }),
                 code => Err(MapError::of(code)),
             }
         }
         pub fn inside(&self, net: u32, mask: u32, gw: u32) -> Result<Inside, MapError> {
-            match crate::nat::kernel_net_nat_inside(self.inner, net, mask, gw) {
-                NAT_MAPPED => Ok(Inside { inner: self.inner, net: net & mask, mask }),
+            let rule = crate::nat::kernel_net_nat_inside(self.inner, net, mask, gw);
+            match rule.code {
+                NAT_MAPPED => Ok(Inside { inner: self.inner, id: rule.id }),
                 code => Err(MapError::of(code)),
             }
         }

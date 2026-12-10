@@ -119,15 +119,12 @@ impl<T: ConstInit> CpuLocal<T> {
     }
 }
 
-impl<T: Sync> CpuLocal<T> {
-    /// A shared value at `cpu`, for initialization outside the exclusive
-    /// `with` sections. The value itself must be Sync to be read this way.
-    pub fn get(&self, cpu: usize) -> Option<&T> {
-        self.slots.get(cpu).map(|slot| unsafe { &*slot.value.get() })
-    }
-}
-
 impl<T> CpuLocal<T> {
+    /// Initialize a slot before the table is shared.
+    pub fn get_mut(&mut self, cpu: usize) -> Option<&mut T> {
+        self.slots.get_mut(cpu).map(|slot| slot.value.get_mut())
+    }
+
     /// This CPU's, and which CPU that is, for the length of `work`, with
     /// interrupts off. `None` on a CPU past the table, or from inside a
     /// `with` on this same one.

@@ -238,7 +238,7 @@ fn init_device(dev: pci::PciDevice) {
             return;
         }
     };
-    let regs = io::MmioRegion::new(bar_mapping.as_mut_ptr(), BAR0_MAP_PAGES * PAGE_SIZE);
+    let regs = bar_mapping.region();
 
     /* --- Read CAP --- */
     let cap = regs.read64(REG_CAP);

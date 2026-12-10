@@ -199,6 +199,7 @@ pub extern "C" fn rust_fini(power_off: i32) {
     r8168::shutdown();
     r8125::shutdown();
     igb::shutdown();
+    ixgbe::shutdown();
     mlx4::shutdown();
     e1000e::shutdown();
 }

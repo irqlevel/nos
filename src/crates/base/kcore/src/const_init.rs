@@ -6,3 +6,7 @@
 pub trait ConstInit {
     const INIT: Self;
 }
+
+impl<T> ConstInit for Option<T> {
+    const INIT: Self = None;
+}

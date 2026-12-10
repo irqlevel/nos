@@ -54,7 +54,7 @@ mod desc;
 mod phy;
 mod regs;
 
-use desc::{RxRing, RxView, TxRing, RING_PAGES, RING_SIZE, RXD_ERR_FRAME_MASK, RXD_STAT_DD, RXD_STAT_EOP, RX_BUF_SIZE};
+use desc::{RxRing, TxRing, RING_PAGES, RING_SIZE, RXD_ERR_FRAME_MASK, RXD_STAT_DD, RXD_STAT_EOP, RX_BUF_SIZE};
 use regs::*;
 
 /* ================================================================== */
@@ -154,7 +154,7 @@ struct E1000eDevice {
     /// left as it found it.
     phy_blocked: bool,
     manc: u32,
-    rx_view: RxView,
+    rx_head_status: AtomicU32,
     rx_next_to_clean: AtomicU32,
     rx_next_to_use: AtomicU32,
     rx_head_posted: AtomicBool,
@@ -498,7 +498,7 @@ fn init_device(pci_dev: &pci::PciDevice) {
             return;
         }
     };
-    let regs = io::MmioRegion::new(bar_mapping.as_mut_ptr(), BAR_MAP_PAGES * PAGE_SIZE);
+    let regs = bar_mapping.region();
 
     if !reset(&regs) {
         klog!(0, "e1000e: the chip did not come back from its reset");
@@ -676,7 +676,7 @@ fn init_device(pci_dev: &pci::PciDevice) {
         phy_id,
         phy_blocked,
         manc,
-        rx_view: rx_ring.view(),
+        rx_head_status: AtomicU32::new(rx_ring.head_status()),
         rx_next_to_clean: AtomicU32::new(next_to_clean),
         rx_next_to_use: AtomicU32::new(next_to_use),
         rx_head_posted: AtomicBool::new(head_posted),
@@ -1066,6 +1066,7 @@ impl E1000eDevice {
         let (next_to_clean, next_to_use, posted) = ring.pointers();
         self.rx_next_to_clean.store(next_to_clean, Ordering::Relaxed);
         self.rx_next_to_use.store(next_to_use, Ordering::Relaxed);
+        self.rx_head_status.store(ring.head_status(), Ordering::Relaxed);
         self.rx_head_posted.store(posted, Ordering::Relaxed);
     }
 
@@ -1286,7 +1287,7 @@ fn dump(args: &str, out: &mut Output) {
         dev.rx_repoll_ns.load(Ordering::Relaxed) / 1000);
 
     let next_to_clean = dev.rx_next_to_clean.load(Ordering::Relaxed);
-    let head = dev.rx_view.status(next_to_clean as usize);
+    let head = dev.rx_head_status.load(Ordering::Relaxed);
     let _ = writeln!(out, "rx ring: rdh {} rdt {}  clean {} use {}; head status {:#x} dd {} posted {}",
         regs.read32(RDH), regs.read32(RDT), next_to_clean, dev.rx_next_to_use.load(Ordering::Relaxed), head,
         bit(head, RXD_STAT_DD), u32::from(dev.rx_head_posted.load(Ordering::Relaxed)));

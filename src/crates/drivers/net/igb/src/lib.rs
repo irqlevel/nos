@@ -62,7 +62,7 @@ use net::{Frame, FrameQueue, NetDriver, RxQueue, TxQueue};
 pub mod desc;
 mod regs;
 
-use desc::{RxRing, RxView, TxRing, RING_PAGES, RING_SIZE, RX_BUF_SIZE};
+use desc::{RxRing, TxRing, RING_PAGES, RING_SIZE, RX_BUF_SIZE};
 use regs::*;
 
 /* ================================================================== */
@@ -211,11 +211,8 @@ struct IgbDevice {
        work it asks for is a PHY read, which means polling MDIC for
        milliseconds, and that has no business in an interrupt handler. */
     link_event: AtomicU32,
-    /// The receive ring's descriptors, for the state dump: the poll owns the
-    /// ring, but what the chip has written into it is there for anyone to
-    /// read -- and reading the chip rather than the driver's idea of it is
-    /// what the dump is for.
-    rx_view: RxView,
+    /// Descriptor status sampled by the receive poll.
+    rx_head_status: AtomicU32,
     /// Where the poll last left the ring, for the same dump.
     rx_next_to_clean: AtomicU32,
     rx_next_to_use: AtomicU32,
@@ -1071,7 +1068,7 @@ fn init_device(pci_dev: &pci::PciDevice, generation: Generation) {
             return;
         }
     };
-    let regs = io::MmioRegion::new(bar_mapping.as_mut_ptr(), BAR_MAP_PAGES * PAGE_SIZE);
+    let regs = bar_mapping.region();
     klog!(0, "igb: MMIO BAR at {:#x}", bar_phys);
 
     if !reset(&regs, generation) {
@@ -1331,7 +1328,7 @@ fn init_device(pci_dev: &pci::PciDevice, generation: Generation) {
             name: name_buf,
             name_len,
             link_event: AtomicU32::new(0),
-            rx_view: rx_ring.view(),
+            rx_head_status: AtomicU32::new(rx_ring.head_status()),
             rx_next_to_clean: AtomicU32::new(next_to_clean),
             rx_next_to_use: AtomicU32::new(next_to_use),
             rx_head_posted: AtomicBool::new(head_posted),
@@ -1791,6 +1788,7 @@ impl IgbDevice {
         let (next_to_clean, next_to_use, posted) = ring.pointers();
         self.rx_next_to_clean.store(next_to_clean, Ordering::Relaxed);
         self.rx_next_to_use.store(next_to_use, Ordering::Relaxed);
+        self.rx_head_status.store(ring.head_status(), Ordering::Relaxed);
         self.rx_head_posted.store(posted, Ordering::Relaxed);
     }
 
@@ -2088,9 +2086,7 @@ fn snapshot(dev: &'static IgbDevice) -> State {
     let tdh = regs.read32(TDH0);
     let tdt = regs.read32(TDT0);
 
-    /* Where the poll last left the ring -- and what the chip has written,
-     * by now, into the descriptor the poll would look at next: read out of
-     * the ring itself, this instant, not out of what the poll remembers. */
+    /* Head position and status sampled by the receive poll. */
     let next_to_clean = dev.rx_next_to_clean.load(Ordering::Relaxed);
 
     State {
@@ -2122,7 +2118,7 @@ fn snapshot(dev: &'static IgbDevice) -> State {
         tdt,
         next_to_clean,
         next_to_use: dev.rx_next_to_use.load(Ordering::Relaxed),
-        head_status: dev.rx_view.status(next_to_clean as usize),
+        head_status: dev.rx_head_status.load(Ordering::Relaxed),
         head_posted: dev.rx_head_posted.load(Ordering::Relaxed),
         rx_polls: RX_POLLS.load(Ordering::Relaxed),
         rx_budget_hits: RX_BUDGET_HITS.load(Ordering::Relaxed),

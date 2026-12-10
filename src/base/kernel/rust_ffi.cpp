@@ -897,7 +897,7 @@ void kernel_free_dma_pages(void* ptr)
 
 void* kernel_map_phys(unsigned long phys_base, unsigned long num_pages)
 {
-    if (num_pages == 0)
+    if (num_pages == 0 || num_pages > ~0UL / consts::PAGE_SIZE)
         return nullptr;
 
     ulong size = num_pages * consts::PAGE_SIZE;
@@ -1567,7 +1567,7 @@ int kernel_screen_release(unsigned long base, unsigned long size)
 
 } /* extern "C" */
 
-static void forget_msix_table(const kernel::MsixTable* table);
+static void destroy_msix_table(kernel::MsixTable* table);
 
 extern "C" {
 
@@ -1575,13 +1575,7 @@ void kernel_msix_destroy(unsigned long handle)
 {
     if (handle == 0)
         return;
-    auto* t = reinterpret_cast<kernel::MsixTable*>(handle);
-    /* The slots still registered on it, kcore's interrupts dropped after
-       their table, forget it first: their unregister has no entry to turn
-       away after this -- the table turns MSI-X off as it goes */
-    forget_msix_table(t);
-    t->~MsixTable();
-    kernel::mm::free(t);
+    destroy_msix_table(reinterpret_cast<kernel::MsixTable*>(handle));
 }
 
 void kernel_msix_mask(unsigned long handle, unsigned short index)
@@ -2048,6 +2042,7 @@ struct RustMsixSlot
        next tenant was called for another device's interrupts. Null once the
        table is destroyed (kernel_msix_destroy), which turns MSI-X off. */
     kernel::MsixTable* table = nullptr;
+    bool destroying_table = false;
     u16 index = 0;
     kernel::Atomic in_flight; /* ISRs currently executing Handler */
 };
@@ -2131,16 +2126,32 @@ static inline __attribute__((always_inline)) void run_rust_msix(int slot)
     hal::irq_eoi();
 }
 
-/* A table being destroyed, out of every slot that names it (kernel_msix_destroy) */
-static void forget_msix_table(const kernel::MsixTable* table)
+/* While the destructor disconnects the device, an interrupt handle may
+   unregister independently. Keep its stub reserved until the hardware and
+   the architecture's vector table have both stopped routing to it. */
+static void destroy_msix_table(kernel::MsixTable* table)
 {
     ulong flags = rust_msix_lock.write_lock_irq_save();
-    for (ulong i = 0; i < RUST_MSIX_SLOT_COUNT; i++)
+    for (auto& slot : rust_msix_slots)
     {
-        if (rust_msix_slots[i].table == table)
-            rust_msix_slots[i].table = nullptr;
+        if (slot.table == table)
+            slot.destroying_table = true;
     }
     rust_msix_lock.write_unlock_irq_restore(flags);
+
+    table->~MsixTable();
+
+    flags = rust_msix_lock.write_lock_irq_save();
+    for (auto& slot : rust_msix_slots)
+    {
+        if (slot.table == table)
+        {
+            slot.table = nullptr;
+            slot.destroying_table = false;
+        }
+    }
+    rust_msix_lock.write_unlock_irq_restore(flags);
+    kernel::mm::free(table);
 }
 
 extern "C" {
@@ -2191,7 +2202,7 @@ unsigned long kernel_msix_register_handler(
     }
     for (ulong i = 0; i < RUST_MSIX_SLOT_COUNT; i++)
     {
-        if (!rust_msix_slots[i].used)
+        if (!rust_msix_slots[i].used && !rust_msix_slots[i].destroying_table)
         {
             rust_msix_slots[i].handler = handler;
             rust_msix_slots[i].ctx = ctx;
@@ -2245,7 +2256,7 @@ void kernel_msix_unregister_handler(unsigned long handle)
        more, before the slot is free for another device's (disable_vector):
        under the lock, so that a destroy of the table cannot come between
        the look and the use, and in the order register takes its locks */
-    if (rust_msix_slots[i].table != nullptr)
+    if (rust_msix_slots[i].table != nullptr && !rust_msix_slots[i].destroying_table)
         rust_msix_slots[i].table->disable_vector(rust_msix_slots[i].index);
     rust_msix_lock.write_unlock_irq_restore(flags);
 
@@ -2255,7 +2266,8 @@ void kernel_msix_unregister_handler(unsigned long handle)
         cpu_relax();
 
     flags = rust_msix_lock.write_lock_irq_save();
-    rust_msix_slots[i].table = nullptr;
+    if (!rust_msix_slots[i].destroying_table)
+        rust_msix_slots[i].table = nullptr;
     rust_msix_slots[i].stopping = false;
     rust_msix_slots[i].used = false;
     rust_msix_lock.write_unlock_irq_restore(flags);
@@ -3123,6 +3135,9 @@ namespace kernel
    Called as an unload is, from a task, with no lock held. */
 void sweep_module_slots(ulong lo, ulong hi, const char* name)
 {
+    // A module importing softirq registration is permanent only after init succeeds.
+    SoftIrq::get_instance().remove_range(lo, hi);
+
     for (ulong i = 0; i < RUST_TIMER_SLOT_COUNT; i++)
     {
         ulong handle = 0;

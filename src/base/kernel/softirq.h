@@ -2,6 +2,7 @@
 
 #include <include/types.h>
 #include "atomic.h"
+#include "spin_lock.h"
 #include "task.h"
 #include "cpu.h"
 
@@ -48,6 +49,9 @@ public:
        old context */
     bool register_handler(ulong type, void (*handler)(void* ctx), void* ctx);
 
+    /* Roll back registrations before a failed module init releases its image. */
+    void remove_range(ulong lo, ulong hi);
+
     static const ulong TYPE_NET_RX = 0;
     static const ulong TYPE_BLK_IO = 1;
     static const ulong TYPE_NET_TX = 2;
@@ -66,14 +70,20 @@ private:
     {
         void (*func)(void* ctx);
         void* ctx;
-        /* HANDLER_FREE, HANDLER_WRITING while one registration writes the
-           pair, HANDLER_READY once it is whole -- stored with release after
-           the pair, and loaded with acquire before a pass reads it */
+        /* HANDLER_READY publishes the pair. HANDLER_DRAINING closes it to
+           new dispatches while a previous call finishes */
         ulong state;
+
+        bool refers_to(ulong lo, ulong hi) const
+        {
+            const ulong code = reinterpret_cast<ulong>(func);
+            const ulong data = reinterpret_cast<ulong>(ctx);
+            return (code >= lo && code < hi) || (data >= lo && data < hi);
+        }
     };
 
     static const ulong HANDLER_FREE = 0;
-    static const ulong HANDLER_WRITING = 1;
+    static const ulong HANDLER_DRAINING = 1;
     static const ulong HANDLER_READY = 2;
 
     /* The type's handler once one is whole, or nullptr */
@@ -92,6 +102,7 @@ private:
         u64 raised_at[MAX_TYPES];
     };
 
+    SpinLock handler_lock_;
     Handler handlers_[MAX_TYPES];
     CpuState cpu_states_[MAX_CPUS];
 

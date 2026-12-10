@@ -27,6 +27,7 @@ ulong mmio64_next, mmio64_end;   /* bump allocator: 64-bit window */
    those mapped is no access's */
 const u16 ECAM_SLOTS = 32;
 const u16 ECAM_FUNCS = 8;
+const u16 ECAM_BYTES = 4096;
 
 bool reachable(u16 bus, u16 slot, u16 func)
 {
@@ -51,28 +52,28 @@ namespace hal
 
 u32 pci_config_read32(u16 bus, u16 slot, u16 func, u16 offset)
 {
-    if (!reachable(bus, slot, func))
+    if (offset >= ECAM_BYTES || !reachable(bus, slot, func))
         return 0xFFFFFFFF;
     return *reinterpret_cast<volatile u32*>(config_va(bus, slot, func, offset));
 }
 
 void pci_config_write32(u16 bus, u16 slot, u16 func, u16 offset, u32 value)
 {
-    if (!reachable(bus, slot, func))
+    if (offset >= ECAM_BYTES || !reachable(bus, slot, func))
         return;
     *reinterpret_cast<volatile u32*>(config_va(bus, slot, func, offset)) = value;
 }
 
 void pci_config_write16(u16 bus, u16 slot, u16 func, u16 offset, u16 value)
 {
-    if (!reachable(bus, slot, func))
+    if (offset >= ECAM_BYTES || !reachable(bus, slot, func))
         return;
     *reinterpret_cast<volatile u16*>(config_va(bus, slot, func, offset) + (offset & 2)) = value;
 }
 
 void pci_config_write8(u16 bus, u16 slot, u16 func, u16 offset, u8 value)
 {
-    if (!reachable(bus, slot, func))
+    if (offset >= ECAM_BYTES || !reachable(bus, slot, func))
         return;
     *reinterpret_cast<volatile u8*>(config_va(bus, slot, func, offset) + (offset & 3)) = value;
 }

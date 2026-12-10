@@ -67,7 +67,7 @@ u32 pci_config_read32(u16 bus, u16 slot, u16 func, u16 offset)
 {
     if (offset >= CAM_BYTES)
     {
-        volatile u8* at = extended_at(bus, slot, func, (u16)(offset & 0xFFC));
+        volatile u8* at = extended_at(bus, slot, func, (u16)(offset & ~3U));
         return at ? *reinterpret_cast<volatile u32*>(at) : ALL_ONES;
     }
     if (!addressable(bus, slot, func))
@@ -80,7 +80,7 @@ void pci_config_write32(u16 bus, u16 slot, u16 func, u16 offset, u32 value)
 {
     if (offset >= CAM_BYTES)
     {
-        volatile u8* at = extended_at(bus, slot, func, (u16)(offset & 0xFFC));
+        volatile u8* at = extended_at(bus, slot, func, (u16)(offset & ~3U));
         if (at)
             *reinterpret_cast<volatile u32*>(at) = value;
         return;
@@ -97,7 +97,7 @@ void pci_config_write16(u16 bus, u16 slot, u16 func, u16 offset, u16 value)
 {
     if (offset >= CAM_BYTES)
     {
-        volatile u8* at = extended_at(bus, slot, func, (u16)(offset & 0xFFE));
+        volatile u8* at = extended_at(bus, slot, func, (u16)(offset & ~1U));
         if (at)
             *reinterpret_cast<volatile u16*>(at) = value;
         return;

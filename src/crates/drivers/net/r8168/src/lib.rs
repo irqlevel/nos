@@ -167,7 +167,7 @@ fn init_device(pci_dev: &pci::PciDevice) {
             return;
         }
     };
-    let regs = io::MmioRegion::new(bar_mapping.as_mut_ptr(), BAR_MAP_PAGES * 4096);
+    let regs = bar_mapping.region();
 
     /* --- Chip reset --- */
     if !chip_reset(&regs) {

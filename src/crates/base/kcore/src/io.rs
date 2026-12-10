@@ -79,7 +79,9 @@ unsafe impl Send for MmioRegion {}
 unsafe impl Sync for MmioRegion {}
 
 impl MmioRegion {
-    pub fn new(base: *mut u8, size: usize) -> Self {
+    /// # Safety
+    /// The range must be a permanently mapped device register window.
+    pub unsafe fn from_raw(base: *mut u8, size: usize) -> Self {
         Self { base, size }
     }
 
@@ -90,10 +92,15 @@ impl MmioRegion {
     /// start leaves misaligned, too (`at`). None when `offset` is not in the
     /// window at all.
     pub fn window(&self, offset: usize) -> Option<MmioRegion> {
-        if offset >= self.size {
+        self.subregion(offset, self.size.checked_sub(offset)?)
+    }
+
+    /// A register block contained in this mapping.
+    pub fn subregion(&self, offset: usize, len: usize) -> Option<MmioRegion> {
+        if len == 0 || offset.checked_add(len)? > self.size {
             return None;
         }
-        Some(MmioRegion { base: self.base.wrapping_add(offset), size: self.size - offset })
+        Some(MmioRegion { base: self.base.wrapping_add(offset), size: len })
     }
 
     /// Where an access of a `T` at `offset` goes, once it is known to be
@@ -115,7 +122,7 @@ impl MmioRegion {
     }
 
     /* Each access: `at` has put the whole of it inside the window, which
-     * `new`'s caller mapped as device memory, at an address aligned for its
+     * the constructor obtained from device memory, at an address aligned for its
      * width. */
 
     pub fn read8(&self, offset: usize) -> u8 {

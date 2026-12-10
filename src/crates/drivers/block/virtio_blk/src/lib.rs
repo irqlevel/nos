@@ -796,7 +796,7 @@ pub extern "C" fn rust_virtio_blk_init() {
 /// The same for the virtio-mmio windows the device tree described.
 ///
 /// # Safety
-/// `slots` points at `count` slots, each naming a mapped register window.
+/// `slots` points at `count` slots, each naming a permanently mapped device register window.
 #[cfg(not(target_arch = "x86_64"))]
 #[no_mangle]
 pub unsafe extern "C" fn rust_virtio_blk_init_mmio(slots: *const Slot, count: usize) {
@@ -818,7 +818,7 @@ pub unsafe extern "C" fn rust_virtio_blk_init_mmio(slots: *const Slot, count: us
             None => continue,
         };
 
-        klog!(0, "virtio-blk: virtio-mmio at {:#x}, irq {}", slot.base, slot.int_id);
+        klog!(0, "virtio-blk: virtio-mmio at {:#x}, irq {}", slot.base(), slot.int_id);
         start(Box::new(transport), IrqSource::Line(slot.int_id as u8));
     }
 }

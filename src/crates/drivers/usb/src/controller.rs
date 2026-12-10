@@ -205,8 +205,7 @@ impl Controller {
         klog!(0, "Xhci: BAR0 phys 0x{:X} size 0x{:X} va 0x{:X}",
             phys, size, mapping.as_mut_ptr() as usize);
 
-        let base = mapping.as_mut_ptr();
-        let cap = MmioRegion::new(base, size);
+        let cap = mapping.region().subregion(0, size)?;
 
         let cap_dw0 = cap.read32(CAP_CAPLENGTH);
         let cap_length = (cap_dw0 & 0xFF) as u8;

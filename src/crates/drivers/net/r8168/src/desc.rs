@@ -24,7 +24,7 @@
  */
 
 use alloc::vec::Vec;
-use kcore::dma::{Descriptor, DmaBuffer, Volatile};
+use kcore::dma::{Descriptor, DescriptorRing, DmaBuffer, Volatile};
 use net::{Frame, TxQueue};
 use crate::regs::*;
 
@@ -84,12 +84,8 @@ unsafe impl Descriptor for RxDesc {}
 
 /// A ring's descriptors, where the chip is about to be told they are: shared
 /// with it, zeroed, and for good. None when the memory is too small for them.
-fn ring<D: Descriptor>(dma: DmaBuffer) -> Option<(&'static [D], u64)> {
-    let (descs, phys) = dma.leak_ring::<D>();
-    if descs.len() < RING_SIZE {
-        return None;
-    }
-    Some((&descs[..RING_SIZE], phys))
+fn ring<D: Descriptor>(dma: DmaBuffer) -> Option<(DescriptorRing<D>, u64)> {
+    dma.leak_ring::<D>(RING_SIZE)
 }
 
 /// A ring's shadow of what is posted in it: the frame in each slot, none
@@ -106,7 +102,7 @@ fn shadow() -> Option<Vec<Option<Frame>>> {
 
 pub struct TxRing {
     /* RING_SIZE TxDesc structs in DMA memory */
-    descs: &'static [TxDesc],
+    descs: DescriptorRing<TxDesc>,
     /* Where the chip is told the ring is */
     pub phys: u64,
     /* The frame of each descriptor the hardware owns */
@@ -198,7 +194,7 @@ impl TxRing {
 /* RX ring */
 
 pub struct RxRing {
-    descs: &'static [RxDesc],
+    descs: DescriptorRing<RxDesc>,
     pub phys: u64,
     /* Per-slot shadow frame; there while the descriptor is owned by hardware */
     frames: Vec<Option<Frame>>,

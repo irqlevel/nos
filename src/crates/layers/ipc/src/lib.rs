@@ -60,6 +60,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use events::SharedEvent;
 use ipc_buffer::SharedBuffer;
@@ -481,10 +482,22 @@ impl Payload {
 
     /// What is there from `offset` on, into `out`: how many bytes.
     pub fn read(&self, offset: usize, out: &mut [u8]) -> usize {
+        self.read_into(offset, out.len(), |at, bytes| out[at..at + bytes.len()].copy_from_slice(bytes))
+    }
+
+    fn read_uninit(&self, offset: usize, out: &mut [MaybeUninit<u8>]) -> usize {
+        self.read_into(offset, out.len(), |at, bytes| {
+            for (dst, &byte) in out[at..at + bytes.len()].iter_mut().zip(bytes) {
+                dst.write(byte);
+            }
+        })
+    }
+
+    fn read_into(&self, offset: usize, capacity: usize, mut put_bytes: impl FnMut(usize, &[u8])) -> usize {
         let mut skip = offset;
         let mut put = 0;
         for p in self.pieces() {
-            if put == out.len() {
+            if put == capacity {
                 break;
             }
             if skip >= p.len() {
@@ -493,8 +506,8 @@ impl Payload {
             }
             let from = &p[skip..];
             skip = 0;
-            let take = from.len().min(out.len() - put);
-            out[put..put + take].copy_from_slice(&from[..take]);
+            let take = from.len().min(capacity - put);
+            put_bytes(put, &from[..take]);
             put += take;
         }
         put
@@ -1040,7 +1053,7 @@ pub(crate) enum Part {
 /// of them are of one message: the queue's count of what it has given out,
 /// which only a message taken off its front changes. The message is taken
 /// once its last byte is copied.
-fn take_part(mbox: &Mbox, offset: usize, out: &mut [u8], ticket: &mut u64) -> Part {
+fn take_part(mbox: &Mbox, offset: usize, out: &mut [MaybeUninit<u8>], ticket: &mut u64) -> Part {
     let mut i = mbox.inner.lock();
     let Some(front) = i.queue.front() else {
         return if i.closed { Part::Closed } else { Part::Nothing };
@@ -1054,7 +1067,7 @@ fn take_part(mbox: &Mbox, offset: usize, out: &mut [u8], ticket: &mut u64) -> Pa
     if offset > len {
         return Part::Stale;
     }
-    let n = front.payload.read(offset, out);
+    let n = front.payload.read_uninit(offset, out);
     let got = Part::Got { from: front.from, tag: front.tag, reference: front.reference, len, n };
     if offset + n < len {
         return got;
@@ -1103,7 +1116,7 @@ fn look_and_wait<R>(mbox: &Mbox, deadline: u64, mut look: impl FnMut() -> Option
 
 /// `take_part`, the first part waited for up to `timeout`; a part after the
 /// first is there or is not, and is not waited for.
-pub(crate) fn wait_part(mbox: &Mbox, timeout: Duration, offset: usize, out: &mut [u8], ticket: &mut u64) -> Part {
+pub(crate) fn wait_part(mbox: &Mbox, timeout: Duration, offset: usize, out: &mut [MaybeUninit<u8>], ticket: &mut u64) -> Part {
     let now = boot_time_ns();
     let deadline = if offset == 0 { now.saturating_add(timeout.as_nanos()) } else { now };
     let look = || match take_part(mbox, offset, out, ticket) {

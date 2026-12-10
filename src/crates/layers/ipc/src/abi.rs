@@ -206,8 +206,8 @@ pub unsafe extern "C" fn kernel_ipc_recv(mbox: u64, timeout_ns: u64, header: *mu
     let cap = cap.min(MAX_PAYLOAD);
     match wait(&m, Duration::from_nanos(timeout_ns), cap) {
         Taken::Message(msg) => {
-            let out: &mut [u8] = if cap == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(buf, cap) } };
-            let n = msg.payload().read(0, out);
+            let out = if cap == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(buf.cast(), cap) } };
+            let n = msg.payload().read_uninit(0, out);
             let h = IpcHeader { from: msg.from().to_u64(), reference: msg.reference(), len: n as u64, tag: msg.tag(),
                                 _pad: 0 };
             unsafe { header.write(h) };
@@ -236,7 +236,7 @@ pub unsafe extern "C" fn kernel_ipc_recv_part(mbox: u64, timeout_ns: u64, header
     let Some(m) = module_box(mbox) else { return IPC_RECV_CLOSED };
     let Ok(offset) = usize::try_from(offset) else { return IPC_RECV_STALE };
     let cap = cap.min(MAX_PAYLOAD);
-    let out: &mut [u8] = if cap == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(buf, cap) } };
+    let out = if cap == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(buf.cast(), cap) } };
     // SAFETY: the caller's writable ticket.
     let mut t = unsafe { ticket.read() };
     let got = wait_part(&m, Duration::from_nanos(timeout_ns), offset, out, &mut t);
@@ -265,13 +265,8 @@ pub unsafe extern "C" fn kernel_ipc_recv_shared(mbox: u64, timeout_ns: u64, head
         return IPC_RECV_CLOSED;
     }
     let Some(m) = module_box(mbox) else { return IPC_RECV_CLOSED };
-    let out: &mut [IpcSharedPiece] = if query {
-        &mut []
-    } else {
-        unsafe { core::slice::from_raw_parts_mut(pieces, cap) }
-    };
     let mut t = unsafe { ticket.read() };
-    let got = wait_shared(&m, Duration::from_nanos(timeout_ns), query, out.len(), &mut t);
+    let got = wait_shared(&m, Duration::from_nanos(timeout_ns), query, cap, &mut t);
     unsafe { ticket.write(t) };
     match got {
         SharedParts::Need { from, tag, reference, len, pieces } => {
@@ -284,8 +279,9 @@ pub unsafe extern "C" fn kernel_ipc_recv_shared(mbox: u64, timeout_ns: u64, head
             unsafe { header.write(h) };
             let shared = msg.into_payload().into_shared();
             let n = shared.len();
-            for (out, piece) in out.iter_mut().zip(shared) {
-                out.data = Arc::into_raw(piece.into_arc()) as *mut u8;
+            for (i, piece) in shared.into_iter().enumerate() {
+                // wait_shared checked that all n entries fit before taking the message.
+                unsafe { pieces.add(i).write(IpcSharedPiece { data: Arc::into_raw(piece.into_arc()) as *mut u8 }) };
             }
             n as i64
         }

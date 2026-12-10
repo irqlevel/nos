@@ -15,7 +15,7 @@ kernel.echo@<host>` is what is sent between them.
 
 Needs a built tree: nos-arm64.img, or for x86-64 an ISO whose command line
 has the UDP shell -- `make nos-test.iso TEST_ISO_ARGS=udpshell=9100`, which
---iso may name -- and out/<arch>/modules/ipcnet.ko; openssl, for the hosts'
+--iso may name -- and ipcnet.ko from the same build; openssl, for the hosts'
 keys.
 """
 
@@ -108,7 +108,7 @@ def rootfs(tmp, arch, name, key, peers):
     rootdir = os.path.join(tmp, "root-" + name)
     os.makedirs(os.path.join(rootdir, "etc", "ipc", "tls"))
     for module in ("ipcnet", "tlsbench"):
-        ko = os.path.join(ROOT, "out", arch, "modules", module + ".ko")
+        ko = pt.module_path(arch, module)
         if not os.path.exists(ko):
             sys.exit("no %s -- build the tree first" % ko)
         shutil.copy(ko, rootdir)

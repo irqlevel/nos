@@ -387,8 +387,9 @@ impl Nat {
     /// the returned value is dropped -- or NAT goes off.
     pub fn map(&self, public: u32, inner_ip: u32, mac: [u8; 6], mtu: u16) -> core::result::Result<OneToOne, MapError> {
         let word = u64::from_be_bytes([0, 0, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]);
-        match net::kernel_net_nat_map(self.inner, public, inner_ip, word, u32::from(mtu)) {
-            net::NAT_MAPPED => Ok(OneToOne { inner: self.inner, public }),
+        let rule = net::kernel_net_nat_map(self.inner, public, inner_ip, word, u32::from(mtu));
+        match rule.code {
+            net::NAT_MAPPED => Ok(OneToOne { inner: self.inner, public, id: rule.id }),
             code => Err(MapError::of(code)),
         }
     }
@@ -397,8 +398,9 @@ impl Nat {
     /// subnet, its gateway `gw` on it: masqueraded as the subnet is, until
     /// the returned value is dropped -- or NAT goes off.
     pub fn inside(&self, net: u32, mask: u32, gw: u32) -> core::result::Result<Inside, MapError> {
-        match net::kernel_net_nat_inside(self.inner, net, mask, gw) {
-            net::NAT_MAPPED => Ok(Inside { inner: self.inner, net: net & mask, mask }),
+        let rule = net::kernel_net_nat_inside(self.inner, net, mask, gw);
+        match rule.code {
+            net::NAT_MAPPED => Ok(Inside { inner: self.inner, id: rule.id }),
             code => Err(MapError::of(code)),
         }
     }
@@ -450,6 +452,7 @@ impl MapError {
 /// dropped.
 pub struct OneToOne {
     inner: usize,
+    id: u64,
     public: u32,
 }
 
@@ -461,7 +464,7 @@ impl OneToOne {
 
 impl Drop for OneToOne {
     fn drop(&mut self) {
-        net::kernel_net_nat_unmap(self.inner, self.public);
+        net::kernel_net_nat_unmap(self.inner, self.id);
     }
 }
 
@@ -469,13 +472,12 @@ impl Drop for OneToOne {
 /// when dropped.
 pub struct Inside {
     inner: usize,
-    net: u32,
-    mask: u32,
+    id: u64,
 }
 
 impl Drop for Inside {
     fn drop(&mut self) {
-        net::kernel_net_nat_outside(self.inner, self.net, self.mask);
+        net::kernel_net_nat_outside(self.inner, self.id);
     }
 }
 

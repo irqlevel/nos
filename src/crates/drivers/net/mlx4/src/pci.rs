@@ -49,8 +49,8 @@ impl PciIo {
         }
         let dcs_mapping = dma::PhysMapping::map(dcs_phys, DCS_PAGES).ok_or(Error)?;
         let uar_mapping = dma::PhysMapping::map(uar_phys, UAR_PAGES).ok_or(Error)?;
-        let dcs = io::MmioRegion::new(dcs_mapping.as_mut_ptr(), DCS_PAGES * 4096);
-        let uar = io::MmioRegion::new(uar_mapping.as_mut_ptr(), UAR_PAGES * 4096);
+        let dcs = dcs_mapping.region();
+        let uar = uar_mapping.region();
         Ok(Self {
             shared: Arc::new(Shared {
                 dev: *dev,

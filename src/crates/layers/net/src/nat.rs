@@ -68,7 +68,7 @@
 
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use kcore::cmd::Output;
 use kcore::consts::NS_PER_SEC;
@@ -102,24 +102,26 @@ const PARAMETER_PROBLEM: u8 = 12;
 /// takes a packet of `mtu` bytes at most.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct One {
+    id: u64,
     pub public: u32,
     pub inner: u32,
     pub mac: Mac,
     pub mtu: u16,
 }
 
-const NO_ONE: One = One { public: 0, inner: 0, mac: [0; 6], mtu: 0 };
+const NO_ONE: One = One { id: 0, public: 0, inner: 0, mac: [0; 6], mtu: 0 };
 
 /// A network behind the inner device besides its own subnet (`Nat::inside`),
 /// and its gateway there: what its guests are answered from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Inside {
+    id: u64,
     pub net: u32,
     pub mask: u32,
     pub gw: u32,
 }
 
-const NO_INSIDE: Inside = Inside { net: 0, mask: 0, gw: 0 };
+const NO_INSIDE: Inside = Inside { id: 0, net: 0, mask: 0, gw: 0 };
 
 impl Inside {
     fn has(&self, addr: u32) -> bool {
@@ -525,6 +527,14 @@ pub struct Nat {
 /* The two devices while NAT is on, for the receive path's one look at every
  * packet -- `Device::handle`s, 0 while it is off. Stored under the lock, with
  * the table they go with. */
+// Shared by both rule tables and never reset by disable().
+static NEXT_RULE: AtomicU64 = AtomicU64::new(1);
+
+fn next_rule() -> Result<u64, MapError> {
+    NEXT_RULE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| MapError::Full)
+}
+
 static INNER: AtomicUsize = AtomicUsize::new(0);
 static OUTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -796,7 +806,7 @@ impl Nat {
     /// cache told of it (`arp::announce`) and the guest's mappings of the
     /// masquerade forgotten -- their answers are the guest's own address's
     /// from now on.
-    pub fn map(&self, inner: &'static Device, one: One) -> Result<(), MapError> {
+    pub fn map(&self, inner: &'static Device, mut one: One) -> Result<u64, MapError> {
         if !wire::host_address(one.public, 0) || DEVICES.is_local(one.public) || one.mtu < MIN_MTU {
             return Err(MapError::Bad);
         }
@@ -813,6 +823,7 @@ impl Nat {
             if o.ones_n == ONES_MAX {
                 return Err(MapError::Full);
             }
+            one.id = next_rule()?;
             o.ones[o.ones_n] = one;
             o.ones_n += 1;
             ONES.store(o.ones_n, Ordering::Release);
@@ -823,15 +834,16 @@ impl Nat {
             arp.announce(&outer.as_nic(), one.public);
         }
         klog!(0, "nat: {} one to one to {}", Ipv4(one.public), Ipv4(one.inner));
-        Ok(())
+        Ok(one.id)
     }
 
     /// Public address `public` mapped no longer, if it was behind `inner`:
     /// whether it was.
-    pub fn unmap(&self, inner: &'static Device, public: u32) -> bool {
+    pub fn unmap(&self, inner: &'static Device, id: u64) -> bool {
         let mut on = self.on.lock();
         let Some(o) = on.as_mut().filter(|o| core::ptr::eq(o.inner, inner)) else { return false };
-        let Some(i) = o.ones[..o.ones_n].iter().position(|x| x.public == public) else { return false };
+        let Some(i) = o.ones[..o.ones_n].iter().position(|x| x.id == id) else { return false };
+        let public = o.ones[i].public;
         o.ones_n -= 1;
         o.ones[i] = o.ones[o.ones_n];
         o.ones[o.ones_n] = NO_ONE;
@@ -843,8 +855,8 @@ impl Nat {
 
     /// The network `net`/`mask` behind `inner` besides its own subnet, its
     /// gateway `gw` on it, if NAT is on for `inner`.
-    pub fn inside(&self, inner: &'static Device, net: Inside) -> Result<(), MapError> {
-        let net = Inside { net: net.net & net.mask, ..net };
+    pub fn inside(&self, inner: &'static Device, net: Inside) -> Result<u64, MapError> {
+        let mut net = Inside { net: net.net & net.mask, ..net };
         if net.mask == 0 || !net.has(net.gw) || !wire::host_address(net.gw, net.mask) {
             return Err(MapError::Bad);
         }
@@ -852,26 +864,27 @@ impl Nat {
         let o = on.as_mut().filter(|o| core::ptr::eq(o.inner, inner)).ok_or(MapError::Off)?;
         let wider = |a: &Inside, b: &Inside| a.mask & b.mask;
         let overlaps = |n: &Inside| n.net & wider(n, &net) == net.net & wider(n, &net);
-        let own = Inside { net: o.inner.ip() & o.inner.mask(), mask: o.inner.mask(), gw: o.inner.ip() };
+        let own = Inside { id: 0, net: o.inner.ip() & o.inner.mask(), mask: o.inner.mask(), gw: o.inner.ip() };
         if (own.mask != 0 && overlaps(&own)) || o.insides[..o.insides_n].iter().any(overlaps) {
             return Err(MapError::Taken);
         }
         if o.insides_n == INSIDES_MAX {
             return Err(MapError::Full);
         }
+        net.id = next_rule()?;
         o.insides[o.insides_n] = net;
         o.insides_n += 1;
         INSIDES.store(o.insides_n, Ordering::Release);
-        Ok(())
+        Ok(net.id)
     }
 
     /// The network `net`/`mask` behind `inner` no longer: whether it was --
     /// and the mappings of its guests, the masquerade's and one to one's,
     /// with it.
-    pub fn outside(&self, inner: &'static Device, net: u32, mask: u32) -> bool {
+    pub fn outside(&self, inner: &'static Device, id: u64) -> bool {
         let mut on = self.on.lock();
         let Some(o) = on.as_mut().filter(|o| core::ptr::eq(o.inner, inner)) else { return false };
-        let Some(i) = o.insides[..o.insides_n].iter().position(|n| n.net == net & mask && n.mask == mask) else {
+        let Some(i) = o.insides[..o.insides_n].iter().position(|n| n.id == id) else {
             return false;
         };
         let gone = o.insides[i];
@@ -1724,16 +1737,17 @@ pub extern "C" fn kernel_net_nat_forget(inner: usize, ip: u32) -> u32 {
 }
 
 /// What `kernel_net_nat_map` and `kernel_net_nat_inside` answer.
-use ffi::net::{NAT_MAPPED, NAT_MAP_BAD, NAT_MAP_FULL, NAT_MAP_OFF, NAT_MAP_TAKEN};
+use ffi::net::{NatRule, NAT_MAPPED, NAT_MAP_BAD, NAT_MAP_FULL, NAT_MAP_OFF, NAT_MAP_TAKEN};
 
-fn map_code(done: Result<(), MapError>) -> i32 {
-    match done {
-        Ok(()) => NAT_MAPPED,
+fn map_code(done: Result<u64, MapError>) -> NatRule {
+    let code = match done {
+        Ok(id) => return NatRule { code: NAT_MAPPED, id },
         Err(MapError::Off) => NAT_MAP_OFF,
         Err(MapError::Taken) => NAT_MAP_TAKEN,
         Err(MapError::Bad) => NAT_MAP_BAD,
         Err(MapError::Full) => NAT_MAP_FULL,
-    }
+    };
+    NatRule { code, id: 0 }
 }
 
 /// A MAC as the ABI carries it: six bytes in the low 48 bits, the first the
@@ -1746,33 +1760,33 @@ fn mac_of(word: u64) -> Mac {
 /// `public` mapped one to one to the guest at `inner_ip` behind the device
 /// `inner` names (`Nat::map`).
 #[no_mangle]
-pub extern "C" fn kernel_net_nat_map(inner: usize, public: u32, inner_ip: u32, mac: u64, mtu: u32) -> i32 {
-    let (Some(dev), Some(nat)) = (DEVICES.by_handle(inner), crate::abi::nat()) else { return NAT_MAP_OFF };
-    let Ok(mtu) = u16::try_from(mtu) else { return NAT_MAP_BAD };
-    map_code(nat.map(dev, One { public, inner: inner_ip, mac: mac_of(mac), mtu }))
+pub extern "C" fn kernel_net_nat_map(inner: usize, public: u32, inner_ip: u32, mac: u64, mtu: u32) -> NatRule {
+    let (Some(dev), Some(nat)) = (DEVICES.by_handle(inner), crate::abi::nat()) else { return map_code(Err(MapError::Off)) };
+    let Ok(mtu) = u16::try_from(mtu) else { return map_code(Err(MapError::Bad)) };
+    map_code(nat.map(dev, One { id: 0, public, inner: inner_ip, mac: mac_of(mac), mtu }))
 }
 
 /// `public` mapped no longer (`Nat::unmap`): 1 when it was.
 #[no_mangle]
-pub extern "C" fn kernel_net_nat_unmap(inner: usize, public: u32) -> i32 {
+pub extern "C" fn kernel_net_nat_unmap(inner: usize, id: u64) -> i32 {
     match (DEVICES.by_handle(inner), crate::abi::nat()) {
-        (Some(dev), Some(nat)) => i32::from(nat.unmap(dev, public)),
+        (Some(dev), Some(nat)) => i32::from(nat.unmap(dev, id)),
         _ => 0,
     }
 }
 
 /// The network `net`/`mask` behind the device `inner` names (`Nat::inside`).
 #[no_mangle]
-pub extern "C" fn kernel_net_nat_inside(inner: usize, net: u32, mask: u32, gw: u32) -> i32 {
-    let (Some(dev), Some(nat)) = (DEVICES.by_handle(inner), crate::abi::nat()) else { return NAT_MAP_OFF };
-    map_code(nat.inside(dev, Inside { net, mask, gw }))
+pub extern "C" fn kernel_net_nat_inside(inner: usize, net: u32, mask: u32, gw: u32) -> NatRule {
+    let (Some(dev), Some(nat)) = (DEVICES.by_handle(inner), crate::abi::nat()) else { return map_code(Err(MapError::Off)) };
+    map_code(nat.inside(dev, Inside { id: 0, net, mask, gw }))
 }
 
 /// That network behind it no longer (`Nat::outside`): 1 when it was.
 #[no_mangle]
-pub extern "C" fn kernel_net_nat_outside(inner: usize, net: u32, mask: u32) -> i32 {
+pub extern "C" fn kernel_net_nat_outside(inner: usize, id: u64) -> i32 {
     match (DEVICES.by_handle(inner), crate::abi::nat()) {
-        (Some(dev), Some(nat)) => i32::from(nat.outside(dev, net, mask)),
+        (Some(dev), Some(nat)) => i32::from(nat.outside(dev, id)),
         _ => 0,
     }
 }

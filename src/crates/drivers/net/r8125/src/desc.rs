@@ -23,7 +23,7 @@
  */
 
 use alloc::vec::Vec;
-use kcore::dma::{Descriptor, DmaBuffer, Volatile};
+use kcore::dma::{Descriptor, DescriptorRing, DmaBuffer, Volatile};
 use net::{Frame, TxQueue};
 
 use crate::regs::*;
@@ -86,12 +86,8 @@ unsafe impl Descriptor for RxDesc {}
 ///
 /// Zeroed so that no stale OWN bit can make the chip DMA from a garbage
 /// address the first time the doorbell is rung.
-fn ring<D: Descriptor>(dma: DmaBuffer) -> Option<(&'static [D], u64)> {
-    let (descs, phys) = dma.leak_ring::<D>();
-    if descs.len() < RING_SIZE {
-        return None;
-    }
-    Some((&descs[..RING_SIZE], phys))
+fn ring<D: Descriptor>(dma: DmaBuffer) -> Option<(DescriptorRing<D>, u64)> {
+    dma.leak_ring::<D>(RING_SIZE)
 }
 
 /// A ring's shadow of what is posted in it: the frame in each slot, none
@@ -107,7 +103,7 @@ fn shadow() -> Option<Vec<Option<Frame>>> {
 /* TX ring */
 
 pub struct TxRing {
-    descs: &'static [TxDesc],
+    descs: DescriptorRing<TxDesc>,
     /* Where the chip is told the ring is */
     pub phys: u64,
     /* The frame of each descriptor the hardware owns. */
@@ -191,21 +187,8 @@ impl TxRing {
 /* ================================================================== */
 /* RX ring */
 
-/// The receive descriptors as anything but the poll may see them: they are
-/// the chip's as much as the driver's. What the state dump reads.
-pub struct RxView {
-    descs: &'static [RxDesc],
-}
-
-impl RxView {
-    /// `opts1` of descriptor `idx`, as it is in memory this instant.
-    pub fn opts1(&self, idx: usize) -> u32 {
-        self.descs.get(idx).map_or(0, |d| d.opts1.read())
-    }
-}
-
 pub struct RxRing {
-    descs: &'static [RxDesc],
+    descs: DescriptorRing<RxDesc>,
     pub phys: u64,
     frames: Vec<Option<Frame>>,
     /* Next slot to check for received data */
@@ -223,10 +206,9 @@ impl RxRing {
         })
     }
 
-    /// The same descriptors, for whoever dumps the chip's state while the
-    /// poll owns this ring on another CPU.
-    pub fn view(&self) -> RxView {
-        RxView { descs: self.descs }
+    /// Status of the poll's current head for its published snapshot.
+    pub fn head_status(&self) -> u32 {
+        self.descs[self.head()].opts1.read()
     }
 
     /// The slot the next received frame will be found in.

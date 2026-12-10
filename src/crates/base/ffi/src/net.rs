@@ -20,6 +20,15 @@ pub struct NatOn {
     pub outer: usize,
 }
 
+/// Result of installing a NAT rule. A successful registration has a
+/// nonzero id that identifies only that installation, across NAT restarts.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NatRule {
+    pub id: u64,
+    pub code: i32,
+}
+
 /// What `kernel_net_submit_tx_some` answers. The frames after `taken`
 /// remain the caller's; `queued` counts those accepted by the device, as
 /// distinct from malformed frames taken and refused.
@@ -142,17 +151,17 @@ unsafe extern "C" {
     /// in the low 48 bits, the first the highest -- taking packets of `mtu`
     /// bytes at most, while NAT is on for it: NAT_MAPPED, or why not.
     /// Values only, the handle looked up in the device table.
-    pub safe fn kernel_net_nat_map(inner: usize, public: u32, inner_ip: u32, mac: u64, mtu: u32) -> i32;
-    /// `public` mapped no longer, if it was behind the device `inner`
+    pub safe fn kernel_net_nat_map(inner: usize, public: u32, inner_ip: u32, mac: u64, mtu: u32) -> NatRule;
+    /// The registration `id` mapped no longer, if it was behind the device `inner`
     /// names: 1 when it was. Values only.
-    pub safe fn kernel_net_nat_unmap(inner: usize, public: u32) -> i32;
+    pub safe fn kernel_net_nat_unmap(inner: usize, id: u64) -> i32;
     /// The network `net`/`mask` behind the device `inner` names besides its
     /// own subnet, its gateway `gw` on it, while NAT is on for it:
     /// NAT_MAPPED, or why not. Values only.
-    pub safe fn kernel_net_nat_inside(inner: usize, net: u32, mask: u32, gw: u32) -> i32;
-    /// That network behind it no longer -- and its guests' mappings with
+    pub safe fn kernel_net_nat_inside(inner: usize, net: u32, mask: u32, gw: u32) -> NatRule;
+    /// The registered network `id` behind it no longer -- and its guests' mappings with
     /// it: 1 when it was. Values only.
-    pub safe fn kernel_net_nat_outside(inner: usize, net: u32, mask: u32) -> i32;
+    pub safe fn kernel_net_nat_outside(inner: usize, id: u64) -> i32;
     /// The DNS server this machine was given -- its resolver's, or the
     /// DHCP lease's -- host byte order; 0 for none.
     pub safe fn kernel_net_dns_server() -> u32;

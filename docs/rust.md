@@ -110,10 +110,10 @@ Check the definition before writing `safe`. It qualifies if it is a C++
 function that takes plain values and validates them (soft IRQ types are
 range-checked), or a Rust export that is itself a safe `extern "C" fn` and
 only looks its handle up in a table. It does not if it takes a buffer, a
-callback or a C++ handle. Three that look safe and are not: the PCI config
-reads, because the arm64 ECAM accessor bounds the bus and not the slot or
-the function; and `irq_restore` and `preempt_enable`, which can open a
-window inside somebody else's critical section. A change of the
+callback or a C++ handle. PCI configuration access goes through the device
+wrapper. Both architectures check the BDF and the original offset before
+selecting a register. `irq_restore` and `preempt_enable` can open a window
+inside somebody else's critical section. A change of the
 declarations changes the digest every module's header carries, so modules
 are rebuilt with the kernel ([What a module may
 call](modules.md#what-a-module-may-call)).
@@ -220,8 +220,8 @@ able to say why.
 - **Device memory is cells, not `read_volatile` through a cast pointer**: a
   descriptor is a `#[repr(C)]` struct of `Volatile<u32>`
   (`unsafe impl Descriptor` says so once), a ring is
-  `DmaBuffer::leak_ring`'s `&'static [D]` -- shared by the device, the poll
-  and the state dump, which reads it live -- and anything else in a
+  a `DescriptorRing<D>` owned by the driver path that accesses it. The
+  receive poll publishes its head status for diagnostics. Anything else in a
   `DmaBuffer` crosses through `load`/`store`/`bytes`. The barriers stay
   where they were: `dma_wmb` before the store that hands ownership over,
   `dma_rmb` after the check that takes it back and before the payload reads.
@@ -250,7 +250,7 @@ able to say why.
 | `timer` | `Timer::start_for(period, &'static T, handler)` (periodic, 8 slots, run in the boot CPU's tick -- its own timer's interrupt, the tick's IPI where it has no per-CPU timer -- the period rounded up to the 10 ms tick) |
 | `pci` | device scan, config r/w, BARs (`get_bar`, `get_bar64`) |
 | `io` | `MmioRegion` (8/16/32/64-bit, `window(offset)` for a register block inside it), `Port<T>` |
-| `dma` | `DmaBuffer` (contiguous; `bytes`/`bytes_mut`, and `load`/`store` of a `Pod` at an offset — volatile, aligned and bounds-checked; `as_pod`/`as_pod_mut`, the whole buffer as one `Pod` structure the hardware touches only inside an instruction the owner executes, an SVM VMCB), `PhysMapping`, `virt_to_phys`; for a descriptor ring, `Volatile<T>` cells, `unsafe trait Descriptor` and `DmaBuffer::leak_ring::<D>() -> (&'static [D], phys)` |
+| `dma` | `DmaBuffer` (contiguous; `bytes`/`bytes_mut`, and `load`/`store` of a `Pod` at an offset — volatile, aligned and bounds-checked; `as_pod`/`as_pod_mut`, the whole buffer as one `Pod` structure the hardware touches only inside an instruction the owner executes, an SVM VMCB), `PhysMapping`, `virt_to_phys`; for a descriptor ring, `Volatile<T>` cells, `unsafe trait Descriptor` and `DmaBuffer::leak_ring::<D>(count) -> Option<(DescriptorRing<D>, u64)>` |
 | `frame` | `Frame` — a page of RAM handed out by its address and mapped nowhere, read and written a copy at a time through the CPU's own slot of the window (what a guest's memory is made of); `Run` — frames owned together and shared, and `Run::map(first, count)` → `Mapped`, up to four of them mapped together for as long as it lives, a share of the run held so that none is freed under it: `load`/`store` of a `Pod` at a checked, aligned offset, volatile, and `load_u16`/`store_u16` with acquire and release (a device's rings) |
 | `barrier` | `dma_wmb`, `dma_rmb` (`dmb oshst`/`oshld` on arm64) |
 | `simd` | `Section::begin()` -- the CPU's vector registers lent until the guard drops: preemption off, one a CPU, every register zeroed as it closes, a guest's registers there marked gone; `None` where none can be had (one open there already -- the code an interrupt cut into -- or no vector unit), and the caller runs integer code. `features()`, what a section may use on every CPU (`SSE2`, `SSSE3`, `AVX`, `AVX2`, `NEON`). `guest::registers_are` / `registers_loaded` / `registers_lost`: whose registers a CPU holds, hv's to ask and say. What runs in a section is assembly of a known origin -- the crypto crate's CRYPTOGAMS code -- and nothing else may touch the registers: `scripts/check-simd.py` fails the link that does |

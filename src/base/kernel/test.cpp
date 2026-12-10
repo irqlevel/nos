@@ -2,6 +2,7 @@
 #include "numa.h"
 #include "debug.h"
 #include "task.h"
+#include "softirq.h"
 #include "sched.h"
 #include "preempt.h"
 #include "raw_rw_spin_lock.h"
@@ -3313,8 +3314,27 @@ static stdlib::Error check_bus_unloaded(stdlib::BufferPrinter& out)
     return make_success();
 }
 
+static void module_softirq_probe(void*)
+{
+}
+
 stdlib::Error test_modules()
 {
+    // A failed init gives its callback slot back before its image goes.
+    auto& softirq = SoftIrq::get_instance();
+    const ulong probe = reinterpret_cast<ulong>(module_softirq_probe);
+    for (unsigned int pass = 0; pass < 2; pass++)
+    {
+        if (!softirq.register_handler(SoftIrq::TYPE_BLK_IO, module_softirq_probe, nullptr))
+        {
+            if (pass == 0)
+                break; // A block handler already owns the type.
+            klog(0, "test_modules: rolled-back softirq slot unavailable");
+            return make_error(stdlib::Error::UNSUCCESSFUL);
+        }
+        softirq.remove_range(probe, probe + 1);
+    }
+
     /* kmod::ModuleInfo: the magic "NOSM", the version, then the digest of the
        kernel interface the module was built against */
     static const ulong HEADER_ABI_OFFSET = 8;

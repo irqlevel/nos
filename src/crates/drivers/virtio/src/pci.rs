@@ -30,7 +30,6 @@ const CAP_COMMON: u8 = 1;
 const CAP_NOTIFY: u8 = 2;
 const CAP_ISR: u8 = 3;
 const CAP_DEVICE: u8 = 4;
-const CAP_PCI: u8 = 5;
 
 /* The common configuration block of a modern device */
 const CFG_DEVICE_FEATURE_SELECT: usize = 0x00;
@@ -139,7 +138,9 @@ impl PciTransport {
             let at = dev.read_config32(offset as u16 + 8) as usize;
             let length = dev.read_config32(offset as u16 + 12) as usize;
 
-            if cfg_type != CAP_PCI {
+            let has_registers = matches!(cfg_type, CAP_COMMON | CAP_NOTIFY | CAP_ISR)
+                || (cfg_type == CAP_DEVICE && length != 0);
+            if has_registers {
                 let base = map_bar(dev, bar, &mut bars, &mut mappings);
                 match base {
                     Some((base, size)) => {
@@ -152,7 +153,7 @@ impl PciTransport {
                                        mapped", cfg_type, at, length, size, bar);
                             return None;
                         }
-                        let region = MmioRegion::new((base + at as u64) as *mut u8, length.max(1));
+                        let region = mappings[bar as usize].as_ref()?.region().subregion(at, length)?;
                         match cfg_type {
                             CAP_COMMON => common = Some(region),
                             CAP_NOTIFY => {
@@ -322,7 +323,7 @@ fn map_bar(
 
     let size = (!mask).wrapping_add(1);
     let size = if size == 0 { PAGE_SIZE as u64 } else { size };
-    let pages = ((size as usize) + PAGE_SIZE - 1) / PAGE_SIZE;
+    let pages = (size as usize).div_ceil(PAGE_SIZE);
 
     let mapping = PhysMapping::map(phys, pages)?;
     let va = mapping.as_mut_ptr() as u64;

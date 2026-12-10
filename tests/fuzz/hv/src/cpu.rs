@@ -77,6 +77,10 @@ pub fn count() -> u32 {
     1
 }
 
+pub fn online_mask() -> u64 {
+    1 << id()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Vendor {
     Svm,

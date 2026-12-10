@@ -225,7 +225,7 @@ impl Real for Device {
             return false;
         }
         let Some(m) = PhysMapping::map(b.host + offset, 1) else { return false };
-        let region = MmioRegion::new(m.as_mut_ptr(), m.len());
+        let region = m.region();
         self.pages.push((bar, offset, region, m));
         true
     }
@@ -961,7 +961,7 @@ fn read_rom(dev: &PciDevice, name: &str) -> Option<Box<[u8]>> {
     image.try_reserve_exact(given).ok()?;
     let page = kcore::consts::PAGE_SIZE as u64;
     let map = PhysMapping::map(address, size.div_ceil(page) as usize)?;
-    let region = MmioRegion::new(map.as_mut_ptr(), map.len());
+    let region = map.region();
     let command = dev.read_config16(COMMAND);
     dev.write_config16(COMMAND, command | COMMAND_MEMORY);
     dev.write_config32(ROM_REGISTER, (register & ROM_ADDRESS) | ROM_ENABLE);

@@ -15,7 +15,7 @@
  * RING_SIZE - 1 buffers rather than RING_SIZE. */
 
 use alloc::vec::Vec;
-use kcore::dma::{Descriptor, DmaBuffer, Volatile};
+use kcore::dma::{Descriptor, DescriptorRing, DmaBuffer, Volatile};
 use net::{Frame, TxQueue};
 
 use crate::regs::*;
@@ -70,12 +70,8 @@ unsafe impl Descriptor for Desc {}
 
 /// A ring's descriptors, where the chip has been told they are: shared with
 /// it, and for good. None when there is no memory for them, or not enough.
-fn ring(dma: DmaBuffer) -> Option<(&'static [Desc], u64)> {
-    let (descs, phys) = dma.leak_ring::<Desc>();
-    if descs.len() < RING_SIZE {
-        return None;
-    }
-    Some((&descs[..RING_SIZE], phys))
+fn ring(dma: DmaBuffer) -> Option<(DescriptorRing<Desc>, u64)> {
+    dma.leak_ring::<Desc>(RING_SIZE)
 }
 
 /// A ring's shadow of what is posted in it: the frame in each slot, none
@@ -87,22 +83,8 @@ fn shadow() -> Option<Vec<Option<Frame>>> {
     Some(frames)
 }
 
-/// The receive ring as anything but the poll may see it: the descriptors
-/// themselves, which are the chip's as much as the driver's, and where the
-/// poll last said it was. What the state dump reads.
-pub struct RxView {
-    descs: &'static [Desc],
-}
-
-impl RxView {
-    /// The status word of descriptor `idx`, as it is in memory this instant.
-    pub fn status(&self, idx: usize) -> u32 {
-        self.descs.get(idx).map_or(0, |d| d.d2.read())
-    }
-}
-
 pub struct RxRing {
-    descs: &'static [Desc],
+    descs: DescriptorRing<Desc>,
     pub phys: u64,
     /// The frame in each slot; None where a refill has not happened.
     ///
@@ -135,10 +117,9 @@ impl RxRing {
         })
     }
 
-    /// The same descriptors, for whoever dumps the chip's state while the
-    /// poll owns this ring on another CPU.
-    pub fn view(&self) -> RxView {
-        RxView { descs: self.descs }
+    /// Status of the poll's current head for its published snapshot.
+    pub fn head_status(&self) -> u32 {
+        self.descs[self.next_to_clean].d2.read()
     }
 
     /// Slots that could still be handed to the chip, keeping the one-descriptor
@@ -248,7 +229,7 @@ impl RxRing {
 }
 
 pub struct TxRing {
-    descs: &'static [Desc],
+    descs: DescriptorRing<Desc>,
     pub phys: u64,
     frames: Vec<Option<Frame>>,
     /// The slots that asked the chip for a write-back (RS). Not every one

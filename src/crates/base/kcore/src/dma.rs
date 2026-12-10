@@ -169,12 +169,6 @@ impl Drop for DmaBuffer {
 #[repr(transparent)]
 pub struct Volatile<T: crate::pod::Pod>(core::cell::UnsafeCell<T>);
 
-/* As a register is: what two CPUs at once make of one word is what the
- * hardware makes of it, and a driver that needs more than that holds a lock,
- * or is handed the ring by whoever serialises its calls. */
-unsafe impl<T: crate::pod::Pod> Sync for Volatile<T> {}
-unsafe impl<T: crate::pod::Pod> Send for Volatile<T> {}
-
 impl<T: crate::pod::Pod> Volatile<T> {
     #[inline]
     pub fn read(&self) -> T {
@@ -193,30 +187,37 @@ impl<T: crate::pod::Pod> Volatile<T> {
 /// The type is `#[repr(C)]` and every field of it is a `Volatile` of an
 /// integer, so that any bytes make one and nothing about one is assumed to
 /// stay put.
-pub unsafe trait Descriptor: Sized + Sync + 'static {}
+pub unsafe trait Descriptor: Sized + Send + 'static {}
+
+/// The only CPU-side handle to a ring. Its owner lends the cells to one
+/// driver path at a time; the device may update them throughout.
+pub struct DescriptorRing<D: Descriptor>(&'static [D]);
+
+// No other CPU can keep a borrow when ownership moves. The inner slice
+// is private and Deref ties every borrow to this handle.
+unsafe impl<D: Descriptor> Send for DescriptorRing<D> {}
+
+impl<D: Descriptor> core::ops::Deref for DescriptorRing<D> {
+    type Target = [D];
+    fn deref(&self) -> &[D] {
+        self.0
+    }
+}
 
 impl DmaBuffer {
-    /// The buffer, zeroed and for good, as a table of descriptors: what a
-    /// ring's base register is pointed at. For good, because a device that
-    /// has been given an address keeps it; shared, because that is what a
-    /// ring is -- the driver's two halves, the device, and whoever dumps its
-    /// state all look at the same table. Its physical address goes with it.
-    pub fn leak_ring<D: Descriptor>(mut self) -> (&'static [D], u64) {
+    /// A zeroed ring of exactly `count` descriptors. Its device mapping
+    /// stays live after the CPU-side handle goes away.
+    pub fn leak_ring<D: Descriptor>(mut self, count: usize) -> Option<(DescriptorRing<D>, u64)> {
+        let size = core::mem::size_of::<D>();
+        let base = self.ptr.cast::<D>();
+        if count == 0 || size == 0 || core::mem::align_of::<D>() > PAGE_SIZE || count > self.len() / size {
+            return None;
+        }
         self.as_mut_slice().fill(0);
-
         let phys = self.phys;
-        let count = match core::mem::size_of::<D>() {
-            0 => 0,
-            size if core::mem::align_of::<D>() <= PAGE_SIZE => self.len() / size,
-            _ => 0,
-        };
-        let base = self.ptr as *const D;
         core::mem::forget(self);
-
-        /* Page-aligned, `count` whole descriptors inside the allocation,
-         * never freed -- and a `D` is made of cells, so sharing it says
-         * nothing about what is in it. */
-        (unsafe { core::slice::from_raw_parts(base, count) }, phys)
+        // Whole, aligned, initialized cells in permanently mapped pages.
+        Some((DescriptorRing(unsafe { core::slice::from_raw_parts(base, count) }), phys))
     }
 }
 
@@ -232,7 +233,7 @@ unsafe impl Sync for PhysMapping {}
 
 impl PhysMapping {
     pub fn map(phys_base: u64, num_pages: usize) -> Option<Self> {
-        if num_pages == 0 {
+        if num_pages == 0 || num_pages.checked_mul(PAGE_SIZE).is_none() {
             return None;
         }
         let p = unsafe { dma::kernel_map_phys(phys_base, num_pages) };
@@ -241,6 +242,11 @@ impl PhysMapping {
         } else {
             Some(Self { ptr: p, pages: num_pages })
         }
+    }
+
+    pub fn region(&self) -> crate::io::MmioRegion {
+        // kernel_map_phys validated the MMIO range and its mapping is permanent.
+        unsafe { crate::io::MmioRegion::from_raw(self.ptr, self.len()) }
     }
 
     pub fn as_mut_ptr(&self) -> *mut u8 {

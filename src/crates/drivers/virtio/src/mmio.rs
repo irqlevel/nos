@@ -47,10 +47,22 @@ const REG_CONFIG: usize = 0x100;
 #[derive(Clone, Copy)]
 pub struct Slot {
     /// Kernel virtual address of the register window
-    pub base: usize,
-    pub size: usize,
+    base: usize,
+    size: usize,
     pub int_id: u32,
     pub reserved: u32,
+}
+
+impl Slot {
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    fn region(&self) -> MmioRegion {
+        // Only the unsafe boot ABI supplies a Slot. Its base and length
+        // describe the permanent device mapping installed by arm64 boot.
+        unsafe { MmioRegion::from_raw(self.base as *mut u8, self.size) }
+    }
 }
 
 pub struct MmioTransport {
@@ -60,7 +72,7 @@ pub struct MmioTransport {
 impl MmioTransport {
     /// Take the window if it holds a version 2 virtio device.
     pub fn probe(slot: &Slot) -> Option<Self> {
-        let regs = MmioRegion::new(slot.base as *mut u8, slot.size);
+        let regs = slot.region();
 
         if regs.read32(REG_MAGIC) != MAGIC {
             return None;
@@ -82,7 +94,7 @@ impl MmioTransport {
 
     /// What kind of device a window holds, without taking it: 0 for none.
     pub fn device_id(slot: &Slot) -> u32 {
-        let regs = MmioRegion::new(slot.base as *mut u8, slot.size);
+        let regs = slot.region();
         if regs.read32(REG_MAGIC) != MAGIC || regs.read32(REG_VERSION) != VERSION {
             return 0;
         }

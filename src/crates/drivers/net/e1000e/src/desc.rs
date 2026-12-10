@@ -14,7 +14,7 @@
  * is always kept back: `desc_unused` enforces it. */
 
 use alloc::vec::Vec;
-use kcore::dma::{Descriptor, DmaBuffer, Volatile};
+use kcore::dma::{Descriptor, DescriptorRing, DmaBuffer, Volatile};
 use net::{Frame, TxQueue};
 
 /// Descriptors per ring: Linux's default for the part (E1000_DEFAULT_RXD and
@@ -79,12 +79,8 @@ const TXD_LEN_MASK: u32 = 0xFFFF;
 
 /// A ring's descriptors, where the chip has been told they are: shared with
 /// it, and for good. None when there is no memory for them, or not enough.
-fn ring(dma: DmaBuffer) -> Option<(&'static [Desc], u64)> {
-    let (descs, phys) = dma.leak_ring::<Desc>();
-    if descs.len() < RING_SIZE {
-        return None;
-    }
-    Some((&descs[..RING_SIZE], phys))
+fn ring(dma: DmaBuffer) -> Option<(DescriptorRing<Desc>, u64)> {
+    dma.leak_ring::<Desc>(RING_SIZE)
 }
 
 /// A ring's shadow of what is posted in it: the frame in each slot, none
@@ -96,21 +92,8 @@ fn shadow() -> Option<Vec<Option<Frame>>> {
     Some(frames)
 }
 
-/// The receive ring as anything but the poll may see it: what the chip has
-/// written into it, which the state dump reads.
-pub struct RxView {
-    descs: &'static [Desc],
-}
-
-impl RxView {
-    /// The status and error word of descriptor `idx`, as it is this instant.
-    pub fn status(&self, idx: usize) -> u32 {
-        self.descs.get(idx).map_or(0, |d| d.d3.read())
-    }
-}
-
 pub struct RxRing {
-    descs: &'static [Desc],
+    descs: DescriptorRing<Desc>,
     pub phys: u64,
     /// The frame in each slot; None where a refill has not happened. On the
     /// heap: inline in the device struct it would be built on the stack
@@ -132,8 +115,8 @@ impl RxRing {
         Some(Self { descs, phys, frames: shadow()?, next_to_clean: 0, next_to_use: 0, rdt_written: 0 })
     }
 
-    pub fn view(&self) -> RxView {
-        RxView { descs: self.descs }
+    pub fn head_status(&self) -> u32 {
+        self.descs[self.next_to_clean].d3.read()
     }
 
     /// Slots that could still be handed to the chip, keeping the gap that
@@ -227,7 +210,7 @@ impl RxRing {
 }
 
 pub struct TxRing {
-    descs: &'static [Desc],
+    descs: DescriptorRing<Desc>,
     pub phys: u64,
     frames: Vec<Option<Frame>>,
     /// The slots that asked for a write-back (RS): not every one does.

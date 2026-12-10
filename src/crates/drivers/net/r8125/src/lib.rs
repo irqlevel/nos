@@ -24,9 +24,7 @@
  *    the device's transmit lock, and nothing else can reach it.  The ISR
  *    never touches it.
  *  - The RX ring is its `NetDriver::Rx`: process_rx is handed it, in the one
- *    softirq task, and nothing else can reach it.  The state dump reads the
- *    descriptors -- which are the chip's as much as ours, so shared cells --
- *    and where the poll last said it was.
+ *    softirq task, and nothing else can reach it.  The poll publishes its head and descriptor status for the dump.
  *  - What is left in the device itself -- registers, counters -- is what the
  *    ISR shares with both, and is `&self`.
  */
@@ -48,7 +46,7 @@ mod desc;
 mod hw;
 mod regs;
 
-use desc::{RxRing, RxView, TxRing, RING_PAGES, RING_SIZE};
+use desc::{RxRing, TxRing, RING_PAGES, RING_SIZE};
 use hw::Chip;
 use regs::*;
 
@@ -98,8 +96,8 @@ struct R8125Device {
     _bar_mapping: dma::PhysMapping,
     /* The interrupts, until shutdown takes them out to unregister them. */
     irqs: IrqSpinLock<Option<Irqs>>,
-    /* The receive descriptors, for the state dump. */
-    rx_view: RxView,
+    /* Head descriptor status sampled by the receive poll. */
+    rx_head_status: AtomicU32,
     /* Where the poll last left the receive ring, for the same. */
     rx_head: AtomicU32,
     rx_head_posted: AtomicBool,
@@ -141,6 +139,7 @@ impl R8125Device {
     fn publish_rx(&self, ring: &RxRing) {
         let head = ring.head();
         self.rx_head.store(head as u32, Ordering::Relaxed);
+        self.rx_head_status.store(ring.head_status(), Ordering::Relaxed);
         self.rx_head_posted.store(!ring.is_empty_slot(head), Ordering::Relaxed);
     }
 }
@@ -216,7 +215,7 @@ fn init_device(pci_dev: &pci::PciDevice) {
             return;
         }
     };
-    let regs = io::MmioRegion::new(bar_mapping.as_mut_ptr(), BAR_MAP_PAGES * PAGE_SIZE);
+    let regs = bar_mapping.region();
 
     /* --- Identify the revision: it selects three of the OCP values --- */
     let xid = hw::read_xid(&regs);
@@ -368,13 +367,13 @@ fn init_device(pci_dev: &pci::PciDevice) {
      * somewhere to be pointed at; the rings stay here until the net layer is
      * told, last of all, and become its to lend -- each to the one path that
      * touches it.  Nothing calls into any of it until then. */
-    let rx_view = rx_ring.view();
+    let head_status = rx_ring.head_status();
     let head_posted = !rx_ring.is_empty_slot(rx_ring.head());
     let dev: &'static R8125Device = Box::leak(Box::new(R8125Device {
         regs,
         _bar_mapping: bar_mapping,
         irqs: IrqSpinLock::new(None),
-        rx_view,
+        rx_head_status: AtomicU32::new(head_status),
         rx_head: AtomicU32::new(0),
         rx_head_posted: AtomicBool::new(head_posted),
         tx_packets: AtomicU64::new(0),
@@ -721,12 +720,10 @@ fn dump(_args: &str, out: &mut Output) {
     let intr_mask = regs.read32(INTR_MASK);
     let rx_config = regs.read32(RX_CONFIG);
 
-    /* Where the poll last said it was, and the descriptor the chip would
-     * fill next read straight out of the ring, as it is this instant -- not
-     * out of anything the poll remembers. */
+    /* Head position and status sampled by the receive poll. */
     let head = dev.rx_head.load(Ordering::Relaxed);
     let posted = dev.rx_head_posted.load(Ordering::Relaxed);
-    let opts1 = dev.rx_view.opts1(head as usize);
+    let opts1 = dev.rx_head_status.load(Ordering::Relaxed);
 
     let _ = writeln!(out, "cmd 0x{:X} rx-en {} tx-en {}",
         cmd, bit(cmd, CMD_RX_EN as u32), bit(cmd, CMD_TX_EN as u32));

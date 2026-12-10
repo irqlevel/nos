@@ -464,7 +464,7 @@ impl<T> TryLock<T> {
         if self.held.swap(true, Ordering::Acquire) {
             None
         } else {
-            Some(TryLockGuard { lock: self })
+            Some(TryLockGuard { lock: self, _borrow: PhantomData })
         }
     }
 
@@ -479,8 +479,18 @@ impl<T> TryLock<T> {
     }
 }
 
+/// Sharing the guard requires shareable data.
+///
+/// ```compile_fail
+/// use core::cell::Cell;
+/// use kcore::sync::TryLockGuard;
+/// fn shared<T: Sync>() {}
+/// shared::<TryLockGuard<'static, Cell<u32>>>();
+/// ```
 pub struct TryLockGuard<'a, T> {
     lock: &'a TryLock<T>,
+    // Sharing the guard shares a reference to T through Deref.
+    _borrow: PhantomData<&'a mut T>,
 }
 
 impl<T> Deref for TryLockGuard<'_, T> {

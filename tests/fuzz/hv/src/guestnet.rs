@@ -2819,6 +2819,7 @@ const DENIED_NETS: [(u32, u32); 5] = [(0xA9FE_0000, 0xFFFF_0000), (0x0A00_0000, 
 /// What the model knows of a public address mapped one to one.
 #[derive(Clone, Copy, Debug)]
 struct OneMap {
+    id: u64,
     inner: u32,
     mac: [u8; 6],
     mtu: u16,
@@ -2826,6 +2827,7 @@ struct OneMap {
 
 #[derive(Default)]
 struct OneModel {
+    inside_id: u64,
     maps: BTreeMap<u32, OneMap>,
     inside: bool,
     /// What `nat allow` let through, read as the input begins: kept across
@@ -3096,6 +3098,8 @@ pub fn one_target(r: &mut Input) {
         invariant!(nat.enable(&HV0, None).is_ok(), "NAT would not go on");
     }
     let mut m = OneModel::default();
+    let mut old_map = 0;
+    let mut old_inside = 0;
     let mut allowed = [(0, 0); nat::ALLOWED_MAX];
     let n = nat.allowed(&mut allowed);
     m.allowed = allowed[..n].to_vec();
@@ -3116,7 +3120,8 @@ pub fn one_target(r: &mut Input) {
                 let mac = guest_mac(inner);
                 let word = u64::from_be_bytes([0, 0, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]);
                 let announced_before = crate::abi::arp_table().map_or(0, |a| a.announced.lock().unwrap().len());
-                let code = nat::kernel_net_nat_map(handle, public, inner, word, u32::from(mtu));
+                let rule = nat::kernel_net_nat_map(handle, public, inner, word, u32::from(mtu));
+                let code = rule.code;
                 let bad = !OneModel::host(public) || public == ETH0.ip() || public == HOST_IP || mtu < 68
                     || !m.behind(inner) || inner == HOST_IP || inner == INSIDE_GW;
                 let want = if bad {
@@ -3128,27 +3133,31 @@ pub fn one_target(r: &mut Input) {
                 };
                 invariant!(code == want, "map {:#x} -> {:#x} MTU {}: {}, not {}", public, inner, mtu, code, want);
                 if code == 0 {
-                    m.maps.insert(public, OneMap { inner, mac, mtu });
+                    invariant!(nat::kernel_net_nat_unmap(handle, old_map) == 0, "a stale handle removed a mapping");
+                    m.maps.insert(public, OneMap { id: rule.id, inner, mac, mtu });
                     let announced = crate::abi::arp_table().map_or(0, |a| a.announced.lock().unwrap().len());
                     invariant!(announced == announced_before + 1, "{:#x} mapped and not announced", public);
                 }
             }
             1 => {
                 let public = r.pick(&PUBLICS);
-                let was = nat::kernel_net_nat_unmap(handle, public);
+                old_map = m.maps.get(&public).map_or(0, |o| o.id);
+                let was = nat::kernel_net_nat_unmap(handle, old_map);
                 invariant!(was == i32::from(m.maps.remove(&public).is_some()), "unmap {:#x}: {}", public, was);
             }
             2 => {
                 /* The network behind hv0: put there, taken away -- its
                  * guests' mappings with it -- or refused */
                 if m.inside && r.bool() {
-                    invariant!(nat::kernel_net_nat_outside(handle, INSIDE_NET, INSIDE_MASK) == 1, "outside");
+                    invariant!(nat::kernel_net_nat_outside(handle, m.inside_id) == 1, "outside");
+                    old_inside = m.inside_id;
                     m.inside = false;
                     m.maps.retain(|_, o| o.inner & INSIDE_MASK != INSIDE_NET);
                 } else {
                     let (net, mask, gw) = r.pick(&[(INSIDE_NET, INSIDE_MASK, INSIDE_GW), (SUBNET, MASK, HOST_IP),
                                                    (INSIDE_NET, 0, INSIDE_GW), (INSIDE_NET, INSIDE_MASK, SUBNET | 1)]);
-                    let code = nat::kernel_net_nat_inside(handle, net, mask, gw);
+                    let rule = nat::kernel_net_nat_inside(handle, net, mask, gw);
+                    let code = rule.code;
                     let want = if mask == 0 || gw & mask != net & mask {
                         3
                     } else if net == SUBNET || m.inside {
@@ -3157,7 +3166,11 @@ pub fn one_target(r: &mut Input) {
                         0
                     };
                     invariant!(code == want, "inside {:#x}/{:#x} gw {:#x}: {}, not {}", net, mask, gw, code, want);
-                    m.inside |= code == 0;
+                    if code == 0 {
+                        invariant!(nat::kernel_net_nat_outside(handle, old_inside) == 0, "a stale handle removed a network");
+                        m.inside = true;
+                        m.inside_id = rule.id;
+                    }
                 }
             }
             3 | 4 => one_in_op(r, &m),
@@ -3167,6 +3180,8 @@ pub fn one_target(r: &mut Input) {
                     /* Off and on: everything mapped goes with it */
                     invariant!(nat::kernel_net_nat_disable(handle) == 1, "NAT was not on");
                     invariant!(nat::kernel_net_nat_enable(0, handle).code == 0, "NAT back on");
+                    old_map = m.maps.values().next().map_or(old_map, |o| o.id);
+                    old_inside = m.inside_id;
                     m.maps.clear();
                     m.inside = false;
                 } else {

@@ -75,8 +75,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use kcore::events::SharedEvent;
 use kcore::ipc::{Limits, Mailbox, Scope};
 use kcore::net::{Lent, NetFrame, Nic, RxContext, RxOwned, TxBatch, UdpHandler, UdpListener};
-use kcore::once::OnceBox;
-use kcore::percpu::{ConstInit, CpuLocal};
+use kcore::percpu::CpuLocal;
 use kcore::sync::{IrqSpinLock, Mutex};
 use kcore::time::Duration;
 use kcore::trace::{self, TunnelDrop, TunnelKey, TunnelKeyWhat, TunnelKind, TunnelWhy, VnetIoSpan, VnetIoStage};
@@ -269,7 +268,7 @@ pub struct Tunnel {
     /// The device the tunnel goes out of, and is listened on.
     nic: IrqSpinLock<Option<Nic>>,
     /// Frames sealed on each CPU, including what a full NIC has not taken.
-    out: CpuLocal<OnceBox<SendBatch>>,
+    out: CpuLocal<Option<Box<SendBatch>>>,
     /// The table's generation: a batch made before it changed is discarded,
     /// never sent to the address a host or port had then.
     generation: AtomicU64,
@@ -403,10 +402,6 @@ struct SendBatch {
 }
 
 impl SendBatch {
-    const fn new() -> Self {
-        Self { nic: None, frames: TxBatch::new(), bytes: 0, id: 0, room: 0, generation: 0, stale: false }
-    }
-
     fn try_boxed() -> Option<Box<Self>> {
         let raw = unsafe { alloc::alloc::alloc(core::alloc::Layout::new::<Self>()) } as *mut Self;
         if raw.is_null() {
@@ -520,10 +515,6 @@ impl SendBatch {
     }
 }
 
-impl ConstInit for SendBatch {
-    const INIT: Self = SendBatch::new();
-}
-
 impl Tunnel {
     /// The tunnel of `switch`, with no host yet, sealing and opening by
     /// `aead`: keys given anew every `rekey_s` seconds, the one before kept
@@ -540,10 +531,17 @@ impl Tunnel {
         packets.try_reserve_exact(INBOUND).ok()?;
         packets.resize(INBOUND, [0u8; PACKET_MAX]);
         let instance = kcore::random::random_u64()?;
+        let mut out = CpuLocal::new();
+        let online = kcore::cpu::online_mask();
+        for cpu in 0..u64::BITS {
+            if online & (1u64 << cpu) != 0 {
+                *out.get_mut(cpu as usize)? = Some(SendBatch::try_boxed()?);
+            }
+        }
         let tunnel = Arc::new(Tunnel {
             instance, peers: IrqSpinLock::new(peers), remote: IrqSpinLock::new(Vec::new()),
             node: AtomicU64::new(0), me: AtomicU32::new(0), port: AtomicU16::new(PORT), nic: IrqSpinLock::new(None),
-            out: CpuLocal::new(), generation: AtomicU64::new(1), switch, aead,
+            out, generation: AtomicU64::new(1), switch, aead,
             counts: Counts::default(), rekey_ns: rekey_s.saturating_mul(NS_PER_SEC),
             keylife_ns: keylife_s.saturating_mul(NS_PER_SEC), mailbox: Mutex::new(None)?, listener: Mutex::new(None)?,
             wake: IrqSpinLock::new(None),
@@ -551,9 +549,6 @@ impl Tunnel {
             misaddressed: AtomicBool::new(false), clash_said: AtomicBool::new(false), mtu: AtomicU32::new(0),
             rounds: AtomicU32::new(0),
         });
-        for cpu in 0..kcore::cpu::count() as usize {
-            tunnel.out.get(cpu)?.get_or_try_init(SendBatch::try_boxed)?;
-        }
         Some(tunnel)
     }
 
@@ -667,25 +662,25 @@ impl Tunnel {
     /* ---- sending ---- */
 
     fn with_batch<R>(&self, mut work: impl FnMut(&mut SendBatch, usize) -> R) -> Option<R> {
-        for _ in 0..2 {
-            let (result, cpu, stale) = self.out.with(|slot, cpu| {
-                let Some(batch) = slot.get_mut() else { return (None, cpu, None) };
+        let mut spare = None;
+        loop {
+            let (result, stale) = self.out.with(|slot, cpu| {
+                if slot.is_none() {
+                    *slot = spare.take();
+                }
+                let Some(batch) = slot.as_mut() else { return (None, None) };
                 let result = work(batch, cpu);
-                let stale = slot.get_mut().is_some_and(|batch| batch.stale);
-                let stale = if stale { slot.take() } else { None };
-                (Some(result), cpu, stale)
+                let stale = if batch.stale { slot.take() } else { None };
+                (Some(result), stale)
             })?;
-            let Some(result) = result else {
-                self.out.get(cpu)?.get_or_try_init(SendBatch::try_boxed)?;
-                continue;
-            };
-            if let Some(stale) = stale {
-                drop(stale);
-                self.out.get(cpu)?.get_or_try_init(SendBatch::try_boxed)?;
+            // Frames in a stale batch are released with interrupts restored.
+            drop(stale);
+            if result.is_some() {
+                return result;
             }
-            return Some(result);
+            // The next section installs this on whichever CPU runs it.
+            spare = Some(SendBatch::try_boxed()?);
         }
-        None
     }
 
     /// Sealed frames still waiting for this CPU's uplink to have room.
