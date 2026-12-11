@@ -325,7 +325,7 @@ ulong Parameters::get_huge_pool_bytes(ulong total_bytes)
     {
         /* Both bounded -- the percent by HUGE_POOL_PERCENT_MAX, the machine by
            what one PDPT maps -- so the product cannot wrap. */
-        return total_bytes / PERCENT_WHOLE * huge_pool_percent_;
+        return total_bytes * huge_pool_percent_ / PERCENT_WHOLE;
     }
     return huge_pool_bytes_;
 }

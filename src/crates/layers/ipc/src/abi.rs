@@ -74,6 +74,9 @@ fn module_box(addr: u64) -> Option<Arc<Mbox>> {
 #[no_mangle]
 pub extern "C" fn kernel_ipc_open(owner: usize, messages: u32, bytes: u64, event: u64) -> u64 {
     let Ok(bytes) = usize::try_from(bytes) else { return 0 };
+    if ffi::system::kernel_module_unloading_at(owner) != 0 {
+        return 0;
+    }
     let owner = owner_at(owner);
     if owner.is_image() {
         /* A module's call names its own code: an address in no module is no

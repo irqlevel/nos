@@ -126,15 +126,17 @@ early in `main2`.
 
 `drivers/msix.h` is one class with two backends: `drivers/msix.cpp` for x86
 (a LAPIC-addressed message) and `arch/arm64/msix_its.cpp` for arm64 (a
-message the ITS translates). The table setup and the BAR mapping are
-identical; only the message composition and the interrupt install differ.
+message the ITS translates). On arm64, PCI setup assigns a 64-bit BAR
+from the high MMIO window when possible and tries the low window if needed.
+A function whose BARs do not fit stays disabled.
 
 `setup()` finds capability ID 0x11 in PCI config space, reads the table size
 from the message-control word (`(ctrl & 0x7FF) + 1` entries), and reads the
-BIR and offset from the next dword. The table itself lives in one of the
-device's BARs, so it size-probes that BAR (both halves, if it is 64-bit —
-probing only the low half computes a bogus size for BARs above 4 GB), maps
-it with `map_mmio_region`, and masks every entry. On arm64 it then gives the
+BIR and offset from the next dword. Where a driver mapping cannot be reused,
+both backends call `MsixTable::map_bar_for_table` in `drivers/msi.cpp`.
+It probes the BAR with memory decoding suspended, checks that the table fits
+and maps the pages containing it, preserving the offset within the first
+page. Setup masks every entry. On arm64 it then gives the
 device to the ITS, and fails -- the device has no MSI-X, and its driver takes
 its line -- when the ITS does not take it: `its=off`, no room for another
 device, a command that timed out.

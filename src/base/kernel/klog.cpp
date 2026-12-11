@@ -21,22 +21,22 @@ Klog::Klog()
 
 void Klog::set_level(int level)
 {
-    level_ = level;
+    __atomic_store_n(&level_, level, __ATOMIC_RELAXED);
 }
 
 int Klog::get_level()
 {
-    return level_;
+    return __atomic_load_n(&level_, __ATOMIC_RELAXED);
 }
 
 void Klog::set_console_suppressed(bool suppressed)
 {
-    console_suppressed_ = suppressed;
+    __atomic_store_n(&console_suppressed_, suppressed, __ATOMIC_RELAXED);
 }
 
 bool Klog::is_console_suppressed()
 {
-    return console_suppressed_;
+    return __atomic_load_n(&console_suppressed_, __ATOMIC_RELAXED);
 }
 
 Klog::~Klog()
@@ -75,7 +75,7 @@ void Klog::output(const char *fmt, ...)
        there is a task to drain anything. */
     rust_disklog_log(msg);
 
-    if (!console_suppressed_)
+    if (!is_console_suppressed())
     {
         hal::console_write(msg);
     }

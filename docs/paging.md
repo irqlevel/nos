@@ -16,7 +16,7 @@ deadlocking. The code lives in `src/base/mm/`, with the PTE encoding in
 | `0xFFFF800001000000` | Kernel image (x86-64; arm64 links at `…40200000`, matching the QEMU virt load address). Split into text RX / rodata RO+NX / data RW+NX late in boot |
 | just above the image | The `tmp_map` window: 512 slots, one L1 table, the only way the kernel touches an arbitrary physical page -- 448 shared under a lock, and one for each CPU for copying a frame |
 | next huge-page boundary | `page_array_`, one 32-byte descriptor per 4 KiB frame, mapped in 2 MiB pages |
-| after `page_array_` | The `VaAllocator` arena the page allocator hands out: seven tenths of free RAM long, and a GiB of large runs after it |
+| after `page_array_` | The general heap and DMA windows (at least 48 MiB of VA per size class), followed by a GiB of large runs |
 | `0xFFFFB00000000000` | `MMIO_WINDOW`: every device mapping `map_mmio_region` makes, a top-level entry of its own |
 | `0xFFFFC00000000000` + phys | `HUGE_POOL_WINDOW`: the huge pool's blocks, a top-level entry of its own too |
 
@@ -248,11 +248,13 @@ interrupts off and every other CPU's allocation waiting for it.
 **`PageAllocatorImpl`** — eight general-heap `FixedPageAllocator` buckets,
 for 1, 2, 4 … 128 pages, and five large-DMA buckets for 256, 512, 1024,
 2048 and 4096 pages (1, 2, 4, 8 and 16 MiB). The general VA arena starts where
-`page_array_` ends and spans 70% of the free page count; each general bucket
-gets an eighth of it and tracks it with a `VaAllocator` bitmap
-(`mm/va_allocator.h`), whose blocks are aligned to their own size. The
-large-DMA buckets have equally sized windows beyond it, so the general heap
-and its per-CPU caches keep their old bounds. Large blocks are unmapped and
+`page_array_` ends. The allocator divides 70% of free RAM by eight and uses
+the result for the virtual size of each general and large-DMA bucket, with a
+minimum of 48 MiB per bucket. This leaves space for alignment, the bitmap
+and one usable block even in the 16 MiB class. It also keeps the network
+pool from exhausting the 4 KiB class after a large hugepage reservation.
+Only the bitmap needs physical pages up front (`mm/va_allocator.cpp`).
+Large blocks are unmapped and
 freed in batches of 128 pages. The
 `mm::` surface on top of it (`mm/new.h`):
 

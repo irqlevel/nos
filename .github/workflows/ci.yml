@@ -45,6 +45,20 @@ jobs:
             ./tests/smoke-arm64.sh --skip-build
           fi
 
+      - name: Boot on PIT or with low PCI MMIO only
+        run: |
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            # Older QEMU exposes only the command-line switch.
+            if qemu-system-x86_64 -machine pc,help | grep -q 'hpet='; then
+              export SMOKE_MACHINE=pc,hpet=off
+            else
+              export SMOKE_EXTRA=-no-hpet
+            fi
+            SMOKE_CPU=qemu64,-tsc SMOKE_MARKER="Time: using PIT fallback" ./tests/smoke-test.sh --skip-build
+          else
+            SMOKE_LOW_MMIO=1 ./tests/smoke-arm64.sh --skip-build
+          fi
+
       # Boot the documented launcher, not just the smoke gate's own machine.
       - name: Documented ISO launcher test (x86_64, TCG)
         if: matrix.arch == 'x86_64'

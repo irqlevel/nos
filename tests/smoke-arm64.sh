@@ -8,6 +8,7 @@
 # Env:   SMOKE_TIMEOUT  seconds to wait for boot markers (default 300)
 #        SMOKE_HVF      set to 1 to use -accel hvf -cpu host
 #        SMOKE_LOG      serial log path (default <tmpdir>/nos-arm64.log)
+#        SMOKE_LOW_MMIO 1: a low PCI window only, NVMe and hugepages=60%
 set -u
 cd "$(dirname "$0")/.."
 
@@ -58,14 +59,27 @@ scripts/mkrootfs.sh "$TMPDIR_SMOKE/root.img" 64 "" 1024 > /dev/null \
 # out, written and given back by the frames' selftest -- on every arm64
 # boot, here and in CI's UB-sanitized one. x86's nos.iso boots without one:
 # the hv gates that boot it give their guests 4 KiB frames.
+MACHINE=virt,gic-version=3
+HUGE=64M
+PCI=()
+if [ "${SMOKE_LOW_MMIO:-0}" = "1" ]; then
+    # The NVMe has a 64-bit BAR and only the low window to put it in.
+    # Leave less RAM than the old DMA VA layout needed for its largest class.
+    MACHINE="$MACHINE,highmem=off"
+    HUGE=60%
+    qemu-img create -q -f raw "$TMPDIR_SMOKE/nvme.img" 64M || fail "cannot make the NVMe disk"
+    PCI=(-drive "file=$TMPDIR_SMOKE/nvme.img,format=raw,id=nvme,if=none" -device nvme,drive=nvme,serial=smoke)
+fi
+
 echo "smoke-arm64: booting (log: $SMOKE_LOG, timeout: ${SMOKE_TIMEOUT}s)..."
 qemu-system-aarch64 \
-    -M virt,gic-version=3 \
+    -M "$MACHINE" \
+    ${PCI[@]+"${PCI[@]}"} \
     -smp 4 \
     -m 1024 \
     $ACCEL_OPTS \
     -kernel nos-arm64.img \
-    -append "root=auto fstest=on hugepages=64M" \
+    -append "root=auto fstest=on hugepages=$HUGE" \
     -global virtio-mmio.force-legacy=false \
     -drive "file=$TMPDIR_SMOKE/root.img,format=raw,id=hd,if=none" \
     -device virtio-blk-device,drive=hd \
@@ -92,6 +106,10 @@ QEMU_PID=$!
 MARKERS=("Self test passed" "Cpus started" "After test" "MountRootFs: mounted ext4 on /"
          "a sparse file past 4 GiB" "two mounts at once: a call on the other went through" "fstest: passed"
          "EntropySource registered: rng0" "boot: complete")
+
+if [ "${SMOKE_LOW_MMIO:-0}" = "1" ]; then
+    MARKERS+=("block: nvme0 registered" "307 2MiB blocks reserved")
+fi
 
 ELAPSED=0
 while [ "$ELAPSED" -lt "$SMOKE_TIMEOUT" ]; do

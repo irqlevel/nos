@@ -297,7 +297,13 @@ one order (`ModuleTable::take_down`), whatever module it is:
    accepted connection is its listener's owner's. Left open, a device stayed
    claimed by a name nothing answered to, an image unwritable, a mount held
    by a file, a port taken and NAT busy for the uptime, and the module's
-   next load refused the lot;
+   next load refused the lot.
+
+During unloading, the kernel refuses new mailbox opens, UDP callbacks and
+virtual NIC sinks from the module. The first cleanup wakes blocked tasks.
+Once the tasks have exited and the CPUs have finished pending callbacks,
+the loader checks IPC and network resources again to catch opens that were
+already in progress during the first pass.
 
 A task still running after ten seconds keeps the normal unload job waiting.
 Its image and name stay listed as unloading, with registration closed. Once

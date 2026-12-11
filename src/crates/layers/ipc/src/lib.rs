@@ -1903,17 +1903,17 @@ pub fn counters() -> Counters {
 /// said, a bug of the module's -- with a Down to every monitor of each.
 pub fn module_gone(name: &[u8]) {
     let (Some(owner), Some(table)) = (Owner::module(name), table()) else { return };
-    let mut left: Vec<Arc<Mbox>> = Vec::new();
-    {
-        let t = table.lock();
-        for m in t.slots.iter().filter_map(|e| e.mbox.as_ref()).filter(|m| m.owner == owner) {
-            if left.try_reserve(1).is_err() {
-                break;
-            }
-            left.push(m.clone());
-        }
-    }
-    for m in left {
+    /* One reference at a time so an allocation failure cannot truncate
+     * the sweep. Close outside the table lock. */
+    let mut next = 1;
+    loop {
+        let m = {
+            let t = table.lock();
+            let Some(m) = t.slots[next..].iter().filter_map(|s| s.mbox.as_ref()).find(|m| m.owner == owner)
+                else { break };
+            next = usize::from(m.addr.slot) + 1;
+            m.clone()
+        };
         klog!(0, "ipc: module {} left mailbox {} open at its unload -- closed now", owner.as_str(), m.addr);
         close(&m, Reason::Unloaded);
     }

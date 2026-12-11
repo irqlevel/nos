@@ -82,9 +82,8 @@ private:
     Klog& operator=(const Klog& other) = delete;
     Klog& operator=(Klog&& other) = delete;
 
-    /* Written from the shell on one CPU while every other CPU reads it in
-       klog(); a stale read costs at most one line. */
-    volatile int level_;
+    /* Independent settings, read and written atomically on every CPU. */
+    int level_;
     bool console_suppressed_;
 };
 

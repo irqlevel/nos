@@ -728,8 +728,7 @@ void driver(fuzz::Input& in)
 
 void boot(fuzz::Input& in)
 {
-    /* 32 MiB and up: a smaller machine gives the largest runs' allocator no
-       VA to set up over, and the kernel would not boot on it */
+    /* 32 to 64 MiB free, as after a large hugepage reservation. */
     ulong pages = 8192 + in.below(8192);
     page_model.all.array = new Page[pages];
     page_model.all.count = pages;
@@ -741,14 +740,15 @@ void boot(fuzz::Input& in)
     page_model.free_count = pages;
     for (ulong i = pages; i-- > 0;)
         page_model.stack.push_back(i);
-    /* The fixed allocators' ranges and the first of the large runs' window:
-       poisoned until mapped */
-    ASAN_POISON_MEMORY_REGION(region, 64UL << 20);
     /* heapcheck=on now and then: every block unmapped as it is freed, and
        its address held back -- a stale access in the heap's own code a page
        the model has poisoned again, for ASan */
     Parameters::get_instance().parse(in.chance(4) ? "heapcheck=on" : "heapcheck=off");
     INVARIANT(PageAllocatorImpl::get_instance().setup(), "the page allocator would not set up over %lu pages", pages);
+    /* One block holds the bitmap. Every DMA class needs at least one
+       more, including the class of 16 MiB runs. */
+    for (auto& bucket : PageAllocatorImpl::get_instance().large_dma_pg_alloc_)
+        INVARIANT(bucket.block_count() >= 2, "no usable large DMA block with %lu free pages", pages);
     tested_heap();
     baseline = pages - page_model.free_count;
 }
@@ -849,6 +849,9 @@ struct RegionInit
         void* m = mmap(nullptr, REGION_BYTES + (16UL << 20), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         INVARIANT(m != MAP_FAILED, "no host VA for the heap");
         region = reinterpret_cast<uint8_t*>((reinterpret_cast<ulong>(m) + (16UL << 20) - 1) & ~((16UL << 20) - 1));
+        /* The VA windows outgrow the model's RAM. Cover them all once.
+           Unmap and reset poison every page they take back. */
+        ASAN_POISON_MEMORY_REGION(region, REGION_BYTES);
     }
 } the_region;
 

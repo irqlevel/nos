@@ -3,7 +3,6 @@
 #include "mmio.h"
 #include "iommu.h"
 
-#include <include/const.h>
 #include <arch/x86_64/idt.h>
 #include <arch/x86_64/idt_descriptor.h>
 #include <kernel/klog.h>
@@ -123,73 +122,6 @@ bool MsixTable::map_msi_device()
         return false;
     for (u16 i = 0; i < count_; i++)
         entry_handle_[i] = NO_HANDLE;
-    return true;
-}
-
-bool MsixTable::map_bar_for_table(Pci::DeviceInfo* dev, u8 bar, ulong offset_in_bar,
-    ulong table_bytes)
-{
-    if (bar >= 6)
-        return false;
-
-    auto& pci = Pci::get_instance();
-    u32 bar_val = pci.get_bar(dev->bus, dev->slot, dev->func, bar);
-
-    if (bar_val & 1)
-    {
-        klog(0, "MsixTable: BAR%lu is I/O, not MMIO", (ulong)bar);
-        return false;
-    }
-
-    ulong phys_addr = bar_val & ~0xFUL;
-
-    bool is64 = ((bar_val & 0x6) == 0x4) && (bar + 1 < 6);
-    u32 bar_high = 0;
-    if (is64)
-    {
-        bar_high = pci.get_bar(dev->bus, dev->slot, dev->func, (u8)(bar + 1));
-        phys_addr |= ((ulong)bar_high << 32);
-    }
-
-    if (phys_addr == 0)
-        return false;
-
-    /* Size-probe both halves of a 64-bit BAR; probing only the low half
-       computes a bogus size for BARs >= 4 GB */
-    pci.write_dword(dev->bus, dev->slot, dev->func, (u16)(0x10 + bar * 4), 0xFFFFFFFF);
-    u32 size_mask_low = pci.get_bar(dev->bus, dev->slot, dev->func, bar);
-    u32 size_mask_high = 0xFFFFFFFF;
-    if (is64)
-    {
-        pci.write_dword(dev->bus, dev->slot, dev->func, (u16)(0x10 + (bar + 1) * 4), 0xFFFFFFFF);
-        size_mask_high = pci.get_bar(dev->bus, dev->slot, dev->func, (u8)(bar + 1));
-        pci.write_dword(dev->bus, dev->slot, dev->func, (u16)(0x10 + (bar + 1) * 4), bar_high);
-    }
-    pci.write_dword(dev->bus, dev->slot, dev->func, (u16)(0x10 + bar * 4), bar_val);
-
-    ulong size_mask = ((ulong)size_mask_high << 32) | (ulong)(size_mask_low & ~0xFU);
-    ulong bar_size = ~size_mask + 1;
-    if (bar_size == 0)
-        bar_size = consts::PAGE_SIZE;
-
-    if (offset_in_bar + table_bytes > bar_size)
-    {
-        klog(0, "MsixTable: table past BAR end");
-        return false;
-    }
-
-    klog(0, "MsixTable: BAR%lu phys 0x%lX size 0x%lX table off 0x%lX",
-        (ulong)bar, phys_addr, bar_size, offset_in_bar);
-
-    auto& pt = mm::PageTable::get_instance();
-    ulong va = pt.map_mmio_region(phys_addr, bar_size);
-    if (va == 0)
-    {
-        klog(0, "MsixTable: map_mmio_region failed");
-        return false;
-    }
-
-    table_ = (volatile u8*)(va + offset_in_bar);
     return true;
 }
 

@@ -3,6 +3,8 @@
 #include <kernel/klog.h>
 #include <lib/stdlib.h>
 #include <mm/new.h>
+#include <mm/page_table.h>
+#include <include/const.h>
 
 /* MSI, as a table of one entry (MsixTable::setup_msi): the capability's
    fields, which are the same on both arches -- only what goes in the message
@@ -56,6 +58,32 @@ void MsixTable::release_device()
     if (dev_)
         __atomic_clear(&dev_->msi_claimed, __ATOMIC_RELEASE);
     dev_ = nullptr;
+}
+
+/* Both backends probe with decoding paused and map just the pages
+   containing the table. A small BAR can start inside a page. */
+bool MsixTable::map_bar_for_table(Pci::DeviceInfo* dev, u8 bar, ulong offset_in_bar,
+    ulong table_bytes)
+{
+    ulong phys_addr, bar_size;
+    if (!Pci::get_instance().probe_mmio_bar(*dev, bar, phys_addr, bar_size))
+        return false;
+    if (offset_in_bar > bar_size || table_bytes > bar_size - offset_in_bar)
+    {
+        klog(0, "MsixTable: table past BAR end");
+        return false;
+    }
+
+    if (offset_in_bar > ~0UL - phys_addr)
+        return false;
+    const ulong table_phys = phys_addr + offset_in_bar;
+    const ulong in_page = table_phys % consts::PAGE_SIZE;
+    const ulong va = mm::PageTable::get_instance().map_mmio_region(table_phys - in_page, in_page + table_bytes);
+    if (va == 0)
+        return false;
+
+    table_ = (volatile u8*)(va + in_page);
+    return true;
 }
 
 bool MsixTable::setup_msi(Pci::DeviceInfo* dev)

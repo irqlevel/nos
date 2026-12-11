@@ -5455,7 +5455,7 @@ pub struct ConnInfo {
 impl Tcp {
     /// The timer's task started: by the kernel's boot after `init`, and by
     /// a fuzzer at each input, whose machine boots with no thread. Pinned
-    /// to CPU 0, as a waiter whose wakeups are to be prompt is: one moved
+    /// to the first online CPU, which need not be CPU 0. A task moved
     /// as it blocks would be woken at the other CPU's next scheduling
     /// point. False when it could not be started.
     pub fn start_timer(&'static self) -> bool {
@@ -5465,12 +5465,16 @@ impl Tcp {
         if self.timer_started.swap(true, Ordering::AcqRel) {
             return true;
         }
-        match kcore::task::spawn_on_with("tcp/timer", 1, self, Tcp::timer_task) {
+        let online = kcore::cpu::online_mask();
+        let first = online & online.wrapping_neg();
+        match kcore::task::spawn_on_with("tcp/timer", first, self, Tcp::timer_task) {
             Some(task) => {
                 *self.timer_task.lock() = Some(task);
                 true
             }
             None => {
+                /* Refuse opens while there is no retransmission or cleanup task. */
+                self.initialized.store(false, Ordering::Release);
                 self.timer_started.store(false, Ordering::Release);
                 klog!(0, "tcp: the timer's task could not be started");
                 false

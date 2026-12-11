@@ -248,6 +248,7 @@ private:
        not within WAIT_NS. A one-shot command (setting the root table's
        pointer) is set, and its status waited on to come. */
     bool command(Unit& unit, u32 bit, bool on);
+    void set_enabled(Unit& unit, u32 bit, bool on);
 
     /* Whether read32(offset) & mask comes to be value within WAIT_NS */
     bool wait_register(Unit& unit, ulong offset, u32 mask, u32 value);
@@ -399,7 +400,9 @@ private:
     /* How long a unit has to answer a command or an invalidation: it takes
        microseconds, and one that takes a second is broken */
     static const ulong WAIT_NS = 1000UL * 1000 * 1000;
-    static const ulong WAIT_STEP_NS = 1000;
+    /* Before PIT setup on a machine without HPET the clock stands
+       still. Bound the number of polls independently of the clock. */
+    static const ulong MAX_POLLS = 1000000;
 
     /* What is said of faults: so many lines a second a unit, and past so
        many faults a second its interrupt masked (a device that DMAs where

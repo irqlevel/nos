@@ -504,6 +504,13 @@ stdlib::Error test_parameters()
 {
     klog(0, "test_parameters: started");
 
+    /* Dividing the RAM size before multiplying used to drop a whole
+       2 MiB block when the requested share fit exactly. */
+    Parameters half;
+    half.parse("hugepages=50%");
+    if (half.get_huge_pool_bytes(consts::GB) != consts::GB / 2)
+        return make_error(stdlib::Error::UNSUCCESSFUL);
+
     Parameters label;
     label.parse("fstest=on root=LABEL=nosenv");
     if (label.get_root().mode != Parameters::RootLabel ||

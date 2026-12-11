@@ -122,8 +122,11 @@ and take mutexes.
 - virtio-net and virtio-rng.
 - The IPI vector (0xFE), the LAPIC timer vector (0xFD) and the LAPIC
   spurious vector (0xFF) get their IDT entries, and interrupts are enabled.
-- `time_init()` calibrates the TSC against PIT channel 2 and picks a clock
-  source (kvmclock → calibrated TSC → PIT).
+- `time_init()` calibrates the TSC against HPET or PIT channel 2. It prefers
+  kvmclock, then the invariant TSC, then HPET and finally the PIT. When the PIT
+  is the only clock, channel 0 switches to 1 kHz to resolve short sleeps.
+  The scheduler still ticks at 100 Hz. Once the local APIC timers take
+  over, the PIT advances the clock without broadcasting IPIs.
 - `Lapic::calibrate_timer()` and `start_timer` — this CPU's own tick: its
   local APIC's timer, one-shot, armed for each tick and for each deadline a
   task on the CPU sleeps to (`Cpu::local_timer_start`, [the
@@ -333,7 +336,9 @@ kernel can act on -- register windows the linear map reaches, interrupts
 its 256-entry table can take, bus numbers that are bus numbers -- and every
 read of a property is bounded by the property's length (`Fdt::Prop`); what
 it refuses is left to the QEMU virt fallbacks and counted, and the boot
-says how many (`dtb: N values refused`). `TPIDR_EL1` is then re-seeded with this
+says how many (`dtb: N values refused`). Each virtio-mmio slot needs a
+valid shared peripheral interrupt. The kernel skips a slot with a missing
+or unusable route. `TPIDR_EL1` is then re-seeded with this
 CPU's *linear* index from the DTB CPU list — `boot.S` could only guess
 MPIDR.Aff0, which is right on QEMU virt and wrong on clustered-affinity
 hardware.

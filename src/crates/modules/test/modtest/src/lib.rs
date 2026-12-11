@@ -139,6 +139,16 @@ fn left_task() {
     while !kcore::task::stopping() {
         kcore::task::sleep_ms(1);
     }
+    /* The loader has swept the mailboxes and listeners by the time
+     * it asks this task to stop. Neither may be registered again. */
+    if Mailbox::new(kcore::ipc::Limits { messages: 2, bytes: 64 }).is_ok() {
+        panic!("modtest: mailbox opened during unload");
+    }
+    if let Some(nic) = kcore::net::Nic::find(LEFT_NIC) {
+        if nic.listen(LEFT_PORT, Arc::new(Ignore)).is_ok() {
+            panic!("modtest: UDP listener registered during unload");
+        }
+    }
     LEFT_TASK.store(2, Ordering::Release);
 }
 

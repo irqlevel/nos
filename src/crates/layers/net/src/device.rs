@@ -1112,6 +1112,14 @@ impl Device {
         }
 
         let mut listeners = self.listeners.lock();
+        /* Under the same lock as unlisten_range. Either the sweep sees
+         * this entry or its module has already closed registration. */
+        if let Sink::Callback { frame_cb, batch_end, .. } = sink {
+            if ffi::system::kernel_module_unloading_at(frame_cb as usize) != 0 ||
+                batch_end.is_some_and(|f| ffi::system::kernel_module_unloading_at(f as usize) != 0) {
+                return Err(ListenError::Invalid);
+            }
+        }
         let count = listeners.count;
 
         if listeners.table[..count].iter().any(|listener| listener.port == port) {

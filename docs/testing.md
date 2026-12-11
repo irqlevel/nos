@@ -185,6 +185,14 @@ SRAT and SLIT -- and requires the second node read from them, the free pages
 spread over both and `test_numa` passed ([NUMA](numa.md)); CI runs it after
 the plain one.
 
+CI also boots x86-64 with `SMOKE_MACHINE=pc,hpet=off` and
+`SMOKE_CPU=qemu64,-tsc`, checking that the PIT alone keeps time for
+the scheduler checks. On arm64, `SMOKE_LOW_MMIO=1`
+requires an NVMe disk to register with only the low PCI window available.
+That boot also reserves 60% of 1 GiB for huge pages and checks that 307
+blocks were reserved. The remaining RAM must still support the boot's
+16 MiB contiguous DMA allocation.
+
 **Every refactor step must keep both green**, and CI
 (`.github/workflows/ci.yml`) runs `make check`, a build *and* a smoke boot
 for `x86_64` and for `aarch64`. A change to common code that only builds on

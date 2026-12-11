@@ -342,18 +342,15 @@ void CpuTable::exit_all_except_self()
             auto& cpu = get_cpu(i);
             cpu.set_exiting();
 
-            /* Waited for, and no longer than this: a CPU wedged with its
-               interrupts off never parks, and the halt waited for it with
-               nothing said -- a machine told to turn itself off that stays
-               on, silent. Said, and the halt goes on without it. */
+            /* The halt frees stacks and clears every queue on return.
+               A CPU still running on one makes that unsafe. */
             const stdlib::Time deadline = get_boot_time() + stdlib::Time(PARK_TIMEOUT_NS);
             while (!cpu.is_parked())
             {
                 if (get_boot_time() >= deadline)
                 {
-                    klog(0, "cpu %lu has not parked in %lu s: the halt goes on without it", i,
+                    PANIC("cpu %lu has not parked in %lu s: cannot tear down its queue and stack", i,
                         PARK_TIMEOUT_NS / consts::NANO_SECS_IN_SEC);
-                    break;
                 }
                 cpu.send_ipi_self();
                 cpu_relax();

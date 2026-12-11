@@ -2672,8 +2672,7 @@ static void cmd_help(const char* args, stdlib::Printer& con)
 
 Cmd::Cmd()
     : task_ptr_(nullptr)
-    , shutdown_(false)
-    , reboot_(false)
+    , halt_(Halt::None)
     , active_(false)
     , script_running_(false)
     , dynamic_generation_(0)
@@ -3142,35 +3141,40 @@ static void wake_shutdown_watch()
 
 void Cmd::request_shutdown()
 {
-    shutdown_ = true;
+    /* As before, a reboot takes precedence if both were requested. */
+    halt_.cmpxchg(Halt::PowerOff, Halt::None);
     wake_shutdown_watch();
 }
 
 void Cmd::request_reboot()
 {
-    reboot_ = true;
+    halt_.set(Halt::Reboot);
     wake_shutdown_watch();
 }
 
 bool Cmd::should_shutdown()
 {
-    return shutdown_;
+    return halt_.get() == Halt::PowerOff;
 }
 
 bool Cmd::should_reboot()
 {
-    return reboot_;
+    return halt_.get() == Halt::Reboot;
 }
 
 void Cmd::stop()
 {
-    if (active_)
+    Task* task;
     {
-        BUG_ON(task_ptr_ == nullptr);
+        stdlib::AutoLock lock(lock_);
+        if (!active_)
+            return;
         active_ = false;
-        task_ptr_->set_stopping();
-        task_ptr_->wait();
+        task = task_ptr_;
     }
+    BUG_ON(task == nullptr);
+    task->set_stopping();
+    task->wait();
 }
 
 void Cmd::stop_dhcp()

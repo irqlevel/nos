@@ -1,5 +1,6 @@
 #pragma once
 
+#include "atomic.h"
 #include "spin_lock.h"
 #include "mutex.h"
 #include "task.h"
@@ -114,8 +115,8 @@ private:
     LineEditor editor_;
     SpinLock lock_;
     Task *task_ptr_;
-    bool shutdown_;
-    bool reboot_;
+    enum Halt : long { None, PowerOff, Reboot };
+    Atomic halt_;  /* polled by the BSP */
     bool active_;
     bool script_running_;     /* under Lock */
     Mutex rc_lock_;

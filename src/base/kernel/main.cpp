@@ -807,9 +807,9 @@ void bp_startup(void* ctx)
            completion path in the NVMe driver. */
         rust_disklog_setup();
 
-        rust_tcp_init();
-
-        if (!test::test_module_tcp_left())
+        if (rust_tcp_init() != 0)
+            klog(0, "TCP disabled: connection pool or timer unavailable");
+        else if (!test::test_module_tcp_left())
         {
             PANIC("Module TCP sweep test failed");
             return;

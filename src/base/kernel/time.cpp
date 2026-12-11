@@ -139,8 +139,13 @@ void time_init()
     {
         klog(0, "Time: using calibrated TSC");
     }
+    else if (Hpet::get_instance().is_available())
+    {
+        klog(0, "Time: using HPET fallback");
+    }
     else
     {
+        Pit::get_instance().start_clock();
         klog(0, "Time: using PIT fallback");
     }
 

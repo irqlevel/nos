@@ -1240,6 +1240,11 @@ bool ModuleTable::take_down(LoadedModule* module, bool live)
        the old callback on its stack. Wait out those contexts before the
        module's image can be released. */
     CpuTable::get_instance().synchronize("module callbacks drained");
+    /* The first pass wakes tasks blocked on these resources. A task
+       already opening a mailbox or a connection can publish it after
+       that pass. No task or callback of this module remains now. */
+    rust_ipc_module_gone(module->name, len);
+    rust_net_close_range(lo, hi, module->name, len);
     /* After its tasks: none of them is mid-call on what these close. The
        queues and images first, which wait for their devices, then what was
        made on them (an event) */

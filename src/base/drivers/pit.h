@@ -2,7 +2,6 @@
 
 #include <include/types.h>
 #include <kernel/atomic.h>
-#include <kernel/seq_lock.h>
 #include <kernel/interrupt.h>
 #include <hal/context.h>
 #include <hal/irq_stubs.h>
@@ -27,6 +26,7 @@ public:
     void interrupt(Context* ctx);
 
     void setup();
+    void start_clock();
 
     stdlib::Time get_time();
 
@@ -42,6 +42,8 @@ private:
     Pit& operator=(const Pit& other) = delete;
     Pit& operator=(Pit&& other) = delete;
 
+    void program(u32 rate);
+
     int int_vector_;
 
     /* I/O ports */
@@ -52,20 +54,16 @@ private:
     /* Base oscillator frequency in Hz */
     static const u32 BASE_FREQUENCY = 1193182;
 
-    /* Desired tick rate and derived reload value */
-    static const u32 DESIRED_HZ = 100;
-    static const u16 DESIRED_RELOAD = (BASE_FREQUENCY + DESIRED_HZ / 2) / DESIRED_HZ;
+    /* Millisecond resolution when PIT is the only clock. */
+    static const u32 CLOCK_HZ = 1000;
 
     /* Mode command: channel 0, lobyte/hibyte access, mode 2 (rate generator), binary */
     static const u8 MODE_CH0_RATE_GEN = 0x34;
 
-    ulong time_ms_;
-    ulong time_ms_ns_;
-    ulong tick_ms_;
-    ulong tick_ms_ns_;
-    u16 reload_value_;
-
-    SeqLock time_lock_;
+    Atomic ticks_ns_;
+    ulong period_ns_;
+    u32 interrupts_per_tick_;
+    u32 remaining_;
 };
 
 }

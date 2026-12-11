@@ -1,5 +1,6 @@
 #include "pit.h"
 #include <arch/x86_64/asm.h>
+#include <hal/cpu.h>
 #include <hal/irqchip.h>
 
 #include <kernel/cpu.h>
@@ -11,11 +12,9 @@ namespace kernel
 
 Pit::Pit()
     : int_vector_(-1)
-    , time_ms_(0)
-    , time_ms_ns_(0)
-    , tick_ms_(0)
-    , tick_ms_ns_(0)
-    , reload_value_(0)
+    , period_ns_(0)
+    , interrupts_per_tick_(1)
+    , remaining_(1)
 {
 }
 
@@ -25,22 +24,30 @@ Pit::~Pit()
 
 void Pit::setup()
 {
-    /*
-     * Reload = 11932 → actual rate = 1193182 / 11932 = 99.99849... Hz
-     * Period = 10.000150857... ms = 10 ms + 151 ns
-     */
-    reload_value_ = DESIRED_RELOAD;
-    tick_ms_ = 1000 / DESIRED_HZ;
-    /* Sub-ms nanosecond remainder per tick (rounded) */
-    u64 period_ns = (u64)DESIRED_RELOAD * consts::NANO_SECS_IN_SEC;
-    u64 whole_ms_ns = (u64)tick_ms_ * consts::NANO_SECS_IN_MS * BASE_FREQUENCY;
-    tick_ms_ns_ = (ulong)((period_ns - whole_ms_ns + BASE_FREQUENCY / 2) / BASE_FREQUENCY);
-    time_ms_ = 0;
-    time_ms_ns_ = 0;
+    program(TICK_HZ);
+}
 
+void Pit::start_clock()
+{
+    /* A one-shot local timer can wake a task long before the next
+       scheduler tick. Give the clock its own rate even without a TSC. */
+    static_assert(CLOCK_HZ % TICK_HZ == 0);
+    program(CLOCK_HZ);
+}
+
+void Pit::program(u32 rate)
+{
+    /* BSP only, before the APs start. Keep accumulated time and change
+       the period and divider together with the hardware. */
+    const u16 reload = (BASE_FREQUENCY + rate / 2) / rate;
+    const ulong flags = hal::irq_save();
+    period_ns_ = ((ulong)reload * consts::NANO_SECS_IN_SEC + BASE_FREQUENCY / 2) / BASE_FREQUENCY;
+    interrupts_per_tick_ = rate / TICK_HZ;
+    remaining_ = interrupts_per_tick_;
     outb(MODE_PORT, MODE_CH0_RATE_GEN);
-    outb(CHANNEL0_PORT, stdlib::low_part(reload_value_));
-    outb(CHANNEL0_PORT, stdlib::high_part(reload_value_));
+    outb(CHANNEL0_PORT, stdlib::low_part(reload));
+    outb(CHANNEL0_PORT, stdlib::high_part(reload));
+    hal::irq_restore(flags);
 }
 
 void Pit::on_interrupt_register(u8 irq, u8 vector)
@@ -62,35 +69,19 @@ void Pit::interrupt(Context* ctx)
     if (unlikely(tp::Irq::on()))
         irq.begin((u32)int_vector_, tp::IrqKind::Pit);
 
+    ticks_ns_.add((long)period_ns_);
+    if (--remaining_ == 0)
     {
-        time_lock_.write_begin();
-
-        time_ms_ = time_ms_ + tick_ms_;
-        time_ms_ns_ = time_ms_ns_ + tick_ms_ns_;
-        while (time_ms_ns_ >= consts::NANO_SECS_IN_MS)
-        {
-            time_ms_ns_ = time_ms_ns_ - consts::NANO_SECS_IN_MS;
-            time_ms_ = time_ms_ + 1;
-        }
-
-        time_lock_.write_end();
+        remaining_ = interrupts_per_tick_;
+        if (!CpuTable::get_instance().has_per_cpu_timer())
+            CpuTable::get_instance().send_ipi_all();
     }
-
-    CpuTable::get_instance().send_ipi_all();
     hal::irq_eoi(int_vector_);
 }
 
 stdlib::Time Pit::get_time()
 {
-    ulong ms, ms_ns;
-    long seq;
-    do {
-        seq = time_lock_.read_begin();
-        ms = time_ms_;
-        ms_ns = time_ms_ns_;
-    } while (time_lock_.read_retry(seq));
-
-    return stdlib::Time(ms * consts::NANO_SECS_IN_MS + ms_ns);
+    return stdlib::Time((ulong)ticks_ns_.get());
 }
 
 extern "C" void pit_interrupt(Context* ctx)

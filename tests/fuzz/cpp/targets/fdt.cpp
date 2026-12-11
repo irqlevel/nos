@@ -685,7 +685,7 @@ void take(Expected& e, const Node& n, int depth, uint32_t ac, uint32_t sc)
     {
         const Prop* irq = n.find("interrupts");
         uint32_t id = 0;
-        bool usable = irq == nullptr || int_id(irq, 0, id);
+        const bool usable = irq != nullptr && int_id(irq, 0, id) && id >= 32;
         if (!usable)
             e.refused++;
         uint64_t base, size;
@@ -806,7 +806,7 @@ void check_sane(const Board& b)
     {
         const auto& v = b.virtio_mmio_[i];
         INVARIANT(v.base < REACH && v.size <= REACH - v.base, "virtio-mmio %lu out of reach", i);
-        INVARIANT(v.int_id == 0 || Board::is_taken_int_id(v.int_id), "virtio-mmio %lu on INTID %u", i, v.int_id);
+        INVARIANT(v.int_id >= 32 && Board::is_taken_int_id(v.int_id), "virtio-mmio %lu on INTID %u", i, v.int_id);
     }
     INVARIANT(b.pci_bus_start_ <= b.pci_bus_end_, "bus range %u..%u", b.pci_bus_start_, b.pci_bus_end_);
 }

@@ -189,12 +189,19 @@ bool PageAllocatorImpl::setup()
     if (free_pages_count == 0)
         return false;
 
-    ulong start_address = pt.get_va_end();
-    ulong end_address = start_address + ((7 * free_pages_count) / 10) * consts::PAGE_SIZE;
+    /* Only the bitmap needs backing up front. After a large hugepage
+       reservation, sizing VA solely from free RAM can exhaust the 4 KiB
+       class at netpool startup or leave no usable large DMA block. Budget
+       one block for alignment, one for the bitmap and one for the caller
+       even in the largest class. */
+    const ulong min_class_bytes = 3 * PageTable::MAX_DMA_CONTIGUOUS_PAGES * consts::PAGE_SIZE;
+    const ulong heap_bytes = ((7 * free_pages_count) / 10) * consts::PAGE_SIZE;
+    const ulong size_per_balloc = stdlib::max(heap_bytes / stdlib::array_size(fixed_pg_alloc_), min_class_bytes);
+    const ulong start_address = pt.get_va_end();
+    const ulong end_address = start_address + size_per_balloc * stdlib::array_size(fixed_pg_alloc_);
 
     klog(0, "setup 0x%p start 0x%lX end 0x%lX free pages %lu", this, start_address, end_address, free_pages_count);
 
-    size_t size_per_balloc = (end_address - start_address) / stdlib::array_size(fixed_pg_alloc_);
     for (size_t i = 0; i < stdlib::array_size(fixed_pg_alloc_); i++)
     {
         ulong start = start_address + i * size_per_balloc;
@@ -214,15 +221,8 @@ bool PageAllocatorImpl::setup()
         const ulong block_size = (1UL << log) * consts::PAGE_SIZE;
         const ulong end = start + size_per_balloc;
         const ulong aligned = stdlib::round_up(start, block_size);
-        if (aligned >= end || block_size > end - aligned)
-        {
-            klog(0, "page allocator: no VA for a large-DMA class of %lu pages", block_size / consts::PAGE_SIZE);
-            continue;
-        }
         if (!large_dma_pg_alloc_[i].setup(aligned, end, block_size / consts::PAGE_SIZE))
-        {
             return false;
-        }
     }
     const ulong large_dma_end = end_address + LARGE_DMA_LOGS * size_per_balloc;
 

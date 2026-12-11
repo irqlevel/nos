@@ -9,8 +9,10 @@
 #include <hal/barrier.h>
 #include <hal/irqchip.h>
 #include <hal/context.h>
+#include <hal/cpu.h>
 #include <include/const.h>
 #include <kernel/klog.h>
+#include <kernel/panic.h>
 #include <kernel/parameters.h>
 #include <kernel/time.h>
 #include <mm/memory_map.h>
@@ -270,11 +272,14 @@ void Vtd::write64(Unit& unit, ulong offset, u64 value)
 
 bool Vtd::wait_register(Unit& unit, ulong offset, u32 mask, u32 value)
 {
-    for (ulong waited = 0; waited < WAIT_NS; waited += WAIT_STEP_NS)
+    const ulong start = get_boot_time().get_value();
+    for (ulong poll = 0; poll < MAX_POLLS; poll++)
     {
         if ((read32(unit, offset) & mask) == value)
             return true;
-        busy_wait(WAIT_STEP_NS);
+        if (get_boot_time().get_value() - start >= WAIT_NS)
+            break;
+        cpu_relax();
     }
     return (read32(unit, offset) & mask) == value;
 }
@@ -285,9 +290,19 @@ bool Vtd::command(Unit& unit, u32 bit, bool on)
     write32(unit, REG_GCMD, on ? (states | bit) : (states & ~bit));
     if (wait_register(unit, REG_GSTS, bit, on ? bit : 0))
         return true;
-    klog(0, "vtd: dmar%lu: GCMD 0x%lX not done in %lu ms, GSTS 0x%lX", (ulong)unit.index, (ulong)bit,
-        WAIT_NS / (1000 * 1000), (ulong)read32(unit, REG_GSTS));
+    klog(0, "vtd: dmar%lu: GCMD 0x%lX timed out, GSTS 0x%lX", (ulong)unit.index, (ulong)bit,
+        (ulong)read32(unit, REG_GSTS));
     return false;
+}
+
+/* A timed-out enable can still complete. A timed-out disable can
+   leave the tables in use. In either case keep every page and stop
+   before another command or the drivers can touch the unit. */
+void Vtd::set_enabled(Unit& unit, u32 bit, bool on)
+{
+    if (!command(unit, bit, on))
+        PANIC("vtd: dmar%lu did not confirm %s of 0x%lX, retaining its tables",
+            (ulong)unit.index, on ? "enable" : "disable", (ulong)bit);
 }
 
 bool Vtd::flush_write_buffer(Unit& unit)
@@ -298,7 +313,7 @@ bool Vtd::flush_write_buffer(Unit& unit)
     write32(unit, REG_GCMD, states | GS_WBF);
     if (wait_register(unit, REG_GSTS, GS_WBF, 0))
         return true;
-    klog(0, "vtd: dmar%lu: its write buffer not flushed in %lu ms", (ulong)unit.index, WAIT_NS / (1000 * 1000));
+    klog(0, "vtd: dmar%lu: write buffer flush timed out", (ulong)unit.index);
     return false;
 }
 
@@ -324,7 +339,8 @@ bool Vtd::invalidate(Unit& unit, u64 lo, u64 hi)
     }
 
     const u32 seq = ++unit.status_seq;
-    *unit.status = 0;
+    /* A completed wait writes seq, which can itself wrap to zero. */
+    *unit.status = ~seq;
 
     const ulong first = unit.queue_tail;
     const u64 descriptors[2][ENTRY_WORDS] = {
@@ -345,7 +361,8 @@ bool Vtd::invalidate(Unit& unit, u64 lo, u64 hi)
     hal::dma_wmb();
     write64(unit, REG_IQT, static_cast<u64>(unit.queue_tail) << QUEUE_INDEX_SHIFT);
 
-    for (ulong waited = 0; waited <= WAIT_NS; waited += WAIT_STEP_NS)
+    const ulong start = get_boot_time().get_value();
+    for (ulong poll = 0; poll < MAX_POLLS; poll++)
     {
         if (*unit.status == seq)
         {
@@ -361,10 +378,12 @@ bool Vtd::invalidate(Unit& unit, u64 lo, u64 hi)
             unit.broken = true;
             return false;
         }
-        busy_wait(WAIT_STEP_NS);
+        if (get_boot_time().get_value() - start >= WAIT_NS)
+            break;
+        cpu_relax();
     }
-    klog(0, "vtd: dmar%lu: an invalidation not done in %lu ms (head %lu, tail %lu)", (ulong)unit.index,
-        WAIT_NS / (1000 * 1000), (ulong)(read64(unit, REG_IQH) >> QUEUE_INDEX_SHIFT), unit.queue_tail);
+    klog(0, "vtd: dmar%lu: invalidation timed out (head %lu, tail %lu)", (ulong)unit.index,
+        (ulong)(read64(unit, REG_IQH) >> QUEUE_INDEX_SHIFT), unit.queue_tail);
     unit.broken = true;
     return false;
 }
@@ -489,12 +508,12 @@ void Vtd::put_right(Unit& unit)
     if (gsts & GS_IRE)
     {
         klog(0, "vtd: dmar%lu: interrupt remapping left on by the firmware, turned off", (ulong)unit.index);
-        (void)command(unit, GS_IRE, false);
+        set_enabled(unit, GS_IRE, false);
     }
     if (gsts & GS_TE)
     {
         klog(0, "vtd: dmar%lu: translation left on by the firmware, turned off", (ulong)unit.index);
-        (void)command(unit, GS_TE, false);
+        set_enabled(unit, GS_TE, false);
     }
     if (gsts & GS_QIE)
     {
@@ -502,7 +521,7 @@ void Vtd::put_right(Unit& unit)
            at its tail (6.5.2.5) */
         if (!wait_register(unit, REG_IQH, ~0u, read32(unit, REG_IQT)))
             klog(0, "vtd: dmar%lu: the firmware's invalidation queue did not drain", (ulong)unit.index);
-        (void)command(unit, GS_QIE, false);
+        set_enabled(unit, GS_QIE, false);
     }
     const u32 pmen = read32(unit, REG_PMEN);
     if (pmen & PMEN_EPM)
@@ -595,15 +614,11 @@ bool Vtd::take_over(Unit& unit)
     unit.queue_tail = 0;
     write64(unit, REG_IQT, 0);
     write64(unit, REG_IQA, unit.queue_phys);
-    if (!command(unit, GS_QIE, true))
-    {
-        free_tables(unit);
-        return false;
-    }
+    set_enabled(unit, GS_QIE, true);
 
     if (!invalidate(unit, INV_CONTEXT_GLOBAL, 0) || !invalidate(unit, INV_IOTLB_GLOBAL, 0))
     {
-        (void)command(unit, GS_QIE, false);
+        set_enabled(unit, GS_QIE, false);
         free_tables(unit);
         return false;
     }
@@ -619,18 +634,12 @@ bool Vtd::take_over(Unit& unit)
     if (cap_rwbf(unit.cap) && !flush_write_buffer(unit))
     {
         write32(unit, REG_FECTL, FECTL_IM);
-        (void)command(unit, GS_QIE, false);
+        set_enabled(unit, GS_QIE, false);
         free_tables(unit);
         return false;
     }
 
-    if (!command(unit, GS_TE, true))
-    {
-        write32(unit, REG_FECTL, FECTL_IM);
-        (void)command(unit, GS_QIE, false);
-        free_tables(unit);
-        return false;
-    }
+    set_enabled(unit, GS_TE, true);
     unit.taken = true;
     unit.state = "translating, every device passed through";
 
@@ -646,8 +655,8 @@ void Vtd::release(Unit& unit)
     if (unit.remapping)
         unremap_unit(unit);
     write32(unit, REG_FECTL, FECTL_IM);
-    (void)command(unit, GS_TE, false);
-    (void)command(unit, GS_QIE, false);
+    set_enabled(unit, GS_TE, false);
+    set_enabled(unit, GS_QIE, false);
     free_tables(unit);
     unit.taken = false;
     unit.state = "given back";
@@ -750,14 +759,14 @@ bool Vtd::remap_unit(Unit& unit)
        dropped, then IR on -- CFI left clear: a compatibility-format
        interrupt is blocked, and said as a fault */
     write64(unit, REG_IRTA, unit.irt_phys | IRTA_SIZE);
-    if (!command(unit, GS_SIRTP, true) || !invalidate(unit, INV_IEC_GLOBAL, 0) || !command(unit, GS_IRE, true))
+    if (!command(unit, GS_SIRTP, true) || !invalidate(unit, INV_IEC_GLOBAL, 0))
     {
-        (void)command(unit, GS_IRE, false);
         mm::unmap_free_pages(unit.irt);
         unit.irt = nullptr;
         unit.irt_phys = 0;
         return false;
     }
+    set_enabled(unit, GS_IRE, true);
     unit.remapping = true;
     unit.state = "translating, every device passed through, interrupts remapped";
     klog(0, "vtd: dmar%lu: interrupts remapped -- %lu entries, compatibility format blocked", (ulong)unit.index,
@@ -767,7 +776,7 @@ bool Vtd::remap_unit(Unit& unit)
 
 void Vtd::unremap_unit(Unit& unit)
 {
-    (void)command(unit, GS_IRE, false);
+    set_enabled(unit, GS_IRE, false);
     if (unit.irt != nullptr)
         mm::unmap_free_pages(unit.irt);
     unit.irt = nullptr;

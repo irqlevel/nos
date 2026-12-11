@@ -12,7 +12,7 @@
    The ECAM window (256 MiB) sits above the premapped device GiB, so the
    buses we touch are mapped on demand. Bare -kernel boot has no firmware,
    so pci_assign_resources probes and assigns BARs from the host bridge's
-   32-bit MMIO window (CPU addr == PCI addr on QEMU virt). */
+   MMIO windows (CPU addr == PCI addr on QEMU virt). */
 
 namespace
 {
@@ -83,9 +83,19 @@ bool pci_extended_open(u16 bus, u16 slot, u16 func)
     return reachable(bus, slot, func);
 }
 
-/* Probe and assign one BAR; returns the number of BAR slots consumed
-   (2 for a 64-bit BAR, 1 otherwise). Only 32-bit-window memory BARs are
-   assigned; I/O BARs are disabled. */
+/* Allocate a naturally aligned BAR without wrapping the window. */
+static bool place_bar(ulong& next, ulong end, ulong size, ulong& addr)
+{
+    if (next == 0 || next >= end || size > end - next || (size & (size - 1)) != 0)
+        return false;
+    addr = stdlib::round_up(next, size);
+    if (addr > end - size)
+        return false;
+    next = addr + size;
+    return true;
+}
+
+/* Return the number of BAR slots consumed, or zero on failure. */
 static u8 assign_bar(Pci& pci, Pci::DeviceInfo* d, u8 bar)
 {
     u16 off = (u16)(0x10 + bar * 4);
@@ -95,17 +105,19 @@ static u8 assign_bar(Pci& pci, Pci::DeviceInfo* d, u8 bar)
         return 1; /* I/O BAR — leave disabled */
 
     bool is64 = ((orig_low & 0x6) == 0x4);
+    if (is64 && bar == 5)
+    {
+        klog(0, "PciAssign: %lu:%lu.%lu 64-bit BAR has no upper slot", (ulong)d->bus, (ulong)d->slot, (ulong)d->func);
+        return 0;
+    }
     u32 orig_high = is64 ? pci.read_dword(d->bus, d->slot, d->func, (u16)(off + 4)) : 0;
 
     /* Probe size across both halves for 64-bit BARs */
     pci.write_dword(d->bus, d->slot, d->func, off, 0xFFFFFFFF);
-    u32 size_low = pci.read_dword(d->bus, d->slot, d->func, off);
-    u32 size_high = 0;
     if (is64)
-    {
         pci.write_dword(d->bus, d->slot, d->func, (u16)(off + 4), 0xFFFFFFFF);
-        size_high = pci.read_dword(d->bus, d->slot, d->func, (u16)(off + 4));
-    }
+    const u32 size_low = pci.read_dword(d->bus, d->slot, d->func, off);
+    const u32 size_high = is64 ? pci.read_dword(d->bus, d->slot, d->func, (u16)(off + 4)) : 0;
     pci.write_dword(d->bus, d->slot, d->func, off, orig_low);
     if (is64)
         pci.write_dword(d->bus, d->slot, d->func, (u16)(off + 4), orig_high);
@@ -120,18 +132,16 @@ static u8 assign_bar(Pci& pci, Pci::DeviceInfo* d, u8 bar)
     if (size == 0)
         return is64 ? 2 : 1;
 
-    /* 64-bit BARs go in the 64-bit window; 32-bit BARs in the 32-bit window */
-    ulong* next = is64 ? &mmio64_next : &mmio32_next;
-    ulong end = is64 ? mmio64_end : mmio32_end;
-
-    ulong addr = (*next + (size - 1)) & ~(size - 1); /* natural alignment */
-    if (addr + size > end)
+    /* A 64-bit BAR also accepts a low address. QEMU virt can expose
+       just the low window (highmem-mmio=off). */
+    ulong addr;
+    if (!(is64 && place_bar(mmio64_next, mmio64_end, size, addr)) &&
+        !place_bar(mmio32_next, mmio32_end, size, addr))
     {
         klog(0, "PciAssign: window exhausted for %lu:%lu.%lu bar%lu size 0x%lX",
             (ulong)d->bus, (ulong)d->slot, (ulong)d->func, (ulong)bar, size);
-        return is64 ? 2 : 1;
+        return 0;
     }
-    *next = addr + size;
 
     pci.write_dword(d->bus, d->slot, d->func, off,
         (u32)(addr & 0xFFFFFFF0) | (orig_low & 0xF));
@@ -152,9 +162,10 @@ void pci_assign_resources(void* devices, ulong count, ulong stride)
         return;
 
     mmio32_next = board.pci_mmio32_base_;
-    mmio32_end = board.pci_mmio32_base_ + board.pci_mmio32_size_;
+    /* The low window is shared with devices that decode only 32 bits. */
+    mmio32_end = stdlib::min(1UL << 32, mmio32_next + board.pci_mmio32_size_);
     mmio64_next = board.pci_mmio64_base_;
-    mmio64_end = board.pci_mmio64_base_ + board.pci_mmio64_size_;
+    mmio64_end = mmio64_next + board.pci_mmio64_size_;
 
     auto& pci = Pci::get_instance();
     u8* base = static_cast<u8*>(devices);
@@ -167,9 +178,27 @@ void pci_assign_resources(void* devices, ulong count, ulong stride)
         if (d->base_class == Pci::CLS_BRIDGE_DEVICE)
             continue; /* host/PCI bridges have no assignable device BARs here */
 
-        /* Header type 0 has BAR0..5 */
+        /* Leave a partially assigned function disabled and invisible to
+           drivers. Its windows can be used by the next function. */
+        const ulong saved32 = mmio32_next, saved64 = mmio64_next;
+        static constexpr u16 COMMAND = 0x04;
+        static constexpr u16 ENABLE = (1 << 1) | (1 << 2);
+        const u16 cmd = pci.read_word(d->bus, d->slot, d->func, COMMAND);
+        pci.write_word(d->bus, d->slot, d->func, COMMAND, cmd & ~ENABLE);
         for (u8 bar = 0; bar < 6; )
-            bar += assign_bar(pci, d, bar);
+        {
+            const u8 used = assign_bar(pci, d, bar);
+            if (used == 0)
+            {
+                mmio32_next = saved32;
+                mmio64_next = saved64;
+                d->valid = false;
+                break;
+            }
+            bar += used;
+        }
+        if (!d->valid)
+            continue;
 
         /* Program the INTx routing (firmware's job; bare -kernel must do it).
            QEMU virt's interrupt-map swizzle: for INTx pin p (1..4) on device
@@ -187,9 +216,7 @@ void pci_assign_resources(void* devices, ulong count, ulong stride)
         }
 
         /* Enable memory space + bus mastering */
-        u16 cmd = pci.read_word(d->bus, d->slot, d->func, 0x04);
-        cmd |= (1 << 1) | (1 << 2);
-        pci.write_word(d->bus, d->slot, d->func, 0x04, cmd);
+        pci.write_word(d->bus, d->slot, d->func, COMMAND, cmd | ENABLE);
     }
 }
 

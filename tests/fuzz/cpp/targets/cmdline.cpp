@@ -626,7 +626,9 @@ void run(fuzz::Input& in)
        bytes, whichever the line said last */
     {
         const ulong total = (in.chance(64) ? (512UL << 30) : (static_cast<ulong>(in.range(1, 1024)) << 26));
-        const ulong want = e.huge_percent != 0 ? total / 100 * e.huge_percent : e.huge_bytes;
+        /* Keep the remainder when splitting the total into hundredths. */
+        const ulong want = e.huge_percent != 0 ?
+            (total / 100) * e.huge_percent + (total % 100) * e.huge_percent / 100 : e.huge_bytes;
         INVARIANT(p.get_huge_pool_bytes(total) == want, "hugepages= asks %lu bytes of %lu, not %lu",
             p.get_huge_pool_bytes(total), total, want);
         if (want != 0)

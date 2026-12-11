@@ -168,9 +168,8 @@ bool Board::setup(void* dtb_va)
                     }
                 }
                 /* ranges: entries of <pci-addr(3) cpu-addr(2) size(2)>; the
-                   host node's own #address-cells is 3, #size-cells 2. Pick
-                   the 32-bit non-prefetch MMIO window (hi cell bits 25:24 =
-                   0b10 -> space code 2). */
+                   host node has three address cells and two size cells.
+                   Space codes 2 and 3 select the low and high windows. */
                 static const ulong PCI_ADDR_CELLS = 3;
                 static const ulong ENTRY_CELLS = PCI_ADDR_CELLS + 2 + 2;
                 Fdt::Prop ranges = fdt.get_prop(node, "ranges");
@@ -238,7 +237,7 @@ bool Board::setup(void* dtb_va)
                 u32 int_id = 0;
                 /* A device whose interrupt cannot be taken is no device: its
                    driver would wait on it for good */
-                bool usable = !irq.present() || gic_int_id(irq, 0, int_id);
+                const bool usable = irq.present() && gic_int_id(irq, 0, int_id) && int_id >= SPI_BASE;
                 if (!usable)
                     refused_++;
                 if (usable && virtio_mmio_count_ < MAX_VIRTIO_MMIO && read_window(reg, 0, ac, sc, base, size))

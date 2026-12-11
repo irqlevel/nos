@@ -409,9 +409,9 @@ static void bp_startup_arm(void* ctx)
        has been held in memory and goes down as soon as the area is found. */
     rust_disklog_setup();
 
-    rust_tcp_init();
-
-    if (!test::test_module_tcp_left())
+    if (rust_tcp_init() != 0)
+        klog(0, "TCP disabled: connection pool or timer unavailable");
+    else if (!test::test_module_tcp_left())
     {
         PANIC("Module TCP sweep test failed");
         return;
