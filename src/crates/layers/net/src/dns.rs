@@ -9,7 +9,7 @@
 use crate::nic::{Lent, Nic, RxContext, UdpHandler, UdpListener};
 use kcore::sync::{Mutex, SpinLock};
 use kcore::time;
-use kcore::klog;
+use kcore::{flog, klog};
 
 use crate::abi;
 use crate::device::DEVICES;
@@ -403,7 +403,7 @@ impl Dns {
                 if ttl_sec > 0 {
                     self.insert(name, ip, ttl_sec);
                 }
-                klog!(0, "dns: resolved to {}.{}.{}.{}",
+                flog!(crate::LOG, "dns: resolved to {}.{}.{}.{}",
                     (ip >> 24) & 0xFF, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF);
                 return Some(ip);
             }

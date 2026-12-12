@@ -123,7 +123,7 @@ use crate::nic::Nic;
 use kcore::once::Once;
 use kcore::sync::{PreemptSpinGuard, PreemptSpinLock};
 use kcore::task::TaskHandle;
-use kcore::{flog, klog};
+use kcore::{flog, flog_limited, klog};
 
 use crate::abi;
 use crate::wire::{self, eth, ip, tcp as seg, Mac, ETH_HDR_LEN, ETH_TYPE_IP,
@@ -5166,11 +5166,9 @@ impl Tcp {
                         conn.conn_ready.store(true, Ordering::Release);
                         conn.ready();
                         any_cleanup = true;
-                        /* The line goes out with the lock down: a trace is
-                         * synchronous output. */
                         drop(inner);
 
-                        klog!(0, "tcp: {} -> {} in {} aborted after {} retransmits",
+                        flog_limited!(crate::LOG, "tcp: {} -> {} in {} aborted after {} retransmits",
                             local, remote, state.name(), count);
                         continue;
                     }
