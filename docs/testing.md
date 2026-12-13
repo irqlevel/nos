@@ -416,6 +416,10 @@ machine within the same twenty seconds. It is what brings a server with
 nobody to reset it, and no network but the one nos may not reach, back to
 its own system (Hertz, docs/real-hardware.md).
 
+Every boot also runs `deadman::selftest` on a private deadline. A tick
+that read an old deadline must lose to cancellation or rearming before
+it can commit to the panic. Once it commits, neither command can undo it.
+
 And a third boot, with the netconsole on: the panic a running machine has
 from a stack that is no task's, typed at the UDP shell once the collector
 has heard from the machine. On x86-64 a real double fault (`panic df`): a
@@ -2806,6 +2810,12 @@ to the tree `e2fsck -fy` leaves. The targets:
   and the closed mark cleared at a window's start, change nothing a line
   can show (the count makes the cut itself, and the clock does not go
   back).
+- `waits` (`targets/waits.rs`) checks the timeouts a module passes to
+  `poll_until` and to its disk queue. A wait shorter than the first disk
+  interrupt must time out with the buffer still in flight. A later
+  `reap` returns the buffer for another write and read. The target also
+  checks that `OnceBox` finds a value published while its own initializer
+  was failing.
 
 Each finding comes with the seed and iteration that make it again and the
 input in `out/fs-fuzz/findings/` -- `--replay TARGET FILE`, with `--trace` for

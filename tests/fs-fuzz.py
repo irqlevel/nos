@@ -21,9 +21,10 @@ or failed request leaves), ext2bad (images damaged, and made to lie with
 their checksums right), ext4mkfs, ext4, ext4bad, ext4rw, ext4sys and
 ext4judge (ext4's, docs/testing.md says what each), vfs (many mounts, the C ABI and
 the file ABI a module uses, tasks at work at once), shell (the storage
-commands), rootfs (what `root=` mounts at boot) and format (the shell's
-`format`: what it refuses, what it makes, what a power cut leaves of it). The images are the
-fuzzer's own, made and judged from the formats -- the judge agrees with
+commands), rootfs (what `root=` mounts at boot), format (what the shell
+formats and what a power cut leaves of it), logs and limiter (the file
+logs), and waits (a module's polling and disk timeouts and OnceBox).
+The images are the fuzzer's own, made and judged from the formats -- the judge agrees with
 e2fsck -fn, which FS_FUZZ_DUMP=<dir> is for checking -- and not from the
 drivers. Overflow checks are on, as a RUSTUB=1 kernel has them. Each input
 runs in a process of its own, forked from one booted machine.

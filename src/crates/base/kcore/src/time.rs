@@ -173,20 +173,25 @@ pub fn poll_until_busy<F: FnMut() -> bool>(iterations: usize, mut condition: F) 
 
 /// Sleep-poll `condition` until it returns `true` or `timeout` elapses.
 ///
-/// Sleeps `interval` between polls so the calling task yields the CPU.
-/// Use this in task context where sleeping is safe.
+/// Sleep up to `interval` between polls in task context. A zero timeout
+/// checks the condition once without sleeping.
 ///
 /// Returns `true` if `condition` returned `true` within the timeout,
 /// `false` otherwise.
 pub fn poll_until<F: FnMut() -> bool>(timeout: Duration, interval: Duration, mut condition: F) -> bool {
-    let deadline = boot_time().saturating_add(timeout);
+    if timeout == Duration::zero() {
+        return condition();
+    }
+    let deadline = boot_time_ns().saturating_add(timeout.as_nanos());
     loop {
-        if condition() {
-            return true;
+        let ready = condition();
+        let now = boot_time_ns();
+        if ready || now >= deadline {
+            return ready && now <= deadline;
         }
-        if boot_time() >= deadline {
+        crate::task::sleep(Duration::from_nanos(interval.as_nanos().min(deadline - now)));
+        if boot_time_ns() > deadline {
             return false;
         }
-        crate::task::sleep(interval);
     }
 }

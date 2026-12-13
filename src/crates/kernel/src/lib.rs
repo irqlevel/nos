@@ -81,6 +81,7 @@ pub extern "C" fn rust_init() {
 
 #[cfg(target_arch = "x86_64")]
 fn tco_init() {
+    use kcore::once::Once;
     use kcore::tco_wdt::TcoWatchdog;
     use kcore::timer::Timer;
     use kcore::time::Duration;
@@ -106,12 +107,14 @@ fn tco_init() {
     kcore::klog!(0, "TCO watchdog: TCOBASE 0x{:04X} via {}{}",
         wdt.base(), wdt.source().as_str(), wdt.no_reboot().as_str());
 
-    /* The kick timer looks at the watchdog for as long as the kernel runs,
-       so that is how long the watchdog lives. */
-    let wdt: &'static TcoWatchdog = alloc::boxed::Box::leak(alloc::boxed::Box::new(wdt));
+    /* The timer can run as soon as it is registered. Publish the
+       watchdog to it only after the hardware has been programmed. */
+    static WATCHDOG: Once<TcoWatchdog> = Once::new();
 
-    fn kick_wdt(wdt: &'static TcoWatchdog) {
+    fn kick_wdt(slot: &'static Once<TcoWatchdog>) {
         use core::sync::atomic::{AtomicBool, Ordering};
+
+        let Some(wdt) = slot.get() else { return };
 
         /* ~16 ticks (0.6s each) have elapsed since the last kick, so a
            count still at the armed value means the timer never ran
@@ -131,13 +134,14 @@ fn tco_init() {
        machines where NO_REBOOT was cleared. Kick every 10 seconds against
        a 30-second timeout. */
     let period = Duration::from_secs(10);
-    match Timer::start_for(period, wdt, kick_wdt) {
+    match Timer::start_for(period, &WATCHDOG, kick_wdt) {
         /* Dropping the handle would stop the timer (and the unkicked
            watchdog would then reset the machine); leak it so the kick
            runs for the kernel's lifetime. */
         Some(t) => {
-            t.leak();
             wdt.start(30);
+            assert!(WATCHDOG.set(wdt).is_ok(), "TCO watchdog initialized twice");
+            t.leak();
             kcore::klog!(0, "TCO watchdog: started, timeout=30s");
         }
         None => {
@@ -149,6 +153,7 @@ fn tco_init() {
 #[no_mangle]
 pub extern "C" fn rust_test() {
     hello::test();
+    deadman::selftest();
     mgmt::selftest();
     ipc::selftest();
     /* A mailbox and a block queue on one task's event: once there are tasks

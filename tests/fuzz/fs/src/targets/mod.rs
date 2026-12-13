@@ -17,6 +17,7 @@ mod part;
 mod rootfs;
 mod shell;
 mod vfs;
+mod waits;
 
 use crate::machine::sched;
 use crate::{Input, Target};
@@ -60,4 +61,5 @@ pub static ALL: &[Target] = &[
     Target { name: "format", run: audited!(format::format), max_len: 512, gate: 2000 },
     Target { name: "logs", run: audited!(logs::logs), max_len: 2048, gate: 3000 },
     Target { name: "limiter", run: audited!(limiter::limiter), max_len: 8192, gate: 3000 },
+    Target { name: "waits", run: audited!(waits::waits), max_len: 32, gate: 200 },
 ];

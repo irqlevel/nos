@@ -129,6 +129,7 @@ static void halt_tco_watchdog()
     static const u16 TCO1_STS     = 0x04;
     static const u16 TCO2_STS     = 0x06;
     static const u16 TCO1_CNT     = 0x08;
+    static const u16 NMI_NOW      = 1 << 8;
     static const u16 TMR_HLT      = 1 << 11;
     static const u16 INTEL_VENDOR = 0x8086;
 
@@ -186,9 +187,10 @@ static void halt_tco_watchdog()
     if (tco_base == 0)
         return;
 
-    /* Halt the timer */
-    u16 cnt = inw(tco_base + TCO1_CNT);
-    outw(tco_base + TCO1_CNT, cnt | TMR_HLT);
+    /* As in kcore's update_cnt, never write back a one to the
+       write-one-to-toggle NMI_NOW bit. */
+    const u16 cnt = inw(tco_base + TCO1_CNT);
+    outw(tco_base + TCO1_CNT, (cnt & ~NMI_NOW) | TMR_HLT);
 
     /* Clear stale timeout status so the first-expiry latch is reset */
     outw(tco_base + TCO1_STS, 1 << 3);

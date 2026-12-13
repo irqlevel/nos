@@ -84,7 +84,7 @@ The order below is load-bearing; the notes say why.
 | `Acpi::parse()` | RSDP, the RSDT or XSDT, and of the tables it lists the four this kernel reads -- the MADT, the FADT, the HPET table, the WDAT: the LAPIC address, the IOAPIC (the one whose pins start at GSI 0), the IRQ→GSI overrides, and one `CpuTable::insert_cpu` per LAPIC entry — which is how the kernel learns how many CPUs it has. The tables are read once, through the tmp_map window, and let go of: what is kept is the values, and the two APICs' pages. A table past the physical address space or longer than 64 KiB is skipped and said; a MADT that is missing, malformed or names no IO-APIC is the one failure, and a panic here |
 | `PageAllocatorImpl::setup()` + `AllocatorImpl` | The heap. Nothing may allocate before this line |
 | `Hpet::setup()` | Needs the heap for its MMIO mapping |
-| `halt_tco_watchdog()` | The BIOS may leave the PCH's TCO timer running with a short timeout; left alone it resets the machine during the self-tests |
+| `halt_tco_watchdog()` | Stops the PCH's TCO watchdog before the self-tests. Both this code and the Rust driver write zero to `NMI_NOW`. The driver keeps the watchdog halted until it has a periodic timer to service it and has loaded the new timeout. |
 | `test::test()` | The boot self-tests (`kernel/test.cpp`). `After test` is printed immediately after |
 | `Pci::scan()` | Enumerate the bus |
 | Console observers | `console=` decides whether the shell listens on the keyboard, the serial line, or both |

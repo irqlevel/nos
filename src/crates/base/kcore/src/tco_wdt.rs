@@ -218,7 +218,7 @@ pub struct TcoWatchdog {
 }
 
 impl TcoWatchdog {
-    /// Probe for the Intel TCO watchdog.
+    /// Probe for the Intel TCO watchdog and leave it stopped until `start`.
     /// Returns None if no PCH TCO I/O window can be located.
     pub fn probe() -> Option<Self> {
         match Self::probe_pch_smbus() {
@@ -353,8 +353,9 @@ impl TcoWatchdog {
     fn from_base(tco_base: u16, source: TcoBaseSource, no_reboot: NoReboot) -> Self {
         let wdt = Self { tco_base, armed_ticks: AtomicU16::new(0), source, no_reboot };
 
-        /* Clear TMR_HLT so the watchdog can be started */
-        update_cnt(tco_base, TMR_HLT, 0);
+        /* Keep the early boot's halt in force while the caller obtains
+         * a periodic timer. Only start() may release it after a reload. */
+        wdt.stop();
 
         /* Clear stale timeout status bits */
         Port::<u16>::new(tco_base + TCO1_STS).write(1 << 3); /* TIMEOUT */

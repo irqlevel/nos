@@ -705,10 +705,16 @@ impl DiskQueue {
                 Some(false) => return Err(Error::IoError),
                 None => {}
             }
-            if crate::time::boot_time_ns() >= end {
+            let now = crate::time::boot_time_ns();
+            if now >= end {
                 return Err(Error::IoError);
             }
-            self.wait(crate::time::Duration::from_millis(100));
+            let remaining = crate::time::Duration::from_nanos(end - now);
+            self.wait(remaining.min(crate::time::Duration::from_millis(100)));
+            /* A late wake must leave the request for a later reap. */
+            if crate::time::boot_time_ns() > end {
+                return Err(Error::IoError);
+            }
         }
     }
 }

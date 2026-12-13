@@ -123,7 +123,11 @@ impl<T> OnceBox<T> {
             return Some(existing);
         }
 
-        let made = Box::into_raw(make()?);
+        let Some(value) = make() else {
+            /* A racing maker may have published while ours was trying. */
+            return self.get();
+        };
+        let made = Box::into_raw(value);
         match self.ptr.compare_exchange(
             core::ptr::null_mut(), made, Ordering::AcqRel, Ordering::Acquire)
         {

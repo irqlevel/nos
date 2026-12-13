@@ -33,9 +33,27 @@ const NS_PER_SEC: u64 = 1_000_000_000;
 
 const USAGE: &str = "usage: deadman [off|<secs>]";
 
-/// The deadline, in nanoseconds since boot: 0 for none.
+/// Once the tick commits to the panic no command can cancel it.
+const FIRING: u64 = u64::MAX;
+
+/// Nanoseconds since boot, zero when off, FIRING once the tick wins.
 struct Deadman {
     deadline_ns: AtomicU64,
+}
+
+impl Deadman {
+    fn replace(&self, at: u64) -> Result<u64, &'static str> {
+        self.deadline_ns.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            (old != FIRING).then_some(at.min(FIRING - 1))
+        }).map_err(|_| "deadline already expired")
+    }
+
+    fn expire(&self, at: u64, now: u64) -> bool {
+        /* Cancel and rearm can both run on another CPU between the
+         * tick's first look and the clock read. Claim only what we saw. */
+        at != 0 && at != FIRING && now >= at &&
+            self.deadline_ns.compare_exchange(at, FIRING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
 }
 
 static DEADMAN: Deadman = Deadman { deadline_ns: AtomicU64::new(0) };
@@ -64,8 +82,8 @@ pub fn init() {
     }
     /* Asked for, it is set whether or not it can be called off: a machine
        reset is the side this fails to. */
-    if !set(secs.saturating_mul(NS_PER_SEC)) {
-        klog!(0, "deadman: no timer to be had, deadman={} not set", secs);
+    if let Err(why) = set(secs.saturating_mul(NS_PER_SEC)) {
+        klog!(0, "deadman: {}, deadman={} not set", why, secs);
     } else if registered {
         klog!(0, "deadman: a panic {} s into the boot, unless `deadman off`", secs);
     } else {
@@ -74,25 +92,38 @@ pub fn init() {
     }
 }
 
-/// The deadline set at `at_ns` since boot, the timer that looks at it
-/// started where it was not: false, and nothing set, where no timer could be
-/// had.
-fn set(at_ns: u64) -> bool {
-    if TIMER.get_or_try_init(|| Timer::start_for(PERIOD, &DEADMAN, look).map(Box::new)).is_none() {
-        return false;
-    }
-    DEADMAN.deadline_ns.store(at_ns, Ordering::Release);
-    true
+/// Set the deadline after securing a timer to check it.
+fn set(at_ns: u64) -> Result<(), &'static str> {
+    TIMER.get_or_try_init(|| Timer::start_for(PERIOD, &DEADMAN, look).map(Box::new))
+        .ok_or("no timer to be had")?;
+    DEADMAN.replace(at_ns).map(|_| ())
 }
 
 /// The tick's look: past a deadline, the panic.
 fn look(deadman: &'static Deadman) {
     let at = deadman.deadline_ns.load(Ordering::Acquire);
     let now = time::boot_time_ns();
-    if at == 0 || now < at {
-        return;
+    if deadman.expire(at, now) {
+        panic!("deadman: {} s into the boot, past its deadline, and nothing called it off", now / NS_PER_SEC);
     }
-    panic!("deadman: {} s into the boot, past its deadline, and nothing called it off", now / NS_PER_SEC);
+}
+
+/// Stop or extend the deadline between a tick's two observations.
+/// Use a private deadline so a boot on trial keeps its own timer.
+pub fn selftest() {
+    let d = Deadman { deadline_ns: AtomicU64::new(10) };
+    let seen = d.deadline_ns.load(Ordering::Acquire);
+    assert_eq!(d.replace(0), Ok(seen));
+    assert!(!d.expire(seen, 10));
+    assert!(!d.expire(0, 10));
+    assert_eq!(d.replace(20), Ok(0));
+    let seen = d.deadline_ns.load(Ordering::Acquire);
+    assert_eq!(d.replace(30), Ok(seen));
+    assert!(!d.expire(seen, 20));
+    assert!(!d.expire(30, 29));
+    assert!(d.expire(30, 30));
+    assert!(d.replace(0).is_err());
+    assert!(d.replace(40).is_err());
 }
 
 fn deadman(args: &str, out: &mut Output) {
@@ -100,7 +131,7 @@ fn deadman(args: &str, out: &mut Output) {
     match (words.next(), words.next()) {
         (None, _) => {}
         (Some("off"), None) => {
-            if DEADMAN.deadline_ns.swap(0, Ordering::AcqRel) != 0 {
+            if matches!(DEADMAN.replace(0), Ok(old) if old != 0) {
                 klog!(0, "deadman: called off");
             }
         }
@@ -109,8 +140,8 @@ fn deadman(args: &str, out: &mut Output) {
                 let _ = writeln!(out, "{}: seconds, {} to {}", USAGE, SECS_MIN, SECS_MAX);
                 return;
             };
-            if !set(time::boot_time_ns().saturating_add(secs * NS_PER_SEC)) {
-                let _ = writeln!(out, "deadman: no timer to be had, not set");
+            if let Err(why) = set(time::boot_time_ns().saturating_add(secs * NS_PER_SEC)) {
+                let _ = writeln!(out, "deadman: {}, not set", why);
                 return;
             }
             klog!(0, "deadman: a panic in {} s, unless `deadman off`", secs);
@@ -123,6 +154,9 @@ fn deadman(args: &str, out: &mut Output) {
     match DEADMAN.deadline_ns.load(Ordering::Acquire) {
         0 => {
             let _ = writeln!(out, "deadman: off");
+        }
+        FIRING => {
+            let _ = writeln!(out, "deadman: deadline already expired");
         }
         at => {
             let left = at.saturating_sub(time::boot_time_ns()).div_ceil(NS_PER_SEC);
