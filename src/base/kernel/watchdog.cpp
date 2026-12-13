@@ -49,18 +49,9 @@ ulong pop_count(ulong value)
 
 }
 
-Watchdog::Watchdog()
-{
-    for (ulong i = 0; i < SLICE_CPUS; i++)
-    {
-        cpu_slice_[i].first = 0;
-        cpu_slice_[i].stride = 0;
-    }
-}
+Watchdog::Watchdog() = default;
 
-Watchdog::~Watchdog()
-{
-}
+Watchdog::~Watchdog() = default;
 
 void Watchdog::check()
 {
@@ -96,7 +87,6 @@ void Watchdog::check()
        a slice whose CPU has stopped is the next CPU's a tick later. */
     ulong first = 0;
     ulong stride = 1;
-    ulong rank = 0;
 
     auto& table = CpuTable::get_instance();
     ulong mask = table.get_running_cpus_no_lock();
@@ -109,21 +99,15 @@ void Watchdog::check()
            (0,1,8,9,...,62 for twenty threads). Ranks are dense, so every
            bucket falls to exactly one CPU. */
         stride = pop_count(mask);
-        rank = pop_count(mask & ((1UL << index) - 1));
+        const ulong rank = pop_count(mask & ((1UL << index) - 1));
         /* The same tick's number on every CPU -- the clock's, not a count of
            this CPU's own ticks -- so that at any one tick the CPUs' slices
            are still all different */
         first = (rank + get_boot_time().get_value() / ROTATE_NS) % stride;
-    }
 
-    /* Recorded so `watchdog` can show how the table is divided. Written only
-       when the split changes, which after bring-up is never: a store every
-       tick would put every CPU back on a shared line. */
-    if (index < SLICE_CPUS &&
-        (cpu_slice_[index].first != rank || cpu_slice_[index].stride != stride))
-    {
-        cpu_slice_[index].first = rank;
-        cpu_slice_[index].stride = stride;
+        Atomic& seen = slice_mask_[index];
+        if ((ulong)seen.get_relaxed() != mask)
+            seen.set_relaxed((long)mask);
     }
 
     /* Once per walk. This used to be incremented for every lock examined --
@@ -239,13 +223,14 @@ void Watchdog::dump(stdlib::Printer& printer)
        never noticed. */
     for (ulong i = 0; i < SLICE_CPUS; i++)
     {
-        if (cpu_slice_[i].stride == 0)
+        const ulong mask = (ulong)slice_mask_[i].get_relaxed();
+        if (mask == 0)
             continue;
-
+        const ulong stride = pop_count(mask);
+        const ulong rank = pop_count(mask & ((1UL << i) - 1));
+        const ulong buckets = (stdlib::array_size(spin_lock_list_) - rank + stride - 1) / stride;
         printer.printf("cpu %lu: %lu buckets, from %lu every %lu, moved on by one a tick\n", i,
-            (ulong)((stdlib::array_size(spin_lock_list_) - cpu_slice_[i].first +
-                cpu_slice_[i].stride - 1) / cpu_slice_[i].stride),
-            cpu_slice_[i].first, cpu_slice_[i].stride);
+            buckets, rank, stride);
     }
 }
 

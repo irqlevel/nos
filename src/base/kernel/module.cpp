@@ -1114,7 +1114,9 @@ void put_job(ModuleJob* job)
         mm::free(job);
 }
 
-void run_job(void* ctx)
+}
+
+void ModuleTable::run_job(void* ctx)
 {
     ModuleJob* job = static_cast<ModuleJob*>(ctx);
     auto& modules = ModuleTable::get_instance();
@@ -1131,14 +1133,25 @@ void run_job(void* ctx)
             job->unload ? "rmmod" : "insmod", job->arg, (ulong)job->result, job->output);
     }
 
+    const bool unload = job->unload;
     put_job(job);
+    modules.finish_job(unload);
 }
 
+void ModuleTable::finish_job(bool unload)
+{
+    const ulong flags = lock_.lock_irq_save();
+    ulong& jobs = unload ? unloading_jobs_ : loading_jobs_;
+    BUG_ON(jobs == 0);
+    jobs--;
+    lock_.unlock_irq_restore(flags);
 }
 
 ModuleTable::ModuleTable()
     : lock_(false)
     , halting_(false)
+    , loading_jobs_(0)
+    , unloading_jobs_(0)
     , images_kept_(0)
 {
     list_.init();
@@ -1446,6 +1459,7 @@ stdlib::Error ModuleTable::unload(const char* name, stdlib::Printer& out)
 void ModuleTable::unload_all()
 {
     ulong waited = 0;
+    ulong unload_wait = 0;
     for (;;)
     {
         /* Newest first: the reverse of the order they came in. And no load
@@ -1453,10 +1467,13 @@ void ModuleTable::unload_all()
            by): the shells still run, and what one loaded behind this would
            be left running. */
         LoadedModule* module = nullptr;
-        bool loading = false;
+        bool loading;
+        ulong unloading;
         {
             const ulong flags = lock_.lock_irq_save();
             halting_ = true;
+            loading = loading_jobs_ != 0;
+            unloading = unloading_jobs_;
             for (stdlib::ListEntry* entry = list_.blink; entry != &list_; entry = entry->blink)
             {
                 LoadedModule* candidate = CONTAINING_RECORD(entry, LoadedModule, list_entry);
@@ -1483,12 +1500,22 @@ void ModuleTable::unload_all()
             continue;
         }
 
+        /* Stop the live modules first. Their stop hooks can release a
+           command the existing unload is waiting for. Then give that exit
+           the same time and services as one run here. A stalled task that
+           keeps its image at halt no longer has a worker once it returns. */
+        if (unloading)
+        {
+            sleep(JOB_POLL_MS * consts::NANO_SECS_IN_MS);
+            unload_wait += JOB_POLL_MS;
+            if (unload_wait % LOADING_WAIT_MS == 0)
+                klog(0, "module: waiting %lu s for %lu unload jobs during halt", unload_wait / 1000, unloading);
+            continue;
+        }
         if (!loading)
             break;
 
-        /* One on the list before the halt began, its init still running in
-           its own task: live or gone in a moment, and unloaded then like
-           the rest. Not for ever -- an init may be stuck. */
+        // A load may still be reading its file, or stuck in its init.
         if (waited >= LOADING_WAIT_MS)
         {
             klog(0, "module: a load is still going after %lu s: left to its task", LOADING_WAIT_MS / 1000);
@@ -1559,6 +1586,22 @@ ModuleTable::JobOutcome ModuleTable::start_job(bool unload, const char* arg, con
         return JobOutcome::NotStarted;
     }
 
+    // Close admission and count workers under the same lock as unload_all.
+    // In particular a late insmod must not even open the file during halt.
+    const ulong flags = lock_.lock_irq_save();
+    const bool halting = halting_;
+    if (!halting)
+    {
+        ulong& jobs = unload ? unloading_jobs_ : loading_jobs_;
+        jobs++;
+    }
+    lock_.unlock_irq_restore(flags);
+    if (halting)
+    {
+        out.printf("%s: the machine is going down\n", what);
+        return JobOutcome::NotStarted;
+    }
+
     ModuleJob* job = mm::talloc<ModuleJob, TAG>(unload, arg, params);
     Task* task = (job != nullptr) ? mm::talloc<Task, TAG>(what) : nullptr;
     if (task == nullptr || !task->start(run_job, job))
@@ -1568,6 +1611,7 @@ ModuleTable::JobOutcome ModuleTable::start_job(bool unload, const char* arg, con
             task->put();
         if (job != nullptr)
             mm::free(job);
+        finish_job(unload);
         out.printf("%s: cannot start a task for it\n", what);
         return JobOutcome::NotStarted;
     }

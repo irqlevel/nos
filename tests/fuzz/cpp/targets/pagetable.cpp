@@ -96,6 +96,7 @@ struct Machine
     PtePage* window_l1 = nullptr;
     /* What each slot holds: the physical address loaded into it, or none */
     long slot_phys[WINDOW_SLOTS];
+    ulong slot_loads = 0;
     Page* page_array = nullptr;
 };
 
@@ -148,6 +149,7 @@ void sync(size_t i)
     else
         memset(slot, 0, PAGE_BYTES); /* a device's page: nothing to model */
     machine.slot_phys[i] = static_cast<long>(phys);
+    machine.slot_loads++;
 }
 
 void sync_changed()
@@ -990,8 +992,10 @@ void crowd(fuzz::Input& in)
     fuzz::reached("the tmp_map window crowded");
 
     /* Across the end of an L1 table, into a region no table maps yet */
-    ulong count = 2 + in.below(6);
-    ulong at = 0xFFFFB00000000000UL + (512 - in.below(count)) * PAGE_BYTES + in.below(8) * (1UL << 30);
+    const bool large = in.chance(16);
+    const ulong count = large ? 261 : 2 + in.below(6);
+    const ulong before = large ? 2 : in.below(count);
+    ulong at = 0xFFFFB00000000000UL + (512 - before) * PAGE_BYTES + in.below(8) * (1UL << 30);
     std::vector<Page*> page_ptrs;
     std::vector<ulong> phys;
     for (ulong i = 0; i < count; i++)
@@ -1001,6 +1005,17 @@ void crowd(fuzz::Input& in)
     }
     bool fits = range_free(at, count);
     bool ok = tested_pt().map_pages(at, page_ptrs.data(), count);
+    if (ok && large)
+    {
+        // Two leaves in one table, then two full batches and three leaves.
+        // Each walk loads four temporary mappings. Keep the final partial page.
+        const ulong start = machine.slot_loads;
+        INVARIANT(tested_pt().set_range_protection(at, count * PAGE_BYTES - 1, false, false),
+            "cannot protect a mapped run across L1 tables");
+        INVARIANT(machine.slot_loads - start <= 4 * 4, "%lu temporary loads for 261 pages",
+            machine.slot_loads - start);
+        fuzz::reached("protection across tables and batches");
+    }
     for (ulong p = 0; p < crowd; p++)
         tested_pt().tmp_unmap_page(va + p * PAGE_BYTES);
     tmp_slots -= crowd;
@@ -1011,7 +1026,14 @@ void crowd(fuzz::Input& in)
         {
             maps[at + i * PAGE_BYTES] = phys[i];
             pages[index(phys[i])].ref++;
-            prot.erase(at + i * PAGE_BYTES);
+            if (large)
+            {
+                const Pte leaf = leaf_of(at + i * PAGE_BYTES);
+                INVARIANT(!writable(leaf) && !executable(leaf), "wrong permissions on leaf %lu", i);
+                prot[at + i * PAGE_BYTES] = {false, false};
+            }
+            else
+                prot.erase(at + i * PAGE_BYTES);
         }
         fuzz::reached("a map in a crowded window");
         return;

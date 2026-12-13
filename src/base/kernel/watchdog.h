@@ -58,21 +58,14 @@ private:
     ListLock spin_lock_list_lock_[SPIN_LOCK_HASH_SIZE];
     Atomic bucket_nonempty_[SPIN_LOCK_HASH_SIZE];
 
-    /* The slice of the bucket table each CPU walks, for Dump: its rank
-       among the running CPUs, where its slice starts at a tick whose number
-       divides by the stride, and the stride. */
-    struct Slice
-    {
-        ulong first;
-        ulong stride;
-    };
-
     /* How often the slices move on by one CPU: a tick's period (check) */
     static constexpr ulong ROTATE_NS = 10 * consts::NANO_SECS_IN_MS;
     /* How many locks held too long a walk says of one bucket */
     static constexpr ulong LATE_MAX = 4;
 
-    Slice cpu_slice_[SLICE_CPUS];
+    // Last CPU set each tick actually saw. A single snapshot gives dump
+    // both the rank and the stride, even during concurrent AP startup.
+    Atomic slice_mask_[SLICE_CPUS];
 
     Atomic check_counter_;
     Atomic spin_lock_counter_;

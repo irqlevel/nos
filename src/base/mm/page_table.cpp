@@ -611,71 +611,48 @@ ulong PageTable::reserve_page_array(ulong bytes, ulong lower_bound)
 bool PageTable::change_range_protection(ulong virt_addr, ulong size_bytes,
     bool writable, bool executable, bool exact)
 {
-    stdlib::AutoLock lock(lock_);
-
     if (root_ == 0)
         return false;
-
     BUG_ON(virt_addr & (consts::PAGE_SIZE - 1));
+    const ulong count = stdlib::size_in_pages(size_bytes);
+    if (count && count - 1 > (~0UL - virt_addr) / consts::PAGE_SIZE)
+        return false;
 
-    ulong end = virt_addr + stdlib::round_up(size_bytes, consts::PAGE_SIZE);
-
-    /* Runs after the real page table is active, so the page-table pages are
-       reached through the tmp_map window (the builtin linear map is gone),
-       exactly like map_page/unmap_page. */
-    for (ulong va = virt_addr; va < end; va += consts::PAGE_SIZE)
+    /* Only the loader or the early boot owns this range. Walk the upper
+       tables once per batch and release the lock between batches. A
+       temporary mapping must never survive that unlock. */
+    static constexpr ulong PROTECT_BATCH = 128;
+    for (ulong done = 0; done < count;)
     {
-        /* A window with no slot left is a failure the caller is told of:
-           each of the four used to be dereferenced as it came back */
-        PtePage* l4 = (PtePage*)tmp_map_page(root_);
-        if (l4 == nullptr)
+        stdlib::AutoLock lock(lock_);
+        const ulong va = virt_addr + done * consts::PAGE_SIZE;
+        PtePage* table = walk_to_l1_locked(va, Walk::Probe);
+        if (!table)
             return false;
-        Pte* l4e = &l4->entry[Pte::l4_index(va)];
-        if (!l4e->present()) { tmp_unmap_page((ulong)l4); return false; }
-        ulong l3phys = l4e->address();
-        tmp_unmap_page((ulong)l4);
 
-        PtePage* l3 = (PtePage*)tmp_map_page(l3phys);
-        if (l3 == nullptr)
-            return false;
-        Pte* l3e = &l3->entry[Pte::l3_index(va)];
-        if (!l3e->present() || l3e->huge())
+        const ulong first = Pte::l1_index(va);
+        const ulong room = stdlib::array_size(table->entry) - first;
+        const ulong batch = stdlib::min(count - done, stdlib::min(room, PROTECT_BATCH));
+        for (ulong i = 0; i < batch; i++)
         {
-            tmp_unmap_page((ulong)l3); /* kernel image is 4KiB-mapped */
-            return false;
+            Pte& leaf = table->entry[first + i];
+            if (!leaf.present())
+            {
+                tmp_unmap_page((ulong)table);
+                return false;
+            }
+            if (!writable)
+                leaf.set_read_only();
+            else if (exact)
+                leaf.set_writable();
+            if (!executable)
+                leaf.set_no_execute();
+            else if (exact)
+                leaf.clear_no_execute();
+            invalidate_local_tlb_address(va + i * consts::PAGE_SIZE);
         }
-        ulong l2phys = l3e->address();
-        tmp_unmap_page((ulong)l3);
-
-        PtePage* l2 = (PtePage*)tmp_map_page(l2phys);
-        if (l2 == nullptr)
-            return false;
-        Pte* l2e = &l2->entry[Pte::l2_index(va)];
-        if (!l2e->present() || l2e->huge())
-        {
-            tmp_unmap_page((ulong)l2); /* kernel image is 4KiB-mapped */
-            return false;
-        }
-        ulong l1phys = l2e->address();
-        tmp_unmap_page((ulong)l2);
-
-        PtePage* l1 = (PtePage*)tmp_map_page(l1phys);
-        if (l1 == nullptr)
-            return false;
-        Pte* l1e = &l1->entry[Pte::l1_index(va)];
-        if (!l1e->present()) { tmp_unmap_page((ulong)l1); return false; }
-
-        if (!writable)
-            l1e->set_read_only();
-        else if (exact)
-            l1e->set_writable();
-        if (!executable)
-            l1e->set_no_execute();
-        else if (exact)
-            l1e->clear_no_execute();
-        tmp_unmap_page((ulong)l1);
-
-        invalidate_local_tlb_address(va);
+        tmp_unmap_page((ulong)table);
+        done += batch;
     }
 
     return true;
@@ -2242,12 +2219,10 @@ Page* PageTable::source_page(const MapSource& src, size_t index)
     return get_page(src.phy_addrs[index]);
 }
 
-/* Walk down to the L1 table that maps virt_addr and return it temp-mapped,
-   or nullptr. With create set, a missing L4/L3/L2 entry is filled in with
-   a fresh table; without it a missing level means the caller asked about a
-   VA that was never mapped, which is a bug in the caller. Lock must be
-   held, and the caller tmp_unmap_page()s the result. */
-PtePage* PageTable::walk_to_l1_locked(ulong virt_addr, bool create)
+/* Return the L1 table temp-mapped under lock_. A protection probe can
+   encounter a hole. Teardown requires every level to exist. Only a new
+   mapping may allocate a missing table. */
+PtePage* PageTable::walk_to_l1_locked(ulong virt_addr, Walk mode)
 {
     /* No BUG_ON: map_page answered a missing Root with a plain failure, and
        a walk can also fail on a legitimately exhausted tmp_map. */
@@ -2267,11 +2242,17 @@ PtePage* PageTable::walk_to_l1_locked(ulong virt_addr, bool create)
                                    : Pte::l2_index(virt_addr);
 
         Pte* entry = &table->entry[index];
+        if (level != 4 && entry->present() && entry->huge())
+        {
+            tmp_unmap_page((ulong)table);
+            BUG_ON(mode == Walk::Require);
+            return nullptr;
+        }
         if (!entry->present())
         {
-            if (!create)
+            if (mode != Walk::Create)
             {
-                BUG_ON(1);
+                BUG_ON(mode == Walk::Require);
                 tmp_unmap_page((ulong)table);
                 return nullptr;
             }
@@ -2292,12 +2273,13 @@ PtePage* PageTable::walk_to_l1_locked(ulong virt_addr, bool create)
             entry->set_present();
         }
 
-        PtePage* next = (PtePage*)tmp_map_page(entry->address());
+        // The parent is stable under lock_. One temporary slot suffices
+        // for the descent, including a probe with the window nearly full.
+        const ulong child = entry->address();
         tmp_unmap_page((ulong)table);
-        if (next == nullptr)
+        table = (PtePage*)tmp_map_page(child);
+        if (table == nullptr)
             return nullptr;
-
-        table = next;
     }
 
     return table;
@@ -2323,7 +2305,7 @@ bool PageTable::map_range_locked(ulong virt_addr, size_t count, const MapSource&
 
         if (l1_page == nullptr)
         {
-            l1_page = walk_to_l1_locked(va, true);
+            l1_page = walk_to_l1_locked(va, Walk::Create);
             if (l1_page == nullptr)
                 break;
         }
@@ -2401,7 +2383,7 @@ void PageTable::unmap_range_locked(ulong virt_addr, size_t count, Page** frames)
                with no slot for it: the pages from va on would stay mapped
                with their references while the caller -- map_range_locked's
                undo among them -- goes on as if they were not */
-            l1_page = walk_to_l1_locked(va, false);
+            l1_page = walk_to_l1_locked(va, Walk::Require);
             if (l1_page == nullptr)
                 PANIC("unmap_range_locked: no tmp_map slot to walk to 0x%lX, %lu pages left mapped",
                     va, (ulong)(count - i));
@@ -2586,7 +2568,7 @@ ulong PageTable::map_mmio_region(ulong phys_addr, ulong size_bytes, MmioCachePol
     {
         stdlib::AutoLock lock(lock_);
         const ulong page_va = va + done * consts::PAGE_SIZE;
-        PtePage* l1_page = walk_to_l1_locked(page_va, true);
+        PtePage* l1_page = walk_to_l1_locked(page_va, Walk::Create);
         if (l1_page == nullptr)
             break;
 
@@ -2616,7 +2598,7 @@ ulong PageTable::map_mmio_region(ulong phys_addr, ulong size_bytes, MmioCachePol
         {
             stdlib::AutoLock lock(lock_);
             const ulong page_va = va + undone * consts::PAGE_SIZE;
-            PtePage* l1_page = walk_to_l1_locked(page_va, false);
+            PtePage* l1_page = walk_to_l1_locked(page_va, Walk::Require);
             if (l1_page == nullptr)
                 PANIC("mm: cannot roll back private MMIO mapping at 0x%lX", page_va);
             for (ulong index = Pte::l1_index(page_va);
@@ -2650,7 +2632,7 @@ Page* PageTable::unmap_page(ulong virt_addr)
 {
     stdlib::AutoLock lock(lock_);
 
-    PtePage* l1_page = walk_to_l1_locked(virt_addr, false);
+    PtePage* l1_page = walk_to_l1_locked(virt_addr, Walk::Require);
     if (l1_page == nullptr)
         return nullptr;
 

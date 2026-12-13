@@ -24,6 +24,9 @@ boot has something running:
   - and then the machine has to switch itself off, with nothing panicked:
     modtest's drop panics if a call of its command is still running.
 
+A second boot starts rmmod slowexit before poweroff. The halt must keep
+the root mounted while the background exit finishes.
+
     tests/halt-test.py [--tcg]                 arm64 (HVF on a Mac)
     tests/halt-test.py --arch x86_64 [--iso nos-test.iso]
 
@@ -98,6 +101,44 @@ def qemu(arch, tcg, image, iso):
         "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,disable-modern=off",
         "-netdev", "user,id=n0,hostfwd=udp::%d-:%d" % (SHELL_PORT, SHELL_PORT),
         "-serial", "stdio", "-no-reboot"]
+
+
+def background_unload(args, image, tmp):
+    """Halt during a previous shell job, while slowexit is sleeping in its exit."""
+    log = os.path.join(tmp, "background.log")
+    with open(log, "wb") as out:
+        p = subprocess.Popen(qemu(args.arch, args.tcg, image, args.iso), cwd=ROOT, stdin=subprocess.DEVNULL,
+                             stdout=out, stderr=subprocess.STDOUT)
+        sh = pt.Shell(timeout=30)
+        try:
+            if not pt.check("second boot completes", pt.wait_log(log, "boot: complete", 300)):
+                return
+            for _ in range(60):
+                if "slowexit" in sh.run("lsmod"):
+                    break
+                time.sleep(0.5)
+            if not pt.check("slowexit is unloading in the background", "background" in sh.run("rmmod slowexit")):
+                return
+            sh.sock.settimeout(5)
+            try:
+                sh.run("poweroff")
+            except TimeoutError:
+                pass
+            try:
+                p.wait(timeout=OFF_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                pt.check("poweroff during background unload finishes", False)
+                return
+        finally:
+            sh.sock.close()
+            if p.poll() is None:
+                pt.kill(p)
+
+    with open(log, errors="replace") as serial:
+        said = serial.read()
+    pt.check("the background exit finishes before unmount",
+             0 <= said.find("slowexit: exit done") < said.find("unmounting /") and "PANIC" not in said,
+             said[-1500:])
 
 
 def main():
@@ -225,6 +266,9 @@ def main():
              0 <= said.find("slowexit: exit done") < said.find("unmounting /"), said[-1500:])
     pt.check("nothing panicked, the way down included", "PANIC" not in said,
              "\n".join(l for l in said.splitlines() if "PANIC" in l))
+
+    if not pt.failures:
+        background_unload(args, image, tmp)
 
     if args.keep:
         print("left at " + tmp)

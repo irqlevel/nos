@@ -64,7 +64,8 @@ public:
        take-down that tells it (close, stop, the calls waited out, exit --
        which is why no shell has to be gone first). A load another task is
        in the middle of is waited for, LOADING_WAIT_MS at most, and unloaded
-       with the rest; a module another task is unloading is left to it. */
+       with the rest. An unload already admitted to a worker finishes
+       there before the halt proceeds to the shells and filesystems. */
     void unload_all();
 
     /* How an insmod or rmmod ended, as start_load and start_unload saw it */
@@ -185,6 +186,8 @@ private:
        lock into line: false past the last */
     bool dump_line(ulong index, DumpLine& line);
 
+    static void run_job(void* ctx);
+    void finish_job(bool unload);
     JobOutcome start_job(bool unload, const char* arg, const char* params, stdlib::Printer& out);
     LoadedModule* find_locked(const char* name);
     void remove(LoadedModule* module);
@@ -200,6 +203,10 @@ private:
     stdlib::ListEntry list_;
     /* Set by unload_all, under the lock: nothing is put on the list after */
     bool halting_;
+    // Admitted under lock_ before task creation. Includes work before the
+    // image is listed and after it is removed, even after the shell returns.
+    ulong loading_jobs_;
+    ulong unloading_jobs_;
     /* images_kept's count, under the lock */
     ulong images_kept_;
 };

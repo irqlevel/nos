@@ -316,11 +316,11 @@ the module's own command, which would wait for itself.
 Loads and unloads run in task context: a module's init and exit may sleep,
 and an exit that waits out a command still running may take as long as that
 command does. So nothing is held across an init or an exit. The table's lock
-covers looking a module up and moving it from one phase to the next --
-loading, live, unloading -- and nothing else: a load or unload that takes its
-time holds up no other, and `lsmod` never waits. A module is on the list
-while its init runs, so a second `insmod` of it is refused, as is an `rmmod`
-of one still loading or already unloading.
+covers lookups, changes of phase and the count of load and unload jobs.
+A slow init or exit holds up no other module, and `lsmod` never waits for it.
+The loader lists a module while its init runs, so a second `insmod` of it is
+refused. It also refuses `rmmod` for a module still loading or already
+unloading.
 
 `insmod` and `rmmod` each hand the work to a task of their own and wait for it
 at most five seconds (`ModuleTable::SHELL_WAIT_MS`). What the loader says is
@@ -343,10 +343,14 @@ module's exit still has the kernel services it may need, and nothing of the
 module is left running while they go. The shells are stopped after the
 modules, not before: a shell may be inside a module's command that returns
 only when its module is told to stop -- an `hv boot` on the console as
-`poweroff` comes over SSH -- and the order above is what gets it out. From the
-moment the halt begins no module is loaded (`insmod` says the machine is going
-down); a load another task is in the middle of is waited for, ten seconds at
-most, and unloaded with the rest.
+`poweroff` comes over SSH -- and the order above is what gets it out. The halt
+closes admission to both `insmod` and `rmmod` under the same lock that counts
+a job before its worker starts. It takes down live modules first, since a
+stop hook may release a command that another unload is waiting for. It waits
+for outstanding `rmmod` jobs even after the shell has returned, logging every
+ten seconds until they finish. An image kept for a stalled task has no job
+left to wait for. A load already under way gets up to ten seconds of waiting
+time, including time spent reading the file before the module is listed.
 
 ## What a module may call
 

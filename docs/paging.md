@@ -429,6 +429,12 @@ page table is built with — the kernel runs out of it from the root switch
 onwards. Late in boot `protect_range` walks its 4 KiB leaves and splits it
 into text RX, rodata RO+NX, data RW+NX on both architectures.
 
+Boot and the module loader each own their range while changing permissions.
+`change_range_protection` walks down to one L1 table and updates up to 128
+leaves per lock acquisition. Each changed address gets a local TLB flush.
+The temporary mapping of the table is gone before the lock is released,
+including when a missing leaf ends the walk early.
+
 So self-modifying code, executing from a heap buffer, or writing through a
 pointer into `.rodata` faults instead of silently working. `wxprobe=text`
 deliberately writes to `.text` and `wxprobe=heap` deliberately calls into a

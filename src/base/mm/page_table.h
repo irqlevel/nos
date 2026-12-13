@@ -570,7 +570,8 @@ private:
 
     Page* source_page(const MapSource& src, size_t index);
 
-    PtePage* walk_to_l1_locked(ulong virt_addr, bool create);
+    enum class Walk { Probe, Require, Create };
+    PtePage* walk_to_l1_locked(ulong virt_addr, Walk mode);
     bool map_range_locked(ulong virt_addr, size_t count, const MapSource& src);
 
     bool change_range_protection(ulong virt_addr, ulong size_bytes, bool writable,
