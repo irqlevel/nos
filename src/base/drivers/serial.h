@@ -85,8 +85,8 @@ private:
     void send();
     /* What the receiver holds, to the observers; false for a UART gone */
     bool receive();
-    /* Room in a full ring: a FIFO's worth sent, waited for */
-    void make_room();
+    // Wait for one FIFO, true when the ring was already empty.
+    bool drain_once();
     /* Whether the transmitter came empty within a bound */
     bool wait();
 
@@ -103,7 +103,7 @@ private:
        16550A's FIFO, 16; a UART without one, 1 */
     size_t fifo_depth_;
     /* Set by start_tx_interrupt: a write no longer waits for its bytes */
-    volatile bool tx_irq_;
+    bool tx_irq_;
     /* What IER holds, under the lock */
     u8 ier_;
     /* The panic's first line has dealt with the ring: what of it to send

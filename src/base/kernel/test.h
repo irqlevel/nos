@@ -18,6 +18,9 @@ bool test_task_locate();
    none lost: once, from the BSP, with every CPU up */
 bool test_wake_storm();
 
+// After SoftIrq starts, while the BSP is still busy running the boot.
+bool test_reap_exited();
+
 /* A wait()'s task let go of only once no signal() of its event is still at
    it: short-lived waiters freed as they return, under signal()s that hold
    what they found -- once, from the BSP, with every CPU up */

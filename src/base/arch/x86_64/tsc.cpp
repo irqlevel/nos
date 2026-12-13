@@ -50,8 +50,15 @@ ulong Tsc::calibrate_pit_ch2()
     u64 tsc_start = read_tsc();
 
     /* Poll OUT pin until it goes high */
-    while (!(inb(PIT_GATE_PORT) & OUT_PIN))
-        ;
+    for (ulong polls = 0; !(inb(PIT_GATE_PORT) & OUT_PIN); polls++)
+    {
+        if (polls == Lapic::CALIBRATION_MAX_POLLS)
+        {
+            klog(0, "TSC: PIT channel 2 calibration timed out");
+            return 0;
+        }
+        cpu_relax();
+    }
 
     u64 tsc_end = read_tsc();
 
@@ -68,8 +75,13 @@ ulong Tsc::calibrate_hpet()
     stdlib::Time t_end = t_start + stdlib::Time(CALIBRATION_MS * consts::NANO_SECS_IN_MS);
 
     u64 tsc_start = read_tsc();
-    while (hpet.get_time() < t_end)
+    for (ulong polls = 0; hpet.get_time() < t_end; polls++)
     {
+        if (polls == Lapic::CALIBRATION_MAX_POLLS)
+        {
+            klog(0, "TSC: HPET calibration timed out");
+            return 0;
+        }
         cpu_relax();
     }
     u64 tsc_end = read_tsc();
@@ -104,14 +116,25 @@ bool Tsc::calibrate()
     {
         klog(0, "TSC: calibrating via HPET");
         for (ulong i = 0; i < CALIBRATION_ROUNDS; i++)
+        {
             samples[i] = calibrate_hpet();
+            if (samples[i] == 0)
+                return false;
+        }
     }
     else
     {
         /* Calibrate using PIT channel 2 */
         u8 saved_gate = inb(PIT_GATE_PORT);
         for (ulong i = 0; i < CALIBRATION_ROUNDS; i++)
+        {
             samples[i] = calibrate_pit_ch2();
+            if (samples[i] == 0)
+            {
+                outb(PIT_GATE_PORT, saved_gate & GATE_OFF);
+                return false;
+            }
+        }
         /* Restore port 0x61 to pre-calibration state (gate off, original bits) */
         outb(PIT_GATE_PORT, saved_gate & GATE_OFF);
     }

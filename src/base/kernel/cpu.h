@@ -269,9 +269,8 @@ public:
        it from every CPU's tick, and taking the table lock there would be both
        the contention the reader exists to remove and a spinlock acquired
        from an interrupt with interrupts off -- the shape that wedges
-       machines. Published by note_cpu_running as each CPU comes up, and
-       refreshed by every locked call above. Nothing clears STATE_RUNNING
-       today, so nothing takes a bit back out. */
+       machines. Published by note_cpu_running as each CPU comes up.
+       Nothing clears STATE_RUNNING today, so no bit goes back down. */
     ulong get_running_cpus_no_lock();
 
     void note_cpu_running(ulong index);

@@ -280,6 +280,7 @@ u8 MsixTable::enable_vector(u16 index, InterruptHandler& handler)
     {
         if (entry_handle_ == nullptr)
         {
+            IrqBalance::get_instance().remove_msix(this, index);
             free_vector(vector);
             klog(0, "MsixTable: remapping handles were not allocated at setup");
             return 0;
@@ -287,6 +288,7 @@ u8 MsixTable::enable_vector(u16 index, InterruptHandler& handler)
         const long handle = iommu::remap_alloc(requester_id(), vector, apic_id, false);
         if (handle < 0)
         {
+            IrqBalance::get_instance().remove_msix(this, index);
             free_vector(vector);
             klog(0, "MsixTable: %02lx:%02lx.%lx entry %lu: no interrupt entry to be had", (ulong)dev_->bus,
                 (ulong)dev_->slot, (ulong)dev_->func, (ulong)index);

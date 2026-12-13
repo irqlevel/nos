@@ -5083,6 +5083,40 @@ static Task* storm_start(const char* name, ulong cpu, Task::Func func, void* ctx
     return task;
 }
 
+static void reap_probe(void*)
+{
+}
+
+bool test_reap_exited()
+{
+    auto& cpus = CpuTable::get_instance();
+    const ulong cpu = cpus.get_current_cpu_id();
+    const ulong online = cpus.get_running_cpus_no_lock();
+    if (online != cpus.get_running_cpus() || !(online & (1UL << cpu)))
+        return false;
+
+    /* The BSP cannot return to its idle loop until this test returns.
+       Keep the creator's reference and wait for the queue's to go, even
+       when the CPU has no other reason to run its softirq task. */
+    static constexpr ulong ROUNDS = 8;
+    static constexpr ulong TIMEOUT_NS = 2 * consts::NANO_SECS_IN_SEC;
+    for (ulong i = 0; i < ROUNDS; i++)
+    {
+        Task* task = storm_start("reap-probe", cpu, reap_probe, nullptr);
+        if (!task)
+            return false;
+        const ulong start = get_boot_time().get_value();
+        while (task->reference_count() != 1 && get_boot_time().get_value() - start < TIMEOUT_NS)
+            yield_to_runnable();
+        const bool ok = task->reference_count() == 1 && task->state_.get() == Task::STATE_EXITED;
+        task->put();
+        if (!ok)
+            return false;
+    }
+    klog(0, "test_reap_exited: complete");
+    return true;
+}
+
 bool test_wake_storm()
 {
     auto& cpus = CpuTable::get_instance();

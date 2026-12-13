@@ -26,6 +26,7 @@ command line), multiboot (Multiboot2's tags), acpi (the ACPI tables, over
 an emulated tmp_map window), format (the kernel's printf, against the
 host's), eevdf (the scheduler's rules, against a model of EEVDF's),
 lineedit (the console shell's line editor, what a terminal types at it),
+serial (the UART's FIFO refilled while a writer takes its lock),
 trace (the tracepoints' ring) and tracewin (the window `trace latency`
 reads of the rings, against the truth of a schedule played out on them).
 docs/testing.md says what each checks.

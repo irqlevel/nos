@@ -183,6 +183,10 @@ displaced:
   onto the other: no decision ever finds a task on a run list whose count
   is up. It used to go onto the other first, and every walk had to pass over
   a task whose count was up; now that would be a bug, and is a `BUG_ON`.
+  Both migration paths transfer the old queue's reference directly to
+  `insert_owned`. The destination can run and reap the task as soon as
+  it unlocks the queue. A `put()` on the source after that could free a
+  stack with interrupts disabled.
   Asleep, it stays: its wakeups and its deadline are this queue's.
 - Exited: put it on the CPU's `exited_list_` instead of releasing it. The
   final `put()` frees a 64 KiB stack, which triggers a blocking cross-CPU
@@ -759,7 +763,10 @@ waited.
 
 Because the idle task is the scheduler's last resort while it idles, a CPU
 with something always runnable may not reach `reap_exited` for a
-while — which is why the softirq task calls it too. The same starvation
+while. The first exit on an empty list sets a per-CPU pending bit and
+wakes the softirq task. It reaps up to eight tasks between passes over
+the device handlers, even under continuous load. It clears the bit before
+the first removal and sets it again if it reaches the limit. The same starvation
 used to swallow `poweroff` and `reboot` outright: `Sleep()` yielded rather
 than blocked then, so a CPU carrying the shell, DHCP and USB poll tasks never
 ran its idle task again, and the request sat unseen (on a two-CPU QEMU, every

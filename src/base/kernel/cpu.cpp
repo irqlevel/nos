@@ -61,7 +61,7 @@ ulong Cpu::get_index()
 
 void Cpu::idle()
 {
-    if (BUG_ON(!(state_ & STATE_RUNNING)))
+    if (BUG_ON(!(get_state() & STATE_RUNNING)))
         return;
 
     if (BUG_ON(!hal::is_interrupt_enabled()))
@@ -200,16 +200,12 @@ bool Cpu::is_parked()
 
 void Cpu::set_running()
 {
-    {
-        stdlib::AutoLock lock(lock_);
-        if (BUG_ON(state_ & STATE_RUNNING))
-            return;
+    stdlib::AutoLock lock(lock_);
+    if (BUG_ON(state_ & STATE_RUNNING))
+        return;
 
-        state_ |= STATE_RUNNING;
-    }
-
-    /* Published outside this CPU's own lock and without the table's: the
-       watchdog's tick path reads this mirror on every CPU. */
+    state_ |= STATE_RUNNING;
+    // A reader of STATE_RUNNING also sees this CPU in the atomic mask.
     CpuTable::get_instance().note_cpu_running(index_);
 }
 
@@ -562,6 +558,10 @@ void CpuTable::synchronize(const char* what)
     preempt_enable_task(pinned);
     if (cpu_mask == 0)
         return;
+
+    // Two CPUs waiting with interrupts masked could never answer each other.
+    if (!preempt_can_block())
+        PANIC("%s: cannot synchronize CPUs in a nonblocking context", what);
 
     IPITask tasks[MAX_CPUS];
     for (ulong i = 0; i < MAX_CPUS; i++)
@@ -1087,16 +1087,7 @@ void CpuTable::note_cpu_running(ulong index)
     if (index >= MAX_CPUS)
         return;
 
-    ulong bit = 1UL << index;
-    for (;;)
-    {
-        ulong old = (ulong)running_mask_cached_.get();
-        if ((old & bit) != 0)
-            return;
-
-        if ((ulong)running_mask_cached_.cmpxchg((long)(old | bit), (long)old) == old)
-            return;
-    }
+    running_mask_cached_.set_bit(index);
 }
 
 ulong CpuTable::get_present_cpus()
@@ -1124,7 +1115,8 @@ ulong CpuTable::get_running_cpus()
             result |= 1UL << i;
     }
 
-    running_mask_cached_.set((long)result);
+    // A CPU scanned earlier may already have published its bit. Never
+    // overwrite the atomic mask with this point-in-time scan.
     return result;
 }
 

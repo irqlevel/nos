@@ -37,6 +37,9 @@ public:
        visible in a profile rather than as a dead box. */
     void tick_kick(ulong cpu);
 
+    // From switch_complete on this CPU, with interrupts off.
+    void request_reap(ulong cpu);
+
     /* Whether this CPU already has work of this type queued. A poll that
        wants to cover a lost interrupt must not raise on top of a wakeup that
        has already happened, or it cannot tell the two apart afterwards. */
@@ -88,6 +91,10 @@ private:
 
     /* The type's handler once one is whole, or nullptr */
     const Handler* ready_handler(ulong type) const;
+
+    // Per CPU, outside the mask of device handlers and their running bits.
+    static constexpr ulong REAP_BIT = MAX_TYPES;
+    static_assert(REAP_BIT < sizeof(ulong) * 8);
 
     struct CpuState
     {

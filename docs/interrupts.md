@@ -147,7 +147,9 @@ device, a command that timed out.
    shared counter, so concurrent device init cannot double-allocate).
 2. Asks `IrqBalance` for the destination CPU. This happens **before** the
    entry lock is taken, because `balance()` nests the two locks the other
-   way round (IrqBalance → `retarget` → entry lock).
+   way round (IrqBalance → `retarget` → entry lock). If interrupt remapping
+   fails, the driver returns the vector and removes just this index from
+   the balancer.
 3. Writes the entry: address `0xFEE00000 | (apic_id << 12)`, upper address 0,
    data = the vector, control = masked.
 4. Installs the IDT descriptor and calls back into the handler.
@@ -162,9 +164,13 @@ unmasked. `entry_lock_` serialises all of that against a concurrent `mask`.
 
 Rust drivers reach the same table through the FFI
 (`kernel_msix_create` / `kernel_msix_register_handler` / …); their vectors land
-in 32 pre-generated stub slots that dispatch to the registered Rust closure
-under a read-write lock, with an in-flight counter so unregistering can wait
-out an ISR that is mid-call.
+in pre-generated slots. The dispatcher takes a read lock to copy the
+handler and context and count the call, then releases it before calling
+the driver. A CPU might already be in the stub before it reaches that
+lock. After disconnecting the source, the bridge keeps the slot reserved
+until `CpuTable::synchronize` has waited out those dispatchers. The same
+rule covers legacy lines. A concurrent table destruction holds the
+reservation until its own disconnect and synchronization finish.
 
 ### MSI
 
@@ -199,6 +205,10 @@ the GIC INTID, and the `vector` argument is ignored. The ranges in use are
 SGI 1 (the IPI), PPI 27 (the generic timer), SPI 33/34 (PL011, RTC),
 SPI 48–79 (virtio-mmio), and LPIs from 8192 up (MSI).
 
+Distributor writes and redistributor wakeup have a bounded poll count.
+Setup reports a timeout. If a line cannot be disabled, the kernel stops
+before another handler can take that line.
+
 All IRQs arrive at `arm_irq_entry`, which loops:
 
 - Read `ICC_IAR1_EL1`. INTIDs 1020–1023 mean "nothing (more) to
@@ -222,6 +232,11 @@ translation table sized for the device's event count), and per vector
 `MAPTI` + `INV` + `SYNC` to bind (DeviceID, EventID) to an LPI. The DeviceID
 on QEMU virt is just the PCI requester ID. The MSI-X entry then gets
 `GITS_TRANSLATER` as its address and the EventID as its data.
+
+`ItsPages` retains the original DMA mapping until the table is published.
+Allocation failure releases all unpublished mappings. Once a register or
+a MAPD command refers to a table, the hardware can still access it even
+after a command timeout, so the kernel keeps the mapping.
 
 `its=off` disables all of this; virtio-mmio devices do not need it, so the
 machine still boots and runs.

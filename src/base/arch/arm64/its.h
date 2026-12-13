@@ -65,8 +65,8 @@ private:
     Its& operator=(Its&& other) = delete;
 
     bool provision_tables();
-    bool setup_command_queue();
-    bool enable_lpis_on_redist(ulong gicr_base, ulong gicr_size);
+    void setup_command_queue();
+    bool enable_lpis_on_redist(ulong gicr_base, ulong gicr_size, ulong prop_phys, ulong pend_phys);
 
     void cmd_mapd(u32 device_id, u64 itt_phys, u32 size_bits, bool valid);
     void cmd_mapc(u16 icid, u64 rd_base, bool valid);
@@ -120,9 +120,8 @@ private:
     struct DeviceEntry
     {
         u32 device_id;
-        u32 event_bits;  /* zero until the ITT has been allocated */
+        u32 event_bits;  /* zero until MAPD is submitted */
         ulong itt_phys;
-        bool submitted;
         bool mapped;
     };
     Mutex device_lock_; /* setup context, held across ITT allocation */

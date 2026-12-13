@@ -7,6 +7,7 @@
 #include <hal/cpu.h>
 #include "debug.h"
 #include "cpu.h"
+#include "softirq.h"
 
 namespace kernel
 {
@@ -153,23 +154,24 @@ TaskQueue::TaskQueue()
     runnable_count_.set(0);
 }
 
-void TaskQueue::reap_exited()
+bool TaskQueue::reap_exited(ulong limit)
 {
-    for (;;)
+    /* Keep the rest on the queue, where reset can find it even if this
+       CPU is parked while its idle task is freeing a stack. */
+    for (ulong i = 0; i < limit; i++)
     {
-        Task* task = nullptr;
+        Task* task;
         {
             stdlib::AutoLock lock(exited_lock_);
             if (exited_list_.is_empty())
-                break;
+                return false;
             stdlib::ListEntry* entry = exited_list_.remove_head();
             task = CONTAINING_RECORD(entry, Task, list_entry_);
+            task->list_entry_.init();
         }
-        /* put() here (interrupts enabled) may free the 32KB stack via a
-           blocking cross-CPU TLB shootdown; that is safe now but was not in
-           the IRQs-off switch_complete path where the task was enqueued. */
         task->put();
     }
+    return true;
 }
 
 void TaskQueue::switch_complete(Task* curr)
@@ -213,22 +215,20 @@ void TaskQueue::switch_complete(Task* curr)
                there first, and every walk had to skip a task whose count was
                up. */
             task_migrations.inc();
-            prev->get();
             bool tracing = unlikely(tp::on(tp::Id::SchedMigrate));
             ulong from = 0;
             if (tracing)
                 from = prev->task_queue_->index();
-            prev->task_queue_->remove(prev);
+            prev->task_queue_->detach_for_move(prev);
             prev->preempt_disable_counter_.dec();
 
             /* The queue it left and the one it goes to, recorded while it is
                on neither: once inserted, the other CPU may switch to it, and
-               a record after could come after that switch. Under the get()
-               above, so the record never reads a task put() may free. */
+               a record after could come after that switch. The old queue's
+               reference belongs to this CPU until insert_owned. */
             if (tracing)
                 tp::emit_sched_migrate(prev, from, task_queue->index());
-            task_queue->insert(prev);
-            prev->put();
+            task_queue->insert_owned(prev);
             /* And the CPU it went to is told, whatever moved it. It used to
                be told only of a task evicted by its affinity; one moved for
                a lighter queue went, as often as not, to a CPU with nothing
@@ -247,14 +247,15 @@ void TaskQueue::switch_complete(Task* curr)
     } else {
 
         prev->preempt_disable_counter_.dec();
-        /* Defer the final put() -- which frees the 32KB stack via a blocking
-           cross-CPU TLB shootdown -- out of this IRQs-disabled context. Two
-           CPUs freeing exited stacks here concurrently could deadlock on each
-           other's shootdown IPI. Enqueue the task and let reap_exited() free it
-           from the idle loop with interrupts enabled. prev->ListEntry was
-           remove_init'd in Schedule, so it is free to reuse. */
-        stdlib::AutoLock lock(exited_lock_);
-        exited_list_.insert_tail(&prev->list_entry_);
+        // A final put may wait for TLB IPIs. Only reap with interrupts on.
+        bool first;
+        {
+            stdlib::AutoLock lock(exited_lock_);
+            first = exited_list_.is_empty();
+            exited_list_.insert_tail(&prev->list_entry_);
+        }
+        if (first)
+            SoftIrq::get_instance().request_reap(index_);
     }
 }
 
@@ -469,7 +470,7 @@ bool TaskQueue::leave_if_outbound(Task* task)
     if (!out_of_affinity(task))
         return false;
 
-    /* Off this queue as remove() takes a task off -- but for the run list,
+    /* Off this queue as detach_for_move() takes a task off -- but for the run list,
        which a task asleep is not on -- under the task's lock too, which
        every write of its queue is made under; its home list's reference
        going with it */
@@ -500,10 +501,7 @@ void TaskQueue::send_outbound()
         task_migrations.inc();
         if (unlikely(tp::on(tp::Id::SchedMigrate)))
             tp::emit_sched_migrate(task, index_, to->index());
-        to->insert(task);
-        /* The reference the home list held here: the new one's is insert's,
-           so this is never the last */
-        task->put();
+        to->insert_owned(task);
         if (to != this)
             CpuTable::get_instance().get_cpu(to->index()).send_ipi_self();
     }
@@ -937,7 +935,11 @@ void TaskQueue::schedule(Task* curr, ScheduleReason why)
 void TaskQueue::insert(Task* task)
 {
     task->get();
+    insert_owned(task);
+}
 
+void TaskQueue::insert_owned(Task* task)
+{
     stdlib::AutoLock lock(lock_);
     stdlib::AutoLock lock2(task->lock_);
 
@@ -963,37 +965,33 @@ void TaskQueue::insert(Task* task)
     enqueue(task);
 }
 
-void TaskQueue::remove(Task* task)
+void TaskQueue::detach_for_move(Task* task)
 {
-    {
-        stdlib::AutoLock lock(lock_);
-        stdlib::AutoLock lock2(task->lock_);
+    stdlib::AutoLock lock(lock_);
+    stdlib::AutoLock lock2(task->lock_);
 
-        BUG_ON(task->task_queue_ != this);
-        BUG_ON(task->list_entry_.is_empty());
+    BUG_ON(task->task_queue_ != this);
+    BUG_ON(task->list_entry_.is_empty());
 
-        /* Only a task that can run is moved (switch_complete): one asleep
-           stays where its wakeups and its deadline go, and the idle task
-           where it is */
-        BUG_ON(task->run_state_.get() != Task::RUN_QUEUED);
-        BUG_ON(task == idle_task_);
-        BUG_ON(!task->sleep_entry_.is_empty());
+    /* Only a task that can run is moved (switch_complete): one asleep
+       stays where its wakeups and its deadline go, and the idle task
+       where it is */
+    BUG_ON(task->run_state_.get() != Task::RUN_QUEUED);
+    BUG_ON(task == idle_task_);
+    BUG_ON(!task->sleep_entry_.is_empty());
 
-        /* It takes its lag with it, to be placed by on the queue it goes to.
-           Not current: displaced, and back on the run list, where the
-           decision that switched it out put it (switch_complete moves it). */
-        BUG_ON(eevdf_.current() == &task->sched_);
-        eevdf_.leave(&task->sched_);
-        runnable_count_.dec();
-        BUG_ON(runnable_count_.get() < 0);
+    /* It takes its lag with it, to be placed by on the queue it goes to.
+       Not current: displaced, and back on the run list, where the
+       decision that switched it out put it (switch_complete moves it). */
+    BUG_ON(eevdf_.current() == &task->sched_);
+    eevdf_.leave(&task->sched_);
+    runnable_count_.dec();
+    BUG_ON(runnable_count_.get() < 0);
 
-        task->task_queue_ = nullptr;
-        task->list_entry_.remove_init();
-        task_count_.dec();
-        BUG_ON(task_count_.get() < 0);
-    }
-
-    task->put();
+    task->task_queue_ = nullptr;
+    task->list_entry_.remove_init();
+    task_count_.dec();
+    BUG_ON(task_count_.get() < 0);
 }
 
 void TaskQueue::clear()

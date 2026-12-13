@@ -120,6 +120,9 @@ public:
     virtual void get() override;
     virtual void put() override;
 
+    // Diagnostic snapshot. Only an owned reference keeps a task alive.
+    long reference_count() { return ref_counter_.get(); }
+
     bool start(Func func, void* ctx);
 
     /* Waits for the task to exit, and says so when that takes long: once

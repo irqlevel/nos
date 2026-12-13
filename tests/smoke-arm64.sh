@@ -94,6 +94,7 @@ QEMU_PID=$!
 #   "Self test passed"                - test::test() green (mm/lib self-tests)
 #   "Cpus started"                    - every DTB CPU came up via PSCI CPU_ON
 #   "After test"                      - multitasking test green with SMP on
+#   "test_reap_exited: complete"     - busy BSP reaped exited tasks through softirq
 #   "MountRootFs: mounted ext4 on /"  - the root image was found and mounted rw
 #   "a sparse file past 4 GiB"        - and took a file of it past 2 and 4 GiB,
 #                                       holes between its extents
@@ -103,7 +104,7 @@ QEMU_PID=$!
 #                                       second there waited: a lock a mount
 #   "fstest: passed"                  - the filesystem self-test ran on it
 #   "boot: complete"                  - shell started, BSP reached the idle loop
-MARKERS=("Self test passed" "Cpus started" "After test" "MountRootFs: mounted ext4 on /"
+MARKERS=("Self test passed" "Cpus started" "After test" "test_reap_exited: complete" "MountRootFs: mounted ext4 on /"
          "a sparse file past 4 GiB" "two mounts at once: a call on the other went through" "fstest: passed"
          "EntropySource registered: rng0" "boot: complete")
 

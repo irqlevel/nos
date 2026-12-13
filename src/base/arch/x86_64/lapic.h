@@ -42,6 +42,10 @@ public:
        shares. */
     static bool calibrate_timer();
 
+    // Independent of the clock under test. Allow a full 50 ms sample
+    // even on fast CPUs, including when reads need no MMIO.
+    static constexpr ulong CALIBRATION_MAX_POLLS = 32000000;
+
     /* This CPU's local timer, one-shot on the given vector, not armed. */
     static void start_timer(u8 vector);
 

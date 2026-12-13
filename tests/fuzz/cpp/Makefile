@@ -42,7 +42,7 @@ HEAP := tests/fuzz/cpp/common/heap.cpp
 # keeps of them, whose constructors are kernel/eevdf.cpp's
 CPU := tests/fuzz/cpp/common/cpu.cpp src/base/kernel/eevdf.cpp src/base/kernel/mutex.cpp
 
-TARGETS := fdt memmap grubenv module pagetable heap allocsites cmdline multiboot acpi format ucode eevdf lineedit trace \
+TARGETS := fdt memmap grubenv module pagetable heap allocsites cmdline multiboot acpi format ucode eevdf lineedit serial trace \
            tracewin
 
 SRC_fdt := $(COMMON) tests/fuzz/cpp/targets/fdt.cpp \
@@ -67,6 +67,8 @@ SRC_acpi := $(COMMON) $(CPU) tests/fuzz/cpp/targets/acpi.cpp src/base/drivers/ac
 SRC_format := $(COMMON) tests/fuzz/cpp/targets/format.cpp
 SRC_ucode := $(COMMON) tests/fuzz/cpp/targets/ucode.cpp src/base/arch/x86_64/microcode_file.cpp
 SRC_eevdf := $(COMMON) tests/fuzz/cpp/targets/eevdf.cpp src/base/kernel/eevdf.cpp
+SRC_serial := $(COMMON) $(CPU) tests/fuzz/cpp/targets/serial.cpp src/base/drivers/serial.cpp \
+              src/base/kernel/timer.cpp
 SRC_lineedit := $(COMMON) tests/fuzz/cpp/targets/lineedit.cpp src/base/kernel/line_editor.cpp
 SRC_trace := $(COMMON) $(HEAP) tests/fuzz/cpp/targets/trace.cpp src/base/kernel/trace_ring.cpp
 SRC_tracewin := $(COMMON) $(HEAP) tests/fuzz/cpp/targets/tracewin.cpp src/base/kernel/trace_ring.cpp \

@@ -39,8 +39,8 @@ public:
        into the table entry. */
     ulong assign_msix(MsixTable* table, u16 index);
 
-    /* Forget the MSI-X vectors of a table being destroyed. */
-    void remove_msix(MsixTable* table);
+    // Roll back a failed vector or forget the entire table on destruction.
+    void remove_msix(MsixTable* table, int index = -1);
 
     /* Forget an IOAPIC line whose last handler is unregistered: the line
        is masked, and balance() is not to give its pin a destination --

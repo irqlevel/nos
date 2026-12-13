@@ -128,8 +128,28 @@ bool Hpet::setup()
     conf |= CONF_ENABLE_CNF | CONF_LEG_RT_CNF;
     write_reg(REG_GEN_CONF, conf);
 
-    klog(0, "HPET: configured, ticksPerInt %lu (100 Hz)", (ulong)ticks_per_interrupt);
-    return true;
+    // Verify the route and a moving counter before committing IRQ 0 to HPET.
+    static constexpr ulong MAX_POLLS = 1000000;
+    const u64 enabled = CONF_ENABLE_CNF | CONF_LEG_RT_CNF;
+    if ((read_reg(REG_GEN_CONF) & enabled) == enabled)
+    {
+        const u64 start = read_reg(REG_MAIN_CNT);
+        for (ulong i = 0; i < MAX_POLLS; i++)
+        {
+            if (read_reg(REG_MAIN_CNT) != start)
+            {
+                klog(0, "HPET: configured, ticksPerInt %lu (100 Hz)", (ulong)ticks_per_interrupt);
+                return true;
+            }
+            cpu_relax();
+        }
+    }
+
+    write_reg(REG_GEN_CONF, conf & ~enabled);
+    write_reg(REG_TIMER0_CFG, timer_cfg & ~TIMER_INT_ENB);
+    mmio_ = nullptr;
+    klog(0, "HPET: no running counter with legacy routing, using PIT");
+    return false;
 }
 
 bool Hpet::is_available()

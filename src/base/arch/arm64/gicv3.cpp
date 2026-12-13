@@ -2,6 +2,7 @@
 #include "board.h"
 
 #include <kernel/klog.h>
+#include <hal/cpu.h>
 #include <kernel/panic.h>
 #include <mm/page_table.h>
 #include <mm/mmio.h>
@@ -30,6 +31,20 @@ u32 gic_read32(ulong addr)
     return mm::MmIo::read32((void*)addr);
 }
 
+// The boot clock may not yet be running during distributor setup.
+bool wait_clear(ulong addr, u32 mask)
+{
+    static constexpr ulong MAX_POLLS = 1000000;
+    for (ulong i = 0; i < MAX_POLLS; i++)
+    {
+        if (!(gic_read32(addr) & mask))
+            return true;
+        cpu_relax();
+    }
+    klog(0, "Gic: timeout waiting for bits 0x%lX at 0x%lX to clear", (ulong)mask, addr);
+    return false;
+}
+
 void gic_write64(ulong addr, u64 value)
 {
     *reinterpret_cast<volatile u64*>(addr) = value;
@@ -50,9 +65,8 @@ bool Gic::setup(ulong gicd_phys, ulong gicr_phys, ulong gicr_size)
     /* Disable, then configure all SPIs to Group1NS with a default
        priority, everything masked. */
     gic_write32(gicd_base_ + GICD_CTLR, 0);
-    while (gic_read32(gicd_base_ + GICD_CTLR) & CTLR_RWP)
-    {
-    }
+    if (!wait_clear(gicd_base_ + GICD_CTLR, CTLR_RWP))
+        return false;
 
     u32 typer = gic_read32(gicd_base_ + GICD_TYPER);
     u32 max_int_id = 32 * ((typer & 0x1F) + 1) - 1;
@@ -72,9 +86,8 @@ bool Gic::setup(ulong gicd_phys, ulong gicr_phys, ulong gicr_size)
     }
 
     gic_write32(gicd_base_ + GICD_CTLR, CTLR_ARE | CTLR_ENABLE_GRP1_NS);
-    while (gic_read32(gicd_base_ + GICD_CTLR) & CTLR_RWP)
-    {
-    }
+    if (!wait_clear(gicd_base_ + GICD_CTLR, CTLR_RWP))
+        return false;
 
     klog(0, "Gic: gicd 0x%lX gicr 0x%lX max_int_id %lu", gicd_base_, gicr_base_,
         (ulong)max_int_id);
@@ -116,9 +129,8 @@ bool Gic::cpu_init()
     u32 waker = gic_read32(rd + GICR_WAKER);
     waker &= ~WAKER_PROCESSOR_SLEEP;
     gic_write32(rd + GICR_WAKER, waker);
-    while (gic_read32(rd + GICR_WAKER) & WAKER_CHILDREN_ASLEEP)
-    {
-    }
+    if (!wait_clear(rd + GICR_WAKER, WAKER_CHILDREN_ASLEEP))
+        return false;
 
     /* SGIs + PPIs: Group1NS, default priority, all masked (enable_irq
        unmasks what gets registered) */
@@ -205,8 +217,8 @@ void Gic::disable_irq(u32 int_id)
 
     /* Done once the distributor says the write is no longer pending */
     gic_write32(gicd_base_ + GICD_ICENABLER + (int_id / 32) * 4, 1U << (int_id % 32));
-    while (gic_read32(gicd_base_ + GICD_CTLR) & CTLR_RWP)
-        ;
+    if (!wait_clear(gicd_base_ + GICD_CTLR, CTLR_RWP))
+        PANIC("Gic: cannot confirm that INTID %lu is disabled", (ulong)int_id);
 }
 
 void Gic::send_sgi(ulong target_cpu, u32 int_id)

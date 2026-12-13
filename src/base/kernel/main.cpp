@@ -771,6 +771,12 @@ void bp_startup(void* ctx)
             return;
         }
 
+        if (!test::test_reap_exited())
+        {
+            PANIC("Exited task not reaped on a busy CPU");
+            return;
+        }
+
         /* The disks that came up in rust_init -- NVMe, above all -- were
            registered after the boot-time probe ran, so their partitions have
            never been looked at. Done here rather than next to that probe for

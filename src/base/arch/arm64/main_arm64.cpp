@@ -386,6 +386,12 @@ static void bp_startup_arm(void* ctx)
         return;
     }
 
+    if (!test::test_reap_exited())
+    {
+        PANIC("Exited task not reaped on a busy CPU");
+        return;
+    }
+
     /* Partitions and the root filesystem: here, not next to the virtio
        bring-up, because a block request completes through the BLK_IO soft
        IRQ, and the NVMe disks came up in rust_init (see kernel/main.cpp) */

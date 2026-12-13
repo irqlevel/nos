@@ -109,7 +109,6 @@ public:
     ~TaskQueue();
 
     void insert(Task* task);
-    void remove(Task* task);
 
     /* The CPU this queue is its scheduler's: set once, by Cpu::init. What a
        tracepoint records a task's home as. */
@@ -167,8 +166,9 @@ public:
 
     /* Free tasks that exited on this queue's CPU. Must be called with
        interrupts enabled (it frees stacks, which triggers a blocking TLB
-       shootdown) -- see switch_complete. */
-    void reap_exited();
+       shootdown). Return true if we reached the caller's limit and
+       another pass may be needed. */
+    bool reap_exited(ulong limit = ~0UL);
 
     void read_stats(SchedStats::Snapshot& out);
 
@@ -185,6 +185,11 @@ private:
     TaskQueue(TaskQueue&& other) = delete;
     TaskQueue& operator=(const TaskQueue& other) = delete;
     TaskQueue& operator=(TaskQueue&& other) = delete;
+
+    /* A migration hands the queue reference directly to its new home.
+       No put after publication, when it could be the last reference. */
+    void detach_for_move(Task* task);
+    void insert_owned(Task* task);
 
     /* Everything below is under Lock, interrupts off, on this queue's CPU */
 

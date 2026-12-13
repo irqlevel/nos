@@ -168,6 +168,10 @@ build in Docker, boot the kernel headless and assert the serial markers
 it runs anywhere, CI included; `SMOKE_HVF=1` runs it under HVF on Apple
 Silicon, about four times as fast.
 
+Both smoke tests require `test_reap_exited: complete`. The BSP starts
+short tasks on its own CPU and checks that the scheduler releases its
+reference to each one while the BSP is still busy running the test.
+
 The x86-64 smoke boot attaches virtio-blk (modern), virtio-scsi (legacy),
 NVMe, virtio-net and virtio-rng, so it covers the Rust drivers and the MSI-X
 path as well as the C++ underneath them. The arm64 one attaches virtio-mmio
@@ -3081,6 +3085,10 @@ what its header says it does:
   inputs are tasks that never sleep, run long enough for slices and quanta to
   even out: each must have had the CPU in proportion to its weight. A `leave`
   that reckoned V without the leaver in it failed the first input;
+- The `serial` target runs the x86 driver against a 16-byte transmit FIFO.
+  A timer refills it after a writer sees the empty status and before it
+  acquires the lock. The test checks every write for room and compares
+  the transmitted bytes with the input.
 - `lineedit`: the console shell's line editor (`kernel/line_editor.cpp`),
   what a terminal on the serial port types at it: any byte, weighted to the
   keys it acts on and a few letters, so that lines repeat and a search finds

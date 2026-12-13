@@ -1864,6 +1864,11 @@ void kernel_interrupt_unregister(unsigned long handle)
     __atomic_store_n(&rust_irq_slots[i].vector, static_cast<u8>(0), __ATOMIC_RELAXED);
     rust_irq_lock.write_unlock_irq_restore(flags);
 
+    /* A dispatcher may already have selected this adapter but not yet
+       acquired the slot's read lock. Keep it reserved until those CPUs
+       have left the IRQ, without holding the lock they need. */
+    kernel::CpuTable::get_instance().synchronize("legacy IRQ dispatch");
+
     /* Wait out an ISR mid-call on another CPU: the caller may free ctx the
        moment we return. An ISR on this CPU cannot be mid-call here --
        interrupts run to completion. The slot stays taken until then: given
@@ -2131,15 +2136,22 @@ static inline __attribute__((always_inline)) void run_rust_msix(int slot)
    the architecture's vector table have both stopped routing to it. */
 static void destroy_msix_table(kernel::MsixTable* table)
 {
+    bool bound = false;
     ulong flags = rust_msix_lock.write_lock_irq_save();
     for (auto& slot : rust_msix_slots)
     {
         if (slot.table == table)
+        {
             slot.destroying_table = true;
+            bound = true;
+        }
     }
     rust_msix_lock.write_unlock_irq_restore(flags);
 
     table->~MsixTable();
+    // An unregister racing destruction leaves the slot reserved for us.
+    if (bound)
+        kernel::CpuTable::get_instance().synchronize("MSI table dispatch");
 
     flags = rust_msix_lock.write_lock_irq_save();
     for (auto& slot : rust_msix_slots)
@@ -2256,9 +2268,14 @@ void kernel_msix_unregister_handler(unsigned long handle)
        more, before the slot is free for another device's (disable_vector):
        under the lock, so that a destroy of the table cannot come between
        the look and the use, and in the order register takes its locks */
-    if (rust_msix_slots[i].table != nullptr && !rust_msix_slots[i].destroying_table)
+    const bool disconnect = rust_msix_slots[i].table != nullptr && !rust_msix_slots[i].destroying_table;
+    if (disconnect)
         rust_msix_slots[i].table->disable_vector(rust_msix_slots[i].index);
     rust_msix_lock.write_unlock_irq_restore(flags);
+
+    // Also cover an IDT stub or ITS adapter selected before in_flight rises.
+    if (disconnect)
+        kernel::CpuTable::get_instance().synchronize("MSI vector dispatch");
 
     /* Wait out an ISR mid-call on another CPU (see kernel_interrupt_unregister),
        the slot still taken */

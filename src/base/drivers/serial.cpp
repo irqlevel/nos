@@ -125,7 +125,7 @@ void Serial::pump_locked()
 
 void Serial::arm_locked()
 {
-    u8 want = static_cast<u8>((ier_ & ~IER_TX_EMPTY) | (buf_.is_empty() ? 0 : IER_TX_EMPTY));
+    u8 want = static_cast<u8>((ier_ & ~IER_TX_EMPTY) | ((tx_irq_ && !buf_.is_empty()) ? IER_TX_EMPTY : 0));
     if (want != ier_)
     {
         ier_ = want;
@@ -133,51 +133,41 @@ void Serial::arm_locked()
     }
 }
 
+bool Serial::drain_once()
+{
+    // Waiting may take milliseconds. A pump can fill the FIFO before we lock.
+    bool ready = wait();
+    ulong flags;
+    lock_.lock(flags);
+    const bool empty = buf_.is_empty();
+    if (empty)
+        arm_locked();
+    else if (is_transmit_empty())
+    {
+        for (size_t i = 0; i < fifo_depth_ && !buf_.is_empty(); i++)
+            outb(PORT + REG_DATA, buf_.get());
+    }
+    else if (!ready)
+    {
+        // Preserve the single-byte fallback for a transmitter that timed out.
+        outb(PORT + REG_DATA, buf_.get());
+    }
+    lock_.unlock(flags);
+    return empty;
+}
+
 void Serial::send()
 {
-    ulong flags;
-
     if (!present_)
         return;
 
-    for (;;)
-    {
-        /* With the lock let go of: the wait is milliseconds at a time */
-        bool empty_tx = wait();
-
-        lock_.lock(flags);
-        if (buf_.is_empty())
-        {
-            arm_locked();
-            lock_.unlock(flags);
-            break;
-        }
-        /* A transmitter that never says empty is written a byte anyway --
-           whatever becomes of it, the ring moves on */
-        size_t n = empty_tx ? fifo_depth_ : 1;
-        for (size_t i = 0; i < n && !buf_.is_empty(); i++)
-            outb(PORT + REG_DATA, buf_.get());
-        lock_.unlock(flags);
-    }
+    while (!drain_once())
+        cpu_relax();
 }
 
 void Serial::flush()
 {
     send();
-}
-
-void Serial::make_room()
-{
-    /* A FIFO's worth, waited for: the writer of a ring that filled goes on
-       at the line's own pace, as every writer did before the ring */
-    bool empty_tx = wait();
-
-    ulong flags;
-    lock_.lock(flags);
-    size_t n = empty_tx ? fifo_depth_ : 1;
-    for (size_t i = 0; i < n && !buf_.is_empty(); i++)
-        outb(PORT + REG_DATA, buf_.get());
-    lock_.unlock(flags);
 }
 
 void Serial::stop_tx_interrupt()
@@ -214,10 +204,10 @@ void Serial::start_tx_interrupt()
     if (!present_)
         return;
 
-    tx_irq_ = true;
     {
         ulong flags;
         lock_.lock(flags);
+        tx_irq_ = true;
         pump_locked();
         arm_locked();
         lock_.unlock(flags);
@@ -229,15 +219,18 @@ void Serial::on_tick(TimerCallback& callback)
 {
     (void)callback;
 
-    if (!present_ || !tx_irq_)
+    if (!present_)
         return;
 
     /* Whoever holds the lock holds it for a pump at most: nothing waits
        inside it */
     ulong flags;
     lock_.lock(flags);
-    pump_locked();
-    arm_locked();
+    if (tx_irq_)
+    {
+        pump_locked();
+        arm_locked();
+    }
     lock_.unlock(flags);
 }
 
@@ -291,7 +284,7 @@ void Serial::print_string(const char *str)
             while (buf_.is_full())
             {
                 lock_.unlock(flags);
-                make_room();
+                (void)drain_once();
                 lock_.lock(flags);
             }
             buf_.put('\r');
@@ -300,18 +293,19 @@ void Serial::print_string(const char *str)
         while (buf_.is_full())
         {
             lock_.unlock(flags);
-            make_room();
+            (void)drain_once();
             lock_.lock(flags);
         }
         buf_.put(c);
     }
     pump_locked();
-    if (tx_irq_)
+    const bool async = tx_irq_;
+    if (async)
         arm_locked();
     lock_.unlock(flags);
 
     /* Until the interrupt sends the rest, a write waits for its bytes */
-    if (!tx_irq_)
+    if (!async)
         send();
 }
 

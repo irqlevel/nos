@@ -4,6 +4,7 @@
 #include <kernel/klog.h>
 #include <kernel/panic.h>
 #include <hal/context.h>
+#include <hal/barrier.h>
 #include <mm/new.h>
 #include <mm/page_table.h>
 #include <mm/memory_map.h>
@@ -57,32 +58,45 @@ void write32(ulong a, u32 v) { *reinterpret_cast<volatile u32*>(a) = v; }
 u64 read64(ulong a) { return *reinterpret_cast<volatile u64*>(a); }
 void write64(ulong a, u64 v) { *reinterpret_cast<volatile u64*>(a) = v; }
 
-/* Allocate a zeroed, physically-contiguous region whose physical base is
-   aligned to `align` (>= 64KiB for PENDBASER/BASER). alloc_map_pages maps
-   the pages contiguously in VA too, so the aligned VA is base_va +
-   (aligned_phys - base_phys). Never freed (leaks the alignment slack). */
-ulong alloc_aligned(ulong bytes, ulong align, ulong* phys)
+/* Keep the original mapping for rollback. Once a register or a command
+   references the aligned address, the controller owns the pages for the
+   rest of this boot, even if a later SYNC times out. */
+class ItsPages final
 {
-    ulong total = bytes + align;
-    ulong pages = (total + consts::PAGE_SIZE - 1) / consts::PAGE_SIZE;
-    ulong base_phys;
-    void* base_va = mm::alloc_map_pages(pages, &base_phys);
-    if (!base_va)
-        return 0;
+public:
+    ItsPages() = default;
+    ItsPages(const ItsPages&) = delete;
+    ItsPages& operator=(const ItsPages&) = delete;
 
-    ulong aligned_phys = (base_phys + (align - 1)) & ~(align - 1);
-    ulong offset = aligned_phys - base_phys;
-    ulong aligned_va = (ulong)base_va + offset;
+    ~ItsPages()
+    {
+        if (base_ != nullptr)
+            mm::unmap_free_pages(base_);
+    }
 
-    stdlib::mem_set((void*)aligned_va, 0, bytes);
-    *phys = aligned_phys;
-    return aligned_va;
-}
+    bool allocate(ulong bytes)
+    {
+        static constexpr ulong ALIGN = 0x10000;
+        BUG_ON(base_ != nullptr);
+        ulong base_phys;
+        base_ = mm::alloc_map_pages(stdlib::size_in_pages(bytes + ALIGN - consts::PAGE_SIZE), &base_phys);
+        if (!base_)
+            return false;
+        phys_ = stdlib::round_up(base_phys, ALIGN);
+        va_ = (ulong)base_ + (phys_ - base_phys);
+        stdlib::mem_set((void*)va_, 0, bytes);
+        return true;
+    }
 
-ulong alloc_zero_pages(ulong bytes, ulong* phys)
-{
-    return alloc_aligned(bytes, 0x10000, phys);
-}
+    ulong phys() const { return phys_; }
+    ulong va() const { return va_; }
+    void publish() { base_ = nullptr; }
+
+private:
+    void* base_ = nullptr;
+    ulong phys_ = 0;
+    ulong va_ = 0;
+};
 
 }
 
@@ -105,23 +119,28 @@ bool Its::setup(ulong its_phys, ulong gicr_base, ulong gicr_size)
     /* Config table covers all LPIs from 8192 up; size it to what we use.
        IDbits in PROPBASER counts total interrupt-id bits (incl. SPIs), so
        we cover LPI 8192 + MAX_LPIS; round the config table to a page. */
-    ulong lpi_config_phys;
-    lpi_config_va_ = alloc_zero_pages(LPI_INT_ID_BASE + MAX_LPIS, &lpi_config_phys);
-    if (lpi_config_va_ == 0)
+    static constexpr ulong PENDING_BYTES = 0x10000;
+    static constexpr ulong QUEUE_BYTES = 0x10000;
+    ItsPages config, pending, queue;
+    if (!config.allocate(LPI_INT_ID_BASE + MAX_LPIS) ||
+        !pending.allocate(PENDING_BYTES) || !queue.allocate(QUEUE_BYTES))
         return false;
-    /* Every used LPI: priority + not-enabled yet (enabled at map_event) */
+
     for (u32 i = 0; i < MAX_LPIS; i++)
-        *reinterpret_cast<volatile u8*>(lpi_config_va_ + i) = LPI_PRIORITY;
+        *reinterpret_cast<volatile u8*>(config.va() + i) = LPI_PRIORITY;
     asm volatile("dsb sy" ::: "memory");
 
-    (void)lpi_config_phys; /* PROPBASER phys is re-derived in enable_lpis_on_redist */
-    if (!enable_lpis_on_redist(gicr_base, gicr_size))
+    if (!enable_lpis_on_redist(gicr_base, gicr_size, config.phys(), pending.phys()))
         return false;
+    lpi_config_va_ = config.va();
+    config.publish();
+    pending.publish();
 
-    if (!provision_tables())
-        return false;
-    if (!setup_command_queue())
-        return false;
+    cmd_queue_bytes_ = QUEUE_BYTES;
+    cmd_queue_va_ = queue.va();
+    cmd_queue_phys_ = queue.phys();
+    setup_command_queue();
+    queue.publish();
 
     write32(its_base_ + GITS_CTLR, GITS_CTLR_ENABLED);
 
@@ -137,7 +156,7 @@ bool Its::setup(ulong its_phys, ulong gicr_base, ulong gicr_size)
     return true;
 }
 
-bool Its::enable_lpis_on_redist(ulong gicr_base, ulong gicr_size)
+bool Its::enable_lpis_on_redist(ulong gicr_base, ulong gicr_size, ulong prop_phys, ulong pend_phys)
 {
     /* Find this CPU's redistributor (Aff match), like the GIC driver.
        For the BSP under QEMU virt this is the first frame. */
@@ -166,17 +185,13 @@ bool Its::enable_lpis_on_redist(ulong gicr_base, ulong gicr_size)
     if (rd == 0)
         return false;
 
-    /* LPI pending table: 1 bit per LPI id, covering 8192+MAX_LPIS; PENDBASER
-       requires 64KiB alignment (the alloc_aligned default). */
-    ulong pend_bytes = 0x10000;
-    ulong pend_phys;
-    if (alloc_zero_pages(pend_bytes, &pend_phys) == 0)
+    // Finish all fallible allocations before publishing any DMA address.
+    if (!provision_tables())
         return false;
 
     /* PROPBASER: config table phys + IDbits (total interrupt-id bits - 1).
        14 bits covers LPI ids up to 16383. */
     const u32 id_bits = 14;
-    ulong prop_phys = mm::PageTable::get_instance().virt_to_phys(lpi_config_va_);
 
     u64 propbaser = (prop_phys & 0x0000FFFFFFFFF000ULL) | REDIST_CACHE_SHARE |
                     (id_bits - 1);
@@ -212,7 +227,10 @@ bool Its::provision_tables()
 {
     /* Walk GITS_BASER[0..7]; provision Device (type 1) and Collection
        (type 4) tables. Flat (single-level) tables sized generously. */
-    for (int i = 0; i < 8; i++)
+    static constexpr ulong BASERS = 8;
+    ItsPages tables[BASERS];
+    u64 values[BASERS] = {};
+    for (ulong i = 0; i < BASERS; i++)
     {
         ulong reg = its_base_ + GITS_BASER0 + i * 8;
         u64 baser = read64(reg);
@@ -238,20 +256,32 @@ bool Its::provision_tables()
         if (pages == 0)
             pages = 1;
 
-        ulong phys;
-        ulong va = alloc_zero_pages(pages * page_bytes, &phys);
-        if (va == 0)
+        ItsPages& table = tables[i];
+        if (!table.allocate(pages * page_bytes))
             return false;
 
-        u64 val = (1ULL << 63) |            /* Valid */
+        values[i] = (1ULL << 63) |            /* Valid */
                   ((u64)type << 56) |
                   ((u64)(entry_size - 1) << 48) |
                   BASER_CACHE_SHARE |
                   page_size_sel |
-                  (phys & 0x0000FFFFFFFFF000ULL) |
+                  (table.phys() & 0x0000FFFFFFFFF000ULL) |
                   (u64)(pages - 1);
+    }
 
+    // All tables have been zeroed before the controller sees their bases.
+    hal::dma_wmb();
+    for (ulong i = 0; i < BASERS; i++)
+    {
+        const u64 val = values[i];
+        if (!val)
+            continue;
+        const ulong reg = its_base_ + GITS_BASER0 + i * 8;
+        const ulong type = (val >> 56) & 7;
+        const ulong entry_size = ((val >> 48) & 0x1F) + 1;
+        const ulong pages = (val & 0xFF) + 1;
         write64(reg, val);
+        tables[i].publish();
         u64 readback = read64(reg);
         klog(0, "Its: baser[%lu] type %lu entsz %lu pages %lu -> 0x%lX",
             (ulong)i, (ulong)type, (ulong)entry_size, pages, readback);
@@ -259,13 +289,8 @@ bool Its::provision_tables()
     return true;
 }
 
-bool Its::setup_command_queue()
+void Its::setup_command_queue()
 {
-    cmd_queue_bytes_ = 0x10000; /* 64KiB = 2048 commands */
-    cmd_queue_va_ = alloc_zero_pages(cmd_queue_bytes_, &cmd_queue_phys_);
-    if (cmd_queue_va_ == 0)
-        return false;
-
     u64 cbaser = (cmd_queue_phys_ & 0x0000FFFFFFFFF000ULL) |
                  BASER_CACHE_SHARE |
                  (1ULL << 63) |               /* Valid */
@@ -273,7 +298,6 @@ bool Its::setup_command_queue()
     write64(its_base_ + GITS_CBASER, cbaser);
     write64(its_base_ + GITS_CWRITER, 0);
     cmd_write_off_ = 0;
-    return true;
 }
 
 void Its::post_command(const u64 cmd[4])
@@ -369,16 +393,15 @@ bool Its::map_device(u32 device_id, u32 num_events)
     if (entry == nullptr)
         return false;
 
+    ItsPages itt;
+    u32 bits = 1;
     if (entry->event_bits == 0)
     {
-        u32 bits = 1;
         while ((1ULL << bits) < num_events)
             bits++;
         const ulong bytes = stdlib::max<ulong>((1UL << bits) * itt_entry_size_, 256);
-        if (!alloc_zero_pages(bytes, &entry->itt_phys))
+        if (!itt.allocate(bytes))
             return false;
-        entry->event_bits = bits;
-        entry->device_id = device_id;
     }
 
     /* A timed-out batch still belongs to the ITS. Keep its ITT and wait
@@ -386,11 +409,14 @@ bool Its::map_device(u32 device_id, u32 num_events)
     stdlib::AutoLock commands(command_lock_);
     if (!wait_commands())
         return false;
-    if (!entry->submitted)
+    if (entry->event_bits == 0)
     {
+        entry->event_bits = bits;
+        entry->device_id = device_id;
+        entry->itt_phys = itt.phys();
+        itt.publish();
         cmd_mapd(device_id, entry->itt_phys, entry->event_bits, true);
         cmd_sync(boot_rd_base_);
-        entry->submitted = true;
         if (!wait_commands())
             return false;
     }

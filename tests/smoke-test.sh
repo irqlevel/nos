@@ -120,6 +120,7 @@ QEMU_PID=$!
 # Success requires all of these, which the kernel prints in this order:
 #   "After test"                    - test::test() self-tests passed (early boot, BSP)
 #   "Preempt is now on"             - SMP bringup + scheduler alive
+#   "test_reap_exited: complete"     - busy BSP reaped exited tasks through softirq
 #   "MountRootFs: mounted ext4 on /" - the root image was found and mounted rw
 #   "a sparse file past 4 GiB"      - and took a file of it past 2 and 4 GiB,
 #                                     holes between its extents
@@ -129,7 +130,7 @@ QEMU_PID=$!
 #                                     second there waited: a lock a mount
 #   "fstest: passed"                - the filesystem self-test ran on it
 #   "boot: complete"                - shells started, kernel reached the idle loop
-MARKERS=("After test" "Preempt is now on" "MountRootFs: mounted ext4 on /" "a sparse file past 4 GiB"
+MARKERS=("After test" "Preempt is now on" "test_reap_exited: complete" "MountRootFs: mounted ext4 on /" "a sparse file past 4 GiB"
          "two mounts at once: a call on the other went through" "fstest: passed"
          "EntropySource registered: rng0" "EntropySource registered: rng1" "boot: complete")
 [ -n "${SMOKE_MARKER:-}" ] && MARKERS+=("$SMOKE_MARKER")

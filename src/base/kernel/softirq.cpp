@@ -383,6 +383,21 @@ void SoftIrq::run_handler(CpuState& state, ulong type, u64 raised)
     }
 }
 
+void SoftIrq::request_reap(ulong cpu)
+{
+    CpuState& state = cpu_states_[cpu];
+    if (state.pending.set_bit(REAP_BIT) || !ready_.get())
+        return;
+
+    Task* target = __atomic_load_n(&state.task_ptr, __ATOMIC_ACQUIRE);
+    if (target != nullptr)
+    {
+        target->unblock();
+        if (target != Task::try_get_current_task())
+            hal::send_ipi(cpu, CpuTable::IPI_VECTOR);
+    }
+}
+
 void SoftIrq::tick_kick(ulong cpu)
 {
     if (cpu >= MAX_CPUS)
@@ -401,6 +416,9 @@ void SoftIrq::tick_kick(ulong cpu)
 
 bool SoftIrq::has_runnable_work(CpuState& state)
 {
+    if (state.pending.test_bit(REAP_BIT))
+        return true;
+
     for (ulong i = 0; i < MAX_TYPES; i++)
     {
         if (state.pending.test_bit(i) && !running_.test_bit(i))
@@ -474,17 +492,18 @@ void SoftIrq::run(CpuState& state)
             }
         }
 
+        /* Service both kinds of work under continuous load. Clear first
+           so an exit after the last removal requests another pass. */
+        if (state.pending.test_bit(REAP_BIT))
+        {
+            static constexpr ulong REAP_BATCH = 8;
+            state.pending.clear_bit(REAP_BIT);
+            if (CpuTable::get_instance().get_cpu(self).get_task_queue().reap_exited(REAP_BATCH))
+                state.pending.set_bit(REAP_BIT);
+        }
+
         if (!handled)
         {
-            /* Reaping is the idle task's job, and the idle task is now the
-               scheduler's last resort -- so on a CPU with something always
-               runnable it may not get a turn for a while. This costs nothing
-               here (the list is empty unless a task exited on this CPU) and
-               it runs in task context with interrupts on, which is what
-               freeing a stack requires: it triggers a TLB shootdown that
-               waits for every other CPU to answer. */
-            CpuTable::get_instance().get_current_cpu().get_task_queue().reap_exited();
-
             /* Nothing pending: ask the scheduler to pass over this task
                until someone has work for it. This used to be sleep(1ms),
                which despite the name never blocked -- it spun on

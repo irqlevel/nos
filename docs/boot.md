@@ -102,7 +102,10 @@ and take mutexes.
 - The TSS, so `#DF` has an IST stack.
 - The IOAPIC is enabled and the tick source chosen: HPET in legacy
   replacement mode if there is one, otherwise the PIT. Both land on the GSI
-  that ACPI maps ISA IRQ 0 to. The 8042 keyboard takes vector 0x21, the
+  that ACPI maps ISA IRQ 0 to. HPET setup checks that the legacy route
+  sticks and that the counter advances before taking the line. A failed
+  check returns the line to the PIT.
+- The 8042 keyboard takes vector 0x21, the
   serial port 0x24 -- and from then on a log line waits for no UART
   (`Serial::start_tx_interrupt`): it goes into the driver's ring, 256 KiB,
   and out of it into the 16550's FIFO as the FIFO's "empty" interrupt asks,
@@ -112,7 +115,9 @@ and take mutexes.
   to nothing. A ring that fills makes its writer wait for room, as every
   writer once did; a panic sends the ring's newest 2 KiB before its report
   and says how much it skipped, and a halt or a reset the newest 8 KiB,
-  every line after it waited for again.
+  every line after it waited for again. Writers wait for the FIFO outside
+  the serial lock and check it again under the lock in case an interrupt
+  or another writer has refilled it.
 - virtio-blk and virtio-scsi come up and their partitions are probed.
 - `NetFramePool::setup()` (sized by `netframes=`). The pool is built before
   any driver can want a frame — the Rust NIC drivers too, which fill their
@@ -131,7 +136,11 @@ and take mutexes.
   local APIC's timer, one-shot, armed for each tick and for each deadline a
   task on the CPU sleeps to (`Cpu::local_timer_start`, [the
   scheduler](scheduler.md#the-local-timer)). It has to precede `start_all` so
-  an AP can start its own timer as it comes up.
+  an AP can start its own timer as it comes up. Both calibration loops
+  bound the number of polls independently of the clock. A TSC timeout
+  leaves the other clock sources available. A stalled boot clock during
+  LAPIC calibration stops boot with a diagnostic because AP startup
+  would also wait on that clock.
 - `CpuTable::start_all()` unless `smp=off`; `maxcpus=N` caps how many.
 - `IrqBalance::balance()` spreads the device IRQs recorded so far across the
   CPUs that are now running. See [Interrupts](interrupts.md).

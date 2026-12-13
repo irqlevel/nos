@@ -224,8 +224,18 @@ bool Lapic::calibrate_timer()
 
     stdlib::Time start = get_boot_time();
     stdlib::Time deadline = start + stdlib::Time(SAMPLE_NS);
-    while (get_boot_time() < deadline)
+    for (ulong polls = 0; get_boot_time() < deadline; polls++)
+    {
+        if (polls == CALIBRATION_MAX_POLLS)
+        {
+            write_reg(TIMER_INITIAL_COUNT_INDEX, 0);
+            // AP startup also waits on this clock. A broadcast tick alone
+            // cannot recover a stopped clock.
+            PANIC("Lapic: boot clock stalled during timer calibration");
+            return false;
+        }
         cpu_relax();
+    }
 
     u32 remaining = read_reg(TIMER_CURRENT_COUNT_INDEX);
     ulong elapsed = (get_boot_time() - start).get_value();

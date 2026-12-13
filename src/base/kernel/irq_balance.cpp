@@ -134,14 +134,15 @@ ulong IrqBalance::assign_msix(MsixTable* table, u16 index)
     return assign(entry);
 }
 
-void IrqBalance::remove_msix(MsixTable* table)
+void IrqBalance::remove_msix(MsixTable* table, int index)
 {
     stdlib::AutoLock lock(lock_);
 
     ulong dst = 0;
     for (ulong src = 0; src < entry_count_; src++)
     {
-        if (entries_[src].kind == KIND_MSIX && entries_[src].table == table)
+        const Entry& entry = entries_[src];
+        if (entry.kind == KIND_MSIX && entry.table == table && (index < 0 || entry.index == index))
             continue;
 
         if (dst != src)
