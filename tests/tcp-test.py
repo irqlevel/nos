@@ -12,7 +12,7 @@ ports through TIME-WAIT. The last check is the one that catches a slot leak:
 after all of it the pool has to be back where it started, because a leak of
 one slot per connection is invisible until the sixty-fourth.
 
-    tests/tcp-test.py [--tcg] [--keep]
+    tests/tcp-test.py [--tcg] [--keep] [--nic MODEL]
 
 arm64 only, because it drives the shell over UDP. Exit code 0 = every check
 passed.
@@ -23,6 +23,7 @@ import hashlib
 import http.server
 import importlib.util
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -94,9 +95,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tcg", action="store_true")
     ap.add_argument("--keep", action="store_true")
-    ap.add_argument("--nic", choices=["virtio", "igb", "e1000e"], default="virtio",
-                    help="the network card: igb is QEMU's 82576, which the Rust igb driver claims; "
-                         "e1000e is its 82574L, which the Rust e1000e driver claims")
+    pt.add_nic_arg(ap)
     args = ap.parse_args()
 
     tmp = tempfile.mkdtemp(prefix="nos-tcp-")
@@ -126,6 +125,11 @@ def main():
         time.sleep(12)   # let the boot-time DHCP finish
         sh = pt.Shell()
         sh.sock.settimeout(60)
+
+        if args.nic in pt.E1000_MODELS:
+            state = sh.run("e1000dump")
+            pt.check("the selected 8254x owns eth0", "eth0: " + pt.E1000_MODELS[args.nic] + " at " in state, state)
+            pt.check("INTx delivered an interrupt", re.search(r"INTx, queue [1-9]", state), state)
 
         base = "http://10.0.2.2:%d" % HTTP_PORT
         before, _, _ = conn_counts(sh)

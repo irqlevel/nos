@@ -45,6 +45,14 @@ jobs:
             ./tests/smoke-arm64.sh --skip-build
           fi
 
+      # All three PCI Intel models share one INTx line. The virtio NIC
+      # probed after them gets eth3 only if all three registered.
+      - name: Mixed e1000 and virtio-net boot (x86_64, TCG)
+        if: matrix.arch == 'x86_64'
+        run: |
+          SMOKE_EXTRA="-device e1000,addr=4 -device e1000-82544gc,addr=8 -device e1000-82545em,addr=c" \
+          SMOKE_MARKER="virtio-net: eth3 is up" ./tests/smoke-test.sh --skip-build
+
       - name: Boot on PIT or with low PCI MMIO only
         run: |
           if [ "${{ matrix.arch }}" = "x86_64" ]; then

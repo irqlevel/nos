@@ -67,6 +67,8 @@ pub extern "C" fn rust_init() {
     igb::init();
     ixgbe::init();
     mlx4::init();
+    /* The 82574L and the PCI/PCI-X 8254x. As with virtio-net and igb,
+       the first free ethN goes to the first card probed. */
     e1000e::init();
     #[cfg(target_arch = "x86_64")]
     {

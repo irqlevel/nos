@@ -1,7 +1,6 @@
-/* The 82574's PHY: a BME1000, reached through MDIC while software owns the
- * MDIO bus.
+/* The 8254x M88 and 82574 BME1000 copper PHYs, reached through MDIC.
  *
- * The bus is shared with the manageability firmware, so every access is
+ * On the 82574 the bus is shared with the manageability firmware, so every access is
  * made holding the 82574's semaphore for it (EXTCNF_CTRL, regs.rs), and the
  * holding is a value: `Mdio` is the only way to a PHY register, and the bus
  * goes back to the firmware when it is dropped. Two masters on one MDIO bus
@@ -22,9 +21,15 @@ use crate::wait_for;
 /// Software's hold on the MDIO bus.
 pub struct Mdio<'a> {
     regs: &'a MmioRegion,
+    shared: bool,
 }
 
 impl<'a> Mdio<'a> {
+    /// The M88 is directly addressed. No 82574 semaphore or page selector.
+    pub fn m88(regs: &'a MmioRegion) -> Self {
+        Self { regs, shared: false }
+    }
+
     /// Take the bus from the firmware: None when it does not let go in the
     /// tries Linux gives it (e1000_get_hw_semaphore_82573). The bit is set
     /// and read back; it only reads back set once the claim has taken.
@@ -33,7 +38,7 @@ impl<'a> Mdio<'a> {
             let extcnf = regs.read32(EXTCNF_CTRL);
             regs.write32(EXTCNF_CTRL, extcnf | EXTCNF_CTRL_MDIO_SW_OWNERSHIP);
             if regs.read32(EXTCNF_CTRL) & EXTCNF_CTRL_MDIO_SW_OWNERSHIP != 0 {
-                return Some(Mdio { regs });
+                return Some(Mdio { regs, shared: true });
             }
             delay_us(MDIO_OWNERSHIP_WAIT_US);
         }
@@ -62,7 +67,7 @@ impl<'a> Mdio<'a> {
     /// e1000e_read_phy_reg_bm2 does, so that a page some firmware left
     /// selected does not take the access somewhere else.
     fn select_page(&self, reg: u32) -> bool {
-        if reg < PHY_MULTI_PAGE_MIN {
+        if !self.shared || reg < PHY_MULTI_PAGE_MIN {
             return true;
         }
         self.transact(mdic_write(PHY_PAGE_SELECT, 0)).is_some()
@@ -83,7 +88,9 @@ impl<'a> Mdio<'a> {
 
 impl Drop for Mdio<'_> {
     fn drop(&mut self) {
-        give_back(self.regs);
+        if self.shared {
+            give_back(self.regs);
+        }
     }
 }
 
@@ -210,30 +217,62 @@ pub fn setup_link(mdio: &Mdio) -> (u32, bool) {
         return (id, false);
     }
 
+    (id, advertise(mdio, "e1000e"))
+}
+
+/// 82540/44/45 copper use the Marvell M88. Set automatic crossover,
+/// carrier sense on transmit and the 25 MHz clock before committing the
+/// settings. Only the early PHY revisions need the clock programmed.
+pub fn setup_m88(regs: &MmioRegion) -> Option<u32> {
+    const ASSERT_CRS_ON_TX: u16 = 1 << 11;
+    const EXT_PHY_SPEC_CTRL: u32 = 20;
+    const TX_CLK_25: u16 = 0x0070;
+    const REV_CLOCK_FIXED: u32 = 4;
+    let mdio = Mdio::m88(regs);
+    let id = id(&mdio)?;
+    if id == 0 || id == u32::MAX {
+        return None;
+    }
+    let pscr = mdio.read(PHY_PSCR)?;
+    if !mdio.write(PHY_PSCR, (pscr | ASSERT_CRS_ON_TX | PSCR_AUTO_X_MODE) & !PSCR_POLARITY_REVERSAL) {
+        return None;
+    }
+    if (id & !PHY_ID_MASK) < REV_CLOCK_FIXED {
+        let ext = mdio.read(EXT_PHY_SPEC_CTRL)?;
+        if !mdio.write(EXT_PHY_SPEC_CTRL, ext | TX_CLK_25) {
+            return None;
+        }
+    }
+    (commit(&mdio) && advertise(&mdio, "e1000")).then_some(id)
+}
+
+fn advertise(mdio: &Mdio, driver: &str) -> bool {
     /* What to offer. The reset above may have put the advertisement back
      * to what the NVM says; this is what the link is asked to be. */
-    let anar = mdio.read(PHY_ANAR).unwrap_or(0);
+    let (Some(anar), Some(gctl)) = (mdio.read(PHY_ANAR), mdio.read(PHY_GCTL)) else {
+        klog!(0, "{}: cannot read the PHY's link advertisement", driver);
+        return false;
+    };
     let anar = (anar & !(ANAR_SPEEDS | ANAR_PAUSE_CAP | ANAR_PAUSE_ASYM)) | ANAR_SPEEDS | ANAR_SELECTOR_802_3;
-    let gctl = mdio.read(PHY_GCTL).unwrap_or(0);
     let gctl = (gctl & !(GCTL_1000_HALF | GCTL_1000_FULL)) | GCTL_1000_FULL;
     if !mdio.write(PHY_ANAR, anar) || !mdio.write(PHY_GCTL, gctl) {
-        klog!(0, "e1000e: the PHY refused the advertisement");
-        return (id, false);
+        klog!(0, "{}: the PHY refused the advertisement", driver);
+        return false;
     }
 
     let bmcr = match mdio.read(PHY_BMCR) {
         Some(v) => v,
         None => {
-            klog!(0, "e1000e: the PHY's control register cannot be read");
-            return (id, false);
+            klog!(0, "{}: the PHY's control register cannot be read", driver);
+            return false;
         }
     };
     if !mdio.write(PHY_BMCR, (bmcr & !BMCR_PDOWN) | BMCR_ANENABLE | BMCR_ANRESTART) {
-        klog!(0, "e1000e: the PHY would not restart auto-negotiation");
-        return (id, false);
+        klog!(0, "{}: the PHY would not restart auto-negotiation", driver);
+        return false;
     }
 
-    (id, true)
+    true
 }
 
 /// The PHY's view of the link, for the state dump: BMCR, BMSR (read twice:

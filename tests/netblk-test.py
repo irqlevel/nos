@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """End-to-end test of the netblk module (docs/netblk.md), in QEMU.
 
-Boots the kernel with an NVMe disk and a virtio-net card, loads netblk.ko off
+Boots the kernel with an NVMe disk and a NIC, loads netblk.ko off
 the root filesystem over the UDP shell, serves the NVMe disk on a UDP port,
 and works it from outside with scripts/netblk.py: its geometry, data written
 and read back, requests it has to refuse, a short load test each way, what
 the kernel's own reads find on the disk afterwards, and a stop and an rmmod
 that leave nothing behind. Fails on any mismatch and on a panic.
 
-    tests/netblk-test.py [--arch x86_64|aarch64] [--tcg] [--keep]
+    tests/netblk-test.py [--arch x86_64|aarch64] [--tcg] [--keep] [--nic MODEL]
 
 x86-64 boots bin/kernel64.elf from an ISO, under KVM unless --tcg; arm64
 boots nos-arm64.img on QEMU's virt board under TCG, its disks and network on
@@ -162,7 +162,7 @@ def boot(tmp, arch, tcg, nic="virtio"):
     if arch == "x86_64":
         # QEMU's igb (8.0 and later) is the 82576 the kernel's Rust igb
         # driver claims -- the same driver that runs the I210 on the AX41 --
-        # and its e1000e the 82574L the e1000e driver does
+        # and the e1000e crate drives both e1000 (8254x) and e1000e (82574L).
         card = (nic + ",netdev=net0" if nic != "virtio"
                 else "virtio-net-pci,netdev=net0,disable-legacy=on,disable-modern=off")
         cmd = [
@@ -309,9 +309,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--arch", choices=sorted(KERNELS), default="x86_64")
     p.add_argument("--tcg", action="store_true", help="no KVM (always so for aarch64)")
-    p.add_argument("--nic", choices=["virtio", "igb", "e1000e"], default="virtio",
-                   help="the network card: igb (x86, QEMU 8.0+) runs the Rust igb driver, "
-                        "e1000e (x86) the Rust e1000e driver")
+    pt.add_nic_arg(p, x86_only=True)
     p.add_argument("--keep", action="store_true", help="keep the scratch directory")
     args = p.parse_args()
     tcg = args.tcg or args.arch != "x86_64"

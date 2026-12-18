@@ -1,4 +1,4 @@
-/* Descriptor rings for the 82574, in the legacy layout.
+/* Descriptor rings for the 8254x and 82574, in the legacy layout.
  *
  * The 82574 has three receive layouts -- legacy, extended (RFCTL.EXTEN) and
  * packet split -- and two transmit ones. This driver uses the legacy layout
@@ -24,7 +24,7 @@ use net::{Frame, TxQueue};
 /// small-packet line rate.
 pub const RING_SIZE: usize = 256;
 pub const DESC_BYTES: usize = 16;
-pub const RING_PAGES: usize = (RING_SIZE * DESC_BYTES).div_ceil(4096);
+const RING_PAGES: usize = (RING_SIZE * DESC_BYTES).div_ceil(4096);
 
 /// Receive buffer size: RCTL.BSIZE 2048 with BSEX clear, which is every byte
 /// a frame of the net layer's pool has. With RCTL.LPE off no frame the MAC
@@ -75,7 +75,7 @@ pub const TXD_CMD_EOP: u32 = 1 << 24; /* end of packet */
 pub const TXD_CMD_IFCS: u32 = 1 << 25; /* insert the CRC */
 pub const TXD_CMD_RS: u32 = 1 << 27; /* report status: write DD back */
 pub const TXD_STAT_DD: u32 = 1 << 0;
-const TXD_LEN_MASK: u32 = 0xFFFF;
+const _: () = assert!(net::frame::FRAME_CAPACITY <= u16::MAX as usize);
 
 /// A ring's descriptors, where the chip has been told they are: shared with
 /// it, and for good. None when there is no memory for them, or not enough.
@@ -110,11 +110,6 @@ pub struct RxRing {
 }
 
 impl RxRing {
-    pub fn new(dma: DmaBuffer) -> Option<Self> {
-        let (descs, phys) = ring(dma)?;
-        Some(Self { descs, phys, frames: shadow()?, next_to_clean: 0, next_to_use: 0, rdt_written: 0 })
-    }
-
     pub fn head_status(&self) -> u32 {
         self.descs[self.next_to_clean].d3.read()
     }
@@ -209,7 +204,63 @@ impl RxRing {
     }
 }
 
+/// The two PCI-X workarounds affect both the descriptor count we
+/// reserve before taking a frame and the way the frame is divided.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TxMode {
+    Normal,
+    PciX,
+    PciX82544,
+}
+
+impl TxMode {
+    fn slots(self) -> usize {
+        match self {
+            Self::Normal => 1,
+            Self::PciX => 2,
+            Self::PciX82544 => 3,
+        }
+    }
+
+    /// PCI-X erratum 10 limits the first fragment to 2015 bytes. The
+    /// 82544 can also hang if a buffer over four bytes ends in the low
+    /// dword of a qword. Shorten it by four then (Linux e1000_tx_map).
+    /// With at most 2048 bytes, this takes at most three descriptors.
+    fn fragment_len(self, phys: u64, remaining: usize) -> usize {
+        const FIRST_MAX: usize = 2015;
+        const DWORD: usize = 4;
+        const _: () = assert!(net::frame::FRAME_CAPACITY <= 2048);
+        let len = remaining.min(FIRST_MAX);
+        if self == Self::PciX82544 && len > DWORD && (phys + len as u64 - 1) & DWORD as u64 == 0 {
+            len - DWORD
+        } else {
+            len
+        }
+    }
+}
+
+/// Do the fallible allocations before making either DMA mapping permanent.
+/// The first receive buffer is required. The rest can be filled by the poll.
+pub fn rings(mode: TxMode) -> Option<(TxRing, RxRing)> {
+    let tx_dma = DmaBuffer::new(RING_PAGES)?;
+    let rx_dma = DmaBuffer::new(RING_PAGES)?;
+    let tx_frames = shadow()?;
+    let rx_frames = shadow()?;
+    let mut rs = Vec::new();
+    rs.try_reserve_exact(RING_SIZE).ok()?;
+    rs.resize(RING_SIZE, false);
+    let first = Frame::alloc_rx(RX_BUF_SIZE)?;
+
+    let (descs, phys) = ring(tx_dma)?;
+    let tx = TxRing { descs, phys, frames: tx_frames, rs, next_to_use: 0, next_to_clean: 0, mode };
+    let (descs, phys) = ring(rx_dma)?;
+    let mut rx = RxRing { descs, phys, frames: rx_frames, next_to_clean: 0, next_to_use: 0, rdt_written: 0 };
+    rx.post_next(first).ok()?;
+    Some((tx, rx))
+}
+
 pub struct TxRing {
+    mode: TxMode,
     descs: DescriptorRing<Desc>,
     pub phys: u64,
     frames: Vec<Option<Frame>>,
@@ -220,46 +271,51 @@ pub struct TxRing {
 }
 
 impl TxRing {
-    pub fn new(dma: DmaBuffer) -> Option<Self> {
-        let (descs, phys) = ring(dma)?;
-
-        let mut rs = Vec::new();
-        rs.try_reserve_exact(RING_SIZE).ok()?;
-        rs.resize(RING_SIZE, false);
-
-        Some(Self { descs, phys, frames: shadow()?, rs, next_to_use: 0, next_to_clean: 0 })
-    }
-
     pub fn can_submit(&self) -> bool {
-        (self.next_to_use + 1) % RING_SIZE != self.next_to_clean
+        // Keep the gap and reserve the whole packet before dequeueing it.
+        let free = (self.next_to_clean + RING_SIZE - self.next_to_use - 1) % RING_SIZE;
+        free >= self.mode.slots()
     }
 
-    /// Place a frame in the next slot, asking for a write-back when `rs`.
+    /// Place a frame on the ring, asking for a write-back when `rs`.
     /// The doorbell is the caller's, once a run is in. A frame there is no
-    /// room for, or one longer than a descriptor can say, comes back.
+    /// room for, or one larger than the pool buffer, comes back.
     pub fn submit(&mut self, frame: Frame, rs: bool) -> Result<(), Frame> {
         let len = frame.len();
-        if !self.can_submit() || len == 0 || len > TXD_LEN_MASK as usize {
+        if !self.can_submit() || len == 0 || len > net::frame::FRAME_CAPACITY {
             return Err(frame);
         }
 
-        let idx = self.next_to_use;
-        let phys = frame.data_phys();
-        let rs_bit = if rs { TXD_CMD_RS } else { 0 };
+        let mut phys = frame.data_phys();
+        let mut left = len;
+        if self.mode != TxMode::Normal {
+            loop {
+                let part = self.mode.fragment_len(phys, left);
+                if part == left {
+                    break;
+                }
+                self.fragment(phys, part, 0);
+                phys += part as u64;
+                left -= part;
+            }
+        }
 
+        // Keep the frame only on its final descriptor. Only that one
+        // may ask for status, so no earlier completion releases it.
+        self.frames[self.next_to_use] = Some(frame);
+        self.fragment(phys, left, TXD_CMD_EOP | if rs { TXD_CMD_RS } else { 0 });
+        Ok(())
+    }
+
+    fn fragment(&mut self, phys: u64, len: usize, cmd: u32) {
+        let idx = self.next_to_use;
         let d = &self.descs[idx];
         d.d0.write(phys as u32);
         d.d1.write((phys >> 32) as u32);
-        /* One buffer, one whole frame: always the end of the packet, and the
-         * chip appends the CRC. No offload, so no checksum fields. */
-        d.d2.write(len as u32 | TXD_CMD_EOP | TXD_CMD_IFCS | rs_bit);
-        /* Status clear, so the DD this is reaped on is the chip's. */
+        d.d2.write(len as u32 | TXD_CMD_IFCS | cmd);
         d.d3.write(0);
-
-        self.frames[idx] = Some(frame);
-        self.rs[idx] = rs;
+        self.rs[idx] = cmd & TXD_CMD_RS != 0;
         self.next_to_use = (idx + 1) % RING_SIZE;
-        Ok(())
     }
 
     /// Ask for a write-back on the descriptor submitted last, if it did not
