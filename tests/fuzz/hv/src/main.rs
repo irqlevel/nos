@@ -126,6 +126,8 @@ pub mod groups;
 pub mod insn;
 #[path = "../../../../src/crates/hypervisor/hv/src/lapic.rs"]
 pub mod lapic;
+#[path = "../../../../src/crates/hypervisor/hv/src/timer.rs"]
+mod timer;
 #[path = "../../../../src/crates/hypervisor/hv/src/linux.rs"]
 pub mod linux;
 #[path = "../../../../src/crates/hypervisor/hv/src/pvh.rs"]
@@ -196,6 +198,7 @@ mod placemodel;
 mod platform;
 mod policymodel;
 mod recycle;
+mod regressions;
 mod relaymodel;
 mod smbiosmodel;
 mod statemodel;
@@ -344,6 +347,8 @@ fn main() {
         println!("{}: ran to its end", name);
         return;
     }
+
+    regressions::check(&only);
 
     std::panic::set_hook(Box::new(|info| {
         let place = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();

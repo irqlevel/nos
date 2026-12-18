@@ -3428,6 +3428,8 @@ fn hyperv_target(r: &mut Input) {
                 let message_mem = GuestMemory::with_size(MEM);
                 let mut apic = Lapic::new(0, true, false);
                 let config = ENABLE | AUTO_ENABLE | (3 << 16);
+                invariant!(message.write(crate::hyperv::MSR_SCONTROL, 1, now, &message_mem) == Some(true),
+                           "SynIC enable refused");
                 invariant!(message.write(crate::hyperv::MSR_SIMP, 0x1001, now, &message_mem) == Some(true),
                            "SIMP enable refused");
                 invariant!(message.write(crate::hyperv::MSR_SINT0 + 3, 0x32, now, &message_mem) == Some(true),
@@ -3570,11 +3572,11 @@ fn hyperv_target(r: &mut Input) {
                 invariant!(restored.read(crate::hyperv::MSR_VP_ASSIST) == Some(0x2001), "VP assist MSR lost on restore");
             }
             23 => {
-                let auto = scontrol & 1 != 0 && sints.iter().any(|sint| sint & (1 << 16 | 1 << 17) == 1 << 17);
+                let auto = scontrol & 1 != 0 && sints.iter().any(|sint| sint & (1 << 16 | 1 << 17 | 1 << 18) == 1 << 17);
                 invariant!(vp.auto_eoi() == auto, "SynIC AutoEOI presence not reported");
                 let vector = r.u8();
                 let expected = scontrol & 1 != 0 && sints.iter().any(|sint| {
-                    sint & (0xFF | 1 << 16 | 1 << 17) == u64::from(vector) | 1 << 17
+                    sint & (0xFF | 1 << 16 | 1 << 17 | 1 << 18) == u64::from(vector) | 1 << 17
                 });
                 invariant!(vp.auto_eoi_vector(vector) == expected, "AutoEOI for vector {:#x} not reported", vector);
                 let mut one = Vp::default();

@@ -236,7 +236,9 @@ UEFI = [
     "hv start uefi",
     "hv wait uefi secs=120 Press any key",
     "hv send uefi \\r",
-    "hv wait uefi secs=60 Please select boot device",
+    # Wait for the footer below both entries. The title appears while
+    # the firmware is still drawing the menu.
+    "hv wait uefi secs=60 ESC to exit",
     "hv send uefi \x1b[B\\r",
     "hv wait uefi secs=120 Shell>",
     "hv exec uefi secs=60 echo HV-UEFI-OK\\r",

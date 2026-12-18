@@ -1466,7 +1466,17 @@ module's switch and DHCP server (`modules/hypervisor/hv/src/{net,dhcp}.rs`) and 
 (`layers/net/src/nat.rs`) -- over stand-ins for the kernel (a clock the fuzzer
 moves, the locks, a vCPU's wait), for its network layer (the net devices,
 their frames, ARP, `hv0`'s end of the switch) and for the CPU, with
-overflow checks on as a `RUSTUB=1` kernel has them. Each target turns random bytes into what a guest does to
+overflow checks on as a `RUSTUB=1` kernel has them.
+
+Before the random inputs, `regressions.rs` runs fixed cases for the selected
+targets. The PIT, PM timer and local APIC resume on a host with less uptime
+than the saved count. The `vmstate` case saves an AP before its first SIPI
+and checks which old AMD-V images can be restored. The `hyperv` case checks
+a disabled SynIC and masked and polled SINTs. In `platform`, a guest arms
+a 1 ms synthetic timer and halts. The clock records how long the vCPU slept
+and the CPU records the interrupt it took.
+
+Each target turns random bytes into what a guest does to
 one device: the serial port, the 8259, the PIT, the RTC, ACPI's fixed
 hardware, the panic device (`pvpanic`: every write held to the event it is),
 PCI configuration space, the local APIC through its MSRs and its
@@ -3779,8 +3789,11 @@ without `set`; a `linux` unloading the initrd before it; `search`'s forms
 by GRUB's argument parser; menuentry's options before its title; the root
 set outside the entries and a submenu's; an entry's body read with the
 variables as the whole file leaves them; grubenv's escapes and its
-signature; what is said of another file read for the menu. Then what hvboot
-says when it cannot boot -- a filesystem refused for a feature, by name,
+signature; what is said of another file read for the menu. Additional host
+cases check assignments within a selected entry, including the kernel,
+its arguments and the initrd, and that reading one entry leaves the next
+one's variables alone. Then what hvboot says when it cannot boot -- a
+filesystem refused for a feature, by name,
 and listed when nothing is found; a partition past the disk's end; a
 grubenv GRUB would not read; `hvboot.disk=` past the disks; a grub.cfg
 longer than it reads; an entry of more initrds than it loads; a grub.cfg

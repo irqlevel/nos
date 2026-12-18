@@ -2259,27 +2259,32 @@ impl Guest {
         current
     }
 
-    /// The whole of the guest's state into the shadow, for a VM's state: what
-    /// [`read_whole_state`] reads, and what no exit does -- its debug
-    /// exceptions pending, DR7 as the exit saved it, the KERNEL_GS_BASE the
-    /// exit stored -- if its VMCS is still current on this CPU, which it is
-    /// for a CPU parked on the host CPU it ran on. False, and nothing read,
-    /// where it is not.
+    /// Capture the state the next entry would load. Before a first entry,
+    /// after a reset or after restore, the entire state is already in the
+    /// shadow. A waiting AP may never have had a current VMCS.
     pub fn read_for_save(&mut self) -> bool {
+        if self.full_sync {
+            return true;
+        }
         let flags = kcore::cpu::irq_save();
         let cpu = kcore::cpu::id() as usize;
         let phys = self.vmcs.phys();
         let current = enabled()
             && CURRENT_VMCS.get(cpu).is_some_and(|c| c.load(Ordering::Acquire) == phys);
         if current {
-            if !self.whole_state {
-                unsafe { self.read_guest_heavy() };
-            }
+            /* The emulated instruction has advanced RIP. Commit its deferred
+             * writes (including a pending single step) before reading back
+             * the VMCS. The current VMCS cannot change with IRQs off.
+             * KERNEL_GS_BASE is already in the shadow from the exit, possibly
+             * superseded by a WRMSR the policy has since handled. */
             unsafe {
+                self.write_guest_state();
+                if !self.whole_state {
+                    self.read_guest_heavy();
+                }
                 self.pending_dbg = vmcs::vmread(vmcs::GUEST_PENDING_DBG);
                 self.save.dr7 = vmcs::vmread(vmcs::GUEST_DR7);
             }
-            self.read_stored_kernel_gs_base();
         }
         unsafe { kcore::cpu::irq_restore(flags) };
         current

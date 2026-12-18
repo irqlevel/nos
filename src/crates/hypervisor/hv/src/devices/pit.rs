@@ -26,6 +26,8 @@
 
 use kcore::time;
 
+use crate::timer::TimerStart;
+
 /// The 8254 input frequency, in hertz.
 const PIT_HZ: u64 = 1_193_182;
 
@@ -84,13 +86,13 @@ struct Channel {
     /// Whether a count has been loaded since the control word that set the
     /// mode: until one is, the counter waits, counting nothing.
     loaded: bool,
-    /// The ticks counted before `since_ns`: where a count that stopped -- its
+    /// The ticks counted before `start`: where a count that stopped -- its
     /// gate low, its first byte written in mode 0, a control word -- had got.
     counted: u64,
     /// When the count last started counting, in host nanoseconds: None while
     /// it does not count. Channel 0's gate is tied high; channel 2's is port
     /// 0x61 bit 0.
-    since_ns: Option<u64>,
+    start: Option<TimerStart>,
 }
 
 /// The 8254's ticks in `ns` nanoseconds. In 128 bits: nanoseconds times 1.19
@@ -116,7 +118,7 @@ impl Channel {
             latched: None,
             loaded: true,
             counted: 0,
-            since_ns: counting.then(time::boot_time_ns),
+            start: counting.then(|| TimerStart::new(time::boot_time_ns())),
         }
     }
 
@@ -132,19 +134,19 @@ impl Channel {
 
     /// Whether the count is counting now.
     fn counting(&self) -> bool {
-        self.since_ns.is_some()
+        self.start.is_some()
     }
 
     /// Ticks counted since the count was loaded.
     fn elapsed(&self) -> u64 {
-        let running = self.since_ns.map_or(0, |since| ticks(time::boot_time_ns().saturating_sub(since)));
+        let running = self.start.map_or(0, |start| ticks(start.elapsed(time::boot_time_ns())));
         self.counted.saturating_add(running)
     }
 
     /// The count stopped where it is.
     fn hold(&mut self) {
         self.counted = self.elapsed();
-        self.since_ns = None;
+        self.start = None;
     }
 
     /// Port 0x61's gate bit set where it was clear: in modes 0 and 4 the
@@ -159,9 +161,9 @@ impl Channel {
         let now = time::boot_time_ns();
         if !one_shot(self.mode) {
             self.counted = 0;
-            self.since_ns = Some(now);
-        } else if self.since_ns.is_none() {
-            self.since_ns = Some(now);
+            self.start = Some(TimerStart::new(now));
+        } else if self.start.is_none() {
+            self.start = Some(TimerStart::new(now));
         }
     }
 
@@ -220,7 +222,7 @@ impl Channel {
         self.reload = reload;
         self.loaded = true;
         self.counted = 0;
-        self.since_ns = counting.then(time::boot_time_ns);
+        self.start = counting.then(|| TimerStart::new(time::boot_time_ns()));
         self.latched = None;
     }
 }
@@ -395,7 +397,7 @@ impl Pit {
     /// until: the only thing here that becomes pending with time.
     pub fn next_ch0_edge_ns(&self) -> Option<u64> {
         let ch = &self.ch[0];
-        let since = ch.since_ns?;
+        let start = ch.start?;
         /* Edge k is due once `elapsed()` reaches k times the ticks between
          * edges -- the reload, or the floor for a periodic count -- which is
          * the first nanosecond at or past that many ticks' 1e9 / PIT_HZ past
@@ -411,8 +413,7 @@ impl Pit {
         };
         let ticks = (edge * every as u128).saturating_sub(u128::from(ch.counted));
         let ns = (ticks * kcore::consts::NS_PER_SEC as u128).div_ceil(PIT_HZ as u128);
-        let at = u128::from(since).saturating_add(ns);
-        Some(u64::try_from(at).unwrap_or(u64::MAX))
+        Some(start.deadline(ns))
     }
 
     /// Channel 0's mode, reload and whether it counts, for a diagnostic.
@@ -462,7 +463,7 @@ impl Pit {
             *out = vmstate::PitChannel {
                 reload: c.reload, access: c.access, mode: c.mode, write_high: c.write_half == Half::Hi,
                 read_high: c.read_half == Half::Hi, low: c.low, latched: c.latched, loaded: c.loaded,
-                counted: c.counted, counting_for_ns: c.since_ns.map(|since| now.saturating_sub(since)),
+                counted: c.counted, counting_for_ns: c.start.map(|start| start.elapsed(now)),
             };
         }
         vmstate::Pit { ch, port61: self.port61, ch0_edges_given: self.ch0_edges_given, ch0_armed: self.ch0_armed }
@@ -472,7 +473,9 @@ impl Pit {
     /// and is not to have for the guest (`LinuxGuest::rebase`).
     pub fn shift(&mut self, delta: u64) {
         for c in &mut self.ch {
-            c.since_ns = c.since_ns.map(|since| since.saturating_add(delta));
+            if let Some(start) = &mut c.start {
+                start.shift(delta);
+            }
         }
     }
 
@@ -490,7 +493,7 @@ impl Pit {
             *c = Channel {
                 reload: from.reload, access: from.access, mode: from.mode, write_half: half(from.write_high),
                 read_half: half(from.read_high), low: from.low, latched: from.latched, loaded: from.loaded,
-                counted: from.counted, since_ns: from.counting_for_ns.map(|ago| now.saturating_sub(ago)),
+                counted: from.counted, start: from.counting_for_ns.map(|ago| TimerStart::restore(now, ago)),
             };
         }
         self.port61 = s.port61;

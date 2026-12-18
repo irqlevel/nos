@@ -1012,7 +1012,7 @@ of the host after its run is the CPU's it ran on:
 
 | Guest | Does | Shows |
 |---|---|---|
-| `exits` | reads and writes the debug port 0xE9, asks CPUID a leaf only this hypervisor answers, writes what it got to its memory | port I/O both ways; CPUID answered by the host; the answers read back out of guest memory |
+| `exits` | reads and writes the debug port 0xE9, asks CPUID a leaf only this hypervisor answers, writes what it got to its memory | port I/O both ways; CPUID answered by the host; the answers read back out of guest memory and a save after CPUID retaining deferred RSP, CR4 and DR7 writes |
 | `hypercall` | writes through its own page table to guest physical 4 GiB, puts a value of its own in every register, makes a hypercall, writes every register the host answered to its memory | long mode under nested paging, above 4 GiB; the run stub's register save and restore, all 15 registers both ways |
 | `uart` | brings up an 8250 the way a driver does -- divisor behind DLAB, 8N1, FIFO, a scratch-register presence test, what it read back left for the check -- and sends a line polled out of LSR.THRE | the emulated serial port, over port I/O alone: the scratch register keeps what was written |
 | `fault` | loads a null DS, then writes to 0x1FF000, which its page table maps and the nested one does not | stopped at the nested table, at that address and that instruction: a guest reaches nothing it was not given -- and the state its report shows is the guest's at the fault, the null DS in it, which under VT-x only reading the whole state for the report gives |
@@ -1023,7 +1023,7 @@ of the host after its run is the CPU's it ran on:
 | `spin` | `cli; jmp $` | the host's interrupts still get through -- about a hundred a second -- and the host stops it when its 300 ms are up |
 | `tpr` | writes 15 to CR8 -- the task priority register, which masks every interrupt priority -- and reads it back | the guest gets a shadow TPR of its own (AMD-V's `V_TPR`; under VT-x the virtual APIC's VTPR, or where the CPU has none, a `mov cr8` stops the guest and is answered from a shadow), and the host's CR8, read afterwards on the CPU the guest ran on, is still 0: a guest cannot hold the host's interrupts off its CPU |
 | `asid` | three VMs on one CPU read a page of their own at one address: two taking turns, and a third given an ASID one of them had | no guest reads another's page through the TLB, and a reused ASID is reused after a flush ([Address space identifiers](#address-space-identifiers)) |
-| `smp` | two CPUs, on two host CPUs: the first sends the second INIT and a start-up IPI; the second comes up in real mode at the vector's page, climbs through protected mode to long mode, writes down its x2APIC ID and CPUID's, and sends the first an IPI; the first, woken by it, arms its APIC timer for one shot and halts until it fires | an application processor started the way Linux starts one, an IPI between two CPUs, and the local APIC timer ([More than one CPU](#more-than-one-cpu)) |
+| `smp` | two CPUs, on two host CPUs: the first sends the second INIT and a start-up IPI; the second comes up in real mode at the vector's page, climbs through protected mode to long mode, writes down its x2APIC ID and CPUID's, and sends the first an IPI; the first, woken by it, arms its APIC timer for one shot and halts until it fires | an application processor saved and restored before its first SIPI, then started the way Linux starts one, an IPI between two CPUs, and the local APIC timer ([More than one CPU](#more-than-one-cpu)) |
 | `ioapic` | on the machine of `smp` with an IO-APIC, its first CPU alone, in xAPIC mode: reads the IO-APIC's version, then wires the serial port's pin to itself -- as an edge, the THR-empty interrupt enabled and a byte written, then one written while masked; as a level, its handler ending it without reading IIR twice, and the third time reading it | edges sent as the line rises and lost while masked; a level sent again at each EOI for as long as its line is up, its remote IRR set until then; every IO-APIC access and every EOI a decoded MMIO access ([The IO-APIC](#the-io-apic)) |
 | `posted` | on the machine of `smp`, asking for its interrupts to be the CPU's: the second CPU, started as `smp`'s is, sends the first a thousand fixed IPIs, one at a time, while the first spins with interrupts on and no HLT, counting them | where the CPU has posted interrupts each is posted and notified and taken by the first CPU in its guest, which leaves it a handful of times rather than once an IPI; elsewhere the host hands each over ([Interrupts the CPU delivers itself](#interrupts-the-cpu-delivers-itself-vt-xs-apic-virtualization)) |
 | `apicv` | on the machine of `ioapic`, its first CPU's local APIC taken to x2APIC mode by the base MSR: with CR8 at 5 sends itself 0x50 and 0x30 and reads both in IRR; with CR8 at 0 takes 0x50, then 0x30, whose handler sends itself 0x70 and takes it nested, each handler reading ISR; then the serial port's pin through the IO-APIC as a level, three times, each ended by the x2APIC's EOI; and ISR read whole at the end | the same to the guest whoever delivers its interrupts: under VT-x with APIC virtualization the CPU delivers all six and takes their EOIs, stopping the guest after the three level-triggered ones for the IO-APIC; elsewhere the host injects them ([Interrupts the CPU delivers itself](#interrupts-the-cpu-delivers-itself-vt-xs-apic-virtualization)) |
@@ -4303,6 +4303,17 @@ they stood, the pause left out (`LinuxGuest::rebase`). Every field is checked
 as it is read: a state is another host's word. `hv save` writes it and the
 memory into a file on the one host (`save.rs`).
 
+A PIT, PM timer or local APIC count may be older than the receiving host.
+The device keeps the elapsed nanoseconds at the pause and adds the time
+since resume. This preserves the fraction of a tick and the next PIT edge
+even when the original start time would fall before the host booted.
+
+An AP waiting for its first SIPI has reset registers. The old AMD-V image
+of such an AP, with an untouched VMCB and initial floating-point state,
+also restores to that state. On VT-x a CPU awaiting its first entry has
+all its registers in the software copy. After an exit, a save first writes
+any changes made by emulation to the VMCS so they agree with the saved RIP.
+
 **The dirty log** (`hypervisor/hv/src/dirty.rs`) finds what the guest
 writes while its memory is copied: every page of its RAM is made read-only
 in the nested table (`npt.rs`'s and `ept.rs`'s `protect`, a 2 MiB leaf split
@@ -4911,11 +4922,13 @@ the guest. It reads:
   condition: every branch of an `if` is read, the last `search` and `linux`
   an entry has win (a `linux` unloading the `initrd` before it), a variable
   has a value only where an assignment outside a condition gives it one,
-  and the chosen entry's body is read with the variables as the whole file
-  leaves them, as GRUB runs it at boot. `default` names an entry as GRUB's
-  does: a number as `strtoul` reads one (`0x2`, `010`), a title or an id,
-  `>` into a submenu and `>>` for a `>` of a title's own, a submenu's first
-  entry when the rest names nothing. grubenv is read as GRUB reads it: its
+  and the chosen entry starts with the variables as the whole file leaves
+  them. Within the entry, unconditional assignments with or without `set`
+  take effect in order and stay local to that reading of the entry.
+  The `default` selector accepts a number as `strtoul` reads one (`0x2`,
+  `010`), a title or an id. Use `>` to enter a submenu and `>>` for a
+  literal `>` in a title. A submenu's first entry is the fallback if the
+  rest of the selector names nothing. grubenv is read as GRUB reads it: its
   signature or nothing, `\X` as X. Each of these is what GRUB 2.06 does,
   found by booting it (`tests/hvboot-test.py` has the cases). What it
   cannot place it says: another file read for the menu (`configfile`,
@@ -5298,8 +5311,10 @@ TSC value and scale/offset, and the TSC and local APIC frequencies. Each vCPU
 has SynIC SCONTROL/SVERSION, SIEFP/SIMP, EOM, SIRBP and SINT0-15, plus four
 synthetic timers. A timer can request a direct local-APIC vector or a
 40-byte `HVMSG_TIMER_EXPIRED` message (type `0x80000010`, 24-byte payload)
-on its SINT; one-shot, periodic and auto-enable modes use the same host
-`Kick` deadline as the other timers, so an edge also wakes a halted vCPU.
+on its SINT. Message delivery waits for SCONTROL to enable SynIC. A masked
+or polled SINT receives the message once without an interrupt. Direct
+timers work independently of SynIC. Both modes contribute to the host
+`Kick` deadline while running and to the wake-up time of a halted vCPU.
 The `hyperv` and `policy` fuzz targets cover this contract, and the Windows
 boot exercises its reference clock and message-mode timer.
 

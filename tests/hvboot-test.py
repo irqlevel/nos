@@ -596,6 +596,30 @@ def reading(tmp):
     out, rc = grub("late", LATE[0])
     check("grub.cfg: an entry's body read with its variables as the whole file leaves them, as GRUB runs it",
           rc == 0 and "command line: %s\n" % LATE[1] in out, out)
+    entries = """set kernel=/vmlinuz-old
+set opts=root=LABEL=old
+menuentry 'New' {
+    set version=old
+    set version=new
+    kernel=/vmlinuz-$version
+    set opts="root=LABEL=$version ro"
+    if test -z "$version"; then
+        set kernel=/unused
+    fi
+    linux $kernel $opts
+    initrd /initrd-$version
+}
+menuentry 'Old' {
+    linux $kernel $opts
+}
+"""
+    out, rc = grub("entry-vars", entries)
+    check("grub.cfg: the chosen entry assigns its own kernel, options and initrd in order",
+          rc == 0 and "command line: BOOT_IMAGE=/vmlinuz-new root=LABEL=new ro\n" in out
+          and 'initrds: ["/initrd-new"]' in out and "unknown:" not in out, out)
+    out, rc = grub("entry-scope", entries, "--entry", "1")
+    check("grub.cfg: inspecting another entry leaves the menu variables alone",
+          rc == 0 and "command line: BOOT_IMAGE=/vmlinuz-old root=LABEL=old\n" in out, out)
     for d, title in DEFAULTS:
         out, rc = grub("default", 'set default="%s"\n' % d + MENU)
         check('grub.cfg: default "%s" boots %s, as GRUB boots it' % (d, title),

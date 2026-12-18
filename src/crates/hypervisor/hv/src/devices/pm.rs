@@ -21,6 +21,8 @@
 
 use kcore::consts::NS_PER_SEC;
 
+use crate::timer::TimerStart;
+
 /// Where the registers are: the event block (status, then enable), the
 /// control register, and the timer -- a chipset's PMBASE block, laid out as
 /// an ICH lays it out, at 0x600.
@@ -98,7 +100,7 @@ pub struct Pm {
     /// machine has PM1 status; its firmware uses that address directly.
     cloudhv: bool,
     /// The host's time the timer counts from.
-    zero_ns: u64,
+    start: TimerStart,
     /// How many times the timer's top bit had flipped when its status was
     /// last cleared: TMR_STS is set once the count moves past it.
     carries_seen: u64,
@@ -125,7 +127,7 @@ impl Pm {
             enable: 0,
             control: 0,
             cloudhv: false,
-            zero_ns: now,
+            start: TimerStart::new(now),
             carries_seen: 0,
             scis: 0,
             presses: 0,
@@ -148,7 +150,7 @@ impl Pm {
 
     /// The timer's ticks since its zero, not yet cut to its width.
     fn ticks(&self, now: u64) -> u64 {
-        let ns = now.saturating_sub(self.zero_ns);
+        let ns = self.start.elapsed(now);
         /* In 128 bits: ns times the rate is past 64 within two months. */
         (u128::from(ns) * u128::from(TIMER_HZ) / u128::from(NS_PER_SEC)) as u64
     }
@@ -265,14 +267,14 @@ impl Pm {
     pub fn save(&self, now: u64) -> vmstate::Pm {
         vmstate::Pm {
             status: self.status, enable: self.enable, control: self.control,
-            elapsed_ns: now.saturating_sub(self.zero_ns), carries_seen: self.carries_seen, scis: self.scis,
+            elapsed_ns: self.start.elapsed(now), carries_seen: self.carries_seen, scis: self.scis,
             presses: self.presses, used: self.used, other_sleep: self.other_sleep,
         }
     }
 
     /// Its timer's zero moved on by `delta` (`LinuxGuest::rebase`).
     pub fn shift(&mut self, delta: u64) {
-        self.zero_ns = self.zero_ns.saturating_add(delta);
+        self.start.shift(delta);
     }
 
     /// Made what `s` says, its timer going on from `now` where it stood.
@@ -285,7 +287,7 @@ impl Pm {
         }
         *self = Pm {
             status: s.status, enable: s.enable, control: s.control, cloudhv: self.cloudhv,
-            zero_ns: now.saturating_sub(s.elapsed_ns),
+            start: TimerStart::restore(now, s.elapsed_ns),
             carries_seen: s.carries_seen, scis: s.scis, presses: s.presses, used: s.used, other_sleep: s.other_sleep,
         };
         Ok(())

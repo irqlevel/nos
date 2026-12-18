@@ -34,6 +34,8 @@
 //! Plain data and nothing else, as every device here is: stage 5's live
 //! update has to be able to serialise it.
 
+use crate::timer::TimerStart;
+
 /// IA32_APIC_BASE.
 pub const MSR_APIC_BASE: u32 = 0x1B;
 /// IA32_TSC_DEADLINE: the timer's deadline in TSC-deadline mode -- an MSR
@@ -436,8 +438,8 @@ struct Timer {
     divide: u32,
     /// When the count was loaded, host nanoseconds -- or, since a divide
     /// configuration was written while it counted, when that was.
-    loaded_ns: u64,
-    /// The ticks it had counted by `loaded_ns`, at the rates before it: 0
+    start: TimerStart,
+    /// The ticks it had counted before `start`, at the rates before it: 0
     /// from a count's load to the first divide configuration written.
     counted: u64,
     /// When it next reaches zero -- the next interrupt -- or None when it
@@ -536,7 +538,7 @@ impl Lapic {
             esr_pending: 0,
             icr: 0,
             lvt: [LVT_MASKED; LVT_ENTRIES],
-            timer: Timer { initial: 0, divide: 0, loaded_ns: 0, counted: 0, deadline: None },
+            timer: Timer { initial: 0, divide: 0, start: TimerStart::new(0), counted: 0, deadline: None },
             tsc_deadline: 0,
             ldr: 0,
             dfr: DFR_RESET,
@@ -571,7 +573,7 @@ impl Lapic {
             id: self.id, base: self.base, tpr: self.tpr, svr: self.svr, isr: self.isr, irr: self.irr, tmr: self.tmr,
             esr: self.esr, esr_pending: self.esr_pending, icr: self.icr, lvt, lvt_len: LVT_ENTRIES as u8,
             timer_initial: t.initial, timer_divide: t.divide, timer_counted: t.counted,
-            timer_loaded_ago_ns: now.saturating_sub(t.loaded_ns),
+            timer_loaded_ago_ns: t.start.elapsed(now),
             timer_due_in_ns: t.deadline.map(|d| d.saturating_sub(now)), tsc_deadline: self.tsc_deadline,
             ldr: self.ldr, dfr: self.dfr,
         }
@@ -581,7 +583,7 @@ impl Lapic {
     /// loaded and its next edge, host nanoseconds.
     pub fn shift(&mut self, delta: u64) {
         let t = &mut self.timer;
-        t.loaded_ns = t.loaded_ns.saturating_add(delta);
+        t.start.shift(delta);
         t.deadline = t.deadline.map(|d| d.saturating_add(delta));
     }
 
@@ -618,7 +620,7 @@ impl Lapic {
             id: s.id, base: s.base, tpr: s.tpr, svr: s.svr, isr: s.isr, irr: s.irr, tmr: s.tmr, esr: s.esr,
             esr_pending: s.esr_pending, icr: s.icr, lvt,
             timer: Timer {
-                initial: s.timer_initial, divide: s.timer_divide, loaded_ns: now.saturating_sub(s.timer_loaded_ago_ns),
+                initial: s.timer_initial, divide: s.timer_divide, start: TimerStart::restore(now, s.timer_loaded_ago_ns),
                 counted: s.timer_counted, deadline: s.timer_due_in_ns.map(|d| now.saturating_add(d)),
             },
             tsc_deadline: s.tsc_deadline, ldr: s.ldr, dfr: s.dfr,
@@ -957,7 +959,7 @@ impl Lapic {
         if t.initial == 0 || self.timer_mode() == TimerMode::Deadline {
             return 0;
         }
-        let ticks = t.counted.saturating_add(now.saturating_sub(t.loaded_ns) / t.ns_per_tick());
+        let ticks = t.counted.saturating_add(t.start.elapsed(now) / t.ns_per_tick());
         let initial = u64::from(t.initial);
         if self.timer_mode() == TimerMode::Periodic {
             (initial - ticks % initial) as u32
@@ -1005,7 +1007,7 @@ impl Lapic {
             return;
         }
         self.timer.counted = u64::from(self.timer.initial) - count;
-        self.timer.loaded_ns = now;
+        self.timer.start = TimerStart::new(now);
         if self.timer.deadline.is_some_and(|d| d > now) {
             self.timer.deadline = Some(now.saturating_add(count * tick));
         }
@@ -1255,7 +1257,7 @@ impl Lapic {
             REG_TIMER_INITIAL if self.timer_mode() == TimerMode::Deadline => {}
             REG_TIMER_INITIAL => {
                 self.timer.initial = v;
-                self.timer.loaded_ns = now;
+                self.timer.start = TimerStart::new(now);
                 self.timer.counted = 0;
                 self.timer.deadline = (v != 0).then(|| {
                     let span = if self.timer_mode() == TimerMode::Periodic {

@@ -43,6 +43,8 @@ mod devices;
 #[cfg(target_arch = "x86_64")]
 pub mod lapic;
 #[cfg(target_arch = "x86_64")]
+mod timer;
+#[cfg(target_arch = "x86_64")]
 pub mod smp;
 #[cfg(target_arch = "x86_64")]
 pub mod topology;

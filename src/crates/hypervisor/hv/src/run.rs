@@ -1468,9 +1468,15 @@ impl LinuxGuest {
         let mut shared = Vec::new();
         shared.try_reserve_exact(n).map_err(|_| Error::NoMemory)?;
         for i in 0..cpus {
-            let cpu = Cpu::new(machine, &memory, 0, i)?;
-            if i > 0 && !cpu.backend().runs_real_mode() {
-                return Err(Error::NoUnrestrictedGuest);
+            let mut cpu = Cpu::new(machine, &memory, 0, i)?;
+            if i > 0 {
+                if !cpu.backend().runs_real_mode() {
+                    return Err(Error::NoUnrestrictedGuest);
+                }
+                /* An AP may wait for its first SIPI across a save. Give it
+                 * reset registers now. It stays parked and the real SIPI
+                 * supplies its start vector before it can enter. */
+                cpu.backend_mut().start_at_sipi(0);
             }
             let posted = cpu.backend().posted_capable().then(|| Arc::new(PostedInterrupts::new()));
             let activity = if i == 0 { Activity::Running } else { Activity::WaitForSipi };
@@ -2382,6 +2388,9 @@ impl LinuxGuest {
     /// (`capture`).
     fn cpu_state(&self, gc: &mut GuestCpu, at: u64) -> vmstate::Result<vmstate::Cpu> {
         let mut regs = gc.cpu.backend_mut().save_regs()?;
+        /* Refuse the save while the source can still resume if the
+         * register checks at restore would reject this CPU. */
+        crate::state::check(&regs)?;
         regs.mtrrs = gc.mtrrs;
         Ok(vmstate::Cpu {
             regs,
@@ -2686,7 +2695,7 @@ impl LinuxGuest {
         }
         for (index, ((gc, c), shared)) in cpus.iter_mut().zip(&s.cpus).zip(&self.cpus).enumerate() {
             let b = gc.cpu.backend_mut();
-            b.restore_regs(&c.regs)?;
+            crate::state::restore_cpu(b, &c.regs, s.vm.vendor, index, c.activity)?;
             if !c.regs.mtrrs.valid(crate::policy::phys_bits()) {
                 return bad("MTRRs with reserved bits or memory types this CPU would refuse");
             }
@@ -3173,13 +3182,14 @@ impl LinuxGuest {
                         kick.cancel();
                         /* Nothing for it yet. Sleep until the next timer
                          * edge -- the PIT's, for the first CPU, and its own
-                         * APIC's -- or a ring, and give the CPU to whatever
+                         * APIC's or Hyper-V's -- or a ring, and give the CPU to whatever
                          * else can use it, rather than enter a guest that
                          * would only halt again. */
                         let until = pit_edge
                             .unwrap_or(u64::MAX)
                             .min(devices_due.unwrap_or(u64::MAX))
                             .min(gc.lapic.next_timer_ns().unwrap_or(u64::MAX))
+                            .min(hyperv_due.unwrap_or(u64::MAX))
                             .min(now.saturating_add(MAX_HALT_WAIT_NS))
                             .min(deadline);
                         if until > now {

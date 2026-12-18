@@ -88,6 +88,7 @@ const PAGE_PRESERVED: u64 = 0xFFC;
 const SINT_VECTOR: u64 = 0xFF;
 const SINT_MASKED: u64 = 1 << 16;
 const SINT_AUTO_EOI: u64 = 1 << 17;
+const SINT_POLLING: u64 = 1 << 18;
 const SINT_WRITABLE: u64 = SINT_VECTOR | (0x1F << 16);
 
 #[derive(Clone, Copy, Default)]
@@ -184,13 +185,13 @@ impl Vp {
 
     pub fn auto_eoi(&self) -> bool {
         self.scontrol & PAGE_ENABLED != 0
-            && self.sints.iter().any(|sint| sint & (SINT_MASKED | SINT_AUTO_EOI) == SINT_AUTO_EOI)
+            && self.sints.iter().any(|sint| sint & (SINT_MASKED | SINT_POLLING | SINT_AUTO_EOI) == SINT_AUTO_EOI)
     }
 
     pub fn auto_eoi_vector(&self, vector: u8) -> bool {
         self.scontrol & PAGE_ENABLED != 0
             && self.sints.iter().any(|sint| {
-                sint & (SINT_VECTOR | SINT_MASKED | SINT_AUTO_EOI) == u64::from(vector) | SINT_AUTO_EOI
+                sint & (SINT_VECTOR | SINT_MASKED | SINT_POLLING | SINT_AUTO_EOI) == u64::from(vector) | SINT_AUTO_EOI
             })
     }
 
@@ -350,10 +351,15 @@ impl Vp {
         message[16..20].copy_from_slice(&(index as u32).to_le_bytes());
         message[24..32].copy_from_slice(&expires.to_le_bytes());
         message[32..40].copy_from_slice(&now.to_le_bytes());
-        if memory.write(at, &message).is_err() || sint & SINT_MASKED != 0 {
+        if memory.write(at, &message).is_err() {
             return false;
         }
-        lapic.accept((sint & SINT_VECTOR) as u8)
+        /* The slot now holds the message. A suppressed or lost edge does
+         * not queue it a second time when the guest empties the slot. */
+        if sint & (SINT_MASKED | SINT_POLLING) == 0 {
+            let _ = lapic.accept((sint & SINT_VECTOR) as u8);
+        }
+        true
     }
 
     /// Request every timer due at `now`; its next expiration, or None where
@@ -376,6 +382,9 @@ impl Vp {
                 let periodic = timer.config & STIMER_PERIODIC != 0;
                 let delivered = if direct {
                     lapic.accept(vector)
+                } else if self.scontrol & 1 == 0 {
+                    /* A message waits for SynIC. Direct timers bypass it. */
+                    false
                 } else {
                     let sint_index = (timer.config & STIMER_SINT) >> 16;
                     let sint = self.sints[sint_index as usize];

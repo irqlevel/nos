@@ -80,6 +80,7 @@ enum Stop {
     /// It ran for as long as it was let, and the host stopped it.
     Budget,
     Refused(Refusal),
+    SaveFailed(&'static str),
     /// `vmrun` refused the VMCB, which the checks before it did not catch.
     Invalid,
     /// An exit this harness has no answer for.
@@ -223,13 +224,19 @@ fn run(vm: &mut Vm, machine: &Machine, budget_ms: u64) -> Run {
             }
             Exit::Cpuid => {
                 let v = vm.vcpu_mut();
-                let words = if v.save().rax & 0xFFFF_FFFF == CPUID_LEAF { cpuid_words() } else { [0; 4] };
+                let exits = v.save().rax & 0xFFFF_FFFF == CPUID_LEAF;
+                let words = if exits { cpuid_words() } else { [0; 4] };
                 v.save_mut().rax = words[0];
                 let r = v.regs_mut();
                 r.rbx = words[1];
                 r.rcx = words[2];
                 r.rdx = words[3];
                 v.skip_cpuid();
+                if exits {
+                    if let Err(e) = check_save_after_exit(v) {
+                        break Stop::SaveFailed(e.0);
+                    }
+                }
                 run.cpuid += 1;
             }
             Exit::Hypercall => {
@@ -1168,8 +1175,15 @@ fn run_smp(machine: &Arc<Machine>, spec: &SmpGuest, out: &mut dyn Write) -> bool
         Ok(made) => made,
         Err(e) => return fail(out, &alloc::format!("could not be made: {}", e)),
     };
-    let Some(ap) = second_cpu(&mut cpus) else { return fail(out, "no second CPU") };
+    let Some(mut ap) = second_cpu(&mut cpus) else { return fail(out, "no second CPU") };
     let Some(bsp) = cpus.first_mut() else { return fail(out, "no first CPU") };
+    /* Before the AP's first SIPI, even before VT-x has made its VMCS
+     * current, a pause must give registers that restore can load. */
+    let Some(cpu) = ap.first_mut() else { return fail(out, "no second CPU") };
+    let v = cpu.backend_mut();
+    if let Err(e) = v.save_regs().and_then(|regs| v.restore_regs(&regs)) {
+        return fail(out, &alloc::format!("saving and restoring the waiting AP failed: {}", e.0));
+    }
     if let Err(e) = smp_board(guest.memory(), &mut *bsp, spec.bsp, spec.ap) {
         return fail(out, &alloc::format!("could not be made: {}", e));
     }
@@ -5994,6 +6008,7 @@ fn describe(stop: &Stop, budget_ms: u64, out: &mut dyn Write) -> core::fmt::Resu
             missing),
         Stop::Refused(Refusal::Xstate { cpu, xcr0 }) => write!(
             out, "not entered -- cpu {} does not switch every component of the guest's XCR0, {:#x}", cpu, xcr0),
+        Stop::SaveFailed(why) => write!(out, "saving after CPUID failed: {}", why),
         Stop::Invalid => write!(out, "the CPU refused the entry (VMEXIT_INVALID on AMD-V, a VM-entry failure on VT-x)"),
         Stop::Unexpected { exit, rip } => write!(out, "an exit with no answer here: {:?} at {:#x}", exit, rip),
     }
@@ -6051,6 +6066,24 @@ const EXITS_IN_AT: u64 = RESULTS + 0x10;
 
 fn build_exits(vm: &mut Vm) -> Result<()> {
     board(vm, EXITS_CODE)
+}
+
+/// Pause between the exit's emulation and the next entry. The exits guest
+/// uses no stack or breakpoints after CPUID. Give it new values for three
+/// registers that VT-x defers, then let it run on after the save.
+fn check_save_after_exit(v: &mut Backend) -> vmstate::Result<()> {
+    const RSP: u8 = 4;
+    const STACK_AFTER: u64 = STACK - 16;
+    const DR7_EXACT: u64 = 0x700; // LE and GE, every breakpoint disabled
+    let rip = v.save().rip;
+    v.set_gpr(RSP, STACK_AFTER);
+    v.set_cr4(CR4_PAE, false);
+    v.set_dr7(DR7_EXACT);
+    let saved = v.save_regs()?;
+    if saved.rip != rip || saved.gprs[usize::from(RSP)] != STACK_AFTER || saved.cr4 != CR4_PAE || saved.dr7 != DR7_EXACT {
+        return Err(vmstate::Error("lost a deferred register write"));
+    }
+    Ok(())
 }
 
 fn check_exits(vm: &Vm, r: &Run) -> core::result::Result<String, String> {

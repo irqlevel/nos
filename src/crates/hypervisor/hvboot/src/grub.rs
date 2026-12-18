@@ -338,7 +338,7 @@ enum End {
 /// chosen.
 enum Ctx<'x> {
     Menu(&'x mut Menu),
-    Entry(&'x mut Boot),
+    Entry(&'x mut Boot, usize),
     Skip,
 }
 
@@ -519,7 +519,7 @@ impl<'a> Parser<'a> {
                     if let Some(kind) = Kind::of(&cmd.first) {
                         match ctx {
                             Ctx::Menu(m) => menu_cmd(r, self.text, m, conditional, kind, cmd.span),
-                            Ctx::Entry(b) => entry_cmd(r, self.text, b, kind, cmd.span),
+                            Ctx::Entry(b, base) => entry_cmd(r, self.text, b, *base, conditional, kind, cmd.span),
                             Ctx::Skip => {}
                         }
                     }
@@ -660,11 +660,13 @@ pub struct Config {
 
 impl Reading {
     fn var(&self, name: &str) -> Option<&str> {
-        self.vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+        self.vars.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
 
-    fn set(&mut self, name: String, value: String) {
-        if let Some(v) = self.vars.iter_mut().find(|(n, _)| *n == name) {
+    /// An entry shadows the menu's variables from `base` onward. A second
+    /// assignment in the same scope replaces the first.
+    fn set(&mut self, base: usize, name: String, value: String) {
+        if let Some(v) = self.vars[base..].iter_mut().find(|(n, _)| *n == name) {
             v.1 = value;
         } else if self.vars.len() < MAX_VARS {
             self.vars.push((name, value));
@@ -1098,9 +1100,9 @@ fn elsewhere(r: &mut Reading, text: &str, span: Span) {
     });
 }
 
-/// A command of the chosen entry's body: its `linux`, `initrd`, `search`
-/// and `set root`.
-fn entry_cmd(r: &mut Reading, text: &str, b: &mut Boot, kind: Kind, span: Span) {
+/// A command in the chosen entry. Its unconditional assignments take
+/// effect in order, including those used to name the kernel or initrd.
+fn entry_cmd(r: &mut Reading, text: &str, b: &mut Boot, base: usize, conditional: bool, kind: Kind, span: Span) {
     match kind {
         Kind::Linux => {
             let mut args = Args::new(text, span, true);
@@ -1131,9 +1133,13 @@ fn entry_cmd(r: &mut Reading, text: &str, b: &mut Boot, kind: Kind, span: Span) 
             }
         }
         Kind::Set | Kind::Assign => {
-            if assignment(text, kind, span).is_some_and(|a| a.name.as_deref() == Some("root")) {
+            let Some(name) = assignment(text, kind, span).and_then(|a| a.name) else { return };
+            if name == "root" {
                 let v = assigned(r, text, kind, span, true);
                 b.roots.extend(root_named(&v));
+            } else if !conditional {
+                let v = assigned(r, text, kind, span, true);
+                r.set(base, name, v);
             }
         }
         Kind::Elsewhere => elsewhere(r, text, span),
@@ -1160,7 +1166,7 @@ fn menu_cmd(r: &mut Reading, text: &str, m: &mut Menu, conditional: bool, kind: 
                 name if !conditional => {
                     let name = String::from(name);
                     let v = assigned(r, text, kind, span, false);
-                    r.set(name, v);
+                    r.set(0, name, v);
                 }
                 _ => {}
             }
@@ -1194,7 +1200,11 @@ pub fn parse(text: &str) -> Config {
 pub fn read_entry(r: &mut Reading, text: &str, e: &Entry) -> Boot {
     let mut p = Parser::over(text, e.body);
     let mut b = Boot::default();
-    while let End::Close(_) = p.block(r, &mut Ctx::Entry(&mut b), false, &[]) {}
+    let base = r.vars.len();
+    let expanded = r.expanded;
+    while let End::Close(_) = p.block(r, &mut Ctx::Entry(&mut b, base), false, &[]) {}
+    r.vars.truncate(base);
+    r.expanded = expanded;
     b
 }
 

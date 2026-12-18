@@ -116,6 +116,22 @@ pub(crate) fn check(r: &vmstate::Regs) -> vmstate::Result<()> {
     Ok(())
 }
 
+/// Older AMD-V snapshots of an AP that had never run contain the untouched
+/// zero VMCB and the initial floating-point state. Only for that exact
+/// image, keep the new AP's reset state. A BSP, an AP that has run, and a
+/// malformed image must pass the normal register checks.
+pub(crate) fn restore_cpu(cpu: &mut crate::vm::Backend, regs: &vmstate::Regs, vendor: vmstate::Vendor,
+                          index: usize, activity: vmstate::Activity) -> vmstate::Result<()> {
+    if vendor == vmstate::Vendor::Svm && index != 0 && activity == vmstate::Activity::WaitForSipi && regs.rflags == 0 {
+        let initial = cpu.save_regs()?;
+        let old = vmstate::Regs { xcr0: initial.xcr0, xsave: initial.xsave, ..vmstate::Regs::zeroed() };
+        if *regs == old {
+            return Ok(());
+        }
+    }
+    cpu.restore_regs(regs)
+}
+
 /// The part of `r` [`save_common`] reads, written into the save area and the
 /// stub's registers -- checked first ([`check`]). Every field of `r` named
 /// here, the backends' own as `_`: a field added to the state and not
