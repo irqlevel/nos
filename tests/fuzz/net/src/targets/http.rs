@@ -404,7 +404,7 @@ fn run(r: &mut Input, tls: bool) {
     let app = App::spawn("wget", 1, move || {
         let mut sink = Sink { got: Vec::new(), cap };
         let mut location = [0u8; 256];
-        let resp = http::get_with_location(&nic, &get_url, &mut sink, &mut location);
+        let resp = http::get_with_location(&get_url, &mut sink, &mut location);
         let end = location.iter().position(|&b| b == 0).unwrap_or(location.len());
         Got { status: resp.status, content_length: resp.content_length, body_len: resp.body_len, ok: resp.ok,
               truncated: resp.truncated, tls_failed: resp.tls_failed, url_too_long: resp.url_too_long,
@@ -554,4 +554,87 @@ fn split_url(url: &str) -> (String, String) {
         _ => "/".to_string(),
     };
     (host, path)
+}
+
+/// Compare a FIN, a reset and a reset during a response of known length.
+pub fn stream(_: &mut Input) {
+    let nic = net::Nic::find("eth0").unwrap();
+    nic.set_ip(ETH0_IP);
+    nic.set_mask(MASK);
+    nic.set_gw(GW_IP);
+    for (head, end) in [("", End::Close), ("", End::Reset), ("Content-Length: 12\r\n", End::Reset)] {
+        let mut lan = Lan::new();
+        lan.add(SERVER_IP, SERVER_MAC);
+        let mut tcp = Tcp::new(SERVER_IP, SERVER_MAC);
+        tcp.serve = PORTS.to_vec();
+        let bytes = format!("HTTP/1.1 200 OK\r\n{head}Connection: close\r\n\r\nhello").into_bytes();
+        let ans = Answer { pieces: vec![(bytes.len(), 10 * MS)], bytes, end, expect: None };
+        let httpd = Httpd::new(vec![ans]);
+        let mut w = World::new(Link::perfect(), Wire { lan, tcp, httpd });
+        let app = App::spawn("get", 1, move || {
+            let mut sink = Sink { got: vec![], cap: 1000 };
+            let resp = http::get_with_location(b"http://10.0.2.100/", &mut sink, &mut [0; 256]);
+            (resp.status, resp.ok, resp.truncated, sink.got)
+        });
+        assert!(w.wait_app(&app, 100 * SEC));
+        let (status, ok, cut, body) = app.take().unwrap();
+        assert_eq!((status, ok), (200, 1));
+        assert_eq!(body, b"hello");
+        assert_eq!(cut, u32::from(end == End::Reset), "header {head:?}, end {end:?}");
+        w.run_for(200 * SEC);
+    }
+    redirect_route();
+    super::audit();
+}
+
+/// Follow a redirect from eth0 to eth1. Give the second hop its own ARP
+/// entry and complete the GET on that wire, checking the source IP too.
+fn redirect_route() {
+    use crate::machine::{cmd, nic, sched};
+    use crate::world::{check::ipv4_parts, frames::{self, Ip, Sum}};
+    use netwire::{eth, tcp as seg, IP_PROTO_TCP};
+
+    const LOCAL: u32 = 0x0A00_0301;
+    const HOST: u32 = 0x0A00_0302;
+    const LOCAL_MAC: [u8; 6] = [2, 0, 0, 0, 3, 1];
+    const MAC: [u8; 6] = [2, 0, 0, 0, 3, 2];
+    let dev = net::register("eth1", LOCAL_MAC, &nic::DRIVERS[1], (), ()).unwrap();
+    dev.set_ip(LOCAL);
+    dev.set_mask(MASK);
+    let mut lan = Lan::new();
+    lan.add(SERVER_IP, SERVER_MAC);
+    let mut tcp = Tcp::new(SERVER_IP, SERVER_MAC);
+    tcp.serve = PORTS.to_vec();
+    let answer = Answer {
+        bytes: b"HTTP/1.1 302 Found\r\nLocation: http://10.0.3.2/file\r\n\r\n".to_vec(),
+        pieces: Vec::new(), end: End::Close, expect: None,
+    };
+    let mut w = World::new(Link::perfect(), Wire { lan, tcp, httpd: Httpd::new(vec![answer]) });
+    let deliver = |frame| {
+        nic::wire().inbound[1].push_back(frame);
+        sched::softirq_raise(kcore::softirq::TYPE_NET_RX);
+    };
+    deliver(frames::arp(LOCAL_MAC, MAC, netwire::ARP_OP_REPLY, MAC, HOST, LOCAL_MAC, LOCAL));
+    w.pump();
+    let get = App::spawn("wget", 1, || cmd::run("wget http://10.0.2.100/"));
+    w.run_for(100 * MS);
+    let syn = nic::wire().out[1].pop_front().expect("the redirected SYN on eth1");
+    let p = ipv4_parts(&syn).unwrap();
+    assert_eq!((p.src, p.dst, eth::dst(&syn)), (LOCAL, HOST, MAC));
+    assert_eq!(seg::flags(p.l4), seg::SYN);
+    let reply = |seq, ack, flags, bytes: &[u8]| {
+        let s = frames::tcp(HOST, LOCAL, 80, seg::src_port(p.l4), seq, ack, flags, 8192, &[], bytes, Sum::Right);
+        deliver(frames::ipv4(LOCAL_MAC, MAC, &Ip::new(HOST, LOCAL, IP_PROTO_TCP), &s));
+    };
+    reply(999, seg::seq(p.l4).wrapping_add(1), seg::SYN | seg::ACK_FLAG, &[]);
+    w.run_for(100 * MS);
+    let request = nic::wire().out[1].pop_back().expect("GET on eth1");
+    let s = ipv4_parts(&request).unwrap().l4;
+    let data = &s[seg::header_len(s)..];
+    assert!(data.starts_with(b"GET /file HTTP/1.1"));
+    reply(1000, seg::seq(s).wrapping_add(data.len() as u32), seg::ACK_FLAG | seg::FIN,
+          b"HTTP/1.1 200 OK\r\n\r\nsecond hop");
+    assert!(w.wait_app(&get, SEC));
+    assert!(get.take().unwrap().contains("second hop"));
+    w.run_for(200 * SEC);
 }

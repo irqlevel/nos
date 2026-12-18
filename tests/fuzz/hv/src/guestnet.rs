@@ -2321,7 +2321,7 @@ fn check_out(frame: &[u8], out: &[u8], m: &mut NatModel) {
     invariant!(out.len() == ETH_HDR_LEN + len, "a packet of {} sent as {} bytes", len, out.len());
     let o = &out[ETH_HDR_LEN..];
     let hop = ETH0.route_ip(ip::dst(p));
-    let known = crate::abi::arp_table().and_then(|a| a.lookup(hop));
+    let known = crate::abi::arp_table().and_then(|a| a.lookup(&ETH0.as_nic(), hop));
     invariant!(known == Some(out[..6].try_into().unwrap()) && out[6..12] == ETH0_MAC && wire::be16(out, 12) == ETH_TYPE_IP,
                "sent to {:02x?} from {:02x?}, the hop {:?}", &out[..6], &out[6..12], known);
     invariant!(ip::src(o) == ETH0.ip() && ip::dst(o) == ip::dst(p) && o[ip::TTL] == p[ip::TTL] - 1,
@@ -3060,7 +3060,7 @@ fn one_out_op(r: &mut Input, m: &OneModel) {
         return;
     }
     invariant!(back.is_empty(), "a mapped guest's packet out sent back too");
-    let hop_known = crate::abi::arp_table().and_then(|a| a.lookup(ETH0.route_ip(dst))).is_some();
+    let hop_known = crate::abi::arp_table().and_then(|a| a.lookup(&ETH0.as_nic(), ETH0.route_ip(dst))).is_some();
     if !hop_known || ETH0.refuse.load(std::sync::atomic::Ordering::Relaxed) {
         invariant!(sent.is_empty(), "out with no next hop known");
         return;

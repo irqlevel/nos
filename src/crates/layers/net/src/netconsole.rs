@@ -633,7 +633,7 @@ impl Netconsole {
             None => return,
         };
         let dst_ip = self.dst_ip.load(Ordering::Relaxed);
-        let dst_mac = match arp::link_mac(&nic, dst_ip).or_else(|| arp.known(nic.route_ip(dst_ip))) {
+        let dst_mac = match arp::link_mac(&nic, dst_ip).or_else(|| arp.known(&nic, nic.route_ip(dst_ip))) {
             Some(mac) => mac,
             None => return,
         };

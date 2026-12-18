@@ -15,6 +15,7 @@ mod netconsole;
 mod sftp;
 mod ssh;
 mod stack;
+mod streams;
 mod tcp;
 mod terminal;
 mod tls_client;
@@ -26,6 +27,9 @@ use crate::Target;
 pub static ALL: &[Target] = &[
     Target { name: "stack", run: stack::stack, max_len: 4096, gate: 5000 },
     Target { name: "tcp", run: tcp::tcp, max_len: 4096, gate: 2000 },
+    Target { name: "tcp_stream", run: streams::stream, max_len: 8, gate: 1 },
+    Target { name: "neighbors", run: streams::neighbors, max_len: 8, gate: 1 },
+    Target { name: "http_stream", run: http::stream, max_len: 8, gate: 1 },
     Target { name: "http", run: http::http, max_len: 2048, gate: 5000 },
     Target { name: "https", run: http::https, max_len: 2048, gate: 3000 },
     Target { name: "dns", run: dns::dns, max_len: 1024, gate: 500 },

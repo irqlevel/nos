@@ -10,7 +10,7 @@
 
 use alloc::vec::Vec;
 
-use crate::nic::Nic;
+use crate::device::DEVICES;
 use kcore::klog;
 use tls::TlsStream;
 
@@ -68,6 +68,8 @@ pub enum Failure {
     Url,
     /// Its host has no address the resolver found.
     Resolve,
+    /// No interface through which to reach it.
+    NoDevice,
     /// No connection to it.
     Connect,
     /// The TLS handshake was refused: a certificate that did not verify,
@@ -740,7 +742,7 @@ fn recv_response(
 
 /// One request and its answer, over a connection this opens and closes.
 fn exchange(
-    nic: &Nic, url: &[u8], sink: &mut dyn Sink, resp: &mut Response,
+    url: &[u8], sink: &mut dyn Sink, resp: &mut Response,
     location: &mut [u8; MAX_URL_LEN],
 ) -> usize {
     let parsed = match parse_url(url) {
@@ -761,9 +763,15 @@ fn exchange(
         }
     };
 
+    /* A redirect may leave through a different interface. Select the
+     * route for this hop once its destination address is known. */
+    let Some(dev) = DEVICES.route(ip) else {
+        resp.failure = Failure::NoDevice;
+        return 0;
+    };
     /* A body may be gigabytes: a window of 8 KiB a round trip would take
      * hours over one */
-    let conn = match TCP.connect(nic, ip, parsed.port, 0, Receive::Bulk) {
+    let conn = match TCP.connect(&dev.as_nic(), ip, parsed.port, 0, Receive::Bulk) {
         Some(conn) => conn,
         None => {
             klog!(0, "http: the connection could not be made");
@@ -816,7 +824,7 @@ fn exchange(
 /// comes back in `last_location` is the target of a redirect that was not
 /// followed -- one that does not lead to http, or one too many.
 pub fn get_with_location(
-    nic: &Nic, url: &[u8], sink: &mut dyn Sink, last_location: &mut [u8],
+    url: &[u8], sink: &mut dyn Sink, last_location: &mut [u8],
 ) -> Response {
     let mut resp = Response::new();
 
@@ -835,7 +843,7 @@ pub fn get_with_location(
 
     for attempt in 0..=MAX_REDIRECTS {
         resp = Response::new();
-        let redirect_len = exchange(nic, &current[..current_len], &mut *sink,
+        let redirect_len = exchange(&current[..current_len], &mut *sink,
             &mut resp, &mut location);
 
         if resp.ok == 0 || !resp.is_redirect(redirect_len) {

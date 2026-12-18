@@ -552,6 +552,12 @@ impl Device {
         self.gw.store(gw, Ordering::Release);
     }
 
+    /// Both ends of a /31 are hosts, and a /32 has no directed broadcast.
+    pub(crate) fn subnet_broadcast(&self, addr: u32) -> bool {
+        let (mine, mask) = (self.ip(), self.mask());
+        mine != 0 && mask != 0 && mask.count_zeros() >= 2 && addr == (mine | !mask)
+    }
+
     /// What to ask ARP for to reach `dst`: the gateway of an additional
     /// route through this device, else its gateway when `dst` is off the
     /// subnet, and `dst` itself when it is on it.
@@ -1081,17 +1087,15 @@ impl Device {
         }
 
         let (src, dst) = (ip::src(packet), ip::dst(packet));
-        let (mine, mask) = (self.ip(), self.mask());
-        let link_broadcast = |addr: u32| mask != 0 && mine != 0 && addr == mine | !mask;
         let nobodys = src == 0 || src >> 24 == 127 || src >= 0xE000_0000;
-        if nobodys || link_broadcast(src) || DEVICES.is_local(src) {
+        if nobodys || self.subnet_broadcast(src) || DEVICES.is_local(src) {
             return false;
         }
 
-        if dst == 0xFFFF_FFFF || link_broadcast(dst) || DEVICES.is_local(dst) {
+        if dst == 0xFFFF_FFFF || self.subnet_broadcast(dst) || DEVICES.is_local(dst) {
             return true;
         }
-        mine == 0 && ip::protocol(packet) == IP_PROTO_UDP && total >= ihl + UDP_HDR_LEN
+        self.ip() == 0 && ip::protocol(packet) == IP_PROTO_UDP && total >= ihl + UDP_HDR_LEN
             && udp::dst_port(&packet[ihl..]) == crate::dhcp::CLIENT_PORT
     }
 }
