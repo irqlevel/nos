@@ -647,6 +647,13 @@ impl State {
             }
             None => (false, None, None, false),
         };
+        if n == net::tcp::RECV_ERROR {
+            invariant!(tainted || self.links[k].fragile || silent || reset.is_some(),
+                       "connection {}'s receive failed on an intact stream", k);
+            invariant!(self.slot(k).is_some_and(|c| c.state == net::tcp::State::Closed),
+                       "connection {}'s receive failed while still open", k);
+            return;
+        }
         let l = &mut self.links[k];
         invariant!(n >= 0 || n == net::tcp::RECV_TIMEOUT, "recv answered {}", n);
         if n > 0 {
@@ -663,8 +670,7 @@ impl State {
             }
             l.got += n as u64;
         } else if n == 0 {
-            /* The end of the stream: where the peer ended it -- or the
-             * connection gone, reset or given up on. */
+            /* A clean end of stream must agree with the peer's FIN. */
             l.eof = true;
             if !tainted && !l.fragile && !silent && reset.is_none() {
                 match peer_fin {

@@ -185,7 +185,7 @@ pub mod abi {
 
     /// ARP as NAT asks it: the hops it knows, and the ones it was asked for.
     pub struct Arp {
-        pub(crate) known: Mutex<HashMap<u32, Mac>>,
+        pub(crate) known: Mutex<HashMap<(usize, u32), Mac>>,
         pub(crate) asked: Mutex<Vec<u32>>,
         /// The public addresses NAT said were at the outer device, as it
         /// mapped them (`announce`).
@@ -196,14 +196,14 @@ pub mod abi {
         pub fn announce(&self, _nic: &crate::nic::Nic, ip: u32) {
             super::locked(&self.announced).push(ip);
         }
-        pub fn lookup(&self, ip: u32) -> Option<Mac> {
-            super::locked(&self.known).get(&ip).copied()
+        pub fn lookup(&self, nic: &crate::nic::Nic, ip: u32) -> Option<Mac> {
+            super::locked(&self.known).get(&(nic.dev.handle(), ip)).copied()
         }
         pub fn ask(&self, _nic: &crate::nic::Nic, ip: u32) {
             super::locked(&self.asked).push(ip);
         }
         pub fn lookup_or_ask(&self, nic: &crate::nic::Nic, ip: u32) -> Option<Mac> {
-            let hit = self.lookup(ip);
+            let hit = self.lookup(nic, ip);
             if hit.is_none() {
                 self.ask(nic, ip);
             }
@@ -846,6 +846,6 @@ pub fn reset() {
 /// ARP told `ip` is at `mac`.
 pub fn arp_learn(ip: u32, mac: Mac) {
     if let Some(arp) = abi::arp_table() {
-        locked(&arp.known).insert(ip, mac);
+        locked(&arp.known).insert((device::ETH0.handle(), ip), mac);
     }
 }

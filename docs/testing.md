@@ -2113,6 +2113,14 @@ own, TCP's flags in combinations that mean something. The targets:
   from its own device alone, so no SYN-ACK may go out to it on either wire
   (the first input of the control run with the device left out of the
   listener's lookup got one);
+- `tcp_stream` checks data and FIN on the final handshake ACK and a FIN
+  received ahead of a gap, including across sequence wrap. It checks that
+  buffered bytes precede the error on reset, ICMP failure and timeout.
+- `neighbors` checks both directions of a /31, distinct MAC addresses
+  for the same IP on two interfaces, and next-hop changes on an open TCP
+  connection, including retransmissions.
+- `http_stream` checks that a reset cuts a close-delimited response short
+  and that wget follows a redirect from eth0 to a destination on eth1.
 - `http` and `https`: the HTTP client fetching through chains of redirects
   from a server that answers well -- whose result is then known exactly --
   or to break it: numbers longer than any field, chunk sizes of every

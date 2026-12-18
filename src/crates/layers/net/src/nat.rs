@@ -757,7 +757,7 @@ impl Nat {
             let dns = crate::dns::upstream();
             let dns_hop = if dns != 0 && on_subnet(outer, dns) { dns } else { 0 };
             for hop in [outer.gw(), dns_hop] {
-                if hop != 0 && arp.lookup(hop).is_none() {
+                if hop != 0 && arp.lookup(&outer.as_nic(), hop).is_none() {
                     arp.ask(&outer.as_nic(), hop);
                 }
             }

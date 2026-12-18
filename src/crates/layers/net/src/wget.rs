@@ -277,14 +277,13 @@ pub fn wget(args: &str, out: &mut Output) {
         return;
     }
 
-    let dev = match DEVICES.default_device() {
-        Some(dev) => dev,
-        None => { let _ = writeln!(out, "no default network device"); return; }
-    };
-    let nic = dev.as_nic();
+    if DEVICES.count() == 0 {
+        let _ = writeln!(out, "no network device");
+        return;
+    }
 
     if !path.is_empty() {
-        to_file(&nic, url, path, out);
+        to_file(url, path, out);
         return;
     }
 
@@ -293,7 +292,7 @@ pub fn wget(args: &str, out: &mut Output) {
     let mut location = [0u8; MAX_LOCATION];
     let resp = {
         let mut sink = MemSink { body: &mut body };
-        http::get_with_location(&nic, url.as_bytes(), &mut sink, &mut location)
+        http::get_with_location(url.as_bytes(), &mut sink, &mut location)
     };
 
     if resp.ok == 0 {
@@ -333,7 +332,7 @@ struct Download {
 
 /// `url`'s answer streamed into `file`, told to `watch` as it comes -- or
 /// None out of memory.
-fn download(nic: &crate::nic::Nic, url: &str, file: &Open<'static>, watch: &mut dyn Watch) -> Option<Download> {
+fn download(url: &str, file: &Open<'static>, watch: &mut dyn Watch) -> Option<Download> {
     let mut buf = alloc::vec::Vec::new();
     buf.try_reserve_exact(WRITE_BUF).ok()?;
     buf.resize(WRITE_BUF, 0);
@@ -343,7 +342,7 @@ fn download(nic: &crate::nic::Nic, url: &str, file: &Open<'static>, watch: &mut 
     let mut sink = FileSink {
         file, watch, buf: buf.into_boxed_slice(), used: 0, written: 0, length: 0, started, stopped: false,
     };
-    let resp = http::get_with_location(nic, url.as_bytes(), &mut sink, &mut location);
+    let resp = http::get_with_location(url.as_bytes(), &mut sink, &mut location);
     /* What a stopped download had buffered is not wanted: the file goes. */
     let flushed = !sink.stopped && sink.flush();
     Some(Download { resp, location, written: sink.written, flushed, stopped: sink.stopped,
@@ -351,7 +350,7 @@ fn download(nic: &crate::nic::Nic, url: &str, file: &Open<'static>, watch: &mut 
 }
 
 /// Downloads to a file, streaming. Says why on the way out when it fails.
-fn to_file(nic: &crate::nic::Nic, url: &str, path: &str, out: &mut Output) {
+fn to_file(url: &str, path: &str, out: &mut Output) {
     /* A file to write from the beginning, made if it is missing and emptied
      * if it is not -- through the filesystem layer itself: this crate is in
      * the kernel image with it. */
@@ -364,7 +363,7 @@ fn to_file(nic: &crate::nic::Nic, url: &str, path: &str, out: &mut Output) {
         None => { let _ = writeln!(out, "wget: cannot open {} for writing", path); return; }
     };
 
-    let got = download(nic, url, &file, &mut Printed { out: &mut *out, who: "wget", reported: None });
+    let got = download(url, &file, &mut Printed { out: &mut *out, who: "wget", reported: None });
     let Some(got) = got else {
         let _ = writeln!(out, "wget: out of memory");
         return;
@@ -438,6 +437,7 @@ impl From<http::Failure> for Fetch {
         match f {
             http::Failure::Url | http::Failure::None => Fetch::Url,
             http::Failure::Resolve => Fetch::Resolve,
+            http::Failure::NoDevice => Fetch::NoDevice,
             http::Failure::Connect => Fetch::Connect,
             http::Failure::Tls => Fetch::Tls,
             http::Failure::Answer => Fetch::Answer,
@@ -456,8 +456,9 @@ pub fn fetch(url: &str, path: &str, progress: &mut dyn FnMut(u64, u64) -> bool) 
     if url.is_empty() || url.len() >= MAX_URL_LEN {
         return Err(Fetch::Url);
     }
-    let dev = DEVICES.default_device().ok_or(Fetch::NoDevice)?;
-    let nic = dev.as_nic();
+    if DEVICES.count() == 0 {
+        return Err(Fetch::NoDevice);
+    }
     let vfs = fs::vfs_instance().ok_or(Fetch::Create)?;
     if path.is_empty() || path.len() >= MAX_PATH {
         return Err(Fetch::Create);
@@ -475,7 +476,7 @@ pub fn fetch(url: &str, path: &str, progress: &mut dyn FnMut(u64, u64) -> bool) 
         return Err(Fetch::Create);
     };
 
-    let got = download(&nic, url, &file, &mut Handed { progress });
+    let got = download(url, &file, &mut Handed { progress });
     /* Closed before it may be removed. */
     drop(file);
     let result = match got {

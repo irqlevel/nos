@@ -40,6 +40,11 @@ pub(crate) fn arp_table() -> Option<&'static ArpTable> {
     }
 }
 
+/// A lookup from under a connection lock must never create the table.
+pub(crate) fn arp_if_made() -> Option<&'static ArpTable> {
+    ARP.get()
+}
+
 pub(crate) fn icmp() -> Option<&'static Icmp> {
     match ICMP.get_or_try_init(|| Icmp::new().map(Box::new)) {
         Some(icmp) => Some(icmp),
@@ -265,7 +270,7 @@ pub unsafe extern "C" fn kernel_tcp_send_timeout(
     TCP.send(conn, unsafe { core::slice::from_raw_parts(buf, len) }, timeout_ms)
 }
 
-/// The byte count, 0 at end of stream, -1 on a bad argument, -2 on a timeout.
+/// The byte count, 0 at EOF, -1 on error (including a reset), -2 on timeout.
 ///
 /// # Safety
 /// `conn` came from a listen, accept or connect, and `buf` takes `len` bytes.

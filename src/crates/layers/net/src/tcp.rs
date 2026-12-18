@@ -164,6 +164,9 @@ const _: () = assert!(BULK_SIZES[BULK_SIZES.len() - 1] > u16::MAX as usize);
 /// sent twice.
 const MAX_OOO: usize = 32;
 
+/// Consecutive retransmission timeouts before probing the next hop.
+const ARP_RETRY_AFTER: u32 = 2;
+
 /// The segments a connection keeps track of in flight (`Sent`): its own
 /// 8 KiB's, in the slot -- an eighth of a KiB a segment, so that small
 /// writes still fill the buffer -- and a bulk send buffer's, one for every
@@ -1083,6 +1086,7 @@ struct Inner {
     remote_port: u16,
     nic: Option<Nic>,
     peer_mac: Mac,
+    arp_revision: u64,
 
     state: State,
 
@@ -1124,6 +1128,8 @@ struct Inner {
     /// in sequence numbers, each in the receive buffer where it belongs
     ooo: [(u32, u32); MAX_OOO],
     ooo_len: usize,
+    /// Sequence number of a FIN awaiting the bytes that precede it.
+    pending_fin: Option<u32>,
 
     /* Congestion control (RFC 5681, RFC 6582) */
     /// How much may be in flight, the peer's window aside
@@ -1199,8 +1205,6 @@ struct Inner {
     oow_ack_at: u64,
 
     need_cleanup: bool,
-    /// Our FIN has been acknowledged
-    fin_acked: bool,
     /// An application still holds this: the cleanup timer must not recycle
     /// the slot until `close` gives it up
     owned_by_app: bool,
@@ -1213,7 +1217,7 @@ impl Inner {
         Inner {
             slot: 0,
             local_ip: 0, local_port: 0, remote_ip: 0, remote_port: 0,
-            nic: None, peer_mac: [0; 6],
+            nic: None, peer_mac: [0; 6], arp_revision: 0,
             state: State::Free,
             snd_una: 0, snd_nxt: 0, snd_wnd: 0, snd_wl1: 0, snd_wl2: 0,
             rcv_nxt: 0, rcv_wnd: RECV_BUF as u32, advertised_wnd: RECV_BUF as u32, rcv_adv: 0,
@@ -1221,7 +1225,7 @@ impl Inner {
             rcv_wscale: 0, snd_wscale: 0, wscale_offer: None, max_snd_wnd: 0,
             send_buf: Ring::new(),
             recv_buf: Ring::new(),
-            ooo: [(0, 0); MAX_OOO], ooo_len: 0,
+            ooo: [(0, 0); MAX_OOO], ooo_len: 0, pending_fin: None,
             cwnd: IW_BYTES, ssthresh: u32::MAX, dup_acks: 0, recovery: Recovery::None, recover: 0, retx_nxt: 0,
             bulk_wanted: false,
             sack_ok: false, dsack: None, sent: Sent::new(), rack: Rack::new(), probe: None, undo: None,
@@ -1230,7 +1234,7 @@ impl Inner {
             min_rto_ms: MIN_RTO_MS,
             retransmit_at: Deadline::NONE, retransmit_count: 0, srtt_us: 0, rttvar_us: 0, rtt_seq: 0, rtt_sent_ns: 0,
             stalled_since_ms: 0, opened_ms: 0, time_wait_at: 0, persist_at: 0, oow_ack_at: 0,
-            need_cleanup: false, fin_acked: false, owned_by_app: false,
+            need_cleanup: false, owned_by_app: false,
             accepted: false,
         }
     }
@@ -1332,6 +1336,7 @@ impl Inner {
         self.remote_port = 0;
         self.nic = None;
         self.peer_mac = [0; 6];
+        self.arp_revision = 0;
         self.state = State::Free;
         self.snd_una = 0;
         self.snd_nxt = 0;
@@ -1356,6 +1361,7 @@ impl Inner {
         self.send_buf.reset();
         self.recv_buf.reset();
         self.ooo_len = 0;
+        self.pending_fin = None;
         assert!(self.sent.big.is_none(), "tcp: a slot handed out again with its segment table");
         self.sent.clear();
         self.sack_ok = false;
@@ -1387,7 +1393,6 @@ impl Inner {
         self.persist_at = 0;
         self.oow_ack_at = 0;
         self.need_cleanup = false;
-        self.fin_acked = false;
         self.owned_by_app = false;
         self.accepted = false;
     }
@@ -2131,6 +2136,19 @@ impl Tcp {
             None => return,
         };
         let bytes = frame.data_raw_mut(frame_len);
+        /* An ARP update also applies to connections already open. Read
+         * the revision before looking up so a concurrent change cannot be
+         * missed. A cache miss keeps the last usable address, including
+         * the one the peer's SYN arrived from on a passive open. */
+        if let Some(arp) = abi::arp_if_made() {
+            let revision = arp.revision();
+            if revision != inner.arp_revision {
+                if let Some(mac) = arp.lookup_since(&nic, nic.route_ip(inner.remote_ip), inner.arp_revision) {
+                    inner.peer_mac = mac;
+                }
+                inner.arp_revision = revision;
+            }
+        }
         eth::write(&mut *bytes, &inner.peer_mac, &nic.mac(), ETH_TYPE_IP);
         ip::write(&mut bytes[ETH_HDR_LEN..], IP_PROTO_TCP,
             inner.local_ip, inner.remote_ip, tcp_len, 0);
@@ -2831,13 +2849,9 @@ impl Tcp {
         }
     }
 
-    /// A segment's data into the receive buffer, and the acknowledgement it
-    /// requires. In order, it is taken -- and with it whatever had come
-    /// ahead of it and now joins up; ahead of a hole, it is kept where it
-    /// belongs for when the hole fills, and the acknowledgement is a
-    /// duplicate, which is what has the peer send the hole again (RFC 5681
-    /// 4.2). Shared by ESTABLISHED and the FIN-WAIT states, because the peer
-    /// may keep sending after our FIN (RFC 793 half-close).
+    /// In-order data joins whatever was buffered just ahead of it. Data
+    /// past a hole stays in place until the missing bytes arrive. The
+    /// caller acknowledges both data and FIN together.
     fn process_payload(&'static self, conn: &Conn, inner: &mut Inner, seq: u32,
         payload: &[u8])
     {
@@ -2857,6 +2871,12 @@ impl Tcp {
             seq = inner.rcv_nxt;
         }
 
+        /* A retransmission may cover the last hole and more. Never
+         * commit or selectively acknowledge data past a FIN we kept. */
+        if let Some(end) = inner.pending_fin {
+            let left = end.wrapping_sub(inner.rcv_nxt).saturating_sub(seq.wrapping_sub(inner.rcv_nxt));
+            data = &data[..data.len().min(left as usize)];
+        }
         if !data.is_empty() {
             /* Not before RCV.NXT now, and in the window: a small number */
             let offset = seq.wrapping_sub(inner.rcv_nxt) as usize;
@@ -2887,8 +2907,47 @@ impl Tcp {
             }
             inner.rcv_wnd = inner.recv_buf.free() as u32;
         }
+    }
 
-        self.send_ack(inner);
+    /// Receive the stream after processing this segment's ACK, including
+    /// on the segment completing the handshake. A FIN consumes a sequence
+    /// number only once all data up to it has been taken in. A hole can
+    /// close in a later segment with no FIN of its own.
+    fn receive_stream(&'static self, conn: &Conn, inner: &mut Inner, seq: u32,
+        payload: &[u8], flags: u8, now: u64)
+    {
+        if flags & seg::FIN != 0 && inner.pending_fin.is_none() {
+            let end = seq.wrapping_add(payload.len() as u32);
+            /* Never queue an end beyond our buffer or before data already
+             * kept. A FIN right after the last byte needs no buffer space. */
+            if end.wrapping_sub(inner.rcv_nxt) <= inner.rcv_wnd
+                && inner.ooo[..inner.ooo_len].iter().all(|&(_, e)| before_eq(e, end))
+            {
+                inner.pending_fin = Some(end);
+            }
+        }
+        if !payload.is_empty() {
+            self.process_payload(conn, inner, seq, payload);
+        }
+        if inner.pending_fin == Some(inner.rcv_nxt) {
+            inner.pending_fin = None;
+            inner.rcv_nxt = inner.rcv_nxt.wrapping_add(1);
+            match inner.state {
+                State::Established => {
+                    inner.state = State::CloseWait;
+                    conn.ready();
+                }
+                State::FinWait1 => inner.state = State::Closing,
+                State::FinWait2 => {
+                    inner.state = State::TimeWait;
+                    inner.time_wait_at = now + TIME_WAIT_MS;
+                }
+                _ => unreachable!("TCP stream received after close"),
+            }
+        }
+        if !payload.is_empty() || flags & (seg::SYN | seg::FIN) != 0 {
+            self.send_ack(inner);
+        }
     }
 
     /// `len` bytes at `seq` the buffer had no room for: as many of them as
@@ -3604,6 +3663,7 @@ impl Tcp {
             }
 
             inner.state = State::Closed;
+            inner.disarm();
             conn.conn_ready.store(true, Ordering::Release);
             conn.ready();
             return (Event::Rst, TcpVerdict::Reset);
@@ -3710,14 +3770,18 @@ impl Tcp {
                     inner.disarm();
                     start_congestion(inner);
 
-                    self.send_ack(inner);
+                    self.receive_stream(conn, inner, seq.wrapping_add(1), payload, flags, now);
                     conn.conn_ready.store(true, Ordering::Release);
                     return (Event::Connected, TcpVerdict::Taken);
                 }
             }
 
             State::SynReceived => {
-                if flags & seg::ACK_FLAG != 0 && ack == inner.snd_nxt {
+                if flags & (seg::SYN | seg::ACK_FLAG) == seg::ACK_FLAG && ack == inner.snd_nxt {
+                    if !acceptable(inner, seq, len + (flags & seg::FIN != 0) as u32) {
+                        self.challenge(inner, now);
+                        return (Event::None, TcpVerdict::Outside);
+                    }
                     inner.snd_una = ack;
                     inner.snd_wnd = (wnd as u32) << inner.snd_wscale;
                     inner.max_snd_wnd = inner.max_snd_wnd.max(inner.snd_wnd);
@@ -3727,75 +3791,24 @@ impl Tcp {
                     inner.rto_ms = rtt_rto(inner);
                     inner.disarm();
                     start_congestion(inner);
+                    self.receive_stream(conn, inner, seq, payload, flags, now);
                     conn.conn_ready.store(true, Ordering::Release);
                     return (Event::Accepted, TcpVerdict::Taken);
                 }
             }
 
-            State::Established => {
-                if flags & seg::ACK_FLAG != 0 {
+            State::Established | State::FinWait1 | State::FinWait2 => {
+                if inner.state != State::FinWait2 && flags & seg::ACK_FLAG != 0 {
                     self.process_ack(inner, seq, ack, wnd, now, pure, sacks);
-                }
-                if !payload.is_empty() {
-                    self.process_payload(conn, inner, seq, payload);
-                }
-
-                /* A FIN in order: the peer is done sending */
-                if flags & seg::FIN != 0 && seq.wrapping_add(len) == inner.rcv_nxt {
-                    inner.rcv_nxt = seq.wrapping_add(len).wrapping_add(1);
-                    inner.state = State::CloseWait;
-                    /* Wake a reader so it sees the end of the stream */
-                    conn.ready();
-                    self.send_ack(inner);
-                }
-            }
-
-            State::FinWait1 => {
-                /* Drain what the peer acknowledged alongside (or before) our
-                 * FIN, so the retransmit timer stops resending stale bytes
-                 * and our FIN can be acknowledged once everything is. */
-                if flags & seg::ACK_FLAG != 0 {
-                    self.process_ack(inner, seq, ack, wnd, now, pure, sacks);
-                    if inner.snd_una == inner.snd_nxt {
-                        inner.fin_acked = true;
+                    if inner.state == State::FinWait1 && inner.snd_una == inner.snd_nxt {
+                        /* Ours is acknowledged. Bound the wait for the
+                         * peer's FIN, which may be in this very segment. */
+                        inner.state = State::FinWait2;
+                        inner.disarm();
+                        inner.time_wait_at = now + FIN_WAIT2_TIMEOUT_MS;
                     }
                 }
-                if !payload.is_empty() {
-                    self.process_payload(conn, inner, seq, payload);
-                }
-
-                if flags & seg::FIN != 0 && seq.wrapping_add(len) == inner.rcv_nxt {
-                    inner.rcv_nxt = seq.wrapping_add(len).wrapping_add(1);
-                    self.send_ack(inner);
-
-                    if inner.fin_acked {
-                        inner.state = State::TimeWait;
-                        inner.time_wait_at = now + TIME_WAIT_MS;
-                    } else {
-                        /* Both closed at once: they sent a FIN without
-                         * acknowledging ours */
-                        inner.state = State::Closing;
-                    }
-                } else if inner.fin_acked {
-                    /* Ours is acknowledged, theirs has not come. RFC 1122
-                     * 4.2.2.20 wants a timer here: a peer that never sends
-                     * its FIN must not pin the slot for good. */
-                    inner.state = State::FinWait2;
-                    inner.disarm();
-                    inner.time_wait_at = now + FIN_WAIT2_TIMEOUT_MS;
-                }
-            }
-
-            State::FinWait2 => {
-                if !payload.is_empty() {
-                    self.process_payload(conn, inner, seq, payload);
-                }
-                if flags & seg::FIN != 0 && seq.wrapping_add(len) == inner.rcv_nxt {
-                    inner.rcv_nxt = seq.wrapping_add(len).wrapping_add(1);
-                    self.send_ack(inner);
-                    inner.state = State::TimeWait;
-                    inner.time_wait_at = now + TIME_WAIT_MS;
-                }
+                self.receive_stream(conn, inner, seq, payload, flags, now);
             }
 
             State::Closing => {
@@ -4044,6 +4057,7 @@ impl Tcp {
             inner.sack_ok = seg::sack_permitted(segment);
             /* Where the frame came from: no resolution needed */
             inner.peer_mac = peer_mac;
+            inner.arp_revision = abi::arp_if_made().map_or(0, |arp| arp.revision());
             /* A bulk listener's connection scales its window when the
              * peer's SYN offers to -- by the shift its largest buffer
              * needs, which `accept` gives it -- and neither end does
@@ -4762,8 +4776,8 @@ impl Tcp {
         sent as isize
     }
 
-    /// What has arrived. 0 at the end of the stream, RECV_TIMEOUT once the
-    /// timeout passes with the buffer still empty.
+    /// Buffered data first, then 0 for a FIN or -1 for a broken connection.
+    /// RECV_TIMEOUT once the timeout passes with the buffer still empty.
     pub fn recv(&'static self, conn: &'static Conn, buf: &mut [u8], timeout_ms: u64)
         -> isize
     {
@@ -4802,14 +4816,17 @@ impl Tcp {
                 return got as isize;
             }
 
-            let closing = matches!(inner.state, State::CloseWait | State::Closed
-                | State::TimeWait | State::LastAck | State::Closing);
+            /* While the reader owns the slot a FIN leaves it in CLOSE-WAIT.
+             * CLOSED means reset, a hard ICMP error or retransmits given up.
+             * A close-delimited response must not end successfully on one. */
+            match inner.state {
+                State::Closed => return RECV_ERROR,
+                State::CloseWait | State::TimeWait | State::LastAck | State::Closing => return 0,
+                _ => {}
+            }
             let who = (inner.slot, inner.local_port, inner.remote_port);
             drop(inner);
 
-            if closing {
-                return 0;
-            }
             /* A wake: back to the caller, who has something else to do */
             if conn.kicked.swap(false, Ordering::AcqRel) {
                 return RECV_TIMEOUT;
@@ -4977,7 +4994,6 @@ impl Tcp {
         match inner.state {
             State::Established | State::SynReceived => {
                 inner.state = State::FinWait1;
-                inner.fin_acked = false;
                 self.send_segment(&mut inner, seg::FIN | seg::ACK_FLAG, &[], Some(TcpWhy::Close));
                 inner.snd_nxt = inner.snd_nxt.wrapping_add(1);
                 inner.retransmit_in_rto(now_ms(), &self.timer);
@@ -5104,6 +5120,7 @@ impl Tcp {
                 continue;
             }
 
+            let mut refresh = None;
             /* An early deadline come before the timeout's -- RACK's wait,
              * a loss probe -- is no timeout: nothing backs off, and no try
              * counts towards giving up */
@@ -5172,6 +5189,11 @@ impl Tcp {
                             local, remote, state.name(), count);
                         continue;
                     }
+                    /* A lost announcement must not pin the old Ethernet
+                     * address for the rest of this connection. */
+                    if inner.retransmit_count >= ARP_RETRY_AFTER {
+                        refresh = inner.nic.map(|nic| (nic, inner.remote_ip));
+                    }
                     inner.rto_ms = (inner.rto_ms * 2).min(MAX_RTO_MS);
                 }
                 inner.retransmit_in_rto(now, &self.timer);
@@ -5205,6 +5227,12 @@ impl Tcp {
 
             if inner.retransmit_at.is_set() {
                 earliest = earliest.min(inner.retransmit_at.at());
+            }
+            drop(inner);
+            if let Some((nic, dst)) = refresh {
+                if let Some(arp) = abi::arp_table() {
+                    arp.refresh(&nic, nic.route_ip(dst));
+                }
             }
         }
         if earliest != u64::MAX {

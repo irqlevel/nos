@@ -1,0 +1,236 @@
+//! Fixed TCP receive and neighbour cases. Control exactly which segment
+//! carries each byte, including the ACK completing a passive open.
+
+use crate::machine::{nic, sched, ETH0_MAC};
+use crate::world::check::ipv4_parts;
+use crate::world::frames::{self, Ip, Sum};
+use crate::world::{Link, Net, Peers, World, ETH0_IP, GW_IP, GW_MAC, MASK};
+use crate::Input;
+use net::tcp::{Conn, State, RECV_ERROR, TCP};
+use netwire::{eth, tcp as seg, IP_PROTO_TCP};
+
+const SEC: u64 = 1_000_000_000;
+const IP: u32 = 0x0A00_0264;
+const MAC: [u8; 6] = [2, 0, 0, 0, 0, 100];
+const PORT: u16 = 7001;
+const ACK: u8 = seg::ACK_FLAG;
+const FIN: u8 = ACK | seg::FIN;
+
+struct Client;
+
+impl Peers for Client {
+    fn on_frame(&mut self, _: &mut Net, _: &[u8]) {}
+}
+
+fn interface() -> net::Nic {
+    let dev = net::Nic::find("eth0").unwrap();
+    dev.set_ip(ETH0_IP);
+    dev.set_mask(MASK);
+    dev.set_gw(GW_IP);
+    dev
+}
+
+fn receive(w: &mut World<Client>, port: u16, seq: u32, ack: u32, flags: u8, bytes: &[u8]) {
+    let opts = if flags & seg::SYN != 0 { frames::mss(1460) } else { vec![] };
+    let s = frames::tcp(IP, ETH0_IP, port, PORT, seq, ack, flags, u16::MAX, &opts, bytes, Sum::Right);
+    w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &s));
+    w.pump();
+}
+
+/// The machine's first data sequence number.
+fn syn(w: &mut World<Client>, port: u16, first: u32) -> u32 {
+    receive(w, port, first.wrapping_sub(1), 0, seg::SYN, &[]);
+    let reply = ipv4_parts(w.net.sent.last().unwrap()).unwrap().l4;
+    assert_eq!(seg::flags(reply), seg::SYN | ACK);
+    assert_eq!(seg::ack(reply), first);
+    seg::seq(reply).wrapping_add(1)
+}
+
+fn state(conn: &'static Conn) -> State {
+    TCP.snapshot(TCP.slot_index(conn).unwrap()).unwrap().state
+}
+
+pub fn stream(_: &mut Input) {
+    let dev = interface();
+    let mut w = World::new(Link::perfect(), Client);
+    let listener = TCP.listen(&dev, PORT).unwrap();
+    let mut port = 30000;
+    for first in [1000u32, u32::MAX - 2] {
+        /* Finish the handshake with data, FIN or both. Neither must
+         * require a retransmission, even before accept. */
+        for (flags, data) in [(ACK, &b"hello"[..]), (FIN, &b""[..]), (FIN, &b"hello"[..])] {
+            port += 1;
+            let ack = syn(&mut w, port, first);
+            receive(&mut w, port, first, ack, flags, data);
+            let conn = TCP.accept(listener, 1).unwrap();
+            let reply = ipv4_parts(w.net.sent.last().unwrap()).unwrap().l4;
+            let closed = flags == FIN;
+            assert_eq!(seg::ack(reply), first.wrapping_add(data.len() as u32 + u32::from(closed)));
+            assert_eq!(state(conn), if closed { State::CloseWait } else { State::Established });
+            let mut buf = [0; 5];
+            if !data.is_empty() {
+                assert_eq!(TCP.recv(conn, &mut buf, 1), 5);
+                assert_eq!(buf, *b"hello");
+            }
+            if closed {
+                assert_eq!(TCP.recv(conn, &mut buf, 1), 0);
+            }
+            TCP.abort(conn);
+            w.pump();
+        }
+
+        /* A FIN by itself or on the last bytes arrives before the gap
+         * closes. Repeat it while waiting, then fill the gap without FIN. */
+        for tail in [&b""[..], &b"llo"[..]] {
+            port += 1;
+            let ack = syn(&mut w, port, first);
+            receive(&mut w, port, first, ack, ACK, &[]);
+            let conn = TCP.accept(listener, 1).unwrap();
+            let gap = 5 - tail.len();
+            for _ in 0..2 {
+                receive(&mut w, port, first.wrapping_add(gap as u32), ack, FIN, tail);
+                assert_eq!(state(conn), State::Established);
+                assert_eq!(seg::ack(ipv4_parts(w.net.sent.last().unwrap()).unwrap().l4), first);
+            }
+            receive(&mut w, port, first, ack, ACK, &b"hello"[..gap]);
+            assert_eq!(state(conn), State::CloseWait);
+            assert_eq!(seg::ack(ipv4_parts(w.net.sent.last().unwrap()).unwrap().l4), first.wrapping_add(6));
+            let mut buf = [0; 5];
+            assert_eq!(TCP.recv(conn, &mut buf, 1), 5);
+            assert_eq!(buf, *b"hello");
+            assert_eq!(TCP.recv(conn, &mut buf, 1), 0);
+            TCP.abort(conn);
+            w.pump();
+        }
+    }
+
+    /* A local close may intervene before the hole fills. Acknowledge
+     * our FIN either before or after the last missing bytes arrive. */
+    for ack_first in [false, true] {
+        port += 1;
+        let ack = syn(&mut w, port, 1000);
+        receive(&mut w, port, 1000, ack, ACK, &[]);
+        let conn = TCP.accept(listener, 1).unwrap();
+        receive(&mut w, port, 1002, ack, FIN, b"llo");
+        let slot = TCP.slot_index(conn).unwrap();
+        TCP.close(conn);
+        w.pump();
+        let fin_ack = ack.wrapping_add(1);
+        if ack_first {
+            receive(&mut w, port, 1000, fin_ack, ACK, &[]);
+            assert_eq!(TCP.snapshot(slot).unwrap().state, State::FinWait2);
+        }
+        receive(&mut w, port, 1000, if ack_first { fin_ack } else { ack }, ACK, b"he");
+        assert_eq!(seg::ack(ipv4_parts(w.net.sent.last().unwrap()).unwrap().l4), 1006);
+        if !ack_first {
+            assert_eq!(TCP.snapshot(slot).unwrap().state, State::Closing);
+            receive(&mut w, port, 1006, fin_ack, ACK, &[]);
+        }
+        assert_eq!(TCP.snapshot(slot).unwrap().state, State::TimeWait);
+    }
+
+    /* All three failure paths drain the bytes received before reporting
+     * the error. Only a peer's FIN should give a clean EOF. */
+    for failure in ["reset", "icmp", "timeout"] {
+        port += 1;
+        let ack = syn(&mut w, port, 1000);
+        receive(&mut w, port, 1000, ack, ACK, &[]);
+        let conn = TCP.accept(listener, 1).unwrap();
+        receive(&mut w, port, 1000, ack, ACK, b"hello");
+        assert_eq!(TCP.send(conn, b"reply", 1), 5);
+        w.pump();
+        match failure {
+            "reset" => receive(&mut w, port, 1005, ack, seg::RST, &[]),
+            "icmp" => TCP.on_icmp_unreachable(&dev, ETH0_IP, PORT, IP, port, ack),
+            _ => w.run_for(120 * SEC),
+        }
+        assert_eq!(state(conn), State::Closed);
+        let mut buf = [0; 5];
+        assert_eq!(TCP.recv(conn, &mut buf, 1), 5);
+        assert_eq!(buf, *b"hello");
+        assert_eq!(TCP.recv(conn, &mut buf, 1), RECV_ERROR, "{failure}");
+        TCP.close(conn);
+    }
+    TCP.close(listener);
+    w.run_for(SEC);
+    super::audit();
+}
+
+pub fn neighbors(_: &mut Input) {
+    let dev = interface();
+    let mut w = World::new(Link::perfect(), Client);
+    let listener = TCP.listen(&dev, PORT).unwrap();
+
+    /* A SYN across a /31 gets a SYN-ACK in either direction. */
+    let base = 0x0A00_0204;
+    dev.set_mask(0xFFFF_FFFE);
+    for (src, dst) in [(base, base + 1), (base + 1, base)] {
+        dev.set_ip(dst);
+        w.net.expect.ips = vec![dst];
+        let mark = w.net.sent.len();
+        let s = frames::tcp(src, dst, 30005, PORT, 999, 0, seg::SYN, u16::MAX, &[], &[], Sum::Right);
+        w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(src, dst, IP_PROTO_TCP), &s));
+        w.pump();
+        let reply = ipv4_parts(&w.net.sent[mark]).unwrap();
+        assert_eq!((reply.src, reply.dst, seg::flags(reply.l4)), (dst, src, seg::SYN | ACK));
+        w.run_for(4 * SEC);
+    }
+
+    dev.set_ip(ETH0_IP);
+    dev.set_mask(MASK);
+    w.net.expect.ips = vec![ETH0_IP];
+    let eth0 = kcore::net::Nic::find("eth0").unwrap();
+    let learn = |w: &mut World<Client>, mac| {
+        w.net.inject(frames::arp(ETH0_MAC, mac, netwire::ARP_OP_REPLY, mac, IP, ETH0_MAC, ETH0_IP));
+        w.pump();
+        assert_eq!(eth0.resolve(IP), Some(mac));
+    };
+    /* The SYN's address supersedes an older mapping. Learning some
+     * other neighbour must not switch the connection back to it. */
+    let stale = [2, 0, 0, 0, 3, 100];
+    learn(&mut w, stale);
+    let ack = syn(&mut w, 30006, 1000);
+    receive(&mut w, 30006, 1000, ack, ACK, &[]);
+    let conn = TCP.accept(listener, 1).unwrap();
+
+    w.net.inject(frames::arp(ETH0_MAC, GW_MAC, netwire::ARP_OP_REPLY, GW_MAC, GW_IP, ETH0_MAC, ETH0_IP));
+    w.pump();
+    receive(&mut w, 30006, 1000, ack, ACK, b"a");
+    assert_eq!(eth::dst(w.net.sent.last().unwrap()), MAC);
+
+    /* Updates matter for both new data and data already in flight. */
+    let moved = [2, 0, 0, 0, 2, 100];
+    learn(&mut w, moved);
+    assert_eq!(TCP.send(conn, b"hello", 100), 5);
+    w.pump();
+    assert_eq!(eth::dst(w.net.sent.last().unwrap()), moved);
+
+    /* Two independent links with the very same neighbour IP. */
+    let mac1 = [2, 0, 0, 0, 1, 200];
+    let other = [2, 0, 0, 0, 1, 100];
+    let dev1 = net::register("eth1", mac1, &nic::DRIVERS[1], (), ()).unwrap();
+    dev1.set_ip(ETH0_IP + 1);
+    dev1.set_mask(MASK);
+    let f = frames::arp(mac1, other, netwire::ARP_OP_REPLY, other, IP, mac1, ETH0_IP + 1);
+    nic::wire().inbound[1].push_back(f);
+    sched::softirq_raise(kcore::softirq::TYPE_NET_RX);
+    w.pump();
+    let eth1 = kcore::net::Nic::find("eth1").unwrap();
+    assert_eq!(eth1.resolve(IP), Some(other));
+    assert_eq!(eth0.resolve(IP), Some(moved));
+    learn(&mut w, MAC);
+    assert_eq!(eth1.resolve(IP), Some(other));
+    let mark = w.net.sent.len();
+    w.run_for(2 * SEC);
+    let retry = &w.net.sent[mark];
+    assert_eq!(eth::dst(retry), MAC);
+    let s = ipv4_parts(retry).unwrap().l4;
+    assert_eq!(&s[seg::header_len(s)..], b"hello");
+    w.run_for(2 * SEC);
+    assert!(w.net.sent[mark..].iter().any(|f| eth::ether_type(f) == netwire::ETH_TYPE_ARP
+        && netwire::arp::target_ip(&f[netwire::ETH_HDR_LEN..]) == IP));
+    TCP.abort(conn);
+    TCP.close(listener);
+    w.run_for(SEC);
+    super::audit();
+}

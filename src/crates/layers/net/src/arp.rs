@@ -60,13 +60,22 @@ const IPV4_LEN: u8 = 4;
 
 #[derive(Clone, Copy)]
 struct Entry {
+    device: usize,
     ip: u32,
     mac: Mac,
     made_ms: u64,
-    valid: bool,
+    revision: u64,
+}
+
+impl Entry {
+    fn matches(&self, nic: &Nic, ip: u32) -> bool {
+        self.revision != 0 && self.device == nic.slot() && self.ip == ip
+    }
 }
 
 pub struct ArpTable {
+    /// Lets TCP keep a next hop without taking the cache lock per packet.
+    revision: AtomicU64,
     cache: SpinLock<[Entry; CACHE_SIZE]>,
     /// When `lookup_or_ask` last sent a request.
     asked_ms: AtomicU64,
@@ -81,21 +90,33 @@ fn now_ms() -> u64 {
 impl ArpTable {
     pub fn new() -> Option<ArpTable> {
         Some(ArpTable {
+            revision: AtomicU64::new(0),
             cache: SpinLock::new(
-                [Entry { ip: 0, mac: [0; 6], made_ms: 0, valid: false }; CACHE_SIZE])?,
+                [Entry { device: 0, ip: 0, mac: [0; 6], made_ms: 0, revision: 0 }; CACHE_SIZE])?,
             asked_ms: AtomicU64::new(0),
             conflict_ms: AtomicU64::new(0),
         })
     }
 
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     /// The address of `ip`, if it is cached and has not expired. One that
     /// has is resolved again -- the answer puts it back in its place.
-    pub fn lookup(&self, ip: u32) -> Option<Mac> {
+    pub fn lookup(&self, nic: &Nic, ip: u32) -> Option<Mac> {
+        self.lookup_since(nic, ip, 0)
+    }
+
+    /// Ignore entries older than the address a SYN arrived from. A later
+    /// change to an unrelated entry must not restore a stale next hop.
+    pub(crate) fn lookup_since(&self, nic: &Nic, ip: u32, revision: u64) -> Option<Mac> {
         let cache = self.cache.lock();
         let now = now_ms();
 
         cache.iter()
-            .find(|entry| entry.valid && entry.ip == ip && now.saturating_sub(entry.made_ms) < TTL_MS)
+            .find(|entry| entry.matches(nic, ip) && entry.revision > revision
+                && now.saturating_sub(entry.made_ms) < TTL_MS)
             .map(|entry| entry.mac)
     }
 
@@ -104,9 +125,9 @@ impl ArpTable {
     /// report, which an entry five minutes old, the machine idle meanwhile,
     /// used to keep off the network altogether. The neighbour has seldom
     /// moved; sent to an address it left, the report is lost, as it was.
-    pub fn known(&self, ip: u32) -> Option<Mac> {
+    pub fn known(&self, nic: &Nic, ip: u32) -> Option<Mac> {
         let cache = self.cache.lock();
-        cache.iter().find(|entry| entry.valid && entry.ip == ip).map(|entry| entry.mac)
+        cache.iter().find(|entry| entry.matches(nic, ip)).map(|entry| entry.mac)
     }
 
     /// The address of `ip` from the cache, never waited for: for a sender
@@ -123,7 +144,7 @@ impl ArpTable {
         let now = now_ms();
         let (mac, ask) = {
             let cache = self.cache.lock();
-            match cache.iter().find(|entry| entry.valid && entry.ip == ip) {
+            match cache.iter().find(|entry| entry.matches(nic, ip)) {
                 Some(entry) => {
                     (Some(entry.mac), now.saturating_sub(entry.made_ms) >= TTL_MS - REFRESH_MS)
                 }
@@ -132,10 +153,18 @@ impl ArpTable {
         };
 
         /* The request goes out with no lock held */
-        if ask && self.may_ask(now) {
-            send(nic, ARP_OP_REQUEST, &MAC_BROADCAST, &[0; 6], ip);
+        if ask {
+            self.refresh(nic, ip);
         }
         mac
+    }
+
+    /// Ask again even before expiry when repeated retransmissions suggest
+    /// the next hop may have moved. Share the limit with forwarding.
+    pub(crate) fn refresh(&self, nic: &Nic, ip: u32) {
+        if wire::host_address(ip, 0) && self.may_ask(now_ms()) {
+            send(nic, ARP_OP_REQUEST, &MAC_BROADCAST, &[0; 6], ip);
+        }
     }
 
     /// A request for `ip`, now: for a sender that knows what it will want
@@ -155,33 +184,23 @@ impl ArpTable {
 
     /// What an ARP packet says of its sender: the entry it has is updated,
     /// and one is made only when `make`.
-    fn learn(&self, ip: u32, mac: &Mac, make: bool) {
+    fn learn(&self, nic: &Nic, ip: u32, mac: &Mac, make: bool) {
         let mut cache = self.cache.lock();
         let now = now_ms();
 
-        for entry in cache.iter_mut() {
-            if entry.valid && entry.ip == ip {
-                entry.mac = *mac;
-                entry.made_ms = now;
-                return;
+        /* The same IPv4 address on another link is a different neighbour.
+         * Refresh this link's entry, else use a free slot or the oldest. */
+        let slot = cache.iter().position(|entry| entry.matches(nic, ip)).or_else(|| {
+            if !make {
+                return None;
             }
-        }
-        if !make {
-            return;
-        }
-
-        for entry in cache.iter_mut() {
-            if !entry.valid {
-                *entry = Entry { ip, mac: *mac, made_ms: now, valid: true };
-                return;
-            }
-        }
-
-        /* Full: the entry heard from longest ago makes way -- one past its
-         * time before any that is not, and never the one a flow is using,
-         * which `lookup_or_ask` keeps fresh. */
-        if let Some(oldest) = cache.iter_mut().min_by_key(|entry| entry.made_ms) {
-            *oldest = Entry { ip, mac: *mac, made_ms: now, valid: true };
+            cache.iter().enumerate().min_by_key(|(_, entry)| entry.revision).map(|(i, _)| i)
+        });
+        if let Some(i) = slot {
+            /* The cache lock serializes writers. Zero marks a free slot. */
+            let revision = self.revision.load(Ordering::Relaxed).wrapping_add(1).max(1);
+            cache[i] = Entry { device: nic.slot(), ip, mac: *mac, made_ms: now, revision };
+            self.revision.store(revision, Ordering::Release);
         }
     }
 
@@ -227,7 +246,7 @@ impl ArpTable {
         let for_us = own != 0 && target == own;
         let as_public = !for_us && target != 0 && crate::nat::answers_for(nic, target);
         if sender_ip != 0 {
-            self.learn(sender_ip, &sender_mac, for_us || as_public);
+            self.learn(nic, sender_ip, &sender_mac, for_us || as_public);
         }
 
         /* The reply goes out with no lock held */
@@ -267,7 +286,7 @@ impl ArpTable {
         if !wire::host_address(ip, 0) {
             return None;
         }
-        if let Some(mac) = self.lookup(ip) {
+        if let Some(mac) = self.lookup(nic, ip) {
             return Some(mac);
         }
 
@@ -283,7 +302,7 @@ impl ArpTable {
              * half a minute for a host that is not there. */
             let deadline = now_ms() + TRY_MS;
             loop {
-                if let Some(mac) = self.lookup(ip) {
+                if let Some(mac) = self.lookup(nic, ip) {
                     return Some(mac);
                 }
                 if now_ms() >= deadline {
@@ -317,7 +336,7 @@ impl ArpTable {
 
         let mut at = 0;
         for entry in cache.iter() {
-            if entry.valid && at < out.len() {
+            if entry.revision != 0 && at < out.len() {
                 out[at] = (entry.ip, entry.mac);
                 at += 1;
             }
@@ -334,10 +353,7 @@ pub fn link_mac(nic: &Nic, dst: u32) -> Option<Mac> {
     const MULTICAST_PREFIX: [u8; 3] = [0x01, 0x00, 0x5E];
     const GROUP_BITS: u32 = 0x007F_FFFF;
 
-    let (ip, mask) = (nic.ip(), nic.mask());
-    if dst == u32::MAX
-        || (ip != 0 && mask.count_zeros() >= 2 && dst | mask == u32::MAX && dst & mask == ip & mask)
-    {
+    if dst == u32::MAX || nic.subnet_broadcast(dst) {
         return Some(MAC_BROADCAST);
     }
     if dst >> 28 == 0xE {
