@@ -189,6 +189,11 @@ SRAT and SLIT -- and requires the second node read from them, the free pages
 spread over both and `test_numa` passed ([NUMA](numa.md)); CI runs it after
 the plain one.
 
+CI boots the x86-64 smoke machine with both limits of `netframes=`.
+With 64 frames the first NIC can take every pooled frame for RX. With
+65536 the ring exceeds a single heap allocation. That boot sets `SMOKE_MIXED_NICS=1`
+to add an e1000e on `eth0` and require virtio-net to register as `eth1`.
+
 CI also boots x86-64 with `SMOKE_MACHINE=pc,hpet=off` and
 `SMOKE_CPU=qemu64,-tsc`, checking that the PIT alone keeps time for
 the scheduler checks. On arm64, `SMOKE_LOW_MMIO=1`

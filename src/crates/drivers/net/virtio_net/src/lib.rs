@@ -39,7 +39,7 @@ use net::{Frame, FrameQueue, NetDriver, RxQueue, TxQueue};
 use virtio::mmio::{MmioTransport, Slot};
 use virtio::{Buf, Queue, Transport, UsedWatch};
 
-/// eth0 … eth3
+/// How many virtio-net devices this driver can start.
 const MAX_DEVICES: usize = 4;
 
 const RX_QUEUE: u16 = 0;
@@ -433,6 +433,12 @@ fn start(transport: Box<dyn Transport>, source: IrqSource) -> bool {
         return false;
     }
 
+    let mut name_buf = [0u8; net::device::ETH_NAME_MAX];
+    let Some(name) = net::free_eth_name(&mut name_buf) else {
+        klog!(0, "virtio-net: no free network interface name");
+        return false;
+    };
+
     let features = match virtio::negotiate(transport.as_ref(), FEATURE_MAC) {
         Some(features) => features,
         None => {
@@ -488,11 +494,6 @@ fn start(transport: Box<dyn Transport>, source: IrqSource) -> bool {
     /* Two descriptors to a slot, so the ring holds half as many slots as it
      * has descriptors. */
     let slots = core::cmp::min(rx_size as usize / 2, MAX_RX_SLOTS);
-
-    let mut name = [0u8; 4];
-    name[..3].copy_from_slice(b"eth");
-    name[3] = b'0' + index as u8;
-    let name = core::str::from_utf8(&name).unwrap_or("eth?");
 
     let net = Net {
         transport,
@@ -560,10 +561,11 @@ fn start(transport: Box<dyn Transport>, source: IrqSource) -> bool {
 
     match ::net::register(name, mac, net, tx, rx) {
         Some(handle) => {
-            /* What QEMU's user-mode networking hands out: without it a boot
-             * that runs no DHCP has no address at all, and the UDP shell is
-             * how such a boot is reached. */
-            handle.set_ip(DEFAULT_IP);
+            /* Keep the UDP shell reachable without DHCP on QEMU's eth0.
+             * Other interfaces get their own settings at service start. */
+            if name == "eth0" {
+                handle.set_ip(DEFAULT_IP);
+            }
 
             DEVICES.store(index + 1, Ordering::Release);
             klog!(0, "virtio-net: {} is up, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, {} receive slots",

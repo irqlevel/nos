@@ -67,11 +67,6 @@ pub extern "C" fn rust_init() {
     igb::init();
     ixgbe::init();
     mlx4::init();
-    /* Its names, as igb's and mlx4's, are the lowest ethN the device table has free
-       (net::free_eth_name): the order of the two says only which card is
-       eth0 on a machine with both. virtio-net still names itself by a count
-       of its own -- probed after these on x86-64 (rust_virtio_net_init),
-       before them on arm64 (rust_virtio_net_init_mmio). */
     e1000e::init();
     #[cfg(target_arch = "x86_64")]
     {
@@ -169,9 +164,6 @@ pub extern "C" fn rust_test() {
     sha256::selftest();
     crc32::selftest();
     frames::selftest();
-    /* A module's frame to send: the pool, built by now, gives frames back as
-       their last user left them */
-    net::frame::module_frame_selftest();
     ring::selftest();
     trace::selftest();
 }

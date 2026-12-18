@@ -16,6 +16,7 @@
 #        SMOKE_EXTRA    QEMU arguments put before the devices -- an IOMMU has
 #                       to be made before the devices behind it
 #        SMOKE_MARKER   one more line the serial log must have
+#        SMOKE_MIXED_NICS 1: e1000e on eth0 and virtio-net on eth1
 #        SMOKE_NUMA     1: two NUMA nodes, CPUs 0-1 and 512 MiB the first's,
 #                       CPUs 2-3 and 512 MiB the second's, 21 apart -- QEMU's
 #                       SRAT and SLIT; the boot must read them, spread the
@@ -45,6 +46,9 @@ MACHINE_OPTS=()
 # Word-split on purpose: a list of QEMU arguments
 # shellcheck disable=SC2206
 EXTRA_OPTS=(${SMOKE_EXTRA:-})
+if [ "${SMOKE_MIXED_NICS:-0}" = "1" ]; then
+    EXTRA_OPTS+=(-device e1000e,netdev=second -netdev user,id=second)
+fi
 NUMA_OPTS=()
 if [ "${SMOKE_NUMA:-0}" = "1" ]; then
     NUMA_OPTS=(-object memory-backend-ram,id=m0,size=512M -object memory-backend-ram,id=m1,size=512M
@@ -134,6 +138,10 @@ MARKERS=("After test" "Preempt is now on" "test_reap_exited: complete" "MountRoo
          "two mounts at once: a call on the other went through" "fstest: passed"
          "EntropySource registered: rng0" "EntropySource registered: rng1" "boot: complete")
 [ -n "${SMOKE_MARKER:-}" ] && MARKERS+=("$SMOKE_MARKER")
+MARKERS+=("net frame selftest: passed")
+if [ "${SMOKE_MIXED_NICS:-0}" = "1" ]; then
+    MARKERS+=("e1000e: eth0 ready" "virtio-net: eth1 is up")
+fi
 # Two nodes: both read from the tables, the free pages on both, and the
 # allocator's self-test held to them
 [ "${SMOKE_NUMA:-0}" = "1" ] && MARKERS+=("numa: node 1 (domain 1): CPUs 2-3 (2)" "mm: node 1: "

@@ -119,7 +119,8 @@ and take mutexes.
   the serial lock and check it again under the lock in case an interrupt
   or another writer has refilled it.
 - virtio-blk and virtio-scsi come up and their partitions are probed.
-- `NetFramePool::setup()` (sized by `netframes=`). The pool is built before
+- `rust_netframe_pool_setup()` builds the pool sized by `netframes=`
+  and tests reuse of a module frame before
   any driver can want a frame — the Rust NIC drivers too, which fill their
   receive rings as they come up; built after them, those rings started out
   as heap frames that each cost a TLB shootdown to free.

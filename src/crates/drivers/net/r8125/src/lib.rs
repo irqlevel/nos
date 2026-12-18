@@ -200,6 +200,12 @@ fn init_device(pci_dev: &pci::PciDevice) {
         return;
     }
 
+    let mut name_buf = [0u8; net::device::ETH_NAME_MAX];
+    let Some(name) = net::free_eth_name(&mut name_buf) else {
+        klog!(0, "r8125: no free network interface name");
+        return;
+    };
+
     pci_dev.enable_bus_mastering();
 
     let bar_phys = find_mmio_bar(pci_dev);
@@ -357,11 +363,6 @@ fn init_device(pci_dev: &pci::PciDevice) {
     /* Nothing may reach a handler that does not exist yet. */
     regs.write32(INTR_MASK, 0);
     regs.write32(INTR_STATUS, u32::MAX);
-
-    /* Name the device with the slot claimed at entry: the net layer traces
-     * the name at registration time. */
-    let mut name_buf = [0u8; 16];
-    let name = write_device_name(&mut name_buf, idx);
 
     /* The device goes where it will stay, so that the interrupt handler has
      * somewhere to be pointed at; the rings stay here until the net layer is
@@ -555,30 +556,6 @@ fn trace_link(regs: &io::MmioRegion) {
         if phy & PHY_FULL_DUPLEX != 0 { "full-duplex" } else { "half-duplex" },
         phy
     );
-}
-
-/* Write "eth0".."eth3" into `buf` */
-fn write_device_name(buf: &mut [u8; 16], idx: u32) -> &str {
-    struct BufWriter<'a> {
-        buf: &'a mut [u8; 16],
-        pos: usize,
-    }
-    impl<'a> Write for BufWriter<'a> {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            for &b in s.as_bytes() {
-                if self.pos + 1 >= self.buf.len() {
-                    break;
-                }
-                self.buf[self.pos] = b;
-                self.pos = self.pos + 1;
-            }
-            Ok(())
-        }
-    }
-    let mut w = BufWriter { buf, pos: 0 };
-    let _ = write!(w, "eth{}", idx);
-    let BufWriter { buf, pos } = w;
-    core::str::from_utf8(&buf[..pos]).unwrap_or("eth?")
 }
 
 /* ================================================================== */

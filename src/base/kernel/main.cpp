@@ -594,7 +594,8 @@ void bp_startup(void* ctx)
            two seconds at 256 frames a second, the NIC dropping the rest.
            arm64 has always had this order. */
         /* 0 means the layer's own default. */
-        rust_netframe_pool_setup(Parameters::get_instance().get_net_frame_count());
+        if (rust_netframe_pool_setup(Parameters::get_instance().get_net_frame_count()) != 0)
+            PANIC("cannot set up the network frame pool");
 
         rust_init();
 

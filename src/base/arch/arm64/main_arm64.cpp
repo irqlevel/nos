@@ -270,7 +270,8 @@ static void bp_startup_arm(void* ctx)
         rust_virtio_blk_init_mmio(slots, count);
         rust_virtio_scsi_init_mmio(slots, count);
         /* 0 means the layer's own default. */
-        rust_netframe_pool_setup(Parameters::get_instance().get_net_frame_count());
+        if (rust_netframe_pool_setup(Parameters::get_instance().get_net_frame_count()) != 0)
+            PANIC("cannot set up the network frame pool");
 
         rust_virtio_net_init_mmio(slots, count);
         rust_virtio_rng_init_mmio(slots, count);

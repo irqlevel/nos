@@ -21,11 +21,11 @@
 //! sequence's release and acquire hand from one side to the other -- so the
 //! ring needs no `unsafe`, and is `Send` and `Sync` because its fields are.
 
-use alloc::boxed::Box;
-use alloc::vec::Vec;
+use crate::chunked::Chunked;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// The most cells a ring has: they are one allocation.
+/// A ring of 65536 frames needs 1 MiB of cells, twice the largest heap
+/// block. Chunked keeps each allocation small even at this upper bound.
 pub const MAX_CAPACITY: usize = 1 << 20;
 
 struct Cell {
@@ -34,7 +34,7 @@ struct Cell {
 }
 
 pub struct LocklessRing {
-    cells: Box<[Cell]>,
+    cells: Chunked<Cell>,
     mask: usize,
     enqueue_pos: AtomicUsize,
     dequeue_pos: AtomicUsize,
@@ -51,14 +51,15 @@ impl LocklessRing {
             return None;
         }
 
-        let mut cells = Vec::new();
-        cells.try_reserve_exact(capacity).ok()?;
+        let mut cells = Chunked::new();
         /* Cell i starts at sequence i: empty, and the producer that claims
          * position i finds the sequence it is looking for. */
-        cells.extend((0..capacity).map(|i| Cell { seq: AtomicUsize::new(i), value: AtomicUsize::new(0) }));
+        for i in 0..capacity {
+            cells.try_push(Cell { seq: AtomicUsize::new(i), value: AtomicUsize::new(0) }).ok()?;
+        }
 
         Some(Self {
-            cells: cells.into_boxed_slice(),
+            cells,
             mask: capacity - 1,
             enqueue_pos: AtomicUsize::new(0),
             dequeue_pos: AtomicUsize::new(0),

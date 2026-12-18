@@ -253,6 +253,8 @@ the result for the virtual size of each general and large-DMA bucket, with a
 minimum of 48 MiB per bucket. This leaves space for alignment, the bitmap
 and one usable block even in the 16 MiB class. It also keeps the network
 pool from exhausting the 4 KiB class after a large hugepage reservation.
+An explicit `netframes=N` adds N pages of virtual space to the 4 KiB
+bucket, one for each permanent frame, leaving its usual space available.
 Only the bitmap needs physical pages up front (`mm/va_allocator.cpp`).
 Large blocks are unmapped and
 freed in batches of 128 pages. The

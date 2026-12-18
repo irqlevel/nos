@@ -81,7 +81,7 @@ it took.
 - `gw=A.B.C.D` — the default gateway for `ip=`: another address of its subnet. One off the subnet, or given without `ip=`, is named in the log and dropped
 - `dns=A.B.C.D` — a resolver on that server from the start, on the default route's interface, whether the address is static or a lease's to come (whose own server then does not replace it). `dns=on` keeps taking the lease's
 - `udpshell=PORT` — start UDP remote shell on the given port (e.g. `udpshell=9000`). Off unless given: it has no authentication. See [UDP remote shell](udp-shell.md)
-- `netframes=N` — frames in the network frame pool (64–65536); watch `netpool` for misses
+- `netframes=N` — frames in the network frame pool (64–65536, default 4096). The pool gets up to a third of the pages still free when it starts. Boot reports a reduction. Watch `netpool` for misses
 - `rxpoll=on` — have the tick look at the receive path as well as the NIC's interrupt (off by default, see `DeviceTable::poll_rx` in `src/crates/layers/net/src/device.rs`)
 
 ## Devices and filesystems

@@ -59,6 +59,15 @@ jobs:
             SMOKE_LOW_MMIO=1 ./tests/smoke-arm64.sh --skip-build
           fi
 
+      - name: Frame pool limits and mixed network cards (x86_64, TCG)
+        if: matrix.arch == 'x86_64'
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          make nos-test.iso TEST_ISO_ARGS=netframes=64
+          SMOKE_ISO=nos-test.iso SMOKE_MARKER="netpool: 64 frames" ./tests/smoke-test.sh --skip-build
+          make nos-test.iso TEST_ISO_ARGS=netframes=65536
+          SMOKE_ISO=nos-test.iso SMOKE_MIXED_NICS=1 SMOKE_MARKER="netpool: 65536 frames" ./tests/smoke-test.sh --skip-build
+
       # Boot the documented launcher, not just the smoke gate's own machine.
       - name: Documented ISO launcher test (x86_64, TCG)
         if: matrix.arch == 'x86_64'

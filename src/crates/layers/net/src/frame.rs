@@ -767,7 +767,24 @@ pub struct Stats {
 /// Build the pool: 0 built, -1 not.
 #[no_mangle]
 pub extern "C" fn rust_netframe_pool_setup(count: usize) -> i32 {
-    if POOL.setup(count) { 0 } else { -1 }
+    /* Each frame takes a page. On a machine short of
+     * RAM (including after a hugepage reservation) use at most a
+     * third of what is still free. */
+    const FREE_SHARE: usize = 3;
+    let limit = kcore::system::memory().free_pages as usize / FREE_SHARE;
+    let requested = if count == 0 { DEFAULT_FRAME_COUNT } else { count };
+    let target = requested.min(limit);
+    if target == 0 || !POOL.setup(target) {
+        return -1;
+    }
+    let built = POOL.frame_count.load(Ordering::Acquire);
+    if built < requested {
+        klog!(0, "netpool: requested {} frames, memory allowed {}", requested, built);
+    }
+    /* Exercise reuse before the drivers can fill their receive rings
+     * with every pooled frame. Only this CPU uses the pool here. */
+    module_frame_selftest();
+    0
 }
 
 /* ---- what a module calls ----
@@ -858,52 +875,42 @@ pub unsafe extern "C" fn kernel_netframe_put(frame: usize) {
 /// frame, this CPU's cache handing back what it was given last -- holds
 /// zeros where the module may write, says it has room for no more than was
 /// asked, and keeps a module's length there. The bytes past its room are
-/// still the last user's: the room is what keeps them in. A failure panics,
-/// as the boot's other self-tests do; a frame other than the one given back,
-/// which an interrupt's allocation between the two can cause, is tried again.
-pub fn module_frame_selftest() {
+/// still the last user's. Run before the first NIC takes a frame.
+fn module_frame_selftest() {
     const ASK: usize = 100;
     const STALE: u8 = 0xA5;
-    const TRIES: usize = 16;
-    for _ in 0..TRIES {
-        let Some(mut old) = Frame::alloc_tx(FRAME_CAPACITY) else {
-            panic!("net frame selftest: no frame to write over");
-        };
-        let capacity = old.capacity();
-        old.data_raw_mut(capacity).fill(STALE);
-        old.set_len(capacity);
-        let was = old.as_lent();
-        drop(old);
+    let Some(mut old) = Frame::alloc_tx(FRAME_CAPACITY) else {
+        panic!("net frame selftest: no frame to write over");
+    };
+    let capacity = old.capacity();
+    old.data_raw_mut(capacity).fill(STALE);
+    old.set_len(capacity);
+    let was = old.as_lent();
+    drop(old);
 
-        let Some(mut frame) = Frame::alloc_for_module(ASK) else {
-            panic!("net frame selftest: no frame for a module");
-        };
-        if frame.as_lent() != was {
-            continue;
-        }
-        let capacity = frame.capacity();
-        let bytes = frame.data_raw_mut(capacity);
-        assert!(bytes[..ASK].iter().all(|&b| b == 0),
-            "net frame selftest: a module's frame holds its last user's bytes where it may write");
-        assert!(bytes[ASK..].iter().all(|&b| b == STALE),
-            "net frame selftest: the bytes past a module's room changed");
-        assert!(frame.room() == ASK, "net frame selftest: a module's frame says it has room for {}, not {}",
-            frame.room(), ASK);
-        frame.set_len_in_room(capacity);
-        assert!(frame.len() == ASK, "net frame selftest: a module's length went past its room to {}", frame.len());
-        drop(frame);
+    let Some(mut frame) = Frame::alloc_for_module(ASK) else {
+        panic!("net frame selftest: no frame for a module");
+    };
+    assert!(frame.as_lent() == was, "net frame selftest: frame not reused");
+    let capacity = frame.capacity();
+    let bytes = frame.data_raw_mut(capacity);
+    assert!(bytes[..ASK].iter().all(|&b| b == 0),
+        "net frame selftest: a module's frame holds its last user's bytes where it may write");
+    assert!(bytes[ASK..].iter().all(|&b| b == STALE),
+        "net frame selftest: the bytes past a module's room changed");
+    assert!(frame.room() == ASK, "net frame selftest: a module's frame says it has room for {}, not {}",
+        frame.room(), ASK);
+    frame.set_len_in_room(capacity);
+    assert!(frame.len() == ASK, "net frame selftest: a module's length went past its room to {}", frame.len());
+    drop(frame);
 
-        /* And the next user of it has the whole buffer again. */
-        let Some(next) = Frame::alloc_tx(FRAME_CAPACITY) else {
-            panic!("net frame selftest: no frame after");
-        };
-        if next.as_lent() == was {
-            assert!(next.room() == next.capacity(), "net frame selftest: a module's room outlived its frame");
-        }
-        klog!(0, "net frame selftest: passed -- a module's frame zeroed in its room of {}, held to it", ASK);
-        return;
-    }
-    panic!("net frame selftest: the pool never gave the same frame back in {} tries", TRIES);
+    /* And the next user of it has the whole buffer again. */
+    let Some(next) = Frame::alloc_tx(FRAME_CAPACITY) else {
+        panic!("net frame selftest: no frame after");
+    };
+    assert!(next.as_lent() == was, "net frame selftest: module frame not reused");
+    assert!(next.room() == next.capacity(), "net frame selftest: a module's room outlived its frame");
+    klog!(0, "net frame selftest: passed -- a module's frame zeroed in its room of {}, held to it", ASK);
 }
 
 /* ---- what `netpool bench` measures ---- */

@@ -198,15 +198,21 @@ bool PageAllocatorImpl::setup()
     const ulong heap_bytes = ((7 * free_pages_count) / 10) * consts::PAGE_SIZE;
     const ulong size_per_balloc = stdlib::max(heap_bytes / stdlib::array_size(fixed_pg_alloc_), min_class_bytes);
     const ulong start_address = pt.get_va_end();
-    const ulong end_address = start_address + size_per_balloc * stdlib::array_size(fixed_pg_alloc_);
+    /* Each requested network frame occupies a one-page heap block for
+       the lifetime of the kernel. Leave the usual window for other users
+       of that class even on a small machine. Only the bitmap costs RAM
+       here. Parameters bounds the extra window at 65536 pages. */
+    const ulong frame_bytes = Parameters::get_instance().get_net_frame_count() * consts::PAGE_SIZE;
+    const ulong end_address = start_address + frame_bytes + size_per_balloc * stdlib::array_size(fixed_pg_alloc_);
 
     klog(0, "setup 0x%p start 0x%lX end 0x%lX free pages %lu", this, start_address, end_address, free_pages_count);
 
     for (size_t i = 0; i < stdlib::array_size(fixed_pg_alloc_); i++)
     {
-        ulong start = start_address + i * size_per_balloc;
-        ulong block_size = (1UL << i) * consts::PAGE_SIZE;
-        if (!fixed_pg_alloc_[i].setup(stdlib::round_up(start, block_size), start + size_per_balloc, block_size / consts::PAGE_SIZE))
+        const ulong start = start_address + i * size_per_balloc + (i == 0 ? 0 : frame_bytes);
+        const ulong end = start_address + (i + 1) * size_per_balloc + frame_bytes;
+        const ulong block_size = (1UL << i) * consts::PAGE_SIZE;
+        if (!fixed_pg_alloc_[i].setup(stdlib::round_up(start, block_size), end, block_size / consts::PAGE_SIZE))
         {
             return false;
         }
