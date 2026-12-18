@@ -171,6 +171,10 @@ through what the shell's commands call: the module loader's `start_load`
 and `start_unload`, which now say how they ended (`JobOutcome`), the
 tracer's level, `set_task_nice`, and the shell's own power-off and reboot.
 
+`system.log` takes `max_bytes` from 256 to 131072, counting whole binary
+records before JSON encoding. The minimum fits any one message. When
+`more` is true, use `last_seq` as the next request's `since`.
+
 `power_off` and `reboot` are actions, not jobs: each asks the shell's watch
 for the halt and returns, its answer on its way before the halt has begun.
 As a job it would never end -- the halt waits for every job to (`stop`),

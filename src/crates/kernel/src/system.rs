@@ -53,6 +53,9 @@ const MAX_MODULES: usize = 64;
 /// The log's bytes one answer carries, by default and at most: what the
 /// records take, the text and 10 bytes a line, before JSON escapes it.
 const LOG_BYTES: u64 = 32 * 1024;
+/// Room for a whole dmesg record, including its 10-byte wire header.
+/// DmesgMsg is 256 bytes with more than 10 bytes of internal metadata.
+const MIN_LOG_BYTES: u64 = 256;
 const MAX_LOG_BYTES: u64 = 128 * 1024;
 /// What insmod and rmmod say, kept for the answer at most.
 const MODULE_OUTPUT_MAX: usize = 4096;
@@ -321,7 +324,7 @@ fn log(mut p: Params, call: &mut Call) -> Status {
         Ok(v) => v.unwrap_or(0),
         Err(e) => return call.invalid(e),
     };
-    let max = match p.opt_uint("max_bytes", 1, MAX_LOG_BYTES) {
+    let max = match p.opt_uint("max_bytes", MIN_LOG_BYTES, MAX_LOG_BYTES) {
         Ok(v) => v.unwrap_or(LOG_BYTES) as usize,
         Err(e) => return call.invalid(e),
     };
@@ -355,7 +358,7 @@ fn log(mut p: Params, call: &mut Call) -> Status {
             w.end_object();
         }
         w.end_list();
-        w.field_bool("more", last.saturating_add(1) < next);
+        w.field_bool("more", last > since && last.saturating_add(1) < next);
         w.end_object();
     })
 }
@@ -609,6 +612,8 @@ fn memory_selftest() {
 /// The log read by number: a line logged now comes back after the number
 /// the log had before it, and asking after it brings nothing older.
 fn log_selftest() {
+    let status = mgmt::call("system", "log", br#"{"max_bytes":1}"#, mgmt::MAX_REPLY, &mut |_| true);
+    assert_eq!(status, Status::Invalid, "system.log accepted a page too small for a record");
     let before = system::log_next_seq();
     klog!(0, "system: selftest's own line {}", before);
     let mut buf = Vec::new();

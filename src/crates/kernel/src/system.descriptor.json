@@ -16,7 +16,7 @@
       "help": {"en": "The messages numbered after since, oldest first.", "ru": "Сообщения с номерами после since, от старых к новым."},
       "params": {
         "since": {"type": "int", "min": 0, "title": {"en": "After message", "ru": "После сообщения"}},
-        "max_bytes": {"type": "bytes", "min": 1, "max": 131072, "title": {"en": "At most", "ru": "Не больше"}}
+        "max_bytes": {"type": "bytes", "min": 256, "max": 131072, "title": {"en": "At most", "ru": "Не больше"}}
       }},
     "modules": {"kind": "read", "title": {"en": "Modules", "ru": "Модули"}},
     "interrupts": {"kind": "read", "title": {"en": "Interrupts", "ru": "Прерывания"}},
