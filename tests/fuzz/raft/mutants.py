@@ -138,7 +138,7 @@ MUTANTS = [
      'if false && self.progress.get(&to).is_none_or(|p| p.idle >= self.cfg.election_ticks) {',
      'transfer_unreachable_refused'),
     ('read_refusal_dropped', "a follower's read the leader refused dropped, not handed out failed",
-     '                    self.push_read_failed(ctx);',
+     '                    self.push_read_failed(ctx, None);',
      '                    let _ = ctx;',
      'follower_read_refused'),
     ('leader_reads_unbounded', "a leader's reads taken past the room a Ready hands out",
@@ -149,6 +149,10 @@ MUTANTS = [
      'let limit = 4 * u64::from(self.node.config().election_ticks);',
      'let limit = u64::MAX;',
      'rsm_read_lost_fails', 'rsm.rs'),
+    ('rsm_confirmed_read_never_aged', 'a confirmed read waiting for its index to be applied kept for good',
+     'w.at.is_some_and(|at| ticks.saturating_sub(at) >= limit)',
+     'w.at.is_some_and(|at| ticks.saturating_sub(at) >= u64::MAX)',
+     'rsm_confirmed_read_ages', 'rsm.rs'),
     ('rsm_install_before_restore', "a leader's snapshot made the whole of the log before the state machine read it",
      '                self.restore(&snap)?;\n'
      '                self.node.storage_mut().apply_snapshot(snap).map_err(|e| self.stop(RsmError::Store(e)))?;',
@@ -197,6 +201,48 @@ MUTANTS = [
      '        self.io(|f| f.sync_dir())?;\n',
      '',
      'log_open_syncs', 'log.rs'),
+    ('log_open_forgets_old_snapshot_early', 'an older snapshot removed before what the open read was synced',
+     '        for s in self.segments.clone().iter() {\n'
+     '            self.io(|f| f.sync(&wal_name(s.seq)))?;\n'
+     '        }\n'
+     '        if let Some(m) = base {\n'
+     '            self.io(|f| f.sync(&snap_name(m.index)))?;\n'
+     '        }\n'
+     '        self.io(|f| f.sync_dir())?;\n'
+     '        let mut removed = false;\n'
+     '        for &i in snaps.iter() {\n'
+     '            if base.map(|m| m.index) != Some(i) {\n'
+     '                self.io(|f| f.remove(&snap_name(i)))?;\n'
+     '                removed = true;\n'
+     '            }\n'
+     '        }\n'
+     '        if removed {\n'
+     '            self.io(|f| f.sync_dir())?;\n'
+     '        }',
+     '        let mut removed = false;\n'
+     '        for &i in snaps.iter() {\n'
+     '            if base.map(|m| m.index) != Some(i) {\n'
+     '                self.io(|f| f.remove(&snap_name(i)))?;\n'
+     '                removed = true;\n'
+     '            }\n'
+     '        }\n'
+     '        for s in self.segments.clone().iter() {\n'
+     '            self.io(|f| f.sync(&wal_name(s.seq)))?;\n'
+     '        }\n'
+     '        if let Some(m) = base {\n'
+     '            self.io(|f| f.sync(&snap_name(m.index)))?;\n'
+     '        }\n'
+     '        if removed {\n'
+     '            self.io(|f| f.sync_dir())?;\n'
+     '        }',
+     'log_open_keeps_old_snapshot_until_synced', 'log.rs'),
+    ('log_open_removals_not_synced', 'snapshots removed by an open with their names not synced away',
+     '        if removed {\n'
+     '            self.io(|f| f.sync_dir())?;\n'
+     '        }\n'
+     '        self.mem.set_hard_state(hs);',
+     '        self.mem.set_hard_state(hs);',
+     'log_open_keeps_old_snapshot_until_synced', 'log.rs'),
     ('log_short_head_kept', "a last segment shorter than its head kept, and written after",
      '        if last && len < HEAD {\n            /* Shorter',
      '        if false && last && len < HEAD {\n            /* Shorter',
@@ -352,9 +398,26 @@ MUTANTS = [
      'conf.voters.iter().chain(conf.learners.iter()).find(|n| **n != me && !named(n))',
      'conf.voters.iter().chain(conf.learners.iter()).find(|n| !named(n))',
      'membership_goes_on', 'keep.rs'),
-    ('rsm_ctx_reused', "a read's context the same from start to start, an answer to one before a restart taken for one after",
-     'let ctx = self.nonce.wrapping_add(self.next_ctx);',
-     'let ctx = self.next_ctx;',
+    ('keep_unanswered_promoted', 'a learner that never acknowledged an entry promoted by the catch-up allowance',
+     'if replicated > 0 && replicated.saturating_add(caught_up) >= committed {',
+     'if replicated.saturating_add(caught_up) >= committed {',
+     'keep_unreachable_learner', 'keep.rs'),
+    ('keep_first_lagging_stops', 'the first learner not ready stopping a later ready one being promoted',
+     'for &n in voters {',
+     'for &n in voters.iter().filter(|n| conf.learners.contains(n)).take(1) {',
+     'keep_skips_lagging_learner', 'keep.rs'),
+    ('keep_demotes_before_replacement', 'a voter demoted while no learner is ready to replace it',
+     '    if voters.iter().any(|n| conf.learners.contains(n)) {\n'
+     '        /* A demotion waits for a replacement, but an unavailable learner did\n'
+     '         * not keep a later, ready one from being promoted above. */\n'
+     '        return Next::Nothing;\n'
+     '    }\n',
+     '',
+     'keep_skips_lagging_learner', 'keep.rs'),
+    ('rsm_ctx_reused', "the two context words compared by their sum, an answer to a read before a restart taken for one after",
+     'if let Some(asked) = self.asked.remove(&(nonce, rs.ctx)) {',
+     'let collision = self.asked.keys().find(|(n, c)| n.wrapping_add(*c) == nonce.wrapping_add(rs.ctx)).copied();\n'
+     '                    if let Some(asked) = collision.and_then(|key| self.asked.remove(&key)) {',
      'rsm_read_after_restart', 'rsm.rs'),
     ('rsm_sessions_not_snapshotted', 'the sessions left out of the snapshot',
      'head.extend_from_slice(&(self.sessions.len() as u32).to_le_bytes());\n        if !b.push(&head) {\n            return false;\n        }\n        for (&client, s) in self.sessions.iter() {',

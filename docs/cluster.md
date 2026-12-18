@@ -157,8 +157,10 @@ insmod /lib/modules/cluster.ko
 4. **The answer** is the joiner's node and every host. The joiner writes its
    `member` with them, tells ipcnet every host as a peer and starts its
    member over an empty log. The leader adds it to Raft as a learner, sends
-   it the log, and makes it a voter once it holds it -- within eight entries
-   of what is committed -- if it is among the first five.
+   it the log, and makes it a voter once it has acknowledged an entry and
+   holds the log to within eight entries of what is committed, if it is
+   among the first five. A learner that has never answered is never promoted;
+   one that is not ready does not block a later learner that is.
 
 Refused: a token for another host (by the joiner itself), used again, past
 its time or taken back; a wrong secret; at the invitation, a name, an

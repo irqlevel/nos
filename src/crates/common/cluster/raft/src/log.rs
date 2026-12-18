@@ -667,17 +667,17 @@ impl<F: Files> DiskLog<F> {
             return Err(LogError::Corrupt("the hard state commits past the log's end"));
         }
 
-        /* The log is whole: what opening changes is made now -- what a
-         * snapshot left half made removed, the torn tail cut, a segment
-         * begun and never made whole removed, every snapshot the newest
-         * marker does not name removed -- and, with everything read, made
-         * the medium's before anyone is told of it. A program started over
-         * after a failure, not a power cut, sees what was written and never
-         * synced, a segment named and never synced into its directory among
-         * it, and a member that took that for durable would answer for
-         * entries a cut then loses; and a cut that did not last, under
-         * records written after it, would leave what was cut to be read
-         * again past them */
+        /* The log is whole: the torn tail and unfinished files are changed
+         * first, then everything read -- every segment, the chosen snapshot
+         * and the directory -- is made the medium's before anyone is told of
+         * it. A program started over after a failure, not a power cut, sees
+         * what was written and never synced, and a member that took that for
+         * durable would answer for entries a cut then loses; a cut that did
+         * not last, under records written after it, would leave what was cut
+         * to be read again past them. Only after that first directory sync
+         * may an older snapshot go: a second failure or power cut can then
+         * lose the new marker, but never both it and the older snapshot the
+         * durable marker before it still names. */
         for &i in temps.iter() {
             self.io(|f| f.remove(&tmp_name(i)))?;
         }
@@ -689,11 +689,6 @@ impl<F: Files> DiskLog<F> {
             let name = wal_name(seq);
             self.io(|f| f.remove(&name))?;
         }
-        for &i in snaps.iter() {
-            if base.map(|m| m.index) != Some(i) {
-                self.io(|f| f.remove(&snap_name(i)))?;
-            }
-        }
         for s in self.segments.clone().iter() {
             self.io(|f| f.sync(&wal_name(s.seq)))?;
         }
@@ -701,6 +696,16 @@ impl<F: Files> DiskLog<F> {
             self.io(|f| f.sync(&snap_name(m.index)))?;
         }
         self.io(|f| f.sync_dir())?;
+        let mut removed = false;
+        for &i in snaps.iter() {
+            if base.map(|m| m.index) != Some(i) {
+                self.io(|f| f.remove(&snap_name(i)))?;
+                removed = true;
+            }
+        }
+        if removed {
+            self.io(|f| f.sync_dir())?;
+        }
         self.mem.set_hard_state(hs);
         self.hard = hs;
 

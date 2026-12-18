@@ -7,7 +7,10 @@
 //! the present one, a member that lost what it had acknowledged never
 //! brought on, a voter added in one step costing its leader the term, a
 //! hand-over armed to a voter nobody hears, and reads that were neither
-//! confirmed nor refused. Run as scenarios, in the gate.
+//! confirmed nor refused. The follow-up review at 737b259b added learner
+//! promotion controls: one that never answered must not become a voter, and
+//! one that is not ready must not block a later ready candidate or permit an
+//! early demotion. Run as scenarios, in the gate.
 
 use std::mem;
 
@@ -21,6 +24,8 @@ pub const ALL: &[(&str, fn() -> Result<(), String>)] = &[
     ("snapshot_refused_counted", snapshot_refused_counted),
     ("successors_heard", successors_heard),
     ("membership_goes_on", membership_goes_on),
+    ("keep_unreachable_learner", keep_unreachable_learner),
+    ("keep_skips_lagging_learner", keep_skips_lagging_learner),
     ("term_behind_log", term_behind_log),
     ("probe_leaves_on_match", probe_leaves_on_match),
     ("stale_vote_not_counted", stale_vote_not_counted),
@@ -189,6 +194,32 @@ fn membership_goes_on() -> Result<(), String> {
     /* A learner far behind is not made a voter yet */
     let got = next_change(&conf(&[1], &[2]), 1, &[1, 2], &[], false, &|n| if n == 2 { 10 } else { 100 }, 100, 8);
     ensure(got == Next::Nothing, format!("2 far behind: {:?}", got))
+}
+
+/// A learner that has never acknowledged an entry is not made a voter just
+/// because the promotion allowance is larger than the commit index.
+fn keep_unreachable_learner() -> Result<(), String> {
+    use raft::keep::{next_change, Next};
+    use raft::ConfState;
+    let conf = ConfState { voters: vec![1], learners: vec![2] };
+    let matched = |n| if n == 2 { 0 } else { 3 };
+    let got = next_change(&conf, 1, &[1, 2], &[], false, &matched, 3, 8);
+    ensure(got == Next::Nothing, format!("a learner that never answered promoted: {:?}", got))
+}
+
+/// An unavailable learner does not block a later one that is ready. Other
+/// voters are still not demoted until every earlier promotion has been made.
+fn keep_skips_lagging_learner() -> Result<(), String> {
+    use raft::keep::{next_change, Next};
+    use raft::{ChangeKind, ConfChange, ConfState};
+    let matched = |n| if n == 2 { 0 } else { 100 };
+    let conf = ConfState { voters: vec![1, 4], learners: vec![2, 3] };
+    let got = next_change(&conf, 1, &[1, 2, 3], &[4], false, &matched, 100, 8);
+    let want = Next::Change(ConfChange { kind: ChangeKind::AddVoter, node: 3 });
+    ensure(got == want, format!("member 2, unavailable, blocked ready member 3: {:?}", got))?;
+    let next = ConfState { voters: vec![1, 3, 4], learners: vec![2] };
+    let got = next_change(&next, 1, &[1, 2, 3], &[4], false, &matched, 100, 8);
+    ensure(got == Next::Nothing, format!("member 4 demoted before member 2 was ready: {:?}", got))
 }
 
 /// A follower sent a snapshot larger than it may hold refuses it at its
@@ -453,7 +484,9 @@ fn follower_read_refused() -> Result<(), String> {
     ensure(taken > 0 && taken <= 1024, format!("the leader took {} reads", taken))?;
     s.net.clear();
     let ctx = s.read(2).ok_or("member 2 did not ask")?;
-    s.flush_only(10, |m| matches!(m.body, Body::ReadIndex { .. } | Body::ReadIndexResp { .. }));
+    s.flush_only(10, |m| {
+        matches!(m.body, Body::ReadIndex { .. } | Body::ReadIndexV1 { .. } | Body::ReadIndexResp { .. } | Body::ReadIndexRespV1 { .. })
+    });
     ensure(s.reads_failed.contains(&(2, ctx)), "member 2's read, refused by the leader, was not handed out failed")?;
     finish(s)
 }

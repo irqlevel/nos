@@ -28,8 +28,10 @@ pub enum Next {
 ///   stayed on a, which could neither hand the lead on nor make b a voter);
 /// - a node named and not a member, added as a learner, whatever it is to
 ///   be;
-/// - a learner named a voter, made one once it holds the log to within
-///   `caught_up` entries of `committed` (`matched` says what a member holds);
+/// - the first learner named a voter that has acknowledged an entry and
+///   holds the log to within `caught_up` entries of `committed`, made one
+///   (`matched` says what a member holds); one not ready holds back the
+///   demotions below, but not a later learner that is ready;
 /// - a voter named a learner made one -- not the leader, whose own goes by
 ///   the hand-over above.
 pub fn next_change(conf: &ConfState, me: NodeId, voters: &[NodeId], learners: &[NodeId], can_hand: bool,
@@ -46,10 +48,21 @@ pub fn next_change(conf: &ConfState, me: NodeId, voters: &[NodeId], learners: &[
     if let Some(&n) = voters.iter().chain(learners.iter()).find(|n| !member(n)) {
         return Next::Change(ConfChange { kind: ChangeKind::AddLearner, node: n });
     }
-    if let Some(&n) = voters.iter().find(|n| conf.learners.contains(n)) {
-        if matched(n).saturating_add(caught_up) >= committed {
+    for &n in voters {
+        if !conf.learners.contains(&n) {
+            continue;
+        }
+        let replicated = matched(n);
+        /* Zero is also what an unanswered member reports: the allowance for
+         * a few entries behind must not turn it into a voter and take away
+         * the quorum that works now. */
+        if replicated > 0 && replicated.saturating_add(caught_up) >= committed {
             return Next::Change(ConfChange { kind: ChangeKind::AddVoter, node: n });
         }
+    }
+    if voters.iter().any(|n| conf.learners.contains(n)) {
+        /* A demotion waits for a replacement, but an unavailable learner did
+         * not keep a later, ready one from being promoted above. */
         return Next::Nothing;
     }
     match learners.iter().find(|n| **n != me && conf.voters.contains(n)) {

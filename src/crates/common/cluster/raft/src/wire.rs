@@ -48,6 +48,11 @@ const KIND_SNAPSHOT_RESP: u8 = 8;
 const KIND_TIMEOUT_NOW: u8 = 9;
 const KIND_READ_INDEX: u8 = 10;
 const KIND_READ_INDEX_RESP: u8 = 11;
+/* Added kinds, not fields in the old ones: an old member refuses a message
+ * with bytes it does not know. New and old members can so share a group
+ * while it is upgraded. */
+const KIND_READ_INDEX_NONCE: u8 = 12;
+const KIND_READ_INDEX_RESP_NONCE: u8 = 13;
 
 /* A body's flags, a bit each. */
 const FLAG_PRE: u8 = 1 << 0;
@@ -143,8 +148,10 @@ pub fn encoded_len(m: &Message) -> usize {
         }
         Body::SnapshotResp { .. } => 1 + 8 + 8,
         Body::TimeoutNow => 0,
-        Body::ReadIndex { .. } => 8,
-        Body::ReadIndexResp { .. } => 1 + 8 + 8,
+        Body::ReadIndex { .. } => 8 + 8,
+        Body::ReadIndexV1 { .. } => 8,
+        Body::ReadIndexResp { .. } => 1 + 8 + 8 + 8,
+        Body::ReadIndexRespV1 { .. } => 1 + 8 + 8,
     };
     HEADER_BYTES.saturating_add(body)
 }
@@ -229,11 +236,23 @@ pub fn encode(m: &Message, out: &mut Vec<u8>) -> Result<(), EncodeError> {
             KIND_SNAPSHOT_RESP
         }
         Body::TimeoutNow => KIND_TIMEOUT_NOW,
-        Body::ReadIndex { ctx } => {
+        Body::ReadIndex { ctx, nonce } => {
+            put64(out, *ctx);
+            put64(out, *nonce);
+            KIND_READ_INDEX_NONCE
+        }
+        Body::ReadIndexV1 { ctx } => {
             put64(out, *ctx);
             KIND_READ_INDEX
         }
-        Body::ReadIndexResp { ctx, index, ok } => {
+        Body::ReadIndexResp { ctx, nonce, index, ok } => {
+            put8(out, flag(*ok, FLAG_OK));
+            put64(out, *ctx);
+            put64(out, *index);
+            put64(out, *nonce);
+            KIND_READ_INDEX_RESP_NONCE
+        }
+        Body::ReadIndexRespV1 { ctx, index, ok } => {
             put8(out, flag(*ok, FLAG_OK));
             put64(out, *ctx);
             put64(out, *index);
@@ -439,10 +458,15 @@ pub fn decode(bytes: &[u8]) -> Result<Message, DecodeError> {
             Body::SnapshotResp { reject: f & FLAG_REJECT != 0, index: r.u64()?, next: r.u64()? }
         }
         KIND_TIMEOUT_NOW => Body::TimeoutNow,
-        KIND_READ_INDEX => Body::ReadIndex { ctx: r.u64()? },
+        KIND_READ_INDEX => Body::ReadIndexV1 { ctx: r.u64()? },
+        KIND_READ_INDEX_NONCE => Body::ReadIndex { ctx: r.u64()?, nonce: r.u64()? },
         KIND_READ_INDEX_RESP => {
             let f = r.flags(FLAG_OK)?;
-            Body::ReadIndexResp { ok: f & FLAG_OK != 0, ctx: r.u64()?, index: r.u64()? }
+            Body::ReadIndexRespV1 { ok: f & FLAG_OK != 0, ctx: r.u64()?, index: r.u64()? }
+        }
+        KIND_READ_INDEX_RESP_NONCE => {
+            let f = r.flags(FLAG_OK)?;
+            Body::ReadIndexResp { ok: f & FLAG_OK != 0, ctx: r.u64()?, index: r.u64()?, nonce: r.u64()? }
         }
         _ => return Err(DecodeError::BadKind),
     };

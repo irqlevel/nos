@@ -190,12 +190,14 @@ whole -- one it refuses is left as it was, its snapshot among it:
    index or term past what a group reaches, a hard state committing past
    the log's end: refused.
 3. **Only then is the log changed, and made the medium's.** A half-made
-   snapshot's file goes, the torn tail is cut, a segment begun and never
-   made whole goes, every snapshot the newest marker does not name goes;
-   then every segment, the snapshot and the directory are synced before
-   anything is told of them. A program started over after a failure, with
-   no power cut, sees what was written and never synced, and a member that
-   answered for it would lose it at the next cut.
+   snapshot's file goes, the torn tail is cut, and a segment begun and never
+   made whole goes. Every segment, the snapshot the newest marker names and
+   the directory are then synced. Only after that may every older snapshot
+   be removed, with the directory synced again after the removals: a failed
+   sync and then a power cut must never leave the previous, durable marker
+   naming a snapshot already lost. A program started over after a failure,
+   with no power cut, sees what was written and never synced, and a member
+   that answered for it would lose it at the next cut.
 
 As etcd does, the log since the snapshot is held in memory (`MemStorage`,
 in pieces), and the files are for its durability -- the snapshot's bytes
@@ -254,14 +256,26 @@ say.
 - **Reads.** `read` is linearizable: the leader confirms it with a round of
   heartbeats (ReadIndex), and it is served once applied as far, or failed
   back (`ReadFailed`) -- the leadership changed first, the leader refused
-  it for room, or no confirmation came in twice the longest election
-  timeout (its request or the answer lost: neither is sent again). Every
-  read asked ends one way or the other. Its context carries
-  `nonce`, a number of this start's own -- random, or a count of starts --
-  so that a leader's answer to a read the member asked before it was
-  started again, arriving after, is never taken for a later read's. `read_at` is served
-  on any member once it has applied as far as the index the client names --
-  its own last write's, so that it reads its writes.
+  it for room, or it was not served within twice the longest election
+  timeout. The timeout covers the whole life of the request, both waiting
+  for confirmation and waiting to apply the confirmed index; a lost request
+  or answer is not sent again, and replication stuck by itself cannot leave
+  confirmed reads occupying their bound forever. `read_at` is different:
+  it is served on any member once it has applied the index the client names
+  -- its own last write's, so that it reads its writes -- and may wait for
+  that index indefinitely.
+
+  The context is two separate `u64`s: `nonce`, a number of this start's own
+  (random, or a count of starts), and the request number. The response
+  returns both, and both must name an outstanding request. Adding them into
+  one word would let consecutive nonces collide after a restart and make a
+  delayed answer serve state older than an acknowledged write. For a
+  rolling upgrade, the original one-word messages remain as `ReadIndexV1`
+  and `ReadIndexRespV1`; the pair-carrying messages use new kind numbers, so
+  even a zero nonce is unambiguous. A new leader supports both formats. An
+  old leader drops the extended request, and the read fails by timeout:
+  accepting its ambiguous old-format response would reopen the stale-read
+  race.
 - **Snapshots** are taken once the entries applied since the last are as
   large as the state, with a floor (`SNAPSHOT_FLOOR`, 1 MiB). The state is
   frozen at the index applied then and gathered a few pieces a call while

@@ -1595,8 +1595,8 @@ fn traced(body: &Body) -> (RaftKind, u64, u32, u8) {
         Body::Snapshot { meta, data, .. } => (RaftKind::Snapshot, meta.index, count(data.len()), 1),
         Body::SnapshotResp { index, reject, .. } => (RaftKind::SnapshotResp, *index, 0, u8::from(!*reject)),
         Body::TimeoutNow => (RaftKind::TimeoutNow, 0, 0, 1),
-        Body::ReadIndex { .. } => (RaftKind::ReadIndex, 0, 0, 1),
-        Body::ReadIndexResp { index, ok, .. } => (RaftKind::ReadIndexResp, *index, 0, u8::from(*ok)),
+        Body::ReadIndex { .. } | Body::ReadIndexV1 { .. } => (RaftKind::ReadIndex, 0, 0, 1),
+        Body::ReadIndexResp { index, ok, .. } | Body::ReadIndexRespV1 { index, ok, .. } => (RaftKind::ReadIndexResp, *index, 0, u8::from(*ok)),
     }
 }
 

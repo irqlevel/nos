@@ -274,11 +274,20 @@ pub enum Body {
     SnapshotResp { index: u64, next: u64, reject: bool },
     /// From the leader handing over: stand now.
     TimeoutNow,
-    /// From a follower: a read, to be confirmed by the leader.
-    ReadIndex { ctx: u64 },
+    /// From a follower: a read, to be confirmed by the leader. The start's
+    /// nonce and the request number travel separately, so two starts cannot
+    /// give different requests the same context.
+    ReadIndex { ctx: u64, nonce: u64 },
+    /// The same request in the original format, for a leader not upgraded
+    /// yet. It has no restart nonce.
+    ReadIndexV1 { ctx: u64 },
     /// The read confirmed (`ok`): the follower may serve it once it has
-    /// applied `index`.
-    ReadIndexResp { ctx: u64, index: u64, ok: bool },
+    /// applied `index`. Both context words are returned for the follower to
+    /// check, not only their sum.
+    ReadIndexResp { ctx: u64, nonce: u64, index: u64, ok: bool },
+    /// The original answer to `ReadIndexV1`, still understood during a
+    /// rolling upgrade.
+    ReadIndexRespV1 { ctx: u64, index: u64, ok: bool },
 }
 
 impl Body {
@@ -286,6 +295,6 @@ impl Body {
     /// leads its term.
     pub fn is_from_leader(&self) -> bool {
         matches!(self, Body::Append { .. } | Body::Heartbeat { .. } | Body::Snapshot { .. } | Body::TimeoutNow
-                       | Body::ReadIndexResp { .. })
+                       | Body::ReadIndexResp { .. } | Body::ReadIndexRespV1 { .. })
     }
 }

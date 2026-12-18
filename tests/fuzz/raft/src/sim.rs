@@ -571,7 +571,8 @@ impl Sim {
             }
         }
         /* A read failed back is answered: owed nothing more */
-        for &ctx in &rd.reads_failed {
+        for failed in &rd.reads_failed {
+            let ctx = failed.ctx;
             self.leader_reads.remove(&(id, ctx));
             if self.reads.remove(&(id, ctx)).is_none() && !self.asked.contains(&(id, ctx)) {
                 self.fail(format!("member {} failed read {}, which nobody asked of it", id, ctx));

@@ -45,7 +45,7 @@ fn entry(r: &mut Rng, index: u64) -> Entry {
 }
 
 pub fn message(r: &mut Rng) -> Message {
-    let body = match r.below(11) {
+    let body = match r.below(13) {
         0 => Body::Vote { pre: r.chance(50), transfer: r.chance(50), last_index: value(r), last_term: value(r) },
         1 => Body::VoteResp { pre: r.chance(50), granted: r.chance(50) },
         2 => {
@@ -74,8 +74,10 @@ pub fn message(r: &mut Rng) -> Message {
         }
         7 => Body::SnapshotResp { index: value(r), next: value(r), reject: r.chance(50) },
         8 => Body::TimeoutNow,
-        9 => Body::ReadIndex { ctx: value(r) },
-        _ => Body::ReadIndexResp { ctx: value(r), index: value(r), ok: r.chance(50) },
+        9 => Body::ReadIndex { ctx: value(r), nonce: value(r) },
+        10 => Body::ReadIndexV1 { ctx: value(r) },
+        11 => Body::ReadIndexResp { ctx: value(r), nonce: value(r), index: value(r), ok: r.chance(50) },
+        _ => Body::ReadIndexRespV1 { ctx: value(r), index: value(r), ok: r.chance(50) },
     };
     Message { from: r.range(1, u64::MAX - 1), to: r.range(1, 1000), term: value(r), body }
 }
@@ -154,7 +156,7 @@ pub fn run(seed: u64, iterations: u64) -> Result<(), String> {
         read_back(&broken).map_err(|e| format!("iteration {}: {}", i, e))?;
         if r.chance(10) {
             /* Noise that starts like a message. */
-            let mut n = vec![b'R', b'F', wire::VERSION, r.range(0, 12) as u8];
+            let mut n = vec![b'R', b'F', wire::VERSION, r.range(0, 14) as u8];
             n.extend((0..r.below(120)).map(|_| r.next() as u8));
             read_back(&n).map_err(|e| format!("iteration {}: {}", i, e))?;
         }

@@ -165,9 +165,12 @@ the gate; `--seed N --seconds S` runs a campaign.
     is read at a time. Writes go through a buffer of 128 KiB. The list of
     segments is capped, and past the cap appends are refused until a
     snapshot.
-  - **What opening adds**: every segment, the snapshot and the directory
-    synced before the log is used -- a program started over after a failure,
-    the machine never down, sees what was written and never synced.
+  - **What opening adds**: every segment, the chosen snapshot and the
+    directory synced before an older snapshot is removed, and the directory
+    synced again after the removals -- a program started over after a
+    failure, the machine never down, sees what was written and never synced,
+    and a later power cut cannot lose both the new marker and the snapshot
+    the durable marker before it names.
   - **The fuzzer** (`tests/fuzz/raft`'s `log` target, on a disk of its own with
     POSIX's promises and no more) found four bugs, each now a scenario:
     1. A leader's snapshot below the commit was taken. The log then
@@ -209,8 +212,10 @@ the gate; `--seed N --seconds S` runs a campaign.
     (`Lost` on a retry).
   - **Reads**: linearizable by ReadIndex, served once applied to the index
     it confirms, and failed back to the caller if the leadership changes
-    first. Or at an index the client names -- say its last write's -- on
-    any member, once it has applied that far.
+    first or twice the longest election timeout passes. The age covers both
+    the wait for confirmation and the wait to apply it. Or at an index the
+    client names -- say its last write's -- on any member, once it has
+    applied that far; that wait has no timeout.
   - **Snapshots**: begun once the log applied since the last is as large as
     the state, with a floor. Frozen at the index applied then, written over
     several calls while applying goes on, and handed to the store
@@ -233,8 +238,12 @@ the gate; `--seed N --seconds S` runs a campaign.
       arriving after it, matched a read asked since, and that read was
       served at the old index, older than a write already acknowledged
       (one run in 130,000). `Rsm::new` now takes a nonce, a number of the
-      start's own that every context carries; the scenario
-      `rsm_read_after_restart` and the mutant `rsm_ctx_reused` hold it.
+      start's own that every context carries as a separate `u64` beside the
+      request number, returned and checked with it -- not folded into it by
+      addition, which lets consecutive nonces collide. Original one-word
+      messages remain for a rolling upgrade; an ambiguous old answer is not
+      accepted for the extended form. The scenario `rsm_read_after_restart`
+      and the mutant `rsm_ctx_reused` hold it.
 
 Then the cluster's registry is its first user ([cluster.md](cluster.md)),
 and `nbs-mds` its second ([nbs.md](nbs.md)).

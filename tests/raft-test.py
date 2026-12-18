@@ -26,10 +26,11 @@ into a host program that holds it to:
     what they had written, membership changed, leadership handed over,
     snapshots taken and sent -- held at every step to one leader a term, a
     new leader holding everything committed before it, logs that match,
-    committed entries never changed and applied alike, reads never stale,
-    elections only once a timer has run out, and progress once healed --
-    disks that fail reads in some runs, each member stopping on the first,
-    and every read asked of a leader answered once healed;
+    committed entries never changed and applied alike, reads never stale --
+    including a delayed ReadIndex answer after a restart with consecutive
+    nonces -- elections only once a timer has run out, and progress once
+    healed -- disks that fail reads in some runs, each member stopping on
+    the first, and every read asked of a leader answered once healed;
   - the storage target: MemStorage against a model of its log, over logs
     of tens of thousands of entries snapshotted in the middle;
   - the log target: raft::log's DiskLog on a disk of the fuzzer's own that
@@ -37,17 +38,19 @@ into a host program that holds it to:
     sync kept, lost or torn at a power cut, a run of the directory's changes
     kept -- read back after each cut as the state at the last sync with some
     first records written after it, at a record's boundary, or as a snapshot
-    that failed half way would have left it; disks that fail calls, the log
-    stopping on the first; a byte of a sealed segment or of the snapshot
-    changed and the log refusing to open; noise named as the log names its
-    files, refused or read as nothing (RAFT_LOG_TRACE=1 prints each step
-    and the disk at each cut);
+    that failed half way would have left it; an older snapshot kept until
+    everything the open read is durable, across a second failure and a power
+    cut; disks that fail calls, the log stopping on the first; a byte of a
+    sealed segment or of the snapshot changed and the log refusing to open;
+    noise named as the log names its files, refused or read as nothing
+    (RAFT_LOG_TRACE=1 prints each step and the disk at each cut);
   - the rsm target: a register through raft::rsm in groups of three or
     five on the log on disk over the crash disk, a network that fails,
     members crashed and started again, clients with sessions retrying after
-    timeouts; every client answered once calm, and the history of every
-    operation checked for linearizability (RAFT_RSM_STATS=1 says what each
-    run did);
+    timeouts; a confirmed read whose replication alone stops failed by age
+    and its room released, while read_at keeps its intentional wait; every
+    client answered once calm, and the history of every operation checked
+    for linearizability (RAFT_RSM_STATS=1 says what each run did);
   - the registry target: the cluster's registry (src/crates/common/cluster/registry) held
     to a model of its own, alone and as a group through raft::rsm: every
     answer, every host, invitation and removed host, the voters and every

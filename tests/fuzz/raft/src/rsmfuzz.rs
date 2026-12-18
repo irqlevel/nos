@@ -767,6 +767,7 @@ pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("rsm_linearizable_check", linearizable_check),
     ("rsm_read_after_restart", read_after_restart),
     ("rsm_read_lost_fails", read_lost_fails),
+    ("rsm_confirmed_read_ages", confirmed_read_ages),
     ("rsm_snapshot_refused_keeps_store", snapshot_refused_keeps_store),
     ("rsm_seq_zero", seq_zero),
     ("rsm_caught_up", caught_up),
@@ -1042,8 +1043,17 @@ fn read_after_restart() -> Result<(), String> {
         .ok_or("no session")?;
     ms[0].submit(client, 1, &Op::Write(1).command()).map_err(|e| format!("{:?}", e))?;
     run(&mut ms, &mut kept, &none)?;
+    /* One read at an index served: it advances the request number without
+     * another being consumed when a ReadIndex confirmation arrives. The next
+     * one before the restart and the first after it then collide where a
+     * context is nonce + request number. */
+    ms[2].read_at(49, 0, Vec::new()).map_err(|e| format!("{:?}", e))?;
+    let first = run(&mut ms, &mut kept, &none)?;
+    if !first.iter().any(|(i, e)| *i == 2 && matches!(e, Event::Read { request: 49, .. })) {
+        return Err("member 3's first read was not served".into());
+    }
     /* Member 3 asks a read; the leader's answer is kept back */
-    let to3_answer = |m: &Message| m.to == 3 && matches!(m.body, Body::ReadIndexResp { .. });
+    let to3_answer = |m: &Message| m.to == 3 && matches!(m.body, Body::ReadIndexResp { .. } | Body::ReadIndexRespV1 { .. });
     ms[2].read(50, Vec::new()).map_err(|e| format!("{:?}", e))?;
     run(&mut ms, &mut kept, &to3_answer)?;
     let stale: Vec<Message> = std::mem::take(&mut kept);
@@ -1057,13 +1067,27 @@ fn read_after_restart() -> Result<(), String> {
     /* Member 3 started again, and a new read asked; the answer to the old
      * one delivered, the new one's kept back */
     let store = ms.remove(2).into_store();
-    ms.push(Rsm::new(config(3, 1), store, Reg::default(), 7 + 1_000_000).map_err(|e| format!("{:?}", e))?);
+    ms.push(Rsm::new(config(3, 1), store, Reg::default(), 8).map_err(|e| format!("{:?}", e))?);
     /* Heartbeats let through, so that it knows whom to ask */
     let both = |m: &Message| to3_answer(m) || to3_append(m);
     run(&mut ms, &mut kept, &both)?;
     ms[2].read(51, Vec::new()).map_err(|e| format!("{:?}", e))?;
     for msg in stale {
+        let legacy = match &msg.body {
+            Body::ReadIndexResp { ctx, nonce, index, ok } => Some(Message {
+                from: msg.from,
+                to: msg.to,
+                term: msg.term,
+                body: Body::ReadIndexRespV1 { ctx: nonce.wrapping_add(*ctx), index: *index, ok: *ok },
+            }),
+            _ => None,
+        };
         let _ = ms[2].step(msg);
+        if let Some(msg) = legacy {
+            /* An answer from before the upgrade is just as much not the new
+             * extended request's, even if this start's nonce were 0. */
+            let _ = ms[2].step(msg);
+        }
     }
     let early = run_for(&mut ms, &mut kept, &both, 15)?;
     if let Some((_, e)) = early.iter().find(|(i, e)| *i == 2 && matches!(e, Event::Read { request: 51, .. })) {
@@ -1137,7 +1161,7 @@ fn read_lost_fails() -> Result<(), String> {
     let mut ms = three(1 << 30)?;
     let election = ms[2].node().config().election_ticks as usize;
     ms[2].read(77, Vec::new()).map_err(|e| format!("{:?}", e))?;
-    let lost = |m: &Message| matches!(m.body, Body::ReadIndex { .. });
+    let lost = |m: &Message| matches!(m.body, Body::ReadIndex { .. } | Body::ReadIndexV1 { .. });
     let events = rounds(&mut ms, 4 * election + 4, true, &lost)?;
     if !events.iter().any(|(i, e)| *i == 2 && matches!(e, Event::ReadFailed { request: 77 })) {
         return Err("a read whose request was lost neither served nor failed back".into());
@@ -1149,6 +1173,58 @@ fn read_lost_fails() -> Result<(), String> {
     let events = rounds(&mut ms, 10, true, &|_| false)?;
     if !events.iter().any(|(i, e)| *i == 2 && matches!(e, Event::Read { request: 78, .. })) {
         return Err("a read asked after one failed back for its age not served".into());
+    }
+    Ok(())
+}
+
+/// A confirmed read waiting for its index to be applied ages from when it
+/// was asked, just as one still waiting for confirmation does. A `read_at`
+/// may wait for its client's index indefinitely and is not aged with it.
+fn confirmed_read_ages() -> Result<(), String> {
+    let mut ms = three(1 << 30)?;
+    ms[0].register(1).map_err(|e| format!("{:?}", e))?;
+    let client = rounds(&mut ms, 10, false, &|_| false)?
+        .into_iter()
+        .find_map(|(i, e)| match e {
+            Event::Registered { client, origin: 1, .. } if i == 0 => Some(client),
+            _ => None,
+        })
+        .ok_or("no session")?;
+    let no_replication = |m: &Message| m.to == 3 && matches!(m.body, Body::Append { .. } | Body::Snapshot { .. });
+    ms[0].submit(client, 1, &Op::Write(7).command()).map_err(|e| format!("{:?}", e))?;
+    rounds(&mut ms, 30, false, &no_replication)?;
+    if ms[0].state().value != 7 || ms[2].state().value != 0 {
+        return Err(format!("the write: {} on the leader, {} on member 3", ms[0].state().value, ms[2].state().value));
+    }
+
+    /* Confirmed by heartbeats, but not applied: replication alone stops. */
+    ms[2].read(77, Vec::new()).map_err(|e| format!("{:?}", e))?;
+    let confirmed = rounds(&mut ms, 30, false, &no_replication)?;
+    if confirmed.iter().any(|(i, e)| *i == 2 && matches!(e, Event::Read { request: 77, .. })) {
+        return Err("the confirmed read was served before its index was applied".into());
+    }
+    let index = ms[0].node().committed();
+    ms[2].read_at(88, index, Vec::new()).map_err(|e| format!("{:?}", e))?;
+    let election = ms[2].node().config().election_ticks as usize;
+    let events = rounds(&mut ms, 4 * election + 100, true, &no_replication)?;
+    if !events.iter().any(|(i, e)| *i == 2 && matches!(e, Event::ReadFailed { request: 77 })) {
+        return Err("a confirmed read waiting to be applied neither served nor failed back".into());
+    }
+    if events.iter().any(|(i, e)| *i == 2 && matches!(e, Event::ReadFailed { request: 88 })) {
+        return Err("a read at the client's index failed back for its age".into());
+    }
+    if ms[2].stats().reads_aged != 1 {
+        return Err(format!("{} reads aged", ms[2].stats().reads_aged));
+    }
+    ms[2].read(78, Vec::new()).map_err(|e| format!("{:?}", e))?;
+
+    /* Replication healed, both new reads see the write. */
+    let late = rounds(&mut ms, 50, true, &|_| false)?;
+    for request in [78, 88] {
+        match late.iter().find(|(i, e)| *i == 2 && matches!(e, Event::Read { request: q, .. } if *q == request)) {
+            Some((_, Event::Read { answer, .. })) if answer == &7u64.to_le_bytes() => {}
+            other => return Err(format!("read {} after replication healed: {:?}", request, other)),
+        }
     }
     Ok(())
 }

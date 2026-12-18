@@ -159,7 +159,7 @@ impl Run {
     fn crafted(&mut self) -> Message {
         let from = self.from();
         let term = self.term_near();
-        let body = match self.r.below(12) {
+        let body = match self.r.below(14) {
             0 | 1 => {
                 let (last_index, last_term) = (self.index_near(), self.term_near());
                 Body::Vote { pre: self.r.chance(50), transfer: self.r.chance(10), last_index, last_term }
@@ -203,14 +203,13 @@ impl Run {
                 Body::Snapshot { meta, offset, total, data }
             }
             9 => Body::SnapshotResp { index: self.index_near(), next: self.r.below(8192), reject: self.r.chance(10) },
-            10 => {
-                if self.r.chance(50) {
-                    Body::TimeoutNow
-                } else {
-                    Body::ReadIndex { ctx: self.r.below(16) }
-                }
+            10 => Body::TimeoutNow,
+            11 => Body::ReadIndex { ctx: self.r.below(16), nonce: self.r.below(4) },
+            12 => Body::ReadIndexV1 { ctx: self.r.below(16) },
+            _ if self.r.chance(50) => {
+                Body::ReadIndexResp { ctx: self.r.below(16), nonce: self.r.below(4), index: self.index_near(), ok: self.r.chance(70) }
             }
-            _ => Body::ReadIndexResp { ctx: self.r.below(16), index: self.index_near(), ok: self.r.chance(70) },
+            _ => Body::ReadIndexRespV1 { ctx: self.r.below(16), index: self.index_near(), ok: self.r.chance(70) },
         };
         let to = if self.r.chance(95) { ME } else { self.r.below(IDS) };
         Message { from, to, term, body }
@@ -241,9 +240,13 @@ impl Run {
                     Body::SnapshotResp { index: meta.index, next: offset + data.len() as u64, reject: self.r.chance(5) }
                 }
             }
-            Body::ReadIndex { ctx } => {
+            Body::ReadIndex { ctx, nonce } => {
                 let index = self.n().committed();
-                Body::ReadIndexResp { ctx, index, ok: self.r.chance(80) }
+                Body::ReadIndexResp { ctx, nonce, index, ok: self.r.chance(80) }
+            }
+            Body::ReadIndexV1 { ctx } => {
+                let index = self.n().committed();
+                Body::ReadIndexRespV1 { ctx, index, ok: self.r.chance(80) }
             }
             _ => return None,
         };

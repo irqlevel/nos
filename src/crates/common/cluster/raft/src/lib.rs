@@ -75,7 +75,7 @@ pub mod types;
 pub mod wire;
 
 pub use conf::{ChangeError, MAX_MEMBERS};
-pub use node::{Config, Error, Ready, RawNode, ReadState, Refusal, Role, SoftState, Stats};
+pub use node::{Config, Error, Ready, RawNode, ReadFailure, ReadState, Refusal, Role, SoftState, Stats};
 pub use log::{DiskLog, FileError, Files, LogConfig, LogError};
 pub use rsm::{
     Event, Frozen, LogStore, Output, RestoreError, Rsm, RsmError, RsmStats, SnapshotReader, StateMachine, StoreError,

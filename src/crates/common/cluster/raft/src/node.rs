@@ -204,11 +204,22 @@ pub struct SoftState {
 }
 
 /// A read confirmed: it may be served once everything up to `index` has
-/// been applied.
+/// been applied. `nonce` is the start's own word of an extended request;
+/// `None` distinguishes an answer in the original format even where the
+/// caller's nonce is 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadState {
     pub index: u64,
     pub ctx: u64,
+    pub nonce: Option<u64>,
+}
+
+/// A read refused or no longer reportable here, in the same format as its
+/// request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadFailure {
+    pub ctx: u64,
+    pub nonce: Option<u64>,
 }
 
 /// What a member has to do, as `ready` hands it out.
@@ -233,7 +244,7 @@ pub struct Ready {
     /// The contexts of reads asked of this member that will not be
     /// confirmed: the leader refused them for room, or no room was left
     /// here to hand their confirmation out. Asked again, or failed back.
-    pub reads_failed: Vec<u64>,
+    pub reads_failed: Vec<ReadFailure>,
 }
 
 /// Why something was refused, or could not be done.
@@ -359,6 +370,7 @@ struct ReadRound {
     index: u64,
     from: NodeId,
     ctx: u64,
+    nonce: Option<u64>,
     acks: BTreeSet<NodeId>,
 }
 
@@ -396,12 +408,12 @@ pub struct RawNode<S: Storage> {
     term_start: u64,
     reads: VecDeque<ReadRound>,
     /// Reads asked of a leader that has not committed an entry of its term.
-    waiting_reads: VecDeque<(NodeId, u64)>,
+    waiting_reads: VecDeque<(NodeId, u64, Option<u64>)>,
     next_round: u64,
     incoming: Option<Incoming>,
     msgs: Vec<Message>,
     read_states: Vec<crate::node::ReadState>,
-    reads_failed: Vec<u64>,
+    reads_failed: Vec<ReadFailure>,
     prev_soft: SoftState,
     prev_hard: HardState,
     handed: Option<Handed>,
@@ -785,20 +797,35 @@ impl<S: Storage> RawNode<S> {
     /// the caller has applied up to its index, what it reads is at least as
     /// new as everything committed before it was asked. A follower asks the
     /// leader; nothing comes back if the leadership changes meanwhile.
+    ///
+    /// This original form carries no restart nonce. A caller whose contexts
+    /// may be reused after a restart uses [`RawNode::read_index_with_nonce`].
     pub fn read_index(&mut self, ctx: u64) -> Result<(), Error> {
-        self.checked(|n| n.read_index_now(ctx))
+        self.checked(|n| n.read_index_now(ctx, None))
     }
 
-    fn read_index_now(&mut self, ctx: u64) -> Result<(), Error> {
+    /// A read whose request number and this start's nonce travel separately
+    /// and come back separately. An old leader does not know this format:
+    /// the read is left to its caller's timeout rather than answered by the
+    /// original, ambiguous protocol.
+    pub fn read_index_with_nonce(&mut self, nonce: u64, ctx: u64) -> Result<(), Error> {
+        self.checked(|n| n.read_index_now(ctx, Some(nonce)))
+    }
+
+    fn read_index_now(&mut self, ctx: u64, nonce: Option<u64>) -> Result<(), Error> {
         if self.role == Role::Leader {
             /* One the leader has no room for is refused to its asker. */
-            return if self.leader_read(self.id, ctx) { Ok(()) } else { Err(Error::Busy) };
+            return if self.leader_read(self.id, ctx, nonce) { Ok(()) } else { Err(Error::Busy) };
         }
         if self.leader == NONE {
             return Err(Error::NotLeader(NONE));
         }
         let lead = self.leader;
-        self.send(lead, Body::ReadIndex { ctx });
+        let body = match nonce {
+            Some(nonce) => Body::ReadIndex { ctx, nonce },
+            None => Body::ReadIndexV1 { ctx },
+        };
+        self.send(lead, body);
         Ok(())
     }
 
@@ -1044,7 +1071,7 @@ impl<S: Storage> RawNode<S> {
     fn push_read_state(&mut self, rs: ReadState) {
         if self.read_states.len() >= MAX_PENDING_READS {
             self.stats.reads_refused += 1;
-            self.push_read_failed(rs.ctx);
+            self.push_read_failed(rs.ctx, rs.nonce);
             return;
         }
         self.read_states.push(rs);
@@ -1053,12 +1080,12 @@ impl<S: Storage> RawNode<S> {
     /// A read that will not be confirmed, for the caller -- past what one
     /// `Ready` hands out, dropped and counted, for the asker's own time to
     /// tell.
-    fn push_read_failed(&mut self, ctx: u64) {
+    fn push_read_failed(&mut self, ctx: u64, nonce: Option<u64>) {
         if self.reads_failed.len() >= MAX_PENDING_READS {
             self.stats.reads_refused += 1;
             return;
         }
-        self.reads_failed.push(ctx);
+        self.reads_failed.push(ReadFailure { ctx, nonce });
     }
 
     /// A message from another member.
@@ -1149,7 +1176,7 @@ impl<S: Storage> RawNode<S> {
             Body::Heartbeat { commit, .. } => sane(*commit),
             Body::Snapshot { meta, .. } => sane(meta.index),
             Body::SnapshotResp { index, .. } => sane(*index),
-            Body::ReadIndexResp { index, .. } => sane(*index),
+            Body::ReadIndexResp { index, .. } | Body::ReadIndexRespV1 { index, .. } => sane(*index),
             _ => true,
         };
         if !fields_sane {
@@ -1263,11 +1290,18 @@ impl<S: Storage> RawNode<S> {
             /* From the leader it asked: no one else answers a read. One the
              * leader refused is handed out refused, for its asker to ask
              * again or fail back -- dropped here, it would wait for good. */
-            Body::ReadIndexResp { ctx, index, ok } if from == self.leader => {
+            Body::ReadIndexResp { ctx, nonce, index, ok } if from == self.leader => {
                 if ok {
-                    self.push_read_state(ReadState { index, ctx });
+                    self.push_read_state(ReadState { index, ctx, nonce: Some(nonce) });
                 } else {
-                    self.push_read_failed(ctx);
+                    self.push_read_failed(ctx, Some(nonce));
+                }
+            }
+            Body::ReadIndexRespV1 { ctx, index, ok } if from == self.leader => {
+                if ok {
+                    self.push_read_state(ReadState { index, ctx, nonce: None });
+                } else {
+                    self.push_read_failed(ctx, None);
                 }
             }
             _ => {}
@@ -1285,15 +1319,20 @@ impl<S: Storage> RawNode<S> {
             }
             Body::HeartbeatResp { ctx } => self.handle_heartbeat_resp(from, ctx),
             Body::SnapshotResp { index, next, reject } => self.handle_snapshot_resp(from, index, next, reject),
-            Body::ReadIndex { ctx } => {
+            Body::ReadIndex { ctx, nonce } => {
                 if self.membership.contains(from) {
-                    self.leader_read(from, ctx);
+                    self.leader_read(from, ctx, Some(nonce));
+                }
+            }
+            Body::ReadIndexV1 { ctx } => {
+                if self.membership.contains(from) {
+                    self.leader_read(from, ctx, None);
                 }
             }
             /* What only a leader sends, from another member of this term:
              * two leaders in one term, which cannot be. */
             Body::Append { .. } | Body::Heartbeat { .. } | Body::Snapshot { .. } | Body::TimeoutNow
-            | Body::ReadIndexResp { .. } => self.stats.invalid += 1,
+            | Body::ReadIndexResp { .. } | Body::ReadIndexRespV1 { .. } => self.stats.invalid += 1,
             _ => {}
         }
     }
@@ -1682,8 +1721,8 @@ impl<S: Storage> RawNode<S> {
         if self.role != Role::Leader || self.log.committed < self.term_start {
             return;
         }
-        while let Some((from, ctx)) = self.waiting_reads.pop_front() {
-            self.leader_read(from, ctx);
+        while let Some((from, ctx, nonce)) = self.waiting_reads.pop_front() {
+            self.leader_read(from, ctx, nonce);
         }
     }
 
@@ -1691,24 +1730,24 @@ impl<S: Storage> RawNode<S> {
 
     /// A read asked of the leader by `from` -- itself, or a follower --
     /// taken, or refused for room (false).
-    fn leader_read(&mut self, from: NodeId, ctx: u64) -> bool {
+    fn leader_read(&mut self, from: NodeId, ctx: u64, nonce: Option<u64>) -> bool {
         /* Every read taken and not yet handed out -- waiting for the term's
          * first commit, in a round, or confirmed and waiting for a `Ready`
          * -- held to one bound: a read is refused as it is asked, never
          * dropped for room once its asker was told it was taken. */
         if self.waiting_reads.len() + self.reads.len() + self.read_states.len() >= MAX_PENDING_READS {
-            self.refuse_read(from, ctx);
+            self.refuse_read(from, ctx, nonce);
             return false;
         }
         if self.log.committed < self.term_start {
             /* Not knowing yet how far the log is committed: after this
              * term's first commit. */
-            self.waiting_reads.push_back((from, ctx));
+            self.waiting_reads.push_back((from, ctx, nonce));
             return true;
         }
         let index = self.log.committed;
         if self.membership.voters().len() == 1 && self.membership.is_voter(self.id) {
-            self.release_read(from, ctx, index);
+            self.release_read(from, ctx, nonce, index);
             return true;
         }
         /* A round of heartbeats a majority answers proves no other leader
@@ -1717,7 +1756,7 @@ impl<S: Storage> RawNode<S> {
         let round = self.next_round;
         let mut acks = BTreeSet::new();
         acks.insert(self.id);
-        self.reads.push_back(ReadRound { round, index, from, ctx, acks });
+        self.reads.push_back(ReadRound { round, index, from, ctx, nonce, acks });
         self.broadcast_heartbeat(round, false);
         true
     }
@@ -1745,23 +1784,32 @@ impl<S: Storage> RawNode<S> {
         };
         let done: Vec<ReadRound> = self.reads.drain(..=at).collect();
         for r in done {
-            self.release_read(r.from, r.ctx, r.index);
+            self.release_read(r.from, r.ctx, r.nonce, r.index);
         }
     }
 
-    fn release_read(&mut self, from: NodeId, ctx: u64, index: u64) {
+    fn release_read(&mut self, from: NodeId, ctx: u64, nonce: Option<u64>, index: u64) {
         if from == self.id {
-            self.push_read_state(ReadState { index, ctx });
-        } else {
-            self.send(from, Body::ReadIndexResp { ctx, index, ok: true });
+            self.push_read_state(ReadState { index, ctx, nonce });
+            return;
         }
+        let body = match nonce {
+            Some(nonce) => Body::ReadIndexResp { ctx, nonce, index, ok: true },
+            None => Body::ReadIndexRespV1 { ctx, index, ok: true },
+        };
+        self.send(from, body);
     }
 
-    fn refuse_read(&mut self, from: NodeId, ctx: u64) {
+    fn refuse_read(&mut self, from: NodeId, ctx: u64, nonce: Option<u64>) {
         self.stats.reads_refused += 1;
-        if from != self.id {
-            self.send(from, Body::ReadIndexResp { ctx, index: 0, ok: false });
+        if from == self.id {
+            return;
         }
+        let body = match nonce {
+            Some(nonce) => Body::ReadIndexResp { ctx, nonce, index: 0, ok: false },
+            None => Body::ReadIndexRespV1 { ctx, index: 0, ok: false },
+        };
+        self.send(from, body);
     }
 
     /* ---- membership ---- */

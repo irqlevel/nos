@@ -25,12 +25,12 @@
 //! **Reads**: [`Rsm::read`] is linearizable -- confirmed by the leader's
 //! ReadIndex, served once applied as far as it confirms, failed back to
 //! the caller if the leadership changes before, if the leader refuses it
-//! for room, or if no confirmation comes in twice the longest election
-//! timeout (its
-//! request or the answer lost: neither is sent again). Every read asked
-//! ends one way or the other. [`Rsm::read_at`] serves a read on any member
-//! once it has applied as far as an index its client names: its own last
-//! write's, say.
+//! for room, or if it is not served in twice the longest election timeout.
+//! The age covers both waiting for confirmation and waiting to apply the
+//! confirmed index; neither request nor answer is sent again. Every read
+//! asked ends one way or the other. [`Rsm::read_at`] serves a read on any
+//! member once it has applied as far as an index its client names, with no
+//! timeout: waiting for a chosen index may be intentional.
 //!
 //! **Snapshots** are begun once the entries applied since the last are as
 //! large as the state -- so that a byte of log costs at most a byte of
@@ -262,8 +262,9 @@ pub enum Event {
     Lost { client: u64, seq: u64 },
     /// A read served.
     Read { request: u64, answer: Vec<u8> },
-    /// A read that will not be served here: the leadership changed before
-    /// it was confirmed. Asked again, of the leader there is now.
+    /// A read that will not be served here: refused, the leadership changed
+    /// before confirmation, or the whole wait timed out. Asked again, of the
+    /// leader there is now.
     ReadFailed { request: u64 },
 }
 
@@ -304,8 +305,9 @@ pub struct RsmStats {
     /// Snapshots begun and given up: larger than any there is -- the log is
     /// not compacted by them, and grows.
     pub snapshots_given_up: u64,
-    /// Reads failed back for their age: no confirmation in twice the
-    /// longest election timeout -- their request or its answer lost.
+    /// Reads failed back for their age: not served in twice the longest
+    /// election timeout, whether still waiting for confirmation or to apply
+    /// the confirmed index.
     pub reads_aged: u64,
     /// `Ready`s whose store was synced, and those that needed no sync:
     /// nothing in them -- no entry, no term, no vote -- need be durable.
@@ -319,6 +321,15 @@ struct Asked {
     request: u64,
     query: Vec<u8>,
     at: u64,
+}
+
+/// A read waiting to be applied. `at` is the tick a linearizable read was
+/// asked at; `None` is a `read_at`, whose wait for a chosen index may be
+/// intentional and has no timeout.
+struct Waiting {
+    request: u64,
+    query: Vec<u8>,
+    at: Option<u64>,
 }
 
 /// A client's session.
@@ -373,9 +384,9 @@ pub struct Rsm<S: LogStore, M: StateMachine> {
     log_bytes: u64,
     /// The least the log comes to before a snapshot is taken.
     floor: u64,
-    /// Reads asked of the leader and not yet confirmed, by the context the
-    /// node is handed.
-    asked: BTreeMap<u64, Asked>,
+    /// Reads asked of the leader and not yet confirmed, by this start's
+    /// nonce and the request number handed to the node separately.
+    asked: BTreeMap<(u64, u64), Asked>,
     /// Ticks since the start: a read's age.
     ticks: u64,
     /// The commit the store held as the member started: everything up to it
@@ -387,7 +398,7 @@ pub struct Rsm<S: LogStore, M: StateMachine> {
     stats: RsmStats,
     /// Reads confirmed, or asked at an index, waiting for the applied index
     /// to come as far: by that index and their order of arrival.
-    waiting: BTreeMap<(u64, u64), (u64, Vec<u8>)>,
+    waiting: BTreeMap<(u64, u64), Waiting>,
     next_ctx: u64,
     /// This start's own number, which every read's context the node is
     /// handed carries: an answer to a read asked before the member was
@@ -576,18 +587,18 @@ impl<S: LogStore, M: StateMachine> Rsm<S, M> {
     /// A linearizable read, asked as request `request`: `Read` once the
     /// leader has confirmed it and this member has applied as far, or
     /// `ReadFailed` -- the leadership changed before, the leader refused it
-    /// for room, or no confirmation came in twice the longest election
-    /// timeout (its
-    /// request or the answer lost: neither is sent again).
+    /// for room, or it was not served in twice the longest election timeout.
+    /// The timeout covers both confirmation and applying its index; neither
+    /// request nor answer is sent again.
     pub fn read(&mut self, request: u64, query: Vec<u8>) -> Result<(), RsmError> {
         self.check()?;
         if self.asked.len() + self.waiting.len() >= MAX_READS {
             return Err(RsmError::Busy);
         }
-        let ctx = self.nonce.wrapping_add(self.next_ctx);
+        let ctx = self.next_ctx;
         self.next_ctx += 1;
-        self.node.read_index(ctx).map_err(RsmError::Node)?;
-        self.asked.insert(ctx, Asked { request, query, at: self.ticks });
+        self.node.read_index_with_nonce(self.nonce, ctx).map_err(RsmError::Node)?;
+        self.asked.insert((self.nonce, ctx), Asked { request, query, at: self.ticks });
         Ok(())
     }
 
@@ -600,7 +611,7 @@ impl<S: LogStore, M: StateMachine> Rsm<S, M> {
         }
         let k = self.next_ctx;
         self.next_ctx += 1;
-        self.waiting.insert((index, k), (request, query));
+        self.waiting.insert((index, k), Waiting { request, query, at: None });
         Ok(())
     }
 
@@ -666,17 +677,25 @@ impl<S: LogStore, M: StateMachine> Rsm<S, M> {
                 self.apply(e, &mut out)?;
             }
             for rs in rd.read_states {
-                if let Some(asked) = self.asked.remove(&rs.ctx) {
-                    let k = self.next_ctx;
-                    self.next_ctx += 1;
-                    self.waiting.insert((rs.index, k), (asked.request, asked.query));
+                /* An original-format answer names no start and is never
+                 * accepted for an extended request, even with nonce 0. An
+                 * extended one must name both words of a request outstanding
+                 * now -- not their sum, which two starts can share. */
+                if let Some(nonce) = rs.nonce {
+                    if let Some(asked) = self.asked.remove(&(nonce, rs.ctx)) {
+                        let k = self.next_ctx;
+                        self.next_ctx += 1;
+                        self.waiting.insert((rs.index, k), Waiting { request: asked.request, query: asked.query, at: Some(asked.at) });
+                    }
                 }
             }
             /* Refused by the leader for room, or not handed out here for
              * room: failed back, to be asked again */
-            for ctx in rd.reads_failed {
-                if let Some(asked) = self.asked.remove(&ctx) {
-                    out.events.push(Event::ReadFailed { request: asked.request });
+            for failed in rd.reads_failed {
+                if let Some(nonce) = failed.nonce {
+                    if let Some(asked) = self.asked.remove(&(nonce, failed.ctx)) {
+                        out.events.push(Event::ReadFailed { request: asked.request });
+                    }
                 }
             }
             if let Some(ss) = rd.soft_state {
@@ -700,20 +719,37 @@ impl<S: LogStore, M: StateMachine> Rsm<S, M> {
         Ok(out)
     }
 
-    /// The reads asked of the leader that no confirmation came for in twice
-    /// the longest election timeout (an election's is `election_ticks` and
-    /// up to as many again), failed back: their request or its answer was
-    /// lost, and neither is sent again -- waiting for them, a client would
-    /// wait for good, and the reads kept would fill the room for more.
+    /// Linearizable reads older than twice the longest election timeout (an
+    /// election's is `election_ticks` and up to as many again), failed back:
+    /// the request or its answer may be lost, and even a confirmed one may
+    /// never see its index applied if replication alone is stuck. The age is
+    /// kept from the original ask through both queues. `read_at` is exempt:
+    /// waiting for a client's chosen index can be intentional.
     fn age_reads(&mut self, out: &mut Output) {
         let limit = 4 * u64::from(self.node.config().election_ticks);
         let ticks = self.ticks;
-        let old: Vec<u64> =
-            self.asked.iter().filter(|(_, a)| ticks.saturating_sub(a.at) >= limit).map(|(&ctx, _)| ctx).collect();
-        for ctx in old {
+        let old_asked: Vec<(u64, u64)> = self
+            .asked
+            .iter()
+            .filter(|(_, a)| ticks.saturating_sub(a.at) >= limit)
+            .map(|(&ctx, _)| ctx)
+            .collect();
+        for ctx in old_asked {
             if let Some(asked) = self.asked.remove(&ctx) {
                 self.stats.reads_aged += 1;
                 out.events.push(Event::ReadFailed { request: asked.request });
+            }
+        }
+        let old_waiting: Vec<(u64, u64)> = self
+            .waiting
+            .iter()
+            .filter(|(_, w)| w.at.is_some_and(|at| ticks.saturating_sub(at) >= limit))
+            .map(|(&key, _)| key)
+            .collect();
+        for key in old_waiting {
+            if let Some(waiting) = self.waiting.remove(&key) {
+                self.stats.reads_aged += 1;
+                out.events.push(Event::ReadFailed { request: waiting.request });
             }
         }
     }
@@ -778,8 +814,8 @@ impl<S: LogStore, M: StateMachine> Rsm<S, M> {
             if index > self.applied {
                 break;
             }
-            let Some((_, (request, query))) = self.waiting.pop_first() else { break };
-            out.events.push(Event::Read { request, answer: self.sm.query(&query) });
+            let Some((_, waiting)) = self.waiting.pop_first() else { break };
+            out.events.push(Event::Read { request: waiting.request, answer: self.sm.query(&waiting.query) });
         }
     }
 

@@ -79,6 +79,8 @@ pub struct Disk {
     pub fail_one_in: u64,
     /// Every call of this kind fails while it is set: "remove", "sync_dir".
     pub fail_kind: Option<&'static str>,
+    /// File syncs to let through before one fails, 0 for the next.
+    pub fail_sync_after: Option<u64>,
     pub failures: u64,
     /// Files' syncs done.
     pub syncs: u64,
@@ -97,6 +99,7 @@ impl Disk {
             next_ino: 1,
             fail_one_in: 0,
             fail_kind: None,
+            fail_sync_after: None,
             failures: 0,
             syncs: 0,
             rng: Rng::new(seed ^ 0xD15C),
@@ -351,6 +354,13 @@ impl Files for SimFiles {
         let mut d = self.0.borrow_mut();
         if d.fault() {
             return Err(FileError::Io);
+        }
+        if let Some(left) = d.fail_sync_after {
+            if left == 0 {
+                d.fail_sync_after = None;
+                return Err(FileError::Io);
+            }
+            d.fail_sync_after = Some(left - 1);
         }
         let ino = d.ino(name)?;
         let now = d.data.get(&ino).cloned().unwrap_or_default();
@@ -952,6 +962,7 @@ pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("log_snapshot_durable", snapshot_durable),
     ("log_compaction", compaction),
     ("log_open_syncs", open_syncs),
+    ("log_open_keeps_old_snapshot_until_synced", open_keeps_old_snapshot_until_synced),
     ("log_install_drops_log", install_drops_log),
     ("log_head_refused", head_refused),
     ("log_snapshot_no_log", snapshot_no_log),
@@ -1204,6 +1215,54 @@ fn open_syncs() -> Result<(), String> {
     let log = DiskLog::open(disk, LogConfig { segment_bytes: 4096 }).map_err(|e| format!("open: {:?}", e))?;
     if log.last_index() != want {
         return Err(format!("synced entries lost: {} back of {}", log.last_index(), want));
+    }
+    Ok(())
+}
+
+/// An open that sees a new snapshot marker in the file cache keeps the
+/// snapshot before it until every segment read and the marker are durable.
+/// A failed sync followed by a power cut must not leave the old marker
+/// naming a snapshot already removed.
+fn open_keeps_old_snapshot_until_synced() -> Result<(), String> {
+    let (disk, mut log) = fresh(1 << 20);
+    let ents: Vec<Entry> = (1..=30).map(|i| entry(i, 1, 50)).collect();
+    log.append(&ents).map_err(err)?;
+    log.set_hard_state(HardState { term: 1, vote: 0, commit: 30 }).map_err(err)?;
+    log.sync().map_err(err)?;
+    let conf = ConfState { voters: vec![1], learners: vec![] };
+    log.create_snapshot(10, conf.clone(), SnapshotData::default()).map_err(err)?;
+
+    /* The second snapshot's file and its new segment are synced; its marker
+     * is written, but the fourth file sync -- the marker's -- fails. */
+    disk.0.borrow_mut().fail_sync_after = Some(3);
+    match log.create_snapshot(20, conf, SnapshotData::default()) {
+        Err(LogError::Io(_)) => {}
+        other => return Err(format!("the second snapshot's marker sync: {:?}", other)),
+    }
+    drop(log);
+
+    /* Started over without a power cut, the open sees that marker. Its own
+     * first file sync fails; then the cut keeps every directory change but
+     * loses every write not synced, the marker among them. */
+    disk.0.borrow_mut().fail_sync_after = Some(0);
+    match DiskLog::open(disk.clone(), LogConfig { segment_bytes: 1 << 20 }) {
+        Err(LogError::Io(_)) => {}
+        Err(e) => return Err(format!("the open with a sync failing: {:?}", e)),
+        Ok(log) => return Err(format!("the open with a sync failing opened {}", describe(&log))),
+    }
+    disk.0.borrow_mut().crash_with(usize::MAX, &mut |_, _| Fate::Lost, &mut Rng::new(6));
+    let log = DiskLog::open(disk.clone(), LogConfig { segment_bytes: 1 << 20 }).map_err(err)?;
+    if log.snapshot_meta().index != 10 || log.last_index() != 30 {
+        return Err(format!("the first snapshot did not survive the second open: {}", describe(&log)));
+    }
+    drop(log);
+
+    /* The unmarked second snapshot is removed by that open, and the removal
+     * itself is durable: a cut keeping no later directory change cannot
+     * bring its name back. */
+    disk.0.borrow_mut().crash_with(0, &mut |_, _| Fate::Lost, &mut Rng::new(7));
+    if disk.0.borrow().names().iter().any(|n| n == "snap.0000000000000014") {
+        return Err("the unmarked snapshot's removal was not synced".into());
     }
     Ok(())
 }

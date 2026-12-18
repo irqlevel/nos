@@ -85,8 +85,11 @@ fn every_kind() -> Vec<Message> {
         }),
         m(Body::SnapshotResp { index: 30, next: 128, reject: false }),
         m(Body::TimeoutNow),
-        m(Body::ReadIndex { ctx: 5 }),
-        m(Body::ReadIndexResp { ctx: 5, index: 12, ok: true }),
+        m(Body::ReadIndex { ctx: 5, nonce: 7 }),
+        m(Body::ReadIndex { ctx: 5, nonce: 0 }),
+        m(Body::ReadIndexV1 { ctx: 5 }),
+        m(Body::ReadIndexResp { ctx: 5, nonce: 7, index: 12, ok: true }),
+        m(Body::ReadIndexRespV1 { ctx: 5, index: 12, ok: true }),
     ]
 }
 
@@ -110,7 +113,24 @@ fn wire_known() -> Result<(), String> {
     for v in [4u64, 5] {
         want.extend_from_slice(&v.to_le_bytes());
     }
-    ensure(b == want, &format!("a vote written as {:02x?}, not {:02x?}", b, want))
+    ensure(b == want, &format!("a vote written as {:02x?}, not {:02x?}", b, want))?;
+
+    /* The original ReadIndex formats keep their kind and exact size during
+     * a rolling upgrade; the nonce-carrying forms use new kinds, including
+     * when the nonce itself is 0. */
+    for (body, kind, size) in [
+        (Body::ReadIndexV1 { ctx: 5 }, 10, 8),
+        (Body::ReadIndex { ctx: 5, nonce: 0 }, 12, 16),
+        (Body::ReadIndexRespV1 { ctx: 5, index: 12, ok: true }, 11, 17),
+        (Body::ReadIndexResp { ctx: 5, nonce: 0, index: 12, ok: true }, 13, 25),
+    ] {
+        let m = Message { from: 1, to: 2, term: 3, body };
+        let mut bytes = Vec::new();
+        wire::encode(&m, &mut bytes).map_err(|e| format!("{:?}", e))?;
+        ensure(bytes.len() == wire::HEADER_BYTES + size && bytes[3] == kind, "a ReadIndex format changed on the wire")?;
+        ensure(wire::decode(&bytes) == Ok(m), "a ReadIndex format not read back")?;
+    }
+    Ok(())
 }
 
 /// Bytes that are not a message refused, each for its reason.
@@ -284,7 +304,10 @@ fn single_voter() -> Result<(), String> {
     ensure(applied.contains(&i), "a lone voter's entry not committed")?;
     n.read_index(9).map_err(|e| e.to_string())?;
     let (_, reads) = drain(&mut n);
-    ensure(reads.len() == 1 && reads[0].ctx == 9 && reads[0].index >= i, "a lone voter's read not confirmed")
+    ensure(reads.len() == 1 && reads[0].ctx == 9 && reads[0].index >= i, "a lone voter's read not confirmed")?;
+    n.read_index_with_nonce(0, 10).map_err(|e| e.to_string())?;
+    let (_, reads) = drain(&mut n);
+    ensure(reads.len() == 1 && reads[0].ctx == 10 && reads[0].nonce == Some(0), "a zero nonce confused with the old format")
 }
 
 /// The 2015 rule and its fellows: no change before the leader's first
