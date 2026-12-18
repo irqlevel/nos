@@ -94,6 +94,21 @@ def sparse(path, size):
         f.truncate(size)
 
 
+# QEMU's three PCI e1000 models. 82540EM has a second spelling.
+E1000_MODELS = {
+    "e1000": "82540EM",
+    "e1000-82540em": "82540EM",
+    "e1000-82544gc": "82544GC",
+    "e1000-82545em": "82545EM",
+}
+
+
+def add_nic_arg(parser, x86_only=False):
+    parser.add_argument("--nic", choices=["virtio", "igb", "e1000e", *E1000_MODELS], default="virtio",
+                        help="QEMU network card (igb is the 82576, e1000e the 82574L, e1000 the 82540EM)" +
+                             (" on x86_64 only" if x86_only else ""))
+
+
 def module_path(arch, name):
     """Module `name` as the last build of `arch` made it -- the build whose
     images a test boots: in out/<arch>/modules, or out/<arch>-ubsan/modules

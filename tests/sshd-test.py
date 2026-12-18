@@ -19,11 +19,10 @@ then switches the machine off with nothing panicking on the way.
 x86_64: boots nos.iso from an ext4 root that already carries sshd.ko, an
 authorized key and an /etc/rc that starts it, logs in, and copies a file in
 and back out over SFTP: no shell is touched at all. `--nic` puts QEMU's
-82574L (e1000e) or 82576 (igb) where virtio-net is, which runs the session
-over that driver.
+8254x (e1000), 82574L (e1000e) or 82576 (igb) in place of virtio-net.
 
     tests/sshd-test.py [--arch aarch64|x86_64] [--tcg] [--keep]
-                       [--nic virtio|e1000e|igb] [--ssh-port N]
+                       [--nic MODEL] [--ssh-port N]
 
 Needs ssh, ssh-keygen, sftp and scp (OpenSSH 8.7 or later, for `scp -s`),
 scripts/mkrootfs.sh (mke2fs, or the nos-builder image), host ports 2222
@@ -828,8 +827,7 @@ def main():
     p.add_argument("--arch", choices=["aarch64", "x86_64"], default="aarch64")
     p.add_argument("--tcg", action="store_true", help="no HVF or KVM, even where there is one")
     p.add_argument("--keep", action="store_true", help="keep the scratch directory: logs, images, keys")
-    p.add_argument("--nic", choices=["virtio", "e1000e", "igb"], default="virtio",
-                   help="x86_64's network card: QEMU's 82574L (the e1000e driver) or 82576 (igb) for virtio-net")
+    pt.add_nic_arg(p, x86_only=True)
     p.add_argument("--ssh-port", type=int, default=SSH_PORT,
                    help="the host port sshd is forwarded to, for a run beside another that holds 2222")
     args = p.parse_args()

@@ -39,7 +39,7 @@ use net::{Frame, FrameQueue, NetDriver, RxQueue, TxQueue};
 use virtio::mmio::{MmioTransport, Slot};
 use virtio::{Buf, Queue, Transport, UsedWatch};
 
-/// eth0 … eth3
+/// Number of virtio network cards, independent of other drivers.
 const MAX_DEVICES: usize = 4;
 
 const RX_QUEUE: u16 = 0;
@@ -489,10 +489,13 @@ fn start(transport: Box<dyn Transport>, source: IrqSource) -> bool {
      * has descriptors. */
     let slots = core::cmp::min(rx_size as usize / 2, MAX_RX_SLOTS);
 
-    let mut name = [0u8; 4];
-    name[..3].copy_from_slice(b"eth");
-    name[3] = b'0' + index as u8;
-    let name = core::str::from_utf8(&name).unwrap_or("eth?");
+    // On x86 PCI hardware drivers such as e1000 may already have eth0.
+    let mut name_buf = [0u8; net::device::ETH_NAME_MAX];
+    let Some(name) = net::free_eth_name(&mut name_buf) else {
+        klog!(0, "virtio-net: no ethN name left in the device table");
+        virtio::failed(transport.as_ref());
+        return false;
+    };
 
     let net = Net {
         transport,

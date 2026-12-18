@@ -51,7 +51,7 @@ and of the tick's receive poll, which nothing but `rxpoll=on` turns on:
   - booted without it, the tick has not polled once by the end of all that
   - booted again with it, the tick polls
 
-    tests/netload-test.py [--arch aarch64|x86_64] [--tcg] [--keep] [--nic igb|e1000e]
+    tests/netload-test.py [--arch aarch64|x86_64] [--tcg] [--keep] [--nic MODEL]
 
 All of that is arm64, because it drives the shell over UDP and the arm64
 boot is the one whose command line carries one. `--arch x86_64` is the
@@ -411,9 +411,7 @@ def main():
     ap.add_argument("--arch", choices=["aarch64", "x86_64"], default="aarch64")
     ap.add_argument("--tcg", action="store_true")
     ap.add_argument("--keep", action="store_true")
-    ap.add_argument("--nic", choices=["virtio", "igb", "e1000e"], default="virtio",
-                    help="the network card: igb is QEMU's 82576, which the Rust igb driver claims; "
-                         "e1000e is its 82574L, which the Rust e1000e driver claims")
+    pt.add_nic_arg(ap)
     args = ap.parse_args()
     if args.arch == "x86_64":
         return x86(args)

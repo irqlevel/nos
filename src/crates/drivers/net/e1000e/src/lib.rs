@@ -1,11 +1,8 @@
-/* Intel 82574L gigabit Ethernet driver for NOS: the e1000e family's 82574.
- *
- * Claims 8086:10D3. The part is on server boards of its age -- two of them
- * on the ASUS Z8NR-D12 this was written for -- and it is what QEMU's
- * `-device e1000e` models, which is where it was developed and is meant to
- * be debugged. The register map and every value written are the 82574
- * datasheet's, as Linux's e1000e programs them (regs.rs says where each
- * comes from).
+/* Intel gigabit Ethernet for NOS. The PCI/PCI-X 82540EM, 82544GC
+ * and 82545EM (e1000) and PCIe 82574L (e1000e) share their legacy
+ * rings, interrupt causes and poller. The older chips have their own
+ * reset and copper link setup in legacy.rs and only use INTx. The
+ * 82574L has separate firmware ownership and MSI-X handling.
  *
  * Architecture, matching igb next door:
  *  - PCI probe walks the ID table; each match calls init_device().
@@ -30,7 +27,7 @@
  * Locking, which is to say who is handed what (net::NetDriver):
  *  - the transmit ring is flush_tx's, under the device's transmit lock;
  *  - the receive ring is process_rx's, one CPU at a time;
- *  - everything else -- E1000eDevice -- is shared by those two, the
+ *  - everything else -- Device -- is shared by those two, the
  *    interrupt handlers and the state dump: registers and atomics, and the
  *    PHY, which only task context reaches and under a mutex.
  */
@@ -51,10 +48,11 @@ use net::device::ETH_NAME_MAX;
 use net::{Frame, FrameQueue, NetDriver, RxQueue, TxQueue};
 
 mod desc;
+mod legacy;
 mod phy;
 mod regs;
 
-use desc::{RxRing, TxRing, RING_PAGES, RING_SIZE, RXD_ERR_FRAME_MASK, RXD_STAT_DD, RXD_STAT_EOP, RX_BUF_SIZE};
+use desc::{RxRing, TxMode, TxRing, RING_SIZE, RXD_ERR_FRAME_MASK, RXD_STAT_DD, RXD_STAT_EOP, RX_BUF_SIZE};
 use regs::*;
 
 /* ================================================================== */
@@ -62,8 +60,47 @@ use regs::*;
  * the dump. The names come from the net layer (`net::free_eth_name`). */
 
 const MAX_DEVICES: usize = 4;
-static DEVICES: [Once<&'static E1000eDevice>; MAX_DEVICES] = [const { Once::new() }; MAX_DEVICES];
-static DEVICE_COUNT: AtomicU32 = AtomicU32::new(0);
+struct Family {
+    driver: &'static str,
+    devices: [Once<&'static Device>; MAX_DEVICES],
+    count: AtomicU32,
+}
+
+impl Family {
+    const fn new(driver: &'static str) -> Self {
+        Self { driver, devices: [const { Once::new() }; MAX_DEVICES], count: AtomicU32::new(0) }
+    }
+}
+
+static E1000: Family = Family::new("e1000");
+static E1000E: Family = Family::new("e1000e");
+
+struct Model {
+    id: u16,
+    name: &'static str,
+}
+
+impl Model {
+    fn legacy(&self) -> bool {
+        self.id != PCI_DEVICE_82574L
+    }
+
+    fn family(&self) -> &'static Family {
+        if self.legacy() { &E1000 } else { &E1000E }
+    }
+
+    // ITR and the absolute delay timers first appeared after the 82544.
+    fn has_itr(&self) -> bool {
+        self.id != legacy::PCI_DEVICE_82544GC
+    }
+}
+
+static MODELS: [Model; 4] = [
+    Model { id: PCI_DEVICE_82574L, name: "82574L" },
+    Model { id: legacy::PCI_DEVICE_82540EM, name: "82540EM" },
+    Model { id: legacy::PCI_DEVICE_82544GC, name: "82544GC" },
+    Model { id: legacy::PCI_DEVICE_82545EM, name: "82545EM" },
+];
 
 const PAGE_SIZE: usize = 4096;
 /* Every register the driver reaches, in whole pages. BAR 0 is 128 KiB. */
@@ -128,7 +165,8 @@ struct Irqs {
     _intx: Option<interrupt::LegacyInterrupt>,
 }
 
-struct E1000eDevice {
+struct Device {
+    model: &'static Model,
     /// Kept: dropped, they would take the handlers away -- which is what
     /// shutdown does with them.
     irqs: IrqSpinLock<Option<Irqs>>,
@@ -190,7 +228,7 @@ struct E1000eDevice {
     regs: io::MmioRegion,
 }
 
-impl E1000eDevice {
+impl Device {
     fn name(&self) -> &str {
         core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("eth?")
     }
@@ -225,16 +263,21 @@ impl E1000eDevice {
     /// registration that failed. The rings stay where they are -- the
     /// device is for good -- with nothing reading them.
     ///
-    /// Receive is not switched off by RCTL: clearing RCTL.EN with frames
-    /// arriving can hang the 82574's receive unit, which is why Linux never
-    /// does on this part (FLAG2_NO_DISABLE_RX). The bus master bit is what
+    /// Clearing RCTL.EN with frames arriving can hang the 82574's
+    /// receive unit (FLAG2_NO_DISABLE_RX in Linux). The bus master bit is what
     /// stops its DMA, receive included -- as Linux's shutdown stops it.
     fn quiesce(&self) {
         let regs = &self.regs;
         regs.write32(IMC, u32::MAX);
-        regs.write32(EIAC, 0);
+        if self.model.legacy() {
+            regs.write32(RCTL, 0);
+        } else {
+            regs.write32(EIAC, 0);
+        }
         regs.write32(TCTL, regs.read32(TCTL) & !TCTL_EN);
-        regs.write32(CTRL_EXT, regs.read32(CTRL_EXT) & !CTRL_EXT_DRV_LOAD);
+        if !self.model.legacy() {
+            regs.write32(CTRL_EXT, regs.read32(CTRL_EXT) & !CTRL_EXT_DRV_LOAD);
+        }
         let _ = regs.read32(STATUS); /* flush the posted writes */
 
         /* The handlers: taken out under the lock, dropped after it -- the
@@ -242,8 +285,7 @@ impl E1000eDevice {
         let irqs = self.irqs.lock().take();
         drop(irqs);
 
-        let cmd = self.pci.read_config16(PCI_COMMAND);
-        self.pci.write_config16(PCI_COMMAND, cmd & !PCI_COMMAND_MASTER);
+        disable_master(&self.pci);
     }
 }
 
@@ -251,29 +293,45 @@ impl E1000eDevice {
 /* Public entry points called from kernel/src/lib.rs */
 
 pub fn init() {
-    match Command::register("e1000edump", "e1000edump [n] - 82574 chip and ring state, of the nth e1000e (0)", dump) {
+    match Command::register("e1000edump", "e1000edump [n] - 82574 chip and ring state, of the nth e1000e (0)", dump_82574) {
         /* The command is the kernel's own and stays for good. */
         Ok(cmd) => core::mem::forget(cmd),
         Err(_) => klog!(0, "e1000e: cannot register the e1000edump command"),
     }
 
-    let mut start: usize = 0;
-    while let Some((idx, dev)) = pci::find_device_from(PCI_VENDOR_INTEL, PCI_DEVICE_82574L, start) {
-        klog!(0, "e1000e: found 82574L {:04x}:{:04x} at {:02x}:{:02x}.{} rev {:02x} irq={}",
-            PCI_VENDOR_INTEL, PCI_DEVICE_82574L, dev.bus, dev.slot, dev.func, dev.revision, dev.irq_line);
-        init_device(&dev);
-        start = idx + 1;
+    match Command::register("e1000dump", "e1000dump [n] - chip and ring state of the nth e1000 (0)", dump_8254x) {
+        Ok(cmd) => core::mem::forget(cmd),
+        Err(_) => klog!(0, "e1000: cannot register the e1000dump command"),
+    }
+
+    // Keep existing 82574 names stable. Within each family use PCI order,
+    // including when different 8254x models share a machine.
+    for legacy in [false, true] {
+        for dev in (0..pci::device_count()).filter_map(pci::get_device) {
+            if dev.vendor != PCI_VENDOR_INTEL {
+                continue;
+            }
+            let Some(model) = MODELS.iter().find(|m| m.id == dev.device && m.legacy() == legacy) else {
+                continue;
+            };
+            klog!(0, "{}: found {} {:04x}:{:04x} at {:02x}:{:02x}.{} rev {:02x} irq={}",
+                model.family().driver, model.name, dev.vendor, dev.device, dev.bus, dev.slot, dev.func,
+                dev.revision, dev.irq_line);
+            init_device(&dev, model);
+        }
     }
 }
 
 pub fn shutdown() {
-    let count = (DEVICE_COUNT.load(Ordering::Acquire) as usize).min(MAX_DEVICES);
-    for slot in DEVICES[..count].iter() {
-        if let Some(dev) = slot.get() {
-            dev.quiesce();
+    for family in [&E1000, &E1000E] {
+        let count = (family.count.load(Ordering::Acquire) as usize).min(MAX_DEVICES);
+        for slot in &family.devices[..count] {
+            if let Some(dev) = slot.get() {
+                dev.quiesce();
+            }
         }
+        klog!(0, "{}: shutdown complete, count={}", family.driver, count);
     }
-    klog!(0, "e1000e: shutdown complete, count={}", count);
 }
 
 /* ================================================================== */
@@ -455,56 +513,24 @@ fn clear_stats(regs: &io::MmioRegion) {
     }
 }
 
-/// Stop both DMA engines for good: what a bring-up that fails after the
-/// rings were handed to the chip does before they go. The frames posted
-/// there go back to the pool when the ring is dropped, and a chip still
-/// holding their addresses would write the next frames it receives into
-/// memory that is someone else's.
-fn stop_engines(pci_dev: &pci::PciDevice, regs: &io::MmioRegion) {
-    regs.write32(IMC, u32::MAX);
-    regs.write32(TCTL, regs.read32(TCTL) & !TCTL_EN);
-    regs.write32(CTRL_EXT, regs.read32(CTRL_EXT) & !CTRL_EXT_DRV_LOAD);
-    let cmd = pci_dev.read_config16(PCI_COMMAND);
-    pci_dev.write_config16(PCI_COMMAND, cmd & !PCI_COMMAND_MASTER);
-    /* And a reset, which forgets the rings' addresses. */
-    regs.write32(CTRL, regs.read32(CTRL) | CTRL_RST);
-    delay_us(AFTER_RESET_US);
+fn disable_master(dev: &pci::PciDevice) {
+    let cmd = dev.read_config16(PCI_COMMAND);
+    dev.write_config16(PCI_COMMAND, cmd & !PCI_COMMAND_MASTER);
 }
 
-/* ================================================================== */
-/* Device initialisation */
+struct Hardware {
+    mac: [u8; 6],
+    phy_id: u32,
+    phy_blocked: bool,
+    manc: u32,
+}
 
-fn init_device(pci_dev: &pci::PciDevice) {
-    let idx = DEVICE_COUNT.load(Ordering::Relaxed) as usize;
-    if idx >= MAX_DEVICES {
-        klog!(0, "e1000e: too many devices (max {})", MAX_DEVICES);
-        return;
-    }
-
-    /* Before the chip is touched, as Linux does at probe. */
+fn setup_82574(pci_dev: &pci::PciDevice, regs: &io::MmioRegion) -> Option<Hardware> {
     disable_aspm(pci_dev);
-
     pci_dev.enable_bus_mastering();
-
-    let bar_phys = pci_dev.bar_address(0);
-    if bar_phys == 0 {
-        klog!(0, "e1000e: BAR 0 is not a memory BAR, skipping the device");
-        return;
-    }
-    let bar_mapping = match dma::PhysMapping::map(bar_phys, BAR_MAP_PAGES) {
-        Some(m) => m,
-        None => {
-            klog!(0, "e1000e: failed to map BAR 0 at {:#x}", bar_phys);
-            return;
-        }
-    };
-    let regs = bar_mapping.region();
-
-    if !reset(&regs) {
+    if !reset(regs) {
         klog!(0, "e1000e: the chip did not come back from its reset");
-        let cmd = pci_dev.read_config16(PCI_COMMAND);
-        pci_dev.write_config16(PCI_COMMAND, cmd & !PCI_COMMAND_MASTER);
-        return;
+        return None;
     }
 
     /* What the manageability firmware is doing on this port: read, never
@@ -518,26 +544,24 @@ fn init_device(pci_dev: &pci::PciDevice) {
         if manc & MANC_EN_MNG2HOST != 0 { ", to-host filters" } else { "" },
         if phy_blocked { ", the firmware holds the PHY" } else { "" });
 
-    let mac = match read_mac(&regs) {
+    let mac = match read_mac(regs) {
         Some(m) => m,
         None => {
             klog!(0, "e1000e: no valid station address in RAL0/RAH0");
-            return;
+            return None;
         }
     };
-    klog!(0, "e1000e: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-
     /* The driver has the device from here (e1000e_get_hw_control). */
     regs.write32(CTRL_EXT, regs.read32(CTRL_EXT) | CTRL_EXT_DRV_LOAD);
 
-    init_hw_bits(&regs);
-    clear_filters(&regs);
+    init_hw_bits(regs);
+    clear_filters(regs);
 
     let phy_id = if phy_blocked {
         klog!(0, "e1000e: a firmware session holds the PHY: its link is left as it is");
         0
     } else {
-        setup_link(&regs)
+        setup_link(regs)
     };
 
     /* Transmit write-back: one for every descriptor that asks, on both
@@ -547,42 +571,87 @@ fn init_device(pci_dev: &pci::PciDevice) {
     regs.write32(TXDCTL0, txdctl);
     regs.write32(TXDCTL1, txdctl);
 
+    Some(Hardware { mac, phy_id, phy_blocked, manc })
+}
+
+/* ================================================================== */
+/* Device initialisation */
+
+fn init_device(pci_dev: &pci::PciDevice, model: &'static Model) {
+    let family = model.family();
+    let driver = family.driver;
+    let idx = family.count.load(Ordering::Relaxed) as usize;
+    if idx >= MAX_DEVICES {
+        klog!(0, "{}: too many devices (max {})", driver, MAX_DEVICES);
+        return;
+    }
+
+    let bar_phys = pci_dev.bar_address(0);
+    if bar_phys == 0 {
+        klog!(0, "{}: BAR 0 is not a memory BAR, skipping the device", driver);
+        return;
+    }
+    let bar_mapping = match dma::PhysMapping::map(bar_phys, BAR_MAP_PAGES) {
+        Some(m) => m,
+        None => {
+            klog!(0, "{}: failed to map BAR 0 at {:#x}", driver, bar_phys);
+            return;
+        }
+    };
+    let regs = bar_mapping.region();
+
+    let mut name_buf = [0u8; ETH_NAME_MAX];
+    let name_len = match net::free_eth_name(&mut name_buf) {
+        Some(name) => name.len(),
+        None => {
+            klog!(0, "{}: no ethN name left in the device table", driver);
+            return;
+        }
+    };
+
+    let phy = match Mutex::new(()) {
+        Some(m) => m,
+        None => {
+            klog!(0, "{}: no memory for the PHY's mutex", driver);
+            return;
+        }
+    };
+
+    let hardware = if model.legacy() {
+        legacy::setup(pci_dev, &regs)
+    } else {
+        setup_82574(pci_dev, &regs)
+    };
+    let Some(Hardware { mac, phy_id, phy_blocked, manc }) = hardware else {
+        disable_master(pci_dev);
+        return;
+    };
+    klog!(0, "{}: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", driver, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     clear_stats(&regs);
 
-    /* --- Rings --- */
-    let (tx_dma, rx_dma) = match (dma::DmaBuffer::new(RING_PAGES), dma::DmaBuffer::new(RING_PAGES)) {
-        (Some(tx), Some(rx)) => (tx, rx),
-        _ => {
-            klog!(0, "e1000e: no memory for the rings");
-            regs.write32(CTRL_EXT, regs.read32(CTRL_EXT) & !CTRL_EXT_DRV_LOAD);
-            return;
-        }
+    let mode = if model.legacy() && regs.read32(STATUS) & legacy::STATUS_PCIX_MODE != 0 {
+        if model.id == legacy::PCI_DEVICE_82544GC { TxMode::PciX82544 } else { TxMode::PciX }
+    } else {
+        TxMode::Normal
     };
-    let (tx_ring, mut rx_ring) = match (TxRing::new(tx_dma), RxRing::new(rx_dma)) {
-        (Some(tx), Some(rx)) => (tx, rx),
-        _ => {
-            klog!(0, "e1000e: no memory for the rings' bookkeeping");
+    let Some((tx_ring, mut rx_ring)) = desc::rings(mode) else {
+        klog!(0, "{}: no memory for descriptor rings and receive buffers", driver);
+        if !model.legacy() {
             regs.write32(CTRL_EXT, regs.read32(CTRL_EXT) & !CTRL_EXT_DRV_LOAD);
-            return;
         }
+        disable_master(pci_dev);
+        return;
     };
 
-    /* Every buffer posted before the receiver is switched on; desc_unused
-     * keeps the one-descriptor gap, so this is RING_SIZE - 1 of them. */
-    let mut posted = 0;
+    // The first buffer is already posted. A partial ring is enough to
+    // start, and the poll refills it as frames become available.
     while rx_ring.desc_unused() > 0 {
-        match Frame::alloc_rx(RX_BUF_SIZE) {
-            Some(frame) => {
-                if rx_ring.post_next(frame).is_err() {
-                    break;
-                }
-                posted += 1;
-            }
-            None => {
-                /* A ring partly filled still works: process_rx refills. */
-                klog!(0, "e1000e: receive frames ran out after {} slots", posted);
-                break;
-            }
+        let Some(frame) = Frame::alloc_rx(RX_BUF_SIZE) else {
+            klog!(0, "{}: receive frames ran out after {} slots", driver, rx_ring.tail());
+            break;
+        };
+        if rx_ring.post_next(frame).is_err() {
+            break;
         }
     }
 
@@ -594,7 +663,9 @@ fn init_device(pci_dev: &pci::PciDevice) {
     regs.write32(TDH, 0);
     regs.write32(TDT, 0);
     regs.write32(TIDV, TIDV_DEFAULT);
-    regs.write32(TADV, TADV_DEFAULT);
+    if model.has_itr() {
+        regs.write32(TADV, TADV_DEFAULT);
+    }
     let tctl = regs.read32(TCTL) & !(TCTL_CT_MASK | TCTL_COLD_MASK);
     regs.write32(TCTL, tctl | TCTL_EN | TCTL_PSP | TCTL_RTLC | TCTL_CT_DEFAULT | TCTL_COLD_DEFAULT);
 
@@ -608,9 +679,13 @@ fn init_device(pci_dev: &pci::PciDevice) {
     /* A receive interrupt as soon as a frame is in: the throttle, not the
      * delay timers, is what holds interrupts apart here. */
     regs.write32(RDTR, 0);
-    regs.write32(RADV, 0);
-    /* Legacy descriptors (EXTEN off), and no interrupt per TCP ACK. */
-    regs.write32(RFCTL, (regs.read32(RFCTL) | RFCTL_ACK_DIS) & !RFCTL_EXTEN);
+    if model.has_itr() {
+        regs.write32(RADV, 0);
+    }
+    if !model.legacy() {
+        /* Legacy descriptors (EXTEN off), and no interrupt per TCP ACK. */
+        regs.write32(RFCTL, (regs.read32(RFCTL) | RFCTL_ACK_DIS) & !RFCTL_EXTEN);
+    }
     /* No checksum offload: the stack checks its own. */
     regs.write32(RXCSUM, 0);
 
@@ -620,12 +695,13 @@ fn init_device(pci_dev: &pci::PciDevice) {
     regs.write32(RDT, rx_ring.tail());
     rx_ring.mark_tail_written();
 
-    /* The address filter, once the receiver is set up and before anything
-     * could match it. */
+    /* Restore the station address after bringing up the receiver. */
     write_mac(&regs, &mac);
 
     /* The throttle at its floor until the receive rate says otherwise. */
-    regs.write32(ITR, itr_units(ITR_MIN_US));
+    if model.has_itr() {
+        regs.write32(ITR, itr_units(ITR_MIN_US));
+    }
 
     /* Still silent: no handler exists yet. */
     regs.write32(IMC, u32::MAX);
@@ -638,32 +714,14 @@ fn init_device(pci_dev: &pci::PciDevice) {
     if !phy_blocked
         && !wait_for(LINK_WAIT_US, LINK_WAIT_TRIES, || regs.read32(STATUS) & STATUS_LU != 0)
     {
-        klog!(0, "e1000e: no link yet on {:02x}:{:02x}.{}", pci_dev.bus, pci_dev.slot, pci_dev.func);
+        klog!(0, "{}: no link yet on {:02x}:{:02x}.{}", driver, pci_dev.bus, pci_dev.slot, pci_dev.func);
     }
-
-    let mut name_buf = [0u8; ETH_NAME_MAX];
-    let name_len = match net::free_eth_name(&mut name_buf) {
-        Some(name) => name.len(),
-        None => {
-            klog!(0, "e1000e: no ethN name left in the device table");
-            stop_engines(pci_dev, &regs);
-            return;
-        }
-    };
-
-    let phy = match Mutex::new(()) {
-        Some(m) => m,
-        None => {
-            klog!(0, "e1000e: no memory for the PHY's mutex");
-            stop_engines(pci_dev, &regs);
-            return;
-        }
-    };
 
     /* For good from here: the interrupt handlers are pointed at the device,
      * and then the net stack is, with each ring handed over to it. */
     let (next_to_clean, next_to_use, head_posted) = rx_ring.pointers();
-    let dev: &'static E1000eDevice = Box::leak(Box::new(E1000eDevice {
+    let dev: &'static Device = Box::leak(Box::new(Device {
+        model,
         irqs: IrqSpinLock::new(None),
         msix: AtomicBool::new(false),
         two_vector: AtomicBool::new(false),
@@ -689,7 +747,7 @@ fn init_device(pci_dev: &pci::PciDevice) {
         rx_rate_pps: AtomicU32::new(0),
         rate_last_ns: AtomicU64::new(0),
         rate_last_pkts: AtomicU64::new(0),
-        itr_us: AtomicU32::new(ITR_MIN_US),
+        itr_us: AtomicU32::new(if model.has_itr() { ITR_MIN_US } else { 0 }),
         isr_queue: AtomicU64::new(0),
         isr_other: AtomicU64::new(0),
         empty_since: AtomicU64::new(0),
@@ -712,7 +770,7 @@ fn init_device(pci_dev: &pci::PciDevice) {
 
     /* The handlers in place, nothing armed yet: every cause is masked. */
     if !attach_interrupt(pci_dev, dev) {
-        klog!(0, "e1000e: {}: no interrupt could be registered", dev.name());
+        klog!(0, "{}: {}: no interrupt could be registered", driver, dev.name());
         dev.quiesce();
         return;
     }
@@ -723,12 +781,16 @@ fn init_device(pci_dev: &pci::PciDevice) {
      * does not know yet, runs no poll -- and the poll is the only thing
      * that arms them again: a NIC that never receives. */
     if net::register(dev.name(), mac, dev, tx_ring, rx_ring).is_none() {
-        klog!(0, "e1000e: {}: registration with the net layer failed", dev.name());
+        klog!(0, "{}: {}: registration with the net layer failed", driver, dev.name());
         dev.quiesce();
         return;
     }
 
-    let receive_cause = if dev.is_msix() {
+    let receive_cause = if model.legacy() {
+        pci_dev.enable_bus_mastering();
+        dev.regs.write32(IMS, INTX_MASK_BITS);
+        ICR_RXT0
+    } else if dev.is_msix() {
         arm_msix(&dev.regs, dev.two_vector.load(Ordering::Relaxed));
         ICR_RXQ0
     } else {
@@ -744,15 +806,18 @@ fn init_device(pci_dev: &pci::PciDevice) {
      * raise a receive cause again. One poll now takes them. */
     dev.regs.write32(ICS, receive_cause);
 
-    let _ = DEVICES[idx].set(dev);
-    DEVICE_COUNT.store(idx as u32 + 1, Ordering::Release);
+    let _ = family.devices[idx].set(dev);
+    family.count.store(idx as u32 + 1, Ordering::Release);
 
-    klog!(0, "e1000e: {} ready, PHY {:#010x}, {}", dev.name(), phy_id,
+    klog!(0, "{}: {} ready, PHY {:#010x}, {}", driver, dev.name(), phy_id,
         if !dev.is_msix() { "INTx" } else if dev.two_vector.load(Ordering::Relaxed) { "MSI-X queue + other" }
         else { "MSI-X one vector" });
 }
 
-fn attach_interrupt(pci_dev: &pci::PciDevice, dev: &'static E1000eDevice) -> bool {
+fn attach_interrupt(pci_dev: &pci::PciDevice, dev: &'static Device) -> bool {
+    if dev.model.legacy() {
+        return attach_intx(pci_dev, dev);
+    }
     /* Two vectors where the table has room: entry 0 for the queue causes,
      * entry 1 for Other. The queue handler then reads no register -- the
      * hardware clears and masks its causes -- where a single vector must
@@ -781,6 +846,10 @@ fn attach_interrupt(pci_dev: &pci::PciDevice, dev: &'static E1000eDevice) -> boo
         }
     }
 
+    attach_intx(pci_dev, dev)
+}
+
+fn attach_intx(pci_dev: &pci::PciDevice, dev: &'static Device) -> bool {
     /* Firmware can leave INTx masked in the command register; the MSI-X
      * path clears that, this one must not assume it. */
     let cmd = pci_dev.read_config16(PCI_COMMAND);
@@ -790,7 +859,7 @@ fn attach_interrupt(pci_dev: &pci::PciDevice, dev: &'static E1000eDevice) -> boo
 
     match interrupt::LegacyInterrupt::register_level_for(pci_dev, dev, isr) {
         Some(irq) => {
-            klog!(0, "e1000e: {}: INTx vector {} (irq {})", dev.name(), irq.vector(), pci_dev.irq_line);
+            klog!(0, "{}: {}: INTx vector {} (irq {})", dev.model.family().driver, dev.name(), irq.vector(), pci_dev.irq_line);
             *dev.irqs.lock() = Some(Irqs { _msix_queue: None, _msix_other: None, _msix_table: None, _intx: Some(irq) });
             true
         }
@@ -858,7 +927,7 @@ fn arm_intx(regs: &io::MmioRegion) {
  * ran, and the receive poll re-arms them. Transmit shares it, so both
  * softirqs are raised -- one wake for the two. With one vector it is the
  * shared handler's job, which reads ICR. */
-fn isr_queue(dev: &'static E1000eDevice) {
+fn isr_queue(dev: &'static Device) {
     if !dev.two_vector.load(Ordering::Relaxed) {
         isr(dev);
         return;
@@ -869,7 +938,7 @@ fn isr_queue(dev: &'static E1000eDevice) {
 }
 
 /* MSI-X entry 1: Other -- a link change, an overrun -- seldom. */
-fn isr_other(dev: &'static E1000eDevice) {
+fn isr_other(dev: &'static Device) {
     let regs = &dev.regs;
     dev.isr_other.fetch_add(1, Ordering::Relaxed);
 
@@ -900,15 +969,16 @@ fn isr_other(dev: &'static E1000eDevice) {
 }
 
 /* The shared handler: MSI-X with one vector, or INTx. */
-fn isr(dev: &'static E1000eDevice) {
+fn isr(dev: &'static Device) {
     let regs = &dev.regs;
     let msix = dev.is_msix();
 
-    /* Reading the cause register clears it: everything it asks for starts
-     * here. On INTx the line is shared, and a cause register that does not
-     * say this device asserted it means a neighbour's interrupt. */
+    // A shared line can be a neighbour's interrupt. The 8254x has no
+    // INT_ASSERTED bit. Reading ICR also consumes causes pending while
+    // masked, so dispatch every cause we service.
     let icr = regs.read32(ICR);
-    if !msix && icr & ICR_INT_ASSERTED == 0 {
+    let ours = if dev.model.legacy() { INTX_MASK_BITS } else { ICR_INT_ASSERTED };
+    if icr == u32::MAX || (!msix && icr & ours == 0) {
         return;
     }
     dev.isr_queue.fetch_add(1, Ordering::Relaxed);
@@ -941,11 +1011,11 @@ fn isr(dev: &'static E1000eDevice) {
 /* ================================================================== */
 /* Receive */
 
-impl E1000eDevice {
+impl Device {
     fn note_overrun(&self, icr: u32) {
         let n = self.rx_overruns.fetch_add(1, Ordering::Relaxed);
         if n < 10 {
-            klog!(0, "e1000e: {}: receiver overrun, icr {:#x} (event {})", self.name(), icr, n + 1);
+            klog!(0, "{}: {}: receiver overrun, icr {:#x} (event {})", self.model.family().driver, self.name(), icr, n + 1);
         }
     }
 
@@ -966,9 +1036,9 @@ impl E1000eDevice {
                 _ => 0,
             };
             let duplex = if status & STATUS_FD != 0 { "full" } else { "half" };
-            klog!(0, "e1000e: {}: link up, {} Mbit/s {} duplex", self.name(), speed, duplex);
+            klog!(0, "{}: {}: link up, {} Mbit/s {} duplex", self.model.family().driver, self.name(), speed, duplex);
         } else {
-            klog!(0, "e1000e: {}: link down", self.name());
+            klog!(0, "{}: {}: link down", self.model.family().driver, self.name());
         }
     }
 
@@ -1031,7 +1101,7 @@ impl E1000eDevice {
     /// it changes.
     fn apply_itr(&self, pps: u32) {
         let want = (pps / ITR_PPS_PER_US).clamp(ITR_MIN_US, ITR_MAX_US);
-        if want != self.itr_us.load(Ordering::Relaxed) {
+        if self.model.has_itr() && want != self.itr_us.load(Ordering::Relaxed) {
             let reg = if self.is_msix() { eitr(0) } else { ITR };
             self.regs.write32(reg, itr_units(want));
             self.itr_us.store(want, Ordering::Relaxed);
@@ -1171,7 +1241,7 @@ impl E1000eDevice {
 /* ================================================================== */
 /* The net stack's two calls */
 
-impl NetDriver for E1000eDevice {
+impl NetDriver for Device {
     type Tx = TxRing;
     type Rx = RxRing;
 
@@ -1215,7 +1285,7 @@ impl NetDriver for E1000eDevice {
 }
 
 /* ================================================================== */
-/* State dump, for `e1000edump`: the chip's own registers, not the driver's
+/* State dump, for `e1000dump` and `e1000edump`: the chip's own registers, not the driver's
  * idea of them. ICR is left out -- it is read-clear, and a dump that showed
  * it would also consume it. */
 
@@ -1224,21 +1294,29 @@ fn accumulate(total: &AtomicU64, delta: u32) -> u64 {
     total.fetch_add(u64::from(delta), Ordering::Relaxed) + u64::from(delta)
 }
 
-fn dump(args: &str, out: &mut Output) {
+fn dump_8254x(args: &str, out: &mut Output) {
+    dump(&E1000, args, out);
+}
+
+fn dump_82574(args: &str, out: &mut Output) {
+    dump(&E1000E, args, out);
+}
+
+fn dump(family: &Family, args: &str, out: &mut Output) {
     let index = match args.split_whitespace().next() {
         None => 0,
         Some(word) => match word.parse::<usize>() {
             Ok(n) => n,
             Err(_) => {
-                let _ = writeln!(out, "e1000edump: '{}' is no device number", word);
+                let _ = writeln!(out, "{}dump: '{}' is no device number", family.driver, word);
                 return;
             }
         },
     };
-    let dev = match DEVICES.get(index).and_then(|slot| slot.get()) {
+    let dev = match family.devices.get(index).and_then(|slot| slot.get()) {
         Some(dev) => *dev,
         None => {
-            let _ = writeln!(out, "e1000edump: no e1000e {}", index);
+            let _ = writeln!(out, "{}dump: no {} {}", family.driver, family.driver, index);
             return;
         }
     };
@@ -1246,18 +1324,22 @@ fn dump(args: &str, out: &mut Output) {
     let bit = |word: u32, mask: u32| u32::from(word & mask != 0);
 
     let status = regs.read32(STATUS);
-    let _ = writeln!(out, "{}: 82574L at {:02x}:{:02x}.{}, PHY {:#010x}{}", dev.name(), dev.pci.bus, dev.pci.slot,
+    let _ = writeln!(out, "{}: {} at {:02x}:{:02x}.{}, PHY {:#010x}{}", dev.name(), dev.model.name,
+        dev.pci.bus, dev.pci.slot,
         dev.pci.func, dev.phy_id, if dev.phy_blocked { " (held by the firmware)" } else { "" });
-    let _ = writeln!(out, "ctrl {:#x} ctrl_ext {:#x} status {:#x} link {} manc {:#x} (at bring-up {:#x})",
-        regs.read32(CTRL), regs.read32(CTRL_EXT), status, bit(status, STATUS_LU), regs.read32(MANC), dev.manc);
+    if dev.model.legacy() {
+        let _ = writeln!(out, "ctrl {:#x} status {:#x} link {}", regs.read32(CTRL), status, bit(status, STATUS_LU));
+    } else {
+        let _ = writeln!(out, "ctrl {:#x} ctrl_ext {:#x} status {:#x} link {} manc {:#x} (at bring-up {:#x})",
+            regs.read32(CTRL), regs.read32(CTRL_EXT), status, bit(status, STATUS_LU), regs.read32(MANC), dev.manc);
+    }
 
-    /* What the PHY says, which on a machine whose only console is this NIC
-     * is the difference between a cable that is out and a link the driver
-     * never brought up. Under the device's mutex and the firmware's claim;
-     * zeroes where the claim is refused. */
+    /* Read the PHY under its mutex. The 82574 needs the firmware's
+     * semaphore as well. */
     {
         let _guard = dev.phy.lock();
-        match phy::Mdio::take(regs) {
+        let bus = if dev.model.legacy() { Some(phy::Mdio::m88(regs)) } else { phy::Mdio::take(regs) };
+        match bus {
             Some(mdio) => {
                 let p = phy::snapshot(&mdio);
                 drop(mdio);
@@ -1275,12 +1357,16 @@ fn dump(args: &str, out: &mut Output) {
     let tctl = regs.read32(TCTL);
     let _ = writeln!(out, "rctl {:#x} rx-en {}  tctl {:#x} tx-en {}  ims {:#x}", rctl, bit(rctl, RCTL_EN), tctl,
         bit(tctl, TCTL_EN), regs.read32(IMS));
-    let msix = dev.is_msix();
-    let two = dev.two_vector.load(Ordering::Relaxed);
-    let _ = writeln!(out, "interrupts: {}, queue {}, other {}; ivar {:#x} iam {:#x} eiac {:#x}",
-        if !msix { "INTx" } else if two { "MSI-X queue + other" } else { "MSI-X one vector" },
-        dev.isr_queue.load(Ordering::Relaxed), dev.isr_other.load(Ordering::Relaxed), regs.read32(IVAR),
-        regs.read32(IAM), regs.read32(EIAC));
+    if dev.model.legacy() {
+        let _ = writeln!(out, "interrupts: INTx, queue {}", dev.isr_queue.load(Ordering::Relaxed));
+    } else {
+        let msix = dev.is_msix();
+        let two = dev.two_vector.load(Ordering::Relaxed);
+        let _ = writeln!(out, "interrupts: {}, queue {}, other {}; ivar {:#x} iam {:#x} eiac {:#x}",
+            if !msix { "INTx" } else if two { "MSI-X queue + other" } else { "MSI-X one vector" },
+            dev.isr_queue.load(Ordering::Relaxed), dev.isr_other.load(Ordering::Relaxed), regs.read32(IVAR),
+            regs.read32(IAM), regs.read32(EIAC));
+    }
     let _ = writeln!(out, "throttle {} us, rx rate {} pps; repolls {}, {} ended by a frame, {} us on an empty ring",
         dev.itr_us.load(Ordering::Relaxed), dev.rx_rate_pps.load(Ordering::Relaxed),
         dev.rx_repolls.load(Ordering::Relaxed), dev.rx_repoll_hits.load(Ordering::Relaxed),

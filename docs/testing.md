@@ -308,8 +308,9 @@ how it works and what it found.
 | TCP's listening side, the module loader, the `ffi` declarations, `ssh`, `modules/net/sshd`; SFTP: `common/net/sftp`, a session's subsystem (`ssh::Subsystem`), and the file ABI at exactly the path given (`kernel_file_stat`, `kernel_file_open_flags`, `kernel_file_pwrite_grow`, `kernel_dir_make`, `kernel_file_unlink`, `kernel_dir_remove`; `Vfs::pwrite`, `Vfs::remove_one`, `OPEN_EXCLUSIVE`) | `sshd-test.py` (arm64); SFTP: `net-fuzz.py`'s `sftp` and `ssh` targets, and `fs-fuzz.py` for the file ABI (its `vfs` target), and for the numbers `sftp-bench.py` (arm64, HVF): a file into nos and back out over QEMU's user network, as it is and with round trips added (`--hold-us`, QEMU's filter-buffer), against the tree before (`--tree`) -- whose round trips past a few ms QEMU's own TCP holds to some 64 KiB in flight; the loader's unload order, the smoke boots (`test_module_unload`) and `cpp-fuzz.py --target module`. 78 checks pass; `connections past the four logging in are refused` flakes under load: stragglers of the probe burst land after its quiet window |
 | the editor: `src/crates/common/text/edit`, `modules/tools/edit`; the terminal a session lends the command it runs -- the pty-req's and window-changes' size in `ssh`, `Output::terminal`, `kernel_printer_terminal` | `edit-test.py` (host, in CI): the crate run as the module runs it, on a terminal of the test's own that does what xterm does -- key sessions held to what they leave in the file, at the cursor and on the screen; files read and saved back byte for byte; random sessions after every key of which the editor keeps its promises and the terminal has had nothing it would wrap, scroll or not know, the screen drawn a row at a time what a full redraw draws, and undoing everything the file as it was read. Then `sshd-test.py` (arm64), whose editor phase types at `edit` through `ssh -t` on a pty of its own: drawn at the pty's size, saved, a file changed meanwhile asked about, a resize drawn again whole, `<file>.save` when the connection goes; and `net-fuzz.py`, whose `term` command is told the size its client gave and changed |
 | the receive path, the frame pool, `modules/net/netload`, a module's UDP listener in `kcore::net`, the tick's receive poll (`rxpoll`) | `netload-test.py` (arm64; about seven minutes, by design), and `--arch x86_64`, its short form, after touching the module ABI |
-| `drivers/net/igb`, the driver seam in `layers/net/src/device.rs` | `tcp-test.py --nic igb` and `netload-test.py --nic igb`: QEMU's 82576, the only way a hardware NIC driver runs anywhere but on a server (QEMU 8.0 or later; CI's does not have it, so by hand); the I350's path -- its bring-up, its link not waited for, its negotiation said by `handle_link_event` when the link comes -- nothing emulates: the Supermicro X11SSD-F's two ports or Newton's |
+| `drivers/net/igb`, the driver seam in `layers/net/src/device.rs` | `tcp-test.py --nic igb` and `netload-test.py --nic igb`: QEMU's 82576 (QEMU 8.0 or later, by hand); the I350's path -- its bring-up, its link not waited for, its negotiation said by `handle_link_event` when the link comes -- nothing emulates: the Supermicro X11SSD-F's two ports or Newton's |
 | `drivers/net/ixgbe` (Intel X552), the multi-TX API in `layers/net/src/device.rs` | `ixgbe-test.py` (host, in CI: the X552 register map and control bits, the four-lane RSS indirection table, hash fields and MSI-X mapping); `net-fuzz.py --target multi_tx` (independent TX lanes, flow ordering and single-TX compatibility); then the X552 server (`15ac`), both SFP+ ports, static IPv4, ARP, SSH, `net lanes` and TCP/UDP throughput, reboot and link-loss recovery -- nothing emulates |
+| `drivers/net/e1000e` (8254x) | `tcp-test.py` and `netload-test.py --arch x86_64` with each of `--nic e1000`, `--nic e1000-82544gc` and `--nic e1000-82545em` |
 | `drivers/net/e1000e` (the 82574L), the net layer's `free_eth_name` | `sshd-test.py --arch x86_64 --nic e1000e` (a login and SFTP both ways over the card), `tcp-test.py --nic e1000e` and `netload-test.py --nic e1000e`: QEMU's 82574L model, by hand; two of them as a server board has them (`-machine q35`, each behind a `pcie-root-port`, the second's link off) for the names, by hand -- see [The hardware NIC drivers](#the-hardware-nic-drivers) |
 | `drivers/usb/` | `usb-test.py` (x86-64): types at the kernel through QEMU's monitor |
 | PCI config space and the scan (`drivers/pci.cpp`: a word or a byte written by itself -- `hal::pci_config_write16/8`, the port's own byte on x86-64, the field's address in the ECAM on arm64 -- functions past the first only where function 0 says there are any, the table of devices), an MSI-X table (`drivers/msix.cpp`, `arch/arm64/msix_its.cpp`: where the table is in a BAR somebody mapped, held to the mapping's length by `PageTable::mmio_mapped_span`; an entry enabled again given its new handler; x86-64's vectors taken and given back), a plain MSI (`drivers/msi.cpp`, `kernel_msi_create`: the capability held to the standard config space, off until its vector is enabled, masked across a change where the device can mask it), `Its::map_event` and `rebind_event`, `Idt::set_descriptor` (a live entry is written whole in one store, its upper half the same for every handler -- a BUG_ON otherwise) | the smoke boots: on x86-64 every disk and the NIC are PCI devices found by the scan, bus mastering and MSI-X turned on by word writes, the NVMe and the modern virtio devices on MSI-X vectors -- and by hand under `-machine q35`, and with a device of two functions (`-device virtio-rng-pci,addr=6.0,multifunction=on -device virtio-rng-pci,addr=6.1`), `pci` listing both. arm64 has no PCI device in any gate: by hand, a boot with `-device nvme` under HVF and under TCG -- the two take a word's store to the ECAM by different paths -- with the ITS -- the controller found, bus mastering and MSI-X turned on by word writes, its vector registered and its namespace a block device -- and with `its=off`, where the table is refused, the driver says it has no MSI-X and leaves the device, and the boot goes on; and with `-device ich9-ahci` and a disk on it, an MSI through the ITS -- `its MSI comes` -- and with `its=off` none to be had, the disk polled. x86-64's plain MSI is `ata-test.py --controller ahci`'s. `cpp-fuzz.py --target pagetable` holds `mmio_mapped_span` to its mappings. A table's destructor and an entry enabled twice are run by no gate: the drivers never let go of a table |
@@ -1367,7 +1368,7 @@ UDP. It checks what differs between the architectures rather than what does
 not: that the module loads and binds there, that its calls across the C ABI
 come back right where the ABI is the other one -- two of them return a
 structure by value -- and that the target echoes and the source's run
-arrives whole. Both forms take `--nic igb` and `--nic e1000e`.
+arrives whole. Both forms accept the [hardware NIC models](#the-hardware-nic-drivers).
 
 ### `idle-wait-test.py` -- a wait that costs a tick
 
@@ -5695,12 +5696,32 @@ way, and logged in as the password.
 
 ## The hardware NIC drivers
 
+The `e1000e` crate also drives the PCI and PCI-X copper 8254x. Run
+the following for each model after changing its reset, M88 PHY, INTx
+handling or the shared rings. The TCP test checks the chip name and
+interrupt count in `e1000dump` before transferring and hashing a file.
+The x86-64 test checks UDP traffic in both directions. CI also boots
+all three models on a shared INTx line. Its smoke test requires the
+virtio-net card probed after them to register as `eth3`.
+
+```sh
+for model in e1000 e1000-82544gc e1000-82545em; do
+    python3 tests/tcp-test.py --nic "$model" || exit 1
+    python3 tests/netload-test.py --arch x86_64 --nic "$model" || exit 1
+done
+```
+
+QEMU calls the 82540EM `e1000` or `e1000-82540em`. These choices also
+work with `sshd-test.py` and `netblk-test.py` on x86-64 and with the full
+arm64 `netload-test.py`. On shared code run the 82574L gates below too.
+QEMU exercises conventional PCI. The 82544GC transmit workaround in
+PCI-X mode needs real hardware.
+
 `tcp-test.py` and `netload-test.py` take `--nic igb` (and so does
 `netblk-test.py`, on x86-64), which swaps virtio-net for QEMU's 82576 (QEMU
-8.0 or later; CI's does not have the device, so this one is run by hand). It is the only way any of the
-three hardware NIC drivers runs anywhere but on a Hetzner box -- MSI-X with
-two vectors, the descriptor rings, the receive poll and its interrupt
-throttle -- so run `tcp-test.py --nic igb` and `netload-test.py --nic igb`
+8.0 or later, run by hand). This exercises MSI-X with two vectors,
+the descriptor rings, the receive poll and its interrupt
+throttle. Run `tcp-test.py --nic igb` and `netload-test.py --nic igb`
 after touching `drivers/net/igb` or the driver seam in `layers/net/src/device.rs`.
 The I350's own steps in that driver (`i350_*`: the port's semaphore, the PHY's
 hard reset and its configuration, EEE and DMA coalescing off, the MAC taking

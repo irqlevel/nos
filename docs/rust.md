@@ -341,7 +341,8 @@ its rings as `type Tx` / `type Rx`.
   `virtio::Queue::take_used`, whose comment spells it out, nvme `read_cqe`
   and r8168 `harvest`.
 
-`igb` and `e1000e` are the two of the four hardware NIC drivers that run in
-QEMU (`--nic igb`, `--nic e1000e`, see [Tests and gates](testing.md#the-hardware-nic-drivers));
+QEMU exercises `igb`, `e1000e` and all three models of `e1000`
+([Tests and gates](testing.md#the-hardware-nic-drivers)).
+The two Intel families in the `e1000e` crate share the same descriptor rings.
 `r8168` and `r8125` have no emulation at all, so keep their register
 sequences as they are.

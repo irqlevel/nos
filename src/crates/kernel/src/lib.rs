@@ -67,11 +67,8 @@ pub extern "C" fn rust_init() {
     igb::init();
     ixgbe::init();
     mlx4::init();
-    /* Its names, as igb's and mlx4's, are the lowest ethN the device table has free
-       (net::free_eth_name): the order of the two says only which card is
-       eth0 on a machine with both. virtio-net still names itself by a count
-       of its own -- probed after these on x86-64 (rust_virtio_net_init),
-       before them on arm64 (rust_virtio_net_init_mmio). */
+    /* The 82574L and the PCI/PCI-X 8254x. As with virtio-net and igb,
+       the first free ethN goes to the first card probed. */
     e1000e::init();
     #[cfg(target_arch = "x86_64")]
     {
