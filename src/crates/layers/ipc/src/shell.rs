@@ -86,7 +86,10 @@ fn peer_list(out: &mut Output) {
 }
 
 fn names(prefix: &str, out: &mut Output) {
-    let all = list(prefix);
+    let Ok(all) = list(prefix) else {
+        let _ = writeln!(out, "ipc: no memory to list names");
+        return;
+    };
     if all.is_empty() {
         let _ = writeln!(out, "ipc: no names{}{}", if prefix.is_empty() { "" } else { " under " }, prefix);
         return;

@@ -462,7 +462,8 @@ fn compare(m: &Model) {
     invariant!(ipc::peers() == peers, "the peers: {:?}, the model {:?}", ipc::peers(), peers);
     let router = m.router.map(|rt| m.boxes[rt].addr);
     invariant!(ipc::router().map(|a| a.to_u64()) == router, "the router {:?}, the model {:?}", ipc::router(), router);
-    let mut got: Vec<(String, u64)> = ipc::list("").into_iter().map(|n| (n.name, n.addr.to_u64())).collect();
+    let mut got: Vec<(String, u64)> = ipc::list("").expect("name snapshot").into_iter()
+        .map(|n| (n.name, n.addr.to_u64())).collect();
     let mut want: Vec<(String, u64)> = m.names.iter().map(|n| (n.0.clone(), m.boxes[n.1].addr)).collect();
     got.sort();
     want.sort();
@@ -1502,7 +1503,13 @@ fn sleeper(m: &mut Model, r: &mut Input) {
                 }
             }
         }
-        1 => abi::kernel_ipc_wake(addr),
+        1 => {
+            abi::kernel_ipc_wake(addr);
+            /* A timeout also returns NONE. Require the receive to finish
+             * well before its deadline, even without a task event. */
+            sched::world_wait(sched::now() + SLEEP_NS / 2);
+            invariant!(done.load(Ordering::Acquire), "explicit wake left the receiver asleep");
+        }
         2 => {
             abi::kernel_ipc_close(addr);
             m.close(at, Reason::Closed);

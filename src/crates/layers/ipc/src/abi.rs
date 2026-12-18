@@ -357,8 +357,9 @@ pub unsafe extern "C" fn kernel_ipc_list(prefix: *const u8, len: usize, out: *mu
         return 0;
     }
     let Some(prefix) = (unsafe { text(prefix, len, IPC_NAME_MAX) }) else { return 0 };
+    let Ok(names) = list(prefix) else { return ffi::ipc::IPC_LIST_NO_MEMORY };
     let mut n = 0;
-    for info in list(prefix).iter().take(max) {
+    for info in names.iter().take(max) {
         let mut rec = IpcName {
             addr: info.addr.to_u64(),
             scope: if info.scope == Scope::Cluster { IPC_SCOPE_CLUSTER } else { IPC_SCOPE_HOST },

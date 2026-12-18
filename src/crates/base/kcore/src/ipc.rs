@@ -798,6 +798,9 @@ pub fn list(prefix: &str) -> Result<Vec<Name>, Error> {
     /* `prefix` is its length's bytes; `raw` has room for LIST_MAX + 1
      * entries */
     let n = unsafe { ipc::kernel_ipc_list(prefix.as_ptr(), prefix.len(), raw.as_mut_ptr(), LIST_MAX + 1) };
+    if n == ipc::IPC_LIST_NO_MEMORY {
+        return Err(Error::NoMemory);
+    }
     if n > LIST_MAX {
         return Err(Error::TooLarge);
     }
@@ -805,12 +808,10 @@ pub fn list(prefix: &str) -> Result<Vec<Name>, Error> {
     unsafe { raw.set_len(n) };
     out.try_reserve_exact(raw.len()).map_err(|_| Error::NoMemory)?;
     for r in &raw {
-        let len = (r.len as usize).min(ipc::IPC_NAME_MAX);
-        let Ok(text) = core::str::from_utf8(&r.name[..len]) else { continue };
+        let bytes = r.name.get(..r.len as usize).ok_or(Error::Invalid)?;
+        let text = core::str::from_utf8(bytes).map_err(|_| Error::Invalid)?;
         let mut name = String::new();
-        if name.try_reserve_exact(len).is_err() {
-            break;
-        }
+        name.try_reserve_exact(text.len()).map_err(|_| Error::NoMemory)?;
         name.push_str(text);
         let scope = if r.scope == ipc::IPC_SCOPE_CLUSTER { Scope::Cluster } else { Scope::Host };
         out.push(Name { name, addr: Addr(r.addr), scope });

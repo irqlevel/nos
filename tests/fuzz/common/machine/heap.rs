@@ -87,6 +87,17 @@ pub fn refusals() -> u64 {
 thread_local! {
     /// Inside the saying of a refusal: what its backtrace allocates is let be.
     static SAYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REFUSE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Fail the nth allocation of this size on this thread. Also check that
+/// the operation actually reached the allocation under test.
+pub fn refuse_nth<T>(size: usize, nth: usize, work: impl FnOnce() -> T) -> T {
+    assert!(size > 0 && nth > 0);
+    REFUSE.set((size, nth));
+    let result = work();
+    assert_eq!(REFUSE.replace((0, 0)).1, 0, "allocation not reached");
+    result
 }
 
 /// The ceiling lifted for as long as this lives -- by a target whose model
@@ -112,6 +123,14 @@ impl Drop for Lifted {
 /// refusal is said -- the first with the backtrace of what asked, since an
 /// `alloc_error` aborts with none.
 fn kernel_gives(size: usize, align: usize) -> bool {
+    if let Ok((want, left)) = REFUSE.try_with(|plan| plan.get()) {
+        if size == want && left != 0 {
+            REFUSE.set((want, left - 1));
+            if left == 1 {
+                return false;
+            }
+        }
+    }
     let whole = if align <= 8 { size } else { size.saturating_add(align + 8) };
     if whole.div_ceil(PAGE) <= MAX_PAGES || !HELD.load(Ordering::Relaxed) || sched::exempt()
         || PANICKING.load(Ordering::Relaxed) || LIFTED.load(Ordering::Relaxed) || SAYING.with(|s| s.get()) {

@@ -121,7 +121,7 @@ fn names() {
     }
     check(a.send(To::Name("kernel.selftest.a"), 9, 1, Payload::empty()).is_ok(), "a message by name");
     check(a.try_recv().is_some_and(|m| m.tag() == 9), "a message by name received");
-    check(list("kernel.selftest.").len() == 1, "the names under a prefix");
+    check(list("kernel.selftest.").is_ok_and(|names| names.len() == 1), "the names under a prefix");
     /* A module's names: under its namespace, never the image's */
     let owner = Owner::module(b"nbs-test").unwrap_or_else(|| panic!("ipc selftest: an owner"));
     let m = open(owner, ROOMY, None).unwrap_or_else(|_| panic!("ipc selftest: a module's mailbox"));

@@ -67,6 +67,10 @@ let shared = mb.recv_shared(Duration::from_secs(1));            // SharedPieces:
 let answer = mb.call(lookup("kernel.echo").unwrap(), 7, b"ping", Duration::from_secs(5))?;
 ```
 
+An explicit `wake()` ends a pending receive even on a mailbox with its own
+event. A message already available takes precedence. Listing names returns
+`NoMemory` if either side of the ABI cannot copy the complete snapshot.
+
 A `call` monitors what it calls, so it ends with the answer, a `Down` or its
 timeout -- never by waiting for a peer that is gone.
 

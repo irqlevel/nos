@@ -716,6 +716,9 @@ pub(crate) struct Mbox {
     /// Made on a task's event: a receive's wait ends at the event's first
     /// signal, whatever it was for -- the task has other things to look at.
     on_task_event: bool,
+    /// Explicit wakes since creation. The event by itself can still carry
+    /// the signal of a message already taken without sleeping.
+    wakes: AtomicU64,
 }
 
 struct Entry {
@@ -928,7 +931,7 @@ pub(crate) fn open(owner: Owner, limits: Limits, event: Option<Arc<SharedEvent>>
     }
     let slot = (1..=MAX_MAILBOXES).find(|&i| t.slots[i].mbox.is_none()).ok_or(Error::Busy)?;
     let addr = Addr { host: 0, slot: slot as u16, generation: t.slots[slot].generation };
-    let mbox = Arc::new(Mbox { addr, owner, limits, inner, event, on_task_event });
+    let mbox = Arc::new(Mbox { addr, owner, limits, inner, event, on_task_event, wakes: AtomicU64::new(0) });
     t.slots[slot].mbox = Some(mbox.clone());
     if !owner.is_image() {
         match t.owners.iter_mut().find(|(o, _)| *o == owner) {
@@ -1082,19 +1085,21 @@ fn take_part(mbox: &Mbox, offset: usize, out: &mut [MaybeUninit<u8>], ticket: &m
 
 /// What `look` finds, looked for until `deadline` with the mailbox's event
 /// slept on between looks: None when the time ran out first, another task
-/// was found waiting on the event, or -- the mailbox on a task's event -- a
+/// was found waiting on the event, an explicit wake came, or -- the
+/// mailbox on a task's event -- a
 /// signal brought nothing it could find, which may have been for another of
 /// the task's things. The event is held only while this would sleep, so
 /// that a look that finds its message, or does not wait at all, never meets
 /// a task asleep on the event.
 fn look_and_wait<R>(mbox: &Mbox, deadline: u64, mut look: impl FnMut() -> Option<R>) -> Option<R> {
+    let wakes = mbox.wakes.load(Ordering::Acquire);
     let mut held = None;
     loop {
         if let Some(got) = look() {
             return Some(got);
         }
         let now = boot_time_ns();
-        if now >= deadline {
+        if now >= deadline || mbox.wakes.load(Ordering::Acquire) != wakes {
             return None;
         }
         if held.is_none() {
@@ -1685,7 +1690,7 @@ impl Drop for Mailbox {
 /// in task context.
 pub fn wake(addr: Addr) {
     if let Some(m) = find(addr) {
-        m.event.signal();
+        m.wake();
     }
 }
 
@@ -1769,19 +1774,16 @@ pub struct NameInfo {
 }
 
 /// The names under `prefix`, in no particular order.
-pub fn list(prefix: &str) -> Vec<NameInfo> {
+pub fn list(prefix: &str) -> Result<Vec<NameInfo>, Error> {
     let mut out = Vec::new();
-    let Some(table) = table() else { return out };
+    let table = table().ok_or(Error::NoMemory)?;
     let t = table.lock();
     for n in t.names.iter().filter(|n| n.name.starts_with(prefix)) {
         let owner = t.slots[usize::from(n.addr.slot)].mbox.as_ref().map(|m| m.owner).unwrap_or(Owner::IMAGE);
-        let (Ok(name), Ok(owner)) = (copy(&n.name), copy(owner.as_str())) else { break };
-        if out.try_reserve(1).is_err() {
-            break;
-        }
-        out.push(NameInfo { name, addr: n.addr, scope: n.scope, owner });
+        out.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        out.push(NameInfo { name: copy(&n.name)?, addr: n.addr, scope: n.scope, owner: copy(owner.as_str())? });
     }
-    out
+    Ok(out)
 }
 
 /// A mailbox, as `boxes` copies it out.
@@ -1948,6 +1950,7 @@ impl Mbox {
     }
 
     pub(crate) fn wake(&self) {
+        self.wakes.fetch_add(1, Ordering::Release);
         self.event.signal();
     }
 

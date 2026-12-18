@@ -26,6 +26,9 @@ pub const IPC_REMOTE_NAME_MAX: usize = IPC_NAME_MAX + 1 + 63;
 /// A name's bytes, at most.
 pub const IPC_NAME_MAX: usize = 48;
 
+/// A complete snapshot could not be made. No entries were written.
+pub const IPC_LIST_NO_MEMORY: usize = usize::MAX;
+
 /// A name, as `kernel_ipc_list` copies it out.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -194,7 +197,7 @@ unsafe extern "C" {
     pub safe fn kernel_ipc_demonitor(mbox: u64, id: u64);
 
     /// The names under `prefix`, at most `max` of them, into `out`: how many
-    /// were copied.
+    /// were copied, or IPC_LIST_NO_MEMORY.
     pub fn kernel_ipc_list(prefix: *const u8, len: usize, out: *mut IpcName, max: usize) -> usize;
 
     /// `mbox` -- a module's own -- made the router: what carries messages
