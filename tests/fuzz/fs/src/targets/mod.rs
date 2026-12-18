@@ -6,6 +6,7 @@ mod disklog;
 mod ext2;
 mod ext2bad;
 mod ext4;
+mod ext4recovery;
 mod ext4rw;
 mod ext4sys;
 mod find;
@@ -53,6 +54,7 @@ pub static ALL: &[Target] = &[
     Target { name: "ext4", run: audited!(ext4::ext4), max_len: 8192, gate: 3000 },
     Target { name: "ext4bad", run: audited!(ext4::ext4bad), max_len: 2048, gate: 6000 },
     Target { name: "ext4rw", run: audited!(ext4rw::ext4rw), max_len: 8192, gate: 3000 },
+    Target { name: "ext4recovery", run: audited!(ext4recovery::ext4recovery), max_len: 1, gate: 1 },
     Target { name: "ext4sys", run: audited!(ext4sys::ext4sys), max_len: 256, gate: 300 },
     Target { name: "ext4judge", run: audited!(ext4::ext4judge), max_len: 16, gate: 1 },
     Target { name: "vfs", run: audited!(vfs::vfs), max_len: 8192, gate: 4000 },

@@ -149,7 +149,7 @@ impl Ext4 {
     }
 
     fn inode(&mut self, ino: u32) -> Option<Vec<u8>> {
-        source::inode(&mut self.reader()?, ino)
+        source::inode(&mut self.reader()?, ino).ok()
     }
 
     fn map(&mut self, ino: u32, raw: &[u8], lblock: u64) -> Option<Map> {
@@ -778,11 +778,11 @@ impl Ext4 {
 
     /// A vnode for one entry, if it names a file or a directory: Some(true)
     /// when one is made, Some(false) when the entry is left out -- one that
-    /// names something else, or an inode that does not read, or one no
+    /// names something else, or an invalid inode, or one no
     /// entry may name: the filesystem's own (the journal's, say, whose
     /// blocks a write to it would go over), one deleted, a file bigger than
-    /// a file here can be (each said) -- and None when there is no memory
-    /// for it.
+    /// a file here can be (each said) -- and None on an I/O or allocation
+    /// failure, so load_dir drops any children already adopted.
     fn adopt(&mut self, dir: NodeId, name: &[u8], ino: u32, file_type: u8) -> Option<bool> {
         if file_type != dir::FT_REG_FILE && file_type != dir::FT_DIR && file_type != dir::FT_UNKNOWN {
             return Some(false);
@@ -793,10 +793,10 @@ impl Ext4 {
                 self.tree[dir].ino, ino);
             return Some(false);
         }
-        let Some(raw) = self.inode(ino) else {
-            klog!(0, "ext4: an entry of directory {} names inode {}, which does not read: skipped",
-                self.tree[dir].ino, ino);
-            return Some(false);
+        let raw = match source::inode(&mut self.reader()?, ino) {
+            Ok(raw) => raw,
+            Err(source::InodeError::Invalid) => return Some(false),
+            Err(source::InodeError::Read) => return None,
         };
         let Some(node) = Inode::new(&raw) else { return Some(false) };
         let kind = match node.file_type() {

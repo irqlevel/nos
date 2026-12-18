@@ -2673,6 +2673,16 @@ to the tree `e2fsck -fy` leaves. The targets:
   and without), the background commit, the flush before the commit block,
   the revokes of what a group freed, a file's tail read as zeros -- and the
   target must fail on each;
+- `ext4recovery` (`targets/ext4recovery.rs`) runs fixed cases on a disk
+  with a volatile write cache. A guest overwrites an image whose block map
+  is still staged. Replay must show the new data after its first sync.
+  A cut fails partway through freeing extents. Both a write and a truncate
+  must wait for cleanup before growing the file. One failed inode table
+  read must allow the next directory lookup to retry. A failed checkpoint
+  must preserve the previous commit and refuse the mkdir that triggered
+  it. The target finds the requests to fail from a successful run on the
+  same image. Five more mutations in `tests/fuzz/fs/mutants.py` check these
+  cases.
 - `ext4sys` (`targets/ext4sys.rs`): an image whose one file's extent names
   the filesystem's own blocks -- an inode table, the descriptors, the
   journal's log -- its inode's checksum put right, mounted for writing:

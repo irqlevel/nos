@@ -165,7 +165,7 @@ impl JournalMap {
 /// none a hole or unwritten, each inside the filesystem.
 pub(super) fn blocks(src: &mut dyn Source, sb: &Super) -> Result<JournalMap, String> {
     let ino = sb.journal_inum();
-    let raw = source::inode(src, ino).ok_or_else(|| format!("the journal's inode {} does not read", ino))?;
+    let raw = source::inode(src, ino).map_err(|_| format!("the journal's inode {} does not read", ino))?;
     let node = Inode::new(&raw).ok_or("a short journal inode")?;
     if node.file_type() != S_IFREG {
         return Err(format!("the journal's inode {} is not a regular file", ino));
@@ -809,10 +809,12 @@ impl Txn<'_> {
             return false;
         }
         let fresh = self.dirty.keys().filter(|&&b| !self.cache.is_staged(b)).count();
-        if self.cache.staged_len() + fresh > self.jnl.max_txn
-            && !commit_group(self.io, self.cache, self.jnl, CommitWhy::Full)
-        {
-            return false;
+        if self.cache.staged_len() + fresh > self.jnl.max_txn {
+            /* The old group can be durable even though its checkpoint
+             * aborted the journal. This transaction was outside it. */
+            if !commit_group(self.io, self.cache, self.jnl, CommitWhy::Full) || self.jnl.aborted {
+                return false;
+            }
         }
         let now = boot_time_ns();
         if !crate::committer::running() {

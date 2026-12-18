@@ -396,6 +396,9 @@ impl Ext4 {
             klog!(0, "ext4: a write of {} bytes at {} is past what a file holds here", data.len(), offset);
             return false;
         }
+        if !self.prepare_growth(ino, end) {
+            return false;
+        }
         let bs = self.io.bs as u64;
         let mut done = 0usize;
         let mut ok = true;
@@ -434,6 +437,9 @@ impl Ext4 {
             klog!(0, "ext4: a size of {} is past what a file holds here", size);
             return false;
         }
+        if !self.prepare_growth(ino, size as u64) {
+            return false;
+        }
         let done = match self.begin() {
             Some(mut t) => match t.truncate_inode(ino, size as u64) {
                 Some(orphaned) => t.stage().then_some(orphaned),
@@ -442,7 +448,8 @@ impl Ext4 {
             None => None,
         };
         /* Cut with the first transaction, whatever comes of the rest: what
-         * a later one fails to give back, the next mount does. */
+         * a later one fails to give back, prepare_growth must release before
+         * the file grows again, or the next mount releases. */
         if done == Some(true) {
             self.finish_orphan(ino);
         }

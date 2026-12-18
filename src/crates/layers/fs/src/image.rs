@@ -22,7 +22,9 @@
 //! into a hole needs blocks allocated and pointed at in order, so a batch
 //! with a hole in it goes through the VFS as every write did -- the blocks
 //! it touched taken into the map again after it, as a punch's are -- and the
-//! next flush is then the filesystem's sync and not only the device's. A filesystem with no blocks of its own on a device
+//! next flush is then the filesystem's sync. Where commits are deferred,
+//! the first flush of a writable image also covers mappings staged before
+//! the open. A filesystem with no blocks of its own on a device
 //! (`FileSystem::data_block_size` 0 -- ramfs) has its images read and
 //! written through the VFS whole.
 //!
@@ -486,10 +488,9 @@ struct Direct {
     aheads: u64,
     ahead_blocks: u64,
     ahead_waits: Timed,
-    /// A write went through the VFS since the last sync -- blocks were
-    /// allocated, the filesystem's own metadata changed -- so the next sync
-    /// is the filesystem's, not only the device's.
-    through_vfs: bool,
+    /// The file's mapping can still await a filesystem commit, either
+    /// from before the open or from a write or punch through the VFS.
+    needs_fs_sync: bool,
     /// Batches read and written off the VFS's lock, and written through it:
     /// what the image says as it goes.
     read_off: u64,
@@ -696,11 +697,14 @@ impl Image {
             Image { vfs, handle, path: name, size: 0, writable: write, identity: (0, 0), direct: None, flights: None };
         image.size = vfs.length(handle)? as u64;
         image.identity = vfs.identity(handle)?;
-        if let Some((device, block)) = vfs.geometry(handle) {
+        if let Some((device, block, commits_later)) = vfs.geometry(handle) {
             /* Blocks no page holds whole, or no whole number of the device's
              * sectors: through the VFS, as a filesystem with none. */
             if let Some(disk) = Direct::fits(device, block) {
                 let mut direct = Direct::new(disk, block)?;
+                /* The hold keeps the map stable. Its last change may
+                 * still be staged when the first direct write lands. */
+                direct.needs_fs_sync = write && commits_later;
                 direct.grows = write && vfs.allocates(handle);
                 let per_block = block as u64 / direct.disk.sector_size();
                 direct.map = Map::load(vfs, handle, image.size.div_ceil(block as u64), per_block);
@@ -990,7 +994,7 @@ impl Image {
                      * of a write, or none left to give: blocks only it can
                      * allocate and point at, in order, so the part through
                      * it, as every write went before */
-                    direct.through_vfs = true;
+                    direct.needs_fs_sync = true;
                     let Ok(to) = usize::try_from(at) else { return false };
                     /* What it wrote over unwritten extents made written first:
                      * the VFS's write reads an unwritten block as zeros, and
@@ -1173,7 +1177,7 @@ impl Image {
             Some(given) => {
                 direct.punched += given;
                 if given != 0 {
-                    direct.through_vfs = true;
+                    direct.needs_fs_sync = true;
                 }
                 true
             }
@@ -1244,26 +1248,19 @@ impl Image {
          * flight done first, so that nothing of it is left out. */
         self.drain();
         let (vfs, handle) = (self.vfs, self.handle);
-        let flushed = match self.direct.as_mut() {
-            Some(direct) if !direct.pending.runs.is_empty() => {
-                if !direct.make_written(vfs, handle, None) {
-                    return false;
-                }
-                true
-            }
-            _ => false,
+        let Some(direct) = self.direct.as_mut() else { return vfs.sync_file(handle) };
+        let ok = if !direct.pending.runs.is_empty() {
+            /* mark_written commits the mapping and flushes the device. */
+            direct.make_written(vfs, handle, None)
+        } else if direct.needs_fs_sync {
+            vfs.sync_file(handle)
+        } else {
+            return direct.disk.flush().is_ok();
         };
-        match self.direct.as_mut() {
-            Some(direct) if !direct.through_vfs => flushed || direct.disk.flush().is_ok(),
-            Some(direct) => {
-                if !self.vfs.sync_file(self.handle) {
-                    return false;
-                }
-                direct.through_vfs = false;
-                true
-            }
-            None => self.vfs.sync_file(self.handle),
+        if ok {
+            direct.needs_fs_sync = false;
         }
+        ok
     }
 
     /* ---- the queue: a guest's disk's requests, as many at once as it has ---- */
@@ -1745,7 +1742,7 @@ impl Direct {
         Some(Direct { disk, block, batch, sectors, unwritten, fresh, pieces, stretches, map: None, chunk,
                       grown_to: u64::MAX, span: 0, stream_at: u64::MAX, stream_run: 0, stream_misses: 0,
                       ahead_to: 0, ahead_span: 0, ahead: None, ahead_off: false, aheads: 0,
-                      ahead_blocks: 0, ahead_waits: Timed::default(), through_vfs: false, read_off: 0, written_off: 0,
+                      ahead_blocks: 0, ahead_waits: Timed::default(), needs_fs_sync: false, read_off: 0, written_off: 0,
                       written_through: 0, punched: 0, allocated: 0, grows: false, refused: 0,
                       pending: Pending::default(), made_written: 0, grows_timed: Timed::default(),
                       conversions: Timed::default(), syncs: Spread::new() })

@@ -18,8 +18,8 @@ The targets: part (MBRs and GPTs, I/O through the partitions, the claims),
 disklog, ext2 (sound images, worked through the VFS and held to a model of
 the tree, e2fsck's judgement after a clean unmount, and what any power cut
 or failed request leaves), ext2bad (images damaged, and made to lie with
-their checksums right), ext4mkfs, ext4, ext4bad, ext4rw, ext4sys and
-ext4judge (ext4's, docs/testing.md says what each), vfs (many mounts, the C ABI and
+their checksums right), ext4mkfs, ext4, ext4bad, ext4rw, ext4recovery,
+ext4sys and ext4judge (ext4's, docs/testing.md says what each), vfs (many mounts, the C ABI and
 the file ABI a module uses, tasks at work at once), shell (the storage
 commands), rootfs (what `root=` mounts at boot), format (what the shell
 formats and what a power cut leaves of it), logs and limiter (the file

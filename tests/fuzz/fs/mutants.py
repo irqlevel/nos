@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Mutants of ext4's writing through its journal that `fs-fuzz.py`'s ext4rw
-target must catch: each one rule taken out of the driver
-(src/crates/layers/fs/src/ext4/), the fuzzer built over it into a build of
-its own, and the target run at its gate's count -- which must fail. The
-rules are the group commit's -- a call's transactions staged in a group
-the journal commits later -- and what keeps a crash's picture of them
-sound:
+"""Mutations that the ext4rw and ext4recovery targets must catch.
+
+Each removes one rule from the driver or the image flush path, builds
+the fuzzer in a separate output directory and runs the relevant target
+at its gate count. The ext4rw cases check group commit and crash recovery.
 
   freed_reused          blocks a staged transaction freed handed out before
                         the group commits (the transaction's own refusal of
@@ -23,6 +21,10 @@ sound:
                         device holds it: a picture's file grown over it
                         reads what a write the power cut left uncommitted
                         put there
+
+The fixed schedules in ext4recovery also check the first image sync, both
+ways to grow a file after a failed cut, an aborted checkpoint before a
+new transaction and a short-lived inode table read failure.
 
 Not among them, as no crash can tell: a checkpoint writing staged copies
 home -- none is staged when one runs, a commit always finding room in a
@@ -95,6 +97,35 @@ MUTANTS = [
 ]
 
 
+RECOVERY = [
+    ('image_first_sync', [
+        ('../image.rs', [
+            ('direct.needs_fs_sync = write && commits_later;', 'direct.needs_fs_sync = false;'),
+        ]),
+    ]),
+    ('grow_unfinished_cut', [
+        ('data.rs', [
+            ('if !self.prepare_growth(ino, size as u64) {', 'if false && !self.prepare_growth(ino, size as u64) {'),
+        ]),
+    ]),
+    ('write_unfinished_cut', [
+        ('data.rs', [
+            ('if !self.prepare_growth(ino, end) {', 'if false && !self.prepare_growth(ino, end) {'),
+        ]),
+    ]),
+    ('stage_after_abort', [
+        ('journal.rs', [
+            ('CommitWhy::Full) || self.jnl.aborted {', 'CommitWhy::Full) {'),
+        ]),
+    ]),
+    ('partial_directory', [
+        ('mod.rs', [
+            ('Err(source::InodeError::Read) => return None,', 'Err(source::InodeError::Read) => return Some(false),'),
+        ]),
+    ]),
+]
+
+
 def digest(path):
     with open(path, 'rb') as f:
         return hashlib.sha256(f.read()).hexdigest()
@@ -117,7 +148,8 @@ def run(name, files):
             with open(path, 'w') as f:
                 f.write(src)
         env = dict(os.environ, FS_FUZZ_OUT=OUT)
-        r = subprocess.run([sys.executable, os.path.join(ROOT, 'tests', 'fs-fuzz.py'), '--target', 'ext4rw'],
+        target = 'ext4recovery' if name in dict(RECOVERY) else 'ext4rw'
+        r = subprocess.run([sys.executable, os.path.join(ROOT, 'tests', 'fs-fuzz.py'), '--target', target],
                            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         said = [l for l in r.stdout.splitlines() if l.startswith('FAIL') or 'build failed' in l]
         if any('build failed' in l for l in said):
@@ -133,12 +165,12 @@ def run(name, files):
 
 def main():
     names = sys.argv[1:]
-    unknown = [n for n in names if n not in dict(MUTANTS)]
+    unknown = [n for n in names if n not in dict(MUTANTS + RECOVERY)]
     if unknown:
         print('no such mutant: %s' % ', '.join(unknown))
         return 2
     survived = 0
-    for name, files in MUTANTS:
+    for name, files in MUTANTS + RECOVERY:
         if names and name not in names:
             continue
         caught, said = run(name, files)

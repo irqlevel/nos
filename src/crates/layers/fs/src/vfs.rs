@@ -1539,10 +1539,10 @@ impl Vfs {
     }
 
     /// The device the blocks of the file `handle` holds (`OPEN_HOLD`) are on,
-    /// and how big one is: what its image reads and writes off the lock --
-    /// or None where its filesystem keeps no blocks of its own on a device,
-    /// or the handle holds nothing.
-    pub fn geometry(&self, handle: Handle) -> Option<(usize, usize)> {
+    /// their size and whether the filesystem can still have their mapping
+    /// awaiting commit when the image takes it. None where its filesystem
+    /// keeps no blocks on a device or the handle holds nothing.
+    pub fn geometry(&self, handle: Handle) -> Option<(usize, usize, bool)> {
         let mut guard = self.lock_handle(handle)?;
         let slot = &mut *guard;
 
@@ -1553,7 +1553,7 @@ impl Vfs {
         let fs = &slot.mount.as_ref()?.fs;
         match (fs.device(), fs.data_block_size()) {
             (0, _) | (_, 0) => None,
-            (device, size) => Some((device, size)),
+            (device, size) => Some((device, size, fs.commits_later())),
         }
     }
 

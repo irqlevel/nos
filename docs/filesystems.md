@@ -162,6 +162,12 @@ its calls come one at a time and nobody else writes the file. A filesystem
 that keeps no blocks of its own on a device (`data_block_size` 0: ramfs)
 has its images read and written through the VFS whole.
 
+A writable image can inherit a block map that ext4 has staged but has
+yet to commit. The first `Image::sync` commits that map through the VFS
+even if every write went straight to the device. Converting unwritten
+extents with `mark_written` also commits the map. Once either succeeds,
+subsequent overwrites only need a device flush until the map changes.
+
 **A write into a hole grows the file a chunk at a time** (`CHUNK_BYTES`, 16
 MiB) -- or more: a hole that begins where the last growth ended is given
 twice the last one's chunks, up to `GROW_MAX_CHUNKS` (256 MiB), so that a
@@ -527,8 +533,10 @@ fails is said and not used: the superblock and every descriptor at the
 mount -- either refuses it -- and an inode, an extent block, a directory's
 leaf (by its tail) or index block (by its own) when they are read, which
 fails the read, or leaves an entry out of its directory, with a line saying
-which. An inode in a part of its group's table never written -- an
-uninitialised group's, or past `itable_unused` -- is not read at all.
+which. If the device fails to read an inode table block while loading a
+directory, the whole lookup fails. The driver drops the partial directory
+and the next lookup retries it. The driver skips inodes in an uninitialised
+group or past `itable_unused` without reading them.
 Unwritten extents read as zeros, whatever their blocks hold. No file may
 own a block of the filesystem's own -- the superblock, the descriptors, the
 bitmaps, the inode tables, the journal: an extent that names one is
@@ -623,6 +631,11 @@ flush to make what the guest wrote written, commits before it returns: on
 true, what it did is on the medium, as the flush wants of it -- and a
 `punch`, a guest's discard, makes the image's next flush the filesystem's
 sync (`Image::discard`), so what it gave back is there by then.
+
+When a transaction would overflow the group, the old group commits first.
+Its checkpoint can fail after the commit block is durable. The old group
+then survives replay, but the journal is aborted. The new transaction
+fails before it can change the visible tree.
 
 A commit writes the log's start into the journal's superblock first if
 the log was empty, then revoke blocks, descriptors and copies -- a copy
@@ -736,7 +749,10 @@ back does not finish -- a read that fails part way -- leaves its inode on
 the list with the filesystem still written, and a later cut of the same
 file leaves it where it is, a remove of it takes it off the list before
 the inode is freed, and an inode put on the list above it does not stop it
-leaving. An inode with no extents on the list -- a fifo, a socket, a device
+leaving. A write or truncate that would grow a file still on the list
+first finishes freeing its old extents at the smaller size. If that fails,
+the file stays at the smaller size and the caller can retry. An inode
+with no extents on the list -- a fifo, a socket, a device
 node, a fast symlink Linux left there still open -- has nothing to give back
 but itself and its attribute block. A directory gives its blocks back as a
 file does, a bounded share a transaction, through the orphan list: an empty

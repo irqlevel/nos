@@ -244,7 +244,7 @@ impl<'a> Txn<'a> {
 
     /// Inode `ino` as this transaction has it.
     pub fn inode(&mut self, ino: u32) -> Option<Vec<u8>> {
-        super::source::inode(self, ino)
+        super::source::inode(self, ino).ok()
     }
 
     /// The superblock as this transaction has it.

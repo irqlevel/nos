@@ -165,6 +165,27 @@ impl Txn<'_> {
 }
 
 impl Ext4 {
+    /// A cut can leave whole extents past EOF if a later transaction
+    /// fails. Finish freeing them at the old size before any growth could
+    /// bring them back into the file. Other orphans keep their places.
+    pub(super) fn prepare_growth(&mut self, ino: u32, end: u64) -> bool {
+        if self.m.as_ref().is_some_and(|m| m.sb.last_orphan() == 0) {
+            return true;
+        }
+        let Some(mut t) = self.begin() else { return false };
+        // Compare with the size the transaction would grow from.
+        let Some(raw) = t.inode(ino) else { return false };
+        let Some(node) = Inode::new(&raw) else { return false };
+        if end <= node.size(true) {
+            return true;
+        }
+        match t.orphan_place(ino) {
+            Ok(None) => true,
+            Ok(Some(_)) => self.finish_orphan(ino),
+            Err(()) => false,
+        }
+    }
+
     /// Orphan `ino` -- just put on the list by its call's first transaction
     /// -- given back by transactions of its own until it is off it. False,
     /// said, when one fails: it is left on the list, for the next mount.

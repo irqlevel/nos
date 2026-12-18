@@ -74,37 +74,44 @@ impl Source for Reader<'_> {
     }
 }
 
-/// Inode `ino`'s bytes: None for one outside the filesystem, in a part of
-/// an inode table never written, or failing its checksum -- each said.
-pub(super) fn inode(src: &mut dyn Source, ino: u32) -> Option<Vec<u8>> {
+/// A directory can skip an invalid inode. An I/O failure leaves the
+/// directory incomplete and the next lookup must retry the read.
+pub(super) enum InodeError {
+    Invalid,
+    Read,
+}
+
+/// Inode `ino`'s bytes, checked against the table bounds and checksum.
+pub(super) fn inode(src: &mut dyn Source, ino: u32) -> Result<Vec<u8>, InodeError> {
     let (count, ipg, isz, bs, uninit, csum, seed) = {
         let m = src.meta();
         (m.sb.inodes_count(), m.ipg, m.inode_size, m.bs, m.uninit, m.csum, m.seed)
     };
     if ino == 0 || ino > count {
         klog!(0, "ext4: inode {} of {}", ino, count);
-        return None;
+        return Err(InodeError::Invalid);
     }
     let (group, index) = (u64::from((ino - 1) / ipg), (ino - 1) % ipg);
-    let (flags, unused, table) = src.group(group).map(|d| (d.flags(), d.itable_unused(), d.inode_table()))?;
+    let (flags, unused, table) = src.group(group)
+        .map(|d| (d.flags(), d.itable_unused(), d.inode_table())).ok_or(InodeError::Invalid)?;
     if uninit && (flags & INODE_UNINIT != 0 || index >= ipg.saturating_sub(unused)) {
         klog!(0, "ext4: inode {} is in a part of its group's table never written", ino);
-        return None;
+        return Err(InodeError::Invalid);
     }
     let at = u64::from(index) * isz as u64;
     let block = table + at / bs as u64;
     let within = (at % bs as u64) as usize;
     let mut blk = vec![0u8; bs];
     if !src.block(block, &mut blk) {
-        return None;
+        return Err(InodeError::Read);
     }
-    let raw = blk.get(within..within + isz)?.to_vec();
+    let raw = blk.get(within..within + isz).ok_or(InodeError::Invalid)?.to_vec();
     let zero = raw[..xinode::GOOD_OLD_SIZE].iter().all(|&b| b == 0);
     if csum && !zero && !xinode::csum_matches(seed, ino, &raw) {
         klog!(0, "ext4: inode {} fails its checksum", ino);
-        return None;
+        return Err(InodeError::Invalid);
     }
-    Some(raw)
+    Ok(raw)
 }
 
 /// Where block `lblock` of the file inode `ino` (`raw`) is: through its
