@@ -7,7 +7,7 @@ pub mod consts {
     pub const NS_PER_MS: u64 = 1_000_000;
     pub const NS_PER_US: u64 = 1_000;
     pub const PAGE_SIZE: usize = 4096;
-    pub const MAX_CPUS: usize = 64;
+    pub const MAX_CPUS: usize = 256;
 }
 
 /// The kernel's pool, as the switch asks it for a table of flows' seed and

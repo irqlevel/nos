@@ -33,6 +33,8 @@
 
 #define private public
 #include <drivers/acpi.h>
+#include <arch/x86_64/apic_map.h>
+#include <arch/x86_64/lapic.h>
 #include <kernel/numa.h>
 #include <kernel/cpu.h>
 #include <mm/page_table.h>
@@ -268,6 +270,11 @@ ulong PageTable::tmp_unmap_page(ulong virt_addr)
 
 /* The CPUs the MADT names, as the CPU table takes them */
 std::vector<ulong> inserted;
+
+u32 Lapic::get_apic_id()
+{
+    return 0;
+}
 
 bool CpuTable::insert_cpu(ulong index)
 {
@@ -1122,8 +1129,13 @@ bool read_madt(u64 madt, u64 len, Expected& e)
                 return false;
             ulong id = type == 9 ? read(p + 4, 4) : peek(p + 3);
             bool enabled = read(p + (type == 9 ? 8 : 4), 4) & 1;
-            if (enabled && id < MAX_CPUS && std::find(e.cpus.begin(), e.cpus.end(), id) == e.cpus.end())
-                e.cpus.push_back(id);
+            if (enabled && id != ~0U && std::find(e.cpus.begin(), e.cpus.end(), id) == e.cpus.end())
+            {
+                if (id == 0)
+                    e.cpus.insert(e.cpus.begin(), id);
+                else if (e.cpus.size() < MAX_CPUS - (e.cpus.empty() || e.cpus.front() != 0))
+                    e.cpus.push_back(id);
+            }
         }
         else if (type == 1)
         {
@@ -1500,20 +1512,22 @@ void read_srat(u64 srat, u64 len, Expected& e)
             if (!x2 && wide)
                 domain |= static_cast<u32>(read(st + 9, 3)) << 8;
             const u64 apic = x2 ? read(st + 8, 4) : peek(st + 3);
-            if (apic >= MAX_CPUS)
+            const auto pos = std::find(e.cpus.begin(), e.cpus.end(), apic);
+            if (pos == e.cpus.end())
                 continue;
             if (!numa_domain(n, domain))
             {
                 n.overflow = true;
                 continue;
             }
-            auto it = n.cpu.find(apic);
+            const ulong index = pos - e.cpus.begin();
+            auto it = n.cpu.find(index);
             if (it != n.cpu.end() && it->second != domain)
             {
                 n.overflow = true;
                 continue;
             }
-            n.cpu[apic] = domain;
+            n.cpu[index] = domain;
         }
         else if (type == 1)
         {
@@ -1653,9 +1667,9 @@ NumaWant numa_want(const NumaSaid& n, const std::vector<ulong>& cpus)
 void check_numa(const Expected& e)
 {
     auto& numa = Numa::get_instance();
-    ulong mask = 0;
+    CpuSet mask;
     for (ulong c : kernel::inserted)
-        mask |= 1UL << c;
+        mask |= CpuSet::one(c);
     numa.seal(mask);
     const NumaWant w = numa_want(e.numa, kernel::inserted);
 
@@ -2041,7 +2055,13 @@ void run(fuzz::Input& in)
         (ull)phys_of(acpi.get_lapic_address()), (ull)e.lapic);
     INVARIANT(phys_of(acpi.get_io_apic_address()) == e.io_apic, "the IO-APIC mapped at 0x%llx, where the one to "
         "drive is at 0x%llx", (ull)phys_of(acpi.get_io_apic_address()), (ull)e.io_apic);
-    INVARIANT(kernel::inserted == e.cpus, "%zu CPUs taken, where the MADT enables %zu", kernel::inserted.size(),
+    for (ulong cpu = 0; cpu < e.cpus.size(); cpu++)
+    {
+        INVARIANT(ApicMap::id(cpu) == e.cpus[cpu] && ApicMap::index(e.cpus[cpu]) == cpu,
+            "CPU %lu must map to APIC %lu in both directions", cpu, e.cpus[cpu]);
+        INVARIANT(cpu < kernel::inserted.size() && kernel::inserted[cpu] == cpu, "missing CPU %lu", cpu);
+    }
+    INVARIANT(kernel::inserted.size() == e.cpus.size(), "%zu CPUs taken, where the MADT enables %zu", kernel::inserted.size(),
         e.cpus.size());
     for (u32 irq = 0; irq < 256; irq++)
     {

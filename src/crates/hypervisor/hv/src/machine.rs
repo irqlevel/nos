@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use hvarch::{Caps, CpuPage, Error, Ext, Result};
 use kcore::consts::MAX_CPUS;
+use kcore::cpu::CpuSet;
 use kcore::cpu;
 use kcore::sync::Mutex;
 
@@ -140,8 +141,8 @@ impl<'a> Disable<'a> {
 /// and the ones it could not, a guest's VMCS being current there.
 #[derive(Clone, Copy, Default)]
 pub struct Disabled {
-    pub off: u64,
-    pub busy: u64,
+    pub off: CpuSet,
+    pub busy: CpuSet,
 }
 
 /// Read the CPU's own state, on the CPU it is about.
@@ -232,12 +233,12 @@ impl Machine {
     }
 
     /// Which CPUs the extension is on for.
-    pub fn enabled_mask(&self) -> u64 {
+    pub fn enabled_mask(&self) -> CpuSet {
         let cpus = self.cpus.lock();
-        let mut mask = 0u64;
+        let mut mask = CpuSet::EMPTY;
         for (i, page) in cpus.page.iter().enumerate() {
             if page.is_some() {
-                mask |= 1u64 << i;
+                mask |= CpuSet::one(i);
             }
         }
         mask
@@ -251,16 +252,16 @@ impl Machine {
     /// precisely the failure a hypervisor that can be unloaded must not
     /// have, and it is invisible to anything that only reads its own
     /// bookkeeping. One IPI a CPU, so a diagnostic and not a datapath.
-    pub fn hardware_mask(&self) -> u64 {
+    pub fn hardware_mask(&self) -> CpuSet {
         let ext = match self.ext {
             Ok(ext) => ext,
-            Err(_) => return 0,
+            Err(_) => return CpuSet::EMPTY,
         };
         let online = cpu::online_mask();
-        let mut mask = 0u64;
+        let mut mask = CpuSet::EMPTY;
         for i in 0..MAX_CPUS {
-            let bit = 1u64 << i;
-            if online & bit == 0 {
+            let bit = CpuSet::one(i);
+            if (online & bit).is_empty() {
                 continue;
             }
             let q = Query::new(ext);
@@ -281,15 +282,15 @@ impl Machine {
     /// the answer, and what was turned on stays on: it is the caller's to
     /// decide whether a machine with half its CPUs ready is worth keeping,
     /// and `hv off` undoes it.
-    pub fn enable(&self, mask: u64) -> core::result::Result<u64, Refused> {
+    pub fn enable(&self, mask: CpuSet) -> core::result::Result<CpuSet, Refused> {
         let ext = self.ext.map_err(|error| Refused { cpu: None, error })?;
         let online = cpu::online_mask();
         let mut cpus = self.cpus.lock();
-        let mut done = 0u64;
+        let mut done = CpuSet::EMPTY;
 
         for i in 0..MAX_CPUS {
-            let bit = 1u64 << i;
-            if mask & bit == 0 || online & bit == 0 || cpus.page[i].is_some() {
+            let bit = CpuSet::one(i);
+            if (mask & bit).is_empty() || (online & bit).is_empty() || cpus.page[i].is_some() {
                 continue;
             }
 
@@ -318,7 +319,7 @@ impl Machine {
     /// guest keeps running. Otherwise it does not fail: a CPU that does not
     /// answer is no longer running, and there is nothing left there to turn
     /// off.
-    pub fn disable(&self, mask: u64) -> Disabled {
+    pub fn disable(&self, mask: CpuSet) -> Disabled {
         let ext = match self.ext {
             Ok(ext) => ext,
             Err(_) => return Disabled::default(),
@@ -328,8 +329,8 @@ impl Machine {
         let mut done = Disabled::default();
 
         for i in 0..MAX_CPUS {
-            let bit = 1u64 << i;
-            if mask & bit == 0 {
+            let bit = CpuSet::one(i);
+            if (mask & bit).is_empty() {
                 continue;
             }
 
@@ -341,7 +342,7 @@ impl Machine {
              * goes off (`disable_here`): an entry that looked before has
              * interrupts off until its guest exits, and the IPI waits for
              * that; one that looks after finds nothing. */
-            if online & bit != 0 {
+            if !(online & bit).is_empty() {
                 let d = Disable::new(ext, &self.host_areas[i]);
                 cpu::run_on_with(i as u32, &d, disable_here);
                 match d.answer() {
@@ -373,8 +374,8 @@ impl Drop for Machine {
         /* The module is going: leave no CPU in a state the kernel did not
          * boot in. Whoever drops this has already stopped whatever was
          * running guests -- and dropped them, or a CPU stays on. */
-        let left = self.disable(u64::MAX);
-        if left.busy == 0 {
+        let left = self.disable(CpuSet::ALL);
+        if left.busy.is_empty() {
             return;
         }
         /* A CPU that would not go off -- a guest's VMCS still current there,

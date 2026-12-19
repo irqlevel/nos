@@ -1,3 +1,4 @@
+#include <arch/x86_64/apic_map.h>
 #include "vtd.h"
 #include "idt.h"
 #include "idt_descriptor.h"
@@ -108,7 +109,7 @@ const u32 FECTL_IM = 1u << 31;
    destination's id in bits 19:12, a fixed edge interrupt of the vector */
 const u32 MSI_ADDRESS_BASE = 0xFEE00000;
 const ulong MSI_DEST_SHIFT = 12;
-const u32 MSI_DEST_LIMIT = 0xFF;
+const u32 MSI_DEST_LIMIT = 0xFE;
 
 /* PMEN (11.4.13): protected memory regions on, and its status */
 const u32 PMEN_EPM = 1u << 31;
@@ -897,7 +898,7 @@ void Vtd::setup()
 
     const bool wanted = Parameters::get_instance().is_iommu_on();
     last_bus_ = last_bus();
-    fault_apic_id_ = static_cast<u32>(hal::get_current_cpu_hw_id());
+    fault_apic_id_ = ApicMap::id(hal::get_current_cpu_hw_id());
 
     for (size_t i = 0; i < acpi.get_dmar_unit_count() && unit_count_ < stdlib::array_size(units_); i++)
     {

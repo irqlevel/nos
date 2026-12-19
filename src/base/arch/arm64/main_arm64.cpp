@@ -308,10 +308,10 @@ static void bp_startup_arm(void* ctx)
     klog(0, "Preempt is now on");
 
     /* IPI round-trip test (mirrors kernel/main.cpp bp_startup) */
-    ulong cpu_mask = cpus.get_running_cpus();
+    CpuSet cpu_mask = cpus.get_running_cpus();
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if ((cpu_mask & (1UL << i)) && i != cpu.get_index())
+        if (cpu_mask.contains(i) && i != cpu.get_index())
             cpus.send_ipi(i);
     }
 

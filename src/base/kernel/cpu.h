@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cpu_set.h"
+
 #include "stdlib.h"
 #include "spin_lock.h"
 #include "raw_spin_lock.h"
@@ -17,19 +19,6 @@ namespace tp
 {
 class Irq;
 }
-
-/* Upper bound on the CPUs the kernel tracks.  64 is a ceiling rather than a
-   tuning knob: CPU sets travel as a ulong bitmask (get_running_cpus,
-   Task::cpu_affinity_, SoftIrq), so index 63 is the last one that fits.
-
-   On x86 the index *is* the LAPIC ID, not a dense counter, so this bound has
-   to clear the largest APIC ID the firmware reports rather than the CPU
-   count: a 14-core Raptor Lake numbers its 20 threads 0,1,8,9,...,62, and at
-   MAX_CPUS = 8 everything above the first two threads was dropped.  Anything
-   sized by this constant is per-CPU static storage (kernel/main.cpp Stack[],
-   gdt.h df_stack_[], arm64 ap_boot_stack[]), so raising it further costs BSS in
-   proportion. */
-const ulong MAX_CPUS = 64;
 
 /* The tick: every CPU's, 100 times a second on both architectures. The
    round robin, the watchdog, the profiler and the software timers run on
@@ -259,11 +248,11 @@ public:
 
     void send_ipi(ulong index);
 
-    ulong get_running_cpus();
+    CpuSet get_running_cpus();
 
     /* The CPUs the firmware named and this kernel took (insert_cpu), running
        or not yet: a bit each, by index */
-    ulong get_present_cpus();
+    CpuSet get_present_cpus();
 
     /* Mirror of the above, readable without taking Lock. The watchdog reads
        it from every CPU's tick, and taking the table lock there would be both
@@ -271,7 +260,7 @@ public:
        from an interrupt with interrupts off -- the shape that wedges
        machines. Published by note_cpu_running as each CPU comes up.
        Nothing clears STATE_RUNNING today, so no bit goes back down. */
-    ulong get_running_cpus_no_lock();
+    CpuSet get_running_cpus_no_lock();
 
     void note_cpu_running(ulong index);
 
@@ -315,11 +304,11 @@ private:
     ulong get_bsp_index_lock_held();
     /* The running CPUs but this one and the parked: the caller held to its
        CPU (BUG_ON), or "this one" stops meaning the CPU it was. */
-    ulong get_remote_cpu_mask();
+    CpuSet get_remote_cpu_mask();
     /* A shootdown's first half: this CPU's TLB flushed -- of `count` pages
        from virt_addr, or of everything -- and the CPUs left for the second. */
-    ulong flush_local_tlb(ulong virt_addr, ulong count, bool all);
-    void send_tlb_ipi(ulong cpu_mask, IPITask tasks[MAX_CPUS]);
+    CpuSet flush_local_tlb(ulong virt_addr, ulong count, bool all);
+    void send_tlb_ipi(CpuSet cpu_mask, IPITask tasks[MAX_CPUS]);
 
     SpinLock lock_;
     Cpu cpu_array_[MAX_CPUS];
@@ -329,7 +318,7 @@ private:
     Atomic bsp_index_cached_;
 
     /* Mirror of the running-CPU set, read on the tick path */
-    Atomic running_mask_cached_;
+    Atomic running_mask_cached_[CpuSet::WORDS];
 
 
     /* Read on the tick path from every CPU; written once, at boot. */

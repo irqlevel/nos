@@ -20,46 +20,65 @@
 use alloc::vec::Vec;
 
 use kcore::consts::MAX_CPUS;
+use kcore::cpu::CpuSet;
 
-/// The widths an APIC ID divides into: a core's threads, and the CPUs that
-/// share the last-level cache. On x86 the kernel numbers a CPU by its APIC
-/// ID, so a CPU's number shifted right by the one is its core, by the other
-/// its cache domain; `crate::topology` reads the widths from CPUID. And on
-/// a hybrid part, which CPUs are of its slower kind of core.
+/// Logical CPUs grouped by physical core and last-level cache. Topology
+/// comes from APIC IDs and CPUID. Hybrid parts also distinguish core kinds.
 #[derive(Clone, Copy, Debug)]
 pub struct Topology {
-    smt_shift: u32,
-    llc_shift: u32,
-    slow: u64,
+    cores: [u8; MAX_CPUS],
+    caches: [u8; MAX_CPUS],
+    slow: CpuSet,
 }
 
 impl Topology {
-    pub const fn of(smt_shift: u32, llc_shift: u32) -> Topology {
-        Topology { smt_shift, llc_shift, slow: 0 }
+    pub fn of(smt_shift: u32, llc_shift: u32) -> Topology {
+        Self::from_ids(smt_shift, llc_shift, &core::array::from_fn(|cpu| cpu as u32))
+    }
+
+    /// Group threads by hardware ID. Use a dense group number as the bit
+    /// in a core set even when the hardware numbers are sparse or very high.
+    pub fn from_ids(smt_shift: u32, llc_shift: u32, ids: &[u32; MAX_CPUS]) -> Topology {
+        const _: () = assert!(MAX_CPUS <= 256);
+        let groups = |shift| {
+            let group = |cpu: usize| ids[cpu].checked_shr(shift).unwrap_or(0);
+            let mut next = 0usize;
+            let mut map = [0; MAX_CPUS];
+            for cpu in 0..MAX_CPUS {
+                if let Some(first) = (0..cpu).find(|&c| group(c) == group(cpu)) {
+                    map[cpu] = map[first];
+                } else {
+                    map[cpu] = next as u8;
+                    next += 1;
+                }
+            }
+            map
+        };
+        Topology { cores: groups(smt_shift), caches: groups(llc_shift), slow: CpuSet::EMPTY }
     }
 
     /// The same machine, `slow` the CPUs of a hybrid part's slower kind of
     /// core -- Intel's E-cores, `crate::topology` asks each CPU which it is.
-    pub const fn hybrid(self, slow: u64) -> Topology {
+    pub const fn hybrid(self, slow: CpuSet) -> Topology {
         Topology { slow, ..self }
     }
 
     /// Whether CPU `cpu` is of the slower kind.
     #[inline]
     pub fn slow(&self, cpu: u32) -> bool {
-        self.slow & bit(cpu) != 0
+        !(self.slow & bit(cpu)).is_empty()
     }
 
     /// The core CPU `cpu` is a thread of.
     #[inline]
     pub fn core(&self, cpu: u32) -> u32 {
-        cpu.checked_shr(self.smt_shift).unwrap_or(0)
+        self.cores.get(cpu as usize).copied().map_or(MAX_CPUS as u32, u32::from)
     }
 
     /// The last-level cache CPU `cpu` shares.
     #[inline]
     pub fn llc(&self, cpu: u32) -> u32 {
-        cpu.checked_shr(self.llc_shift).unwrap_or(0)
+        self.caches.get(cpu as usize).copied().map_or(MAX_CPUS as u32, u32::from)
     }
 }
 
@@ -78,13 +97,13 @@ pub enum Cores {
 /// tasks' that serve their disks, and how many vCPUs are on each.
 #[derive(Clone, Copy)]
 pub struct Taken {
-    pub cpus: u64,
+    pub cpus: CpuSet,
     pub load: [u32; MAX_CPUS],
 }
 
 impl Taken {
     pub const fn none() -> Taken {
-        Taken { cpus: 0, load: [0; MAX_CPUS] }
+        Taken { cpus: CpuSet::EMPTY, load: [0; MAX_CPUS] }
     }
 }
 
@@ -210,25 +229,25 @@ pub enum Refused {
 
 /// The CPU `cpu`'s bit in a mask -- 0 past the mask.
 #[inline]
-fn bit(cpu: u32) -> u64 {
-    1u64.checked_shl(cpu).unwrap_or(0)
+fn bit(cpu: u32) -> CpuSet {
+    CpuSet::one(cpu as usize)
 }
 
 /// Where a guest of `n` CPUs goes, with disks or not, its first CPU on
 /// `wanted` if it names one: on CPUs the extension is on for (`enabled`),
 /// its disks' task on one that is online (`online`), and as `cores` says,
 /// beside what the guests running `taken`.
-pub fn place(topo: &Topology, cores: Cores, enabled: u64, online: u64, taken: &Taken, wanted: Option<u32>, n: u32,
+pub fn place(topo: &Topology, cores: Cores, enabled: CpuSet, online: CpuSet, taken: &Taken, wanted: Option<u32>, n: u32,
              disks: bool) -> Result<Placement, Refused>
 {
-    if enabled == 0 {
+    if enabled.is_empty() {
         return Err(Refused::NoneOn);
     }
     if n == 0 {
         return Err(Refused::NoCpus);
     }
     if let Some(cpu) = wanted {
-        if enabled & bit(cpu) == 0 {
+        if (enabled & bit(cpu)).is_empty() {
             return Err(Refused::NotOn(cpu));
         }
     }
@@ -244,10 +263,10 @@ pub fn place(topo: &Topology, cores: Cores, enabled: u64, online: u64, taken: &T
 /* ---- own: whole cores to a guest, its vCPUs filling their threads ---- */
 
 /// The cores, by number, any of the CPUs in `cpus` is a thread of.
-fn cores_of(topo: &Topology, cpus: u64) -> u64 {
-    let mut cores = 0;
+fn cores_of(topo: &Topology, cpus: CpuSet) -> CpuSet {
+    let mut cores = CpuSet::EMPTY;
     for cpu in 0..MAX_CPUS as u32 {
-        if cpus & bit(cpu) != 0 {
+        if !(cpus & bit(cpu)).is_empty() {
             cores |= bit(topo.core(cpu));
         }
     }
@@ -255,30 +274,30 @@ fn cores_of(topo: &Topology, cpus: u64) -> u64 {
 }
 
 /// The CPUs of `mask` that are threads of core `core`.
-fn threads(topo: &Topology, mask: u64, core: u32) -> u64 {
-    let mut out = 0;
+fn threads(topo: &Topology, mask: CpuSet, core: u32) -> CpuSet {
+    let mut out = CpuSet::EMPTY;
     for cpu in 0..MAX_CPUS as u32 {
-        if mask & bit(cpu) != 0 && topo.core(cpu) == core {
+        if !(mask & bit(cpu)).is_empty() && topo.core(cpu) == core {
             out |= bit(cpu);
         }
     }
     out
 }
 
-fn own(topo: &Topology, enabled: u64, online: u64, taken: &Taken, wanted: Option<u32>, n: u32, disks: bool)
+fn own(topo: &Topology, enabled: CpuSet, online: CpuSet, taken: &Taken, wanted: Option<u32>, n: u32, disks: bool)
     -> Result<Placement, Refused>
 {
     let held = cores_of(topo, taken.cpus);
     if let Some(cpu) = wanted {
-        if held & bit(topo.core(cpu)) != 0 {
+        if !(held & bit(topo.core(cpu))).is_empty() {
             return Err(Refused::CoreTaken(cpu));
         }
     }
     /* The CPUs a vCPU may be on: the extension on, the core no other
      * guest's. */
-    let mut free = 0u64;
+    let mut free = CpuSet::EMPTY;
     for cpu in 0..MAX_CPUS as u32 {
-        if enabled & bit(cpu) != 0 && held & bit(topo.core(cpu)) == 0 {
+        if !(enabled & bit(cpu)).is_empty() && (held & bit(topo.core(cpu))).is_empty() {
             free |= bit(cpu);
         }
     }
@@ -304,7 +323,7 @@ fn own(topo: &Topology, enabled: u64, online: u64, taken: &Taken, wanted: Option
 
     let mut vcpus = Vec::new();
     vcpus.try_reserve_exact(n as usize).map_err(|_| Refused::NoMemory)?;
-    let mut chosen = 0u64;
+    let mut chosen = CpuSet::EMPTY;
     let mut home: Option<u32> = None;
     /* The first core: the one asked for, or the best; then the best of the
      * rest until there are threads enough -- each filled, the CPU asked for
@@ -324,7 +343,7 @@ fn own(topo: &Topology, enabled: u64, online: u64, taken: &Taken, wanted: Option
         /* The higher threads first: CPU 0, where the boot CPU's own work
          * runs, the last a guest is given. */
         for cpu in (0..MAX_CPUS as u32).rev() {
-            if (vcpus.len() as u32) < n && on_core & bit(cpu) != 0 {
+            if (vcpus.len() as u32) < n && !(on_core & bit(cpu)).is_empty() {
                 vcpus.push(cpu);
             }
         }
@@ -342,14 +361,14 @@ fn own(topo: &Topology, enabled: u64, online: u64, taken: &Taken, wanted: Option
 /// where it has one; then of the faster kind; then not CPU 0's, where the
 /// boot CPU's own work runs; then the one with the most threads to fill;
 /// then the higher.
-fn best_core(topo: &Topology, free: u64, chosen: u64, home: Option<u32>) -> Option<u32> {
+fn best_core(topo: &Topology, free: CpuSet, chosen: CpuSet, home: Option<u32>) -> Option<u32> {
     let mut best: Option<(u32, (bool, bool, bool, u32, u32))> = None;
     for cpu in 0..MAX_CPUS as u32 {
-        if free & bit(cpu) == 0 {
+        if (free & bit(cpu)).is_empty() {
             continue;
         }
         let core = topo.core(cpu);
-        if chosen & bit(core) != 0 {
+        if !(chosen & bit(core)).is_empty() {
             continue;
         }
         let key = (home.map_or(true, |h| topo.llc(cpu) == h), !topo.slow(cpu), core != topo.core(0),
@@ -368,16 +387,16 @@ fn best_core(topo: &Topology, free: u64, chosen: u64, home: Option<u32>) -> Opti
 /// core is a guest's -- which the guest then holds as well; then on its own
 /// last vCPU's CPU, sharing time with it rather than a core with another
 /// guest. CPU 0 last at each.
-fn own_disk(topo: &Topology, online: u64, held: u64, chosen: u64, vcpus: &[u32], home: Option<u32>) -> u32 {
-    let mine = vcpus.iter().fold(0u64, |m, &cpu| m | bit(cpu));
+fn own_disk(topo: &Topology, online: CpuSet, held: CpuSet, chosen: CpuSet, vcpus: &[u32], home: Option<u32>) -> u32 {
+    let mine = vcpus.iter().fold(CpuSet::EMPTY, |m, &cpu| m | bit(cpu));
     let mut best: Option<(u32, (bool, bool, bool, bool, u32))> = None;
     for cpu in 0..MAX_CPUS as u32 {
-        if online & bit(cpu) == 0 || mine & bit(cpu) != 0 {
+        if (online & bit(cpu)).is_empty() || !(mine & bit(cpu)).is_empty() {
             continue;
         }
         let core = topo.core(cpu);
-        let own_core = chosen & bit(core) != 0;
-        if !own_core && held & bit(core) != 0 {
+        let own_core = !(chosen & bit(core)).is_empty();
+        if !own_core && !(held & bit(core)).is_empty() {
             continue;
         }
         let key = (own_core, home.map_or(true, |h| topo.llc(cpu) == h), topo.slow(cpu), cpu != 0, cpu);
@@ -415,7 +434,7 @@ fn core_load(topo: &Topology, cpu: u32, load: &[u32; MAX_CPUS]) -> u32 {
 /// one. Chosen by the other guests' load alone, it went to the guest's own
 /// second vCPU's CPU while others stood idle, and every completion took that
 /// vCPU out of its guest.
-fn shared(topo: &Topology, enabled: u64, online: u64, taken: &Taken, wanted: Option<u32>, n: u32)
+fn shared(topo: &Topology, enabled: CpuSet, online: CpuSet, taken: &Taken, wanted: Option<u32>, n: u32)
     -> Result<Placement, Refused>
 {
     let mut load = taken.load;
@@ -424,7 +443,7 @@ fn shared(topo: &Topology, enabled: u64, online: u64, taken: &Taken, wanted: Opt
         None => {
             let mut best: Option<(u32, (u32, bool, u32))> = None;
             for cpu in 0..MAX_CPUS as u32 {
-                if enabled & bit(cpu) == 0 {
+                if (enabled & bit(cpu)).is_empty() {
                     continue;
                 }
                 let key = (core_load(topo, cpu, &load), topo.slow(cpu), load[cpu as usize]);
@@ -443,7 +462,7 @@ fn shared(topo: &Topology, enabled: u64, online: u64, taken: &Taken, wanted: Opt
     while (vcpus.len() as u32) < n {
         let mut best: Option<(u32, (bool, bool, bool, u32, u32))> = None;
         for cpu in 0..MAX_CPUS as u32 {
-            if enabled & bit(cpu) == 0 || vcpus.contains(&cpu) {
+            if (enabled & bit(cpu)).is_empty() || vcpus.contains(&cpu) {
                 continue;
             }
             let shares_core = vcpus.iter().any(|&c| topo.core(c) == topo.core(cpu));
@@ -460,7 +479,7 @@ fn shared(topo: &Topology, enabled: u64, online: u64, taken: &Taken, wanted: Opt
 
     let mut disk: Option<(u32, (u32, u32))> = None;
     for cpu in 1..MAX_CPUS as u32 {
-        if online & bit(cpu) == 0 || vcpus.contains(&cpu) {
+        if (online & bit(cpu)).is_empty() || vcpus.contains(&cpu) {
             continue;
         }
         let key = (core_load(topo, cpu, &load), load[cpu as usize]);

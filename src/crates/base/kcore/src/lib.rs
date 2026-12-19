@@ -31,6 +31,7 @@ pub mod softirq;
 pub mod timer;
 pub mod trace;
 pub mod cpu;
+mod cpu_set;
 pub mod simd;
 pub mod block;
 pub mod net;

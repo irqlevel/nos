@@ -267,7 +267,7 @@ fn start<'a>(reg: &Registry, mut words: impl Iterator<Item = &'a str>, out: &mut
 
     let online = kcore::cpu::online_mask();
     let cpu = match cpu {
-        Some(c) if c < u64::BITS && online & (1u64 << c) != 0 => c,
+        Some(c) if online.contains(c as usize) => c,
         Some(c) => return Err(format!("cpu {} is not running", c)),
         None => pick_cpu(reg, online),
     };
@@ -289,7 +289,7 @@ fn start<'a>(reg: &Registry, mut words: impl Iterator<Item = &'a str>, out: &mut
     /* The worker holds the shared state for as long as it runs, and the
        listener for as long as it listens: neither is handed a pointer to
        outlive. */
-    let worker = kcore::task::spawn_on_with(&format!("netblk/{}", port), 1u64 << cpu, shared.clone(), worker_main)
+    let worker = kcore::task::spawn_on_with(&format!("netblk/{}", port), kcore::cpu::CpuSet::one(cpu as usize), shared.clone(), worker_main)
         .ok_or_else(|| "could not start its task".to_string())?;
 
     /* An instance from here on, so that a failure below is torn down by its
@@ -344,15 +344,15 @@ fn start<'a>(reg: &Registry, mut words: impl Iterator<Item = &'a str>, out: &mut
 }
 
 /* From the top down, one CPU after another: CPU 0 has the most else to do */
-fn pick_cpu(reg: &Registry, online: u64) -> u32 {
+fn pick_cpu(reg: &Registry, online: kcore::cpu::CpuSet) -> u32 {
     let count = online.count_ones();
     if count == 0 {
         return 0;
     }
     let running = reg.with(|instances| instances.len()) as u32;
     let mut nth = count - 1 - running % count;
-    for cpu in 0..u64::BITS {
-        if online & (1u64 << cpu) != 0 {
+    for cpu in 0..kcore::consts::MAX_CPUS as u32 {
+        if online.contains(cpu as usize) {
             if nth == 0 {
                 return cpu;
             }

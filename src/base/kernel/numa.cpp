@@ -10,7 +10,7 @@ Numa::Numa()
     , overflow_(nullptr)
     , fallback_reason_(nullptr)
     , domain_count_(0)
-    , cpu_said_(0)
+    , cpu_said_()
     , node_count_(1)
     , range_count_(0)
     , distances_said_(false)
@@ -18,7 +18,7 @@ Numa::Numa()
     for (ulong i = 0; i < MAX_NODES; i++)
     {
         domain_[i] = 0;
-        node_cpus_[i] = 0;
+        node_cpus_[i] = {};
         for (ulong j = 0; j < MAX_NODES; j++)
         {
             distance_[i][j] = 0;
@@ -69,11 +69,11 @@ ulong Numa::domain_place(u32 domain) const
     return 0;
 }
 
-bool Numa::add_cpu(u32 domain, ulong apic_id)
+bool Numa::add_cpu(u32 domain, ulong cpu)
 {
     BUG_ON(sealed_);
 
-    if (apic_id >= MAX_CPUS)
+    if (cpu >= MAX_CPUS)
         return false;
 
     if (!add_domain(domain))
@@ -82,14 +82,14 @@ bool Numa::add_cpu(u32 domain, ulong apic_id)
         return false;
     }
 
-    const ulong bit = 1UL << apic_id;
-    if ((cpu_said_ & bit) != 0 && cpu_domain_[apic_id] != domain)
+    const CpuSet bit = CpuSet::one(cpu);
+    if ((cpu_said_ & bit) && cpu_domain_[cpu] != domain)
     {
         overflow_ = "a CPU in two proximity domains";
         return false;
     }
 
-    cpu_domain_[apic_id] = domain;
+    cpu_domain_[cpu] = domain;
     cpu_said_ |= bit;
     return true;
 }
@@ -220,14 +220,14 @@ void Numa::make_fallback_order()
     }
 }
 
-void Numa::make_one_node(ulong cpus, const char* reason)
+void Numa::make_one_node(CpuSet cpus, const char* reason)
 {
     node_count_ = 1;
     fallback_reason_ = reason;
     for (ulong i = 0; i < MAX_CPUS; i++)
         cpu_node_[i] = 0;
     for (ulong i = 0; i < MAX_NODES; i++)
-        node_cpus_[i] = 0;
+        node_cpus_[i] = {};
     node_cpus_[0] = cpus;
     for (ulong i = 0; i < range_count_; i++)
         range_[i].node = 0;
@@ -243,7 +243,7 @@ void Numa::make_one_node(ulong cpus, const char* reason)
     sealed_ = true;
 }
 
-void Numa::seal(ulong cpus)
+void Numa::seal(CpuSet cpus)
 {
     BUG_ON(sealed_);
 
@@ -270,10 +270,10 @@ void Numa::seal(ulong cpus)
 
     for (ulong cpu = 0; cpu < MAX_CPUS; cpu++)
     {
-        const ulong bit = 1UL << cpu;
-        if ((cpus & bit) == 0)
+        const CpuSet bit = CpuSet::one(cpu);
+        if (!(cpus & bit))
             continue;
-        const ulong node = ((cpu_said_ & bit) != 0) ? domain_place(cpu_domain_[cpu]) : 0;
+        const ulong node = (cpu_said_ & bit) ? domain_place(cpu_domain_[cpu]) : 0;
         cpu_node_[cpu] = static_cast<u8>(node);
         node_cpus_[node] |= bit;
     }
@@ -345,10 +345,10 @@ ulong Numa::get_phys_node(ulong phys) const
     return 0;
 }
 
-ulong Numa::get_node_cpus(ulong node) const
+CpuSet Numa::get_node_cpus(ulong node) const
 {
     if (node >= node_count_)
-        return 0;
+        return {};
     return node_cpus_[node];
 }
 
@@ -393,7 +393,7 @@ const char* Numa::get_fallback_reason() const
     return fallback_reason_;
 }
 
-void Numa::format_cpus(ulong cpus, char* buf, size_t len)
+void Numa::format_cpus(CpuSet cpus, char* buf, size_t len)
 {
     if (len == 0)
         return;
@@ -403,13 +403,13 @@ void Numa::format_cpus(ulong cpus, char* buf, size_t len)
     bool first = true;
     for (ulong cpu = 0; cpu < MAX_CPUS; )
     {
-        if ((cpus & (1UL << cpu)) == 0)
+        if (!cpus.contains(cpu))
         {
             cpu++;
             continue;
         }
         ulong last = cpu;
-        while (last + 1 < MAX_CPUS && (cpus & (1UL << (last + 1))) != 0)
+        while (last + 1 < MAX_CPUS && cpus.contains(last + 1))
             last++;
 
         const char* comma = first ? "" : ",";
@@ -429,7 +429,7 @@ void Numa::format_cpus(ulong cpus, char* buf, size_t len)
 
 void Numa::report() const
 {
-    static const size_t CPU_TEXT_BYTES = 192;
+    static const size_t CPU_TEXT_BYTES = 4 * MAX_CPUS;
     char text[CPU_TEXT_BYTES];
 
     if (node_count_ == 1)
@@ -455,7 +455,7 @@ void Numa::report() const
             ranges++;
         }
         klog(0, "numa: node %lu (domain %lu): CPUs %s (%lu), %lu MiB the firmware placed in %lu range%s", node,
-            (ulong)domain_[node], text, (ulong)__builtin_popcountl(node_cpus_[node]), bytes / consts::MB, ranges,
+            (ulong)domain_[node], text, node_cpus_[node].count(), bytes / consts::MB, ranges,
             ranges == 1 ? "" : "s");
     }
 

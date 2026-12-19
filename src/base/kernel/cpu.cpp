@@ -330,10 +330,10 @@ void CpuTable::exit_all_except_self()
 {
     auto& self = get_current_cpu();
 
-    ulong cpu_mask = get_running_cpus();
+    CpuSet cpu_mask = get_running_cpus();
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if ((cpu_mask & (1UL << i)) && (i != self.get_index()))
+        if (cpu_mask.contains(i) && (i != self.get_index()))
         {
             auto& cpu = get_cpu(i);
             cpu.set_exiting();
@@ -357,10 +357,10 @@ void CpuTable::exit_all_except_self()
 
 void CpuTable::send_panic_ipi(ulong exclude_index)
 {
-    ulong cpu_mask = get_running_cpus_no_lock();
+    CpuSet cpu_mask = get_running_cpus_no_lock();
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(cpu_mask & (1UL << i)) || i == exclude_index)
+        if (!cpu_mask.contains(i) || i == exclude_index)
             continue;
 
         /* Parked: stopped already, on a stack of its own */
@@ -373,10 +373,10 @@ void CpuTable::send_panic_ipi(ulong exclude_index)
 
 void CpuTable::send_ipi_all()
 {
-    ulong cpu_mask = get_running_cpus();
+    CpuSet cpu_mask = get_running_cpus();
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if ((cpu_mask & (1UL << i)))
+        if (cpu_mask.contains(i))
         {
             auto& cpu = get_cpu(i);
 
@@ -467,23 +467,23 @@ static void tlb_flush_range_func(void* ctx, Context* ipi_ctx)
    moved to, whose TLB nobody flushed (flush_local_tlb). So the caller is
    held to its CPU, or this is a panic at its first call, whatever the
    timing. */
-ulong CpuTable::get_remote_cpu_mask()
+CpuSet CpuTable::get_remote_cpu_mask()
 {
     BUG_ON(preempt_can_move());
 
     ulong local_id = get_current_cpu_id();
-    ulong cpu_mask = get_running_cpus() & ~(1UL << local_id);
+    CpuSet cpu_mask = get_running_cpus() & ~(CpuSet::one(local_id));
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if ((cpu_mask & (1UL << i)) && cpu_array_[i].is_parked())
-            cpu_mask &= ~(1UL << i);
+        if (cpu_mask.contains(i) && cpu_array_[i].is_parked())
+            cpu_mask &= ~(CpuSet::one(i));
     }
 
     return cpu_mask;
 }
 
-void CpuTable::send_tlb_ipi(ulong cpu_mask, IPITask tasks[MAX_CPUS])
+void CpuTable::send_tlb_ipi(CpuSet cpu_mask, IPITask tasks[MAX_CPUS])
 {
     /* A shootdown that never completes means some CPU cannot take the IPI,
        and in this kernel that has exactly one cause: it is spinning on a
@@ -497,16 +497,16 @@ void CpuTable::send_tlb_ipi(ulong cpu_mask, IPITask tasks[MAX_CPUS])
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (cpu_mask & (1UL << i))
+        if (cpu_mask.contains(i))
             cpu_array_[i].queue_ipi_task_async(tasks[i]);
     }
 
     stdlib::Time deadline = get_boot_time() + stdlib::Time(ACK_TIMEOUT_NS);
-    ulong silent = 0;
+    CpuSet silent;
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(cpu_mask & (1UL << i)))
+        if (!cpu_mask.contains(i))
         {
             tasks[i].completion.done();
             continue;
@@ -516,7 +516,7 @@ void CpuTable::send_tlb_ipi(ulong cpu_mask, IPITask tasks[MAX_CPUS])
         {
             if (get_boot_time() >= deadline)
             {
-                silent |= (1UL << i);
+                silent |= (CpuSet::one(i));
                 break;
             }
 
@@ -530,9 +530,9 @@ void CpuTable::send_tlb_ipi(ulong cpu_mask, IPITask tasks[MAX_CPUS])
         }
     }
 
-    if (silent != 0)
-        PANIC("TLB shootdown: cpus 0x%lX never acknowledged (asked 0x%lX)",
-            silent, cpu_mask);
+    if (silent)
+        PANIC("TLB shootdown: cpus 0x%s never acknowledged (asked 0x%s)",
+            silent.hex().data, cpu_mask.hex().data);
 }
 
 namespace
@@ -554,9 +554,9 @@ void CpuTable::synchronize(const char* what)
        a move would do no harm here: the CPU left out is running this task
        when it is left out, so it is in the middle of nothing else. */
     Task* pinned = preempt_disable_task();
-    ulong cpu_mask = get_remote_cpu_mask();
+    CpuSet cpu_mask = get_remote_cpu_mask();
     preempt_enable_task(pinned);
-    if (cpu_mask == 0)
+    if (!cpu_mask)
         return;
 
     // Two CPUs waiting with interrupts masked could never answer each other.
@@ -566,7 +566,7 @@ void CpuTable::synchronize(const char* what)
     IPITask tasks[MAX_CPUS];
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(cpu_mask & (1UL << i)))
+        if (!cpu_mask.contains(i))
         {
             /* A task's completion starts at 1, and a WaitGroup that goes
                with its count above 0 is a BUG: done, for one never sent. */
@@ -578,16 +578,16 @@ void CpuTable::synchronize(const char* what)
     }
 
     stdlib::Time deadline = get_boot_time() + stdlib::Time(ACK_TIMEOUT_NS);
-    ulong silent = 0;
+    CpuSet silent;
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(cpu_mask & (1UL << i)))
+        if (!cpu_mask.contains(i))
             continue;
         while (tasks[i].completion.get_counter() != 0)
         {
             if (get_boot_time() >= deadline)
             {
-                silent |= (1UL << i);
+                silent |= (CpuSet::one(i));
                 break;
             }
             /* yield_to_runnable, as the shootdown's wait is, for the same
@@ -598,8 +598,8 @@ void CpuTable::synchronize(const char* what)
 
     /* Every task's answer had: none of them is the other CPU's any more,
        and they go with this frame. */
-    if (silent != 0)
-        PANIC("%s: cpus 0x%lX never took the interrupt (asked 0x%lX)", what, silent, cpu_mask);
+    if (silent)
+        PANIC("%s: cpus 0x%s never took the interrupt (asked 0x%s)", what, silent.hex().data, cpu_mask.hex().data);
 }
 
 /* Preemption is off from the flush to the mask, so the CPU the mask leaves
@@ -613,29 +613,29 @@ void CpuTable::synchronize(const char* what)
    1 MiB came back with a page of another one's, between two hosts under
    KVM). arm64's TLBI broadcasts, so there is no mask; held to the CPU, its
    DSB completes the TLBI of the CPU that issued it. */
-ulong CpuTable::flush_local_tlb(ulong virt_addr, ulong count, bool all)
+CpuSet CpuTable::flush_local_tlb(ulong virt_addr, ulong count, bool all)
 {
     Task* pinned = preempt_disable_task();
     if (all)
         mm::PageTable::invalidate_local_tlb();
     else
         mm::PageTable::invalidate_local_tlb_range(virt_addr, count);
-    const ulong cpu_mask = hal::tlb_shootdown_needs_ipi() ? get_remote_cpu_mask() : 0;
+    const CpuSet cpu_mask = hal::tlb_shootdown_needs_ipi() ? get_remote_cpu_mask() : CpuSet{};
     preempt_enable_task(pinned);
     return cpu_mask;
 }
 
 void CpuTable::invalidate_tlb_all()
 {
-    ulong cpu_mask = flush_local_tlb(0, 0, true);
-    if (cpu_mask == 0)
+    CpuSet cpu_mask = flush_local_tlb(0, 0, true);
+    if (!cpu_mask)
         return;
 
     IPITask tasks[MAX_CPUS];
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (cpu_mask & (1UL << i))
+        if (cpu_mask.contains(i))
             tasks[i].function = tlb_flush_func;
     }
 
@@ -644,8 +644,8 @@ void CpuTable::invalidate_tlb_all()
 
 void CpuTable::invalidate_tlb_address(ulong virt_addr)
 {
-    ulong cpu_mask = flush_local_tlb(virt_addr, 1, false);
-    if (cpu_mask == 0)
+    CpuSet cpu_mask = flush_local_tlb(virt_addr, 1, false);
+    if (!cpu_mask)
         return;
 
     TlbRangeCtx rc;
@@ -656,7 +656,7 @@ void CpuTable::invalidate_tlb_address(ulong virt_addr)
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (cpu_mask & (1UL << i))
+        if (cpu_mask.contains(i))
         {
             tasks[i].function = tlb_flush_range_func;
             tasks[i].ctx = &rc;
@@ -668,8 +668,8 @@ void CpuTable::invalidate_tlb_address(ulong virt_addr)
 
 void CpuTable::invalidate_tlb_range(ulong virt_addr, ulong count)
 {
-    ulong cpu_mask = flush_local_tlb(virt_addr, count, false);
-    if (cpu_mask == 0)
+    CpuSet cpu_mask = flush_local_tlb(virt_addr, count, false);
+    if (!cpu_mask)
         return;
 
     TlbRangeCtx rc;
@@ -680,7 +680,7 @@ void CpuTable::invalidate_tlb_range(ulong virt_addr, ulong count)
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (cpu_mask & (1UL << i))
+        if (cpu_mask.contains(i))
         {
             tasks[i].function = tlb_flush_range_func;
             tasks[i].ctx = &rc;
@@ -734,7 +734,6 @@ void Cpu::ipi(Context* ctx, tp::Irq& irq)
     {
         Watchdog::get_instance().check();
 
-        /* Index is the LAPIC APIC ID; the BSP's is not necessarily 0 */
         if (index_ == CpuTable::get_instance().get_bsp_index_no_lock())
             TimerTable::get_instance().process_timers();
     }
@@ -1077,9 +1076,12 @@ void CpuTable::set_per_cpu_timer()
     per_cpu_timer_ = true;
 }
 
-ulong CpuTable::get_running_cpus_no_lock()
+CpuSet CpuTable::get_running_cpus_no_lock()
 {
-    return (ulong)running_mask_cached_.get();
+    CpuSet result;
+    for (ulong i = 0; i < CpuSet::WORDS; i++)
+        result.words[i] = (ulong)running_mask_cached_[i].get();
+    return result;
 }
 
 void CpuTable::note_cpu_running(ulong index)
@@ -1087,32 +1089,32 @@ void CpuTable::note_cpu_running(ulong index)
     if (index >= MAX_CPUS)
         return;
 
-    running_mask_cached_.set_bit(index);
+    running_mask_cached_[index / CpuSet::WORD_BITS].set_bit(index % CpuSet::WORD_BITS);
 }
 
-ulong CpuTable::get_present_cpus()
+CpuSet CpuTable::get_present_cpus()
 {
     stdlib::AutoLock lock(lock_);
 
-    ulong result = 0;
+    CpuSet result;
     for (ulong i = 0; i < stdlib::array_size(cpu_array_); i++)
     {
         if (cpu_array_[i].get_state() & Cpu::STATE_INITED)
-            result |= 1UL << i;
+            result |= CpuSet::one(i);
     }
     return result;
 }
 
-ulong CpuTable::get_running_cpus()
+CpuSet CpuTable::get_running_cpus()
 {
     stdlib::AutoLock lock(lock_);
 
-    ulong result = 0;
+    CpuSet result;
     for (ulong i = 0; i < stdlib::array_size(cpu_array_); i++)
     {
         auto& cpu = cpu_array_[i];
         if (cpu.get_state() & Cpu::STATE_RUNNING)
-            result |= 1UL << i;
+            result |= CpuSet::one(i);
     }
 
     // A CPU scanned earlier may already have published its bit. Never

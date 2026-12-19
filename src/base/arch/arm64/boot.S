@@ -361,4 +361,4 @@ arm64_ap_ttbr1:
        in cpu_start_arm64.cpp checks the two agree. */
     .globl arm64_ap_stack_top
 arm64_ap_stack_top:
-    .space (64 * 8)
+    .space (256 * 8)

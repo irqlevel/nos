@@ -1,3 +1,4 @@
+#include <arch/x86_64/apic_map.h>
 #include <kernel/cpu.h>
 #include <kernel/parameters.h>
 #include <kernel/time.h>
@@ -62,7 +63,7 @@ bool start_cpu(Cpu& cpu, ulong index, ulong startup_vector, bool init_delay)
 
     klog(0, "Cpu %lu: INIT+SIPI vector 0x%lX", index, startup_vector);
 
-    Lapic::send_init(index);
+    Lapic::send_init(ApicMap::id(index));
     if (init_delay)
         busy_wait(INIT_DELAY_MS * consts::NANO_SECS_IN_MS);
 
@@ -71,7 +72,7 @@ bool start_cpu(Cpu& cpu, ulong index, ulong startup_vector, bool init_delay)
         if (cpu.get_state() & Cpu::STATE_RUNNING)
             return true;
 
-        Lapic::send_startup(index, startup_vector);
+        Lapic::send_startup(ApicMap::id(index), startup_vector);
         busy_wait(SIPI_DELAY_US * consts::NANO_SECS_IN_USEC);
     }
 
@@ -121,6 +122,12 @@ bool CpuTable::start_all()
             continue;
         }
 
+        if (!Lapic::x2apic() && ApicMap::id(index) >= 255)
+        {
+            klog(0, "Cpu %lu and later left parked: APIC ID %u needs x2APIC", index, ApicMap::id(index));
+            break;
+        }
+
         if (!start_cpu(cpu, index, startup_code >> consts::PAGE_SHIFT, init_delay))
             return false;
 
@@ -130,7 +137,7 @@ bool CpuTable::start_all()
     klog(0, "Cpus started, %lu running", running);
     /* Every CPU running has set split lock detection up or not by now
        (ap_main2): one that a part of the machine's cores lacks is said */
-    const ulong split_lock = static_cast<ulong>(__builtin_popcountl(hal::split_lock_detect_cpus()));
+    const ulong split_lock = hal::split_lock_detect_cpus();
     if (split_lock != 0)
         klog(0, "cpu: split lock detection on %lu of %lu cpus", split_lock, running);
 

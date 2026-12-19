@@ -1,4 +1,6 @@
+#include <arch/x86_64/apic_map.h>
 #include "acpi.h"
+#include <arch/x86_64/lapic.h>
 
 #include <kernel/klog.h>
 #include <kernel/cpu.h>
@@ -458,6 +460,7 @@ stdlib::Error Acpi::parse_madt()
         return make_error(stdlib::Error::NO_MEMORY);
     }
 
+    ApicMap::begin(Lapic::get_apic_id());
     MadtEntry* entry = &header->entry[0];
     void* madt_end = stdlib::mem_add(sdt_header, length);
 
@@ -501,7 +504,7 @@ stdlib::Error Acpi::parse_madt()
                 flags = cpu->flags;
             }
             klog(ACPI_LL, "Acpi: MADT CPU apic_id %u flags 0x%X", id, flags);
-            if ((flags & MADT_CPU_ENABLED) && !CpuTable::get_instance().insert_cpu(id))
+            if ((flags & MADT_CPU_ENABLED) && !ApicMap::add(id))
                 klog(ACPI_LL, "Acpi: MADT apic_id %u ignored (max %lu or duplicate)", id, MAX_CPUS);
             break;
         }
@@ -561,6 +564,12 @@ stdlib::Error Acpi::parse_madt()
         }
 
         entry = static_cast<MadtEntry*>(stdlib::mem_add(entry, entry->length));
+    }
+
+    for (ulong cpu = 0; cpu < ApicMap::count(); cpu++)
+    {
+        if (!CpuTable::get_instance().insert_cpu(cpu))
+            return make_error(stdlib::Error::INVALID_VALUE);
     }
 
     /* The interrupts are the IO-APIC's to route: without one to drive, the
@@ -1135,7 +1144,7 @@ void Acpi::parse_srat()
             }
 
             klog(ACPI_LL, "Acpi: SRAT: CPU apic id %lu in domain %lu", apic_id, (ulong)domain);
-            if (numa.add_cpu(domain, apic_id))
+            if (numa.add_cpu(domain, ApicMap::index(apic_id)))
                 cpus++;
             else
                 not_kept++;

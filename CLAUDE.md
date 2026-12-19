@@ -85,6 +85,7 @@ Run the one that covers what you touched -- **manual** ones are not in CI and ar
 
 | After touching | Run (`tests/`) |
 |---|---|
+| the CPU index, APIC mapping or CPU sets | `many-cpus-test.py` (x86-64 KVM, **manual**, 256 hardware threads) and both smoke boots |
 | the documented x86-64 ISO launcher (`scripts/qemu.sh`) or its QEMU machine | `qemu-launcher-test.py` (x86-64, in CI): its actual arguments boot headless, with the ramfs self-test and DHCP passed; no boot can pass by taking the smoke gate's own memory size instead |
 | a mapping path | `wx-test.sh [--arch x86_64\|aarch64]` |
 | the panic path, `panic=N`, a reset (`hal::reset_now`); the boot's deadline (`deadman=`, `kernel/src/deadman.rs`); a panic off a task's stack (`preempt_current_task`, x86's double-fault stack, `Panicker::recover_fault`) | `panic-test.sh [--arch x86_64\|aarch64]`: a boot on trial must panic past its deadline and reset; its third boot panics off any task's stack, and the report must reach a netconsole collector before `panic=1` resets |

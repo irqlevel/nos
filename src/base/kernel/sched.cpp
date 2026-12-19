@@ -461,8 +461,8 @@ bool TaskQueue::out_of_affinity(Task* task)
 {
     if (task->is_idle())
         return false;
-    ulong affinity = task->get_cpu_affinity();
-    return !(affinity & (1UL << index_)) && (affinity & CpuTable::get_instance().get_running_cpus_no_lock()) != 0;
+    CpuSet affinity = task->get_cpu_affinity();
+    return !affinity.contains(index_) && (affinity & CpuTable::get_instance().get_running_cpus_no_lock());
 }
 
 bool TaskQueue::leave_if_outbound(Task* task)
@@ -1243,13 +1243,13 @@ bool task_home_cpu(Task* task, ulong& cpu)
     return true;
 }
 
-AffinityResult set_task_affinity(Task* task, ulong mask)
+AffinityResult set_task_affinity(Task* task, CpuSet mask)
 {
     if (task->is_pinned() || task->is_idle())
         return AffinityResult::Pinned;
 
     auto& cpus = CpuTable::get_instance();
-    if ((mask & cpus.get_running_cpus_no_lock()) == 0)
+    if (!(mask & cpus.get_running_cpus_no_lock()))
         return AffinityResult::NoCpu;
 
     task->set_cpu_affinity(mask);
@@ -1258,7 +1258,7 @@ AffinityResult set_task_affinity(Task* task, ulong mask)
        that its decision -- every IPI ends in one (Cpu::ipi) -- finds the
        task off its mask, after the store above */
     TaskQueue* queue = queue_of(task);
-    if (queue != nullptr && !(mask & (1UL << queue->index())))
+    if (queue != nullptr && !(mask.contains(queue->index())))
         cpus.get_cpu(queue->index()).send_ipi_self();
     return AffinityResult::Set;
 }

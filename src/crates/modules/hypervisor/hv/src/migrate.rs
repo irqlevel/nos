@@ -1561,8 +1561,8 @@ fn which_leaf(a: u32, b: u32) -> Option<String> {
         there: alloc::format!("cpu {}", a), said: String::new(),
     };
     let asked = Arc::new(kcore::sync::Mutex::new(asked)?);
-    drop(kcore::task::spawn_on_with("hv/model", 1u64 << a, asked.clone(), answers_on)?);
-    drop(kcore::task::spawn_on_with("hv/model", 1u64 << b, asked.clone(), differs_on)?);
+    drop(kcore::task::spawn_on_with("hv/model", kcore::cpu::CpuSet::one(a as usize), asked.clone(), answers_on)?);
+    drop(kcore::task::spawn_on_with("hv/model", kcore::cpu::CpuSet::one(b as usize), asked.clone(), differs_on)?);
     let said = core::mem::take(&mut asked.lock().said);
     Some(alloc::format!("{} on cpu {}", said, b))
 }
@@ -1574,13 +1574,13 @@ fn which_leaf(a: u32, b: u32) -> Option<String> {
 pub fn model_report(out: &mut dyn Write) {
     let mask = kcore::cpu::online_mask();
     let Some(seen) = kcore::sync::Mutex::new(Vec::<(u32, [u8; 32])>::new()).map(Arc::new) else { return };
-    if seen.lock().try_reserve_exact(64).is_err() {
+    if seen.lock().try_reserve_exact(kcore::consts::MAX_CPUS).is_err() {
         return;
     }
     let mut tasks = Vec::new();
-    for cpu in 0..64u32 {
-        if mask & (1u64 << cpu) != 0 {
-            if let Some(t) = kcore::task::spawn_on_with("hv/model", 1u64 << cpu, (cpu, seen.clone()), model_on) {
+    for cpu in 0..kcore::consts::MAX_CPUS as u32 {
+        if mask.contains(cpu as usize) {
+            if let Some(t) = kcore::task::spawn_on_with("hv/model", kcore::cpu::CpuSet::one(cpu as usize), (cpu, seen.clone()), model_on) {
                 if tasks.try_reserve(1).is_ok() {
                     tasks.push(t);
                 }

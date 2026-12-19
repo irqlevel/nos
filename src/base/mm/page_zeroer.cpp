@@ -46,8 +46,8 @@ bool PageZeroer::start()
        own has its pages zeroed as they are handed out, as zerofree=off's. */
     auto& numa = Numa::get_instance();
     const ulong nodes = numa.get_node_count();
-    const ulong running = CpuTable::get_instance().get_running_cpus();
-    const ulong cpus = (ulong)__builtin_popcountl(running);
+    const CpuSet running = CpuTable::get_instance().get_running_cpus();
+    const ulong cpus = running.count();
     const ulong wanted = (nodes == 1) ? ONE_NODE_WORKERS : nodes;
     const ulong workers = stdlib::min(stdlib::min(wanted, WORKERS), stdlib::max(cpus, 1UL));
     for (ulong i = 0; i < workers; i++)
@@ -71,7 +71,7 @@ bool PageZeroer::start()
         set_task_nice(task, SchedEntity::NICE_MAX);
         /* On its node's CPUs, where there is more than one node and the node
            has a CPU running: a node of memory alone is zeroed from anywhere */
-        if (nodes > 1 && (numa.get_node_cpus(worker.node) & running) != 0)
+        if (nodes > 1 && (numa.get_node_cpus(worker.node) & running))
             task->set_cpu_affinity(numa.get_node_cpus(worker.node) & running);
         if (!task->start(&PageZeroer::task_func, &worker))
         {

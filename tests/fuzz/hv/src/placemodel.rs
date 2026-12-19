@@ -18,28 +18,29 @@
 
 use crate::place::{self, Cores, Placement, Refused, Taken, Topology};
 use crate::targets::Input;
+use crate::cpu::CpuSet;
 
 /// The CPUs a mask has room for.
-const CPUS: u32 = 64;
+const CPUS: u32 = crate::consts::MAX_CPUS as u32;
 
 /// A guest the model has started: its vCPUs' CPUs and its disks' task's.
 struct Guest {
-    vcpus: u64,
-    disk: u64,
+    vcpus: CpuSet,
+    disk: CpuSet,
 }
 
-fn bit(cpu: u32) -> u64 {
-    1u64.checked_shl(cpu).unwrap_or(0)
+fn bit(cpu: u32) -> CpuSet {
+    CpuSet::one(cpu as usize)
 }
 
 /// The cores any CPU of `cpus` is a thread of.
-fn cores_of(topo: &Topology, cpus: u64) -> u64 {
-    (0..CPUS).filter(|&c| cpus & bit(c) != 0).fold(0, |m, c| m | bit(topo.core(c)))
+fn cores_of(topo: &Topology, cpus: CpuSet) -> CpuSet {
+    (0..CPUS).filter(|&c| !(cpus & bit(c)).is_empty()).fold(CpuSet::EMPTY, |m, c| m | bit(topo.core(c)))
 }
 
 /// The CPUs of `mask` on any of `cores`.
-fn on_cores(topo: &Topology, mask: u64, cores: u64) -> u64 {
-    (0..CPUS).filter(|&c| mask & bit(c) != 0 && cores & bit(topo.core(c)) != 0).fold(0, |m, c| m | bit(c))
+fn on_cores(topo: &Topology, mask: CpuSet, cores: CpuSet) -> CpuSet {
+    (0..CPUS).filter(|&c| !(mask & bit(c)).is_empty() && !(cores & bit(topo.core(c))).is_empty()).fold(CpuSet::EMPTY, |m, c| m | bit(c))
 }
 
 pub fn place_target(r: &mut Input) {
@@ -48,21 +49,29 @@ pub fn place_target(r: &mut Input) {
     let llc = smt + r.below(5) as u32;
     /* Half the hosts hybrid: whole cores of the slower kind, as an input
      * picks them. */
-    let slow_cores = if r.bool() { r.u64() } else { 0 };
-    let slow = (0..CPUS).filter(|&c| slow_cores & bit(c >> smt) != 0).fold(0u64, |m, c| m | bit(c));
+    let slow_cores = if r.bool() { CpuSet(core::array::from_fn(|_| r.u64())) } else { CpuSet::EMPTY };
+    let slow = (0..CPUS).filter(|&c| !(slow_cores & bit(c >> smt)).is_empty()).fold(CpuSet::EMPTY, |m, c| m | bit(c));
     let topo = Topology::of(smt, llc).hybrid(slow);
-    /* Up to 64 CPUs, CPU 0 always among them and some missing -- a hybrid
+    // Even APIC IDs first, then their SMT siblings, as on the EPYC.
+    // The high base also tests that raw hardware IDs never index a set.
+    let half = CPUS / 2;
+    let ids = core::array::from_fn(|i| 0x1000 + (i as u32 % half) * 2 + i as u32 / half);
+    let sparse = Topology::from_ids(1, 4, &ids);
+    invariant!(sparse.core(0) == sparse.core(half) && sparse.core(0) != sparse.core(1)
+        && sparse.llc(0) == sparse.llc(half) && sparse.llc(0) != sparse.llc(8),
+        "logical CPU indices changed SMT or cache grouping");
+    /* Up to 256 CPUs, CPU 0 always among them and some missing -- a hybrid
      * part's cores of one thread leave holes in the numbering. */
     let count = 1 + r.below(u64::from(CPUS)) as u32;
-    let mut online = 0u64;
+    let mut online = CpuSet::EMPTY;
     for cpu in 0..count {
         if cpu == 0 || r.u8() >= 32 {
             online |= bit(cpu);
         }
     }
-    let mut enabled = 0u64;
+    let mut enabled = CpuSet::EMPTY;
     for cpu in 0..CPUS {
-        if online & bit(cpu) != 0 && r.u8() >= 24 {
+        if !(online & bit(cpu)).is_empty() && r.u8() >= 24 {
             enabled |= bit(cpu);
         }
     }
@@ -72,14 +81,14 @@ pub fn place_target(r: &mut Input) {
         match op {
             0..=2 => {
                 let n = 1 + if r.u8() < 200 { r.below(4) } else { r.below(16) } as u32;
-                /* Now and then past the 64 a mask has. */
+                /* Now and then past the last CPU. */
                 let wanted = (r.u8() < 48).then(|| r.below(u64::from(CPUS) + 2) as u32);
                 let disks = r.bool();
                 let mut taken = Taken::none();
                 for g in &guests {
                     taken.cpus |= g.vcpus | g.disk;
                     for cpu in 0..CPUS {
-                        if g.vcpus & bit(cpu) != 0 {
+                        if !(g.vcpus & bit(cpu)).is_empty() {
                             taken.load[cpu as usize] += 1;
                         }
                     }
@@ -88,8 +97,8 @@ pub fn place_target(r: &mut Input) {
                 let got = place::place(&topo, rule, enabled, online, &taken, wanted, n, disks);
                 check(&topo, own, enabled, online, &taken, wanted, n, disks, &got);
                 if let Ok(p) = got {
-                    let vcpus = p.vcpus.iter().fold(0u64, |m, &c| m | bit(c));
-                    guests.push(Guest { vcpus, disk: if disks { bit(p.disk) } else { 0 } });
+                    let vcpus = p.vcpus.iter().fold(CpuSet::EMPTY, |m, &c| m | bit(c));
+                    guests.push(Guest { vcpus, disk: if disks { bit(p.disk) } else { CpuSet::EMPTY } });
                     placed(if own { "place: placed, own cores" } else { "place: placed, shared" });
                 }
             }
@@ -107,20 +116,20 @@ pub fn place_target(r: &mut Input) {
 /// Hold one answer to the model: `taken` the CPUs of the guests already
 /// running, as the answer was given them.
 #[allow(clippy::too_many_arguments)]
-fn check(topo: &Topology, own: bool, enabled: u64, online: u64, taken_by: &Taken, wanted: Option<u32>, n: u32,
+fn check(topo: &Topology, own: bool, enabled: CpuSet, online: CpuSet, taken_by: &Taken, wanted: Option<u32>, n: u32,
          disks: bool, got: &Result<Placement, Refused>)
 {
     let taken = taken_by.cpus;
     /* The reason that comes first, or none. */
     let held = cores_of(topo, taken);
     let free = on_cores(topo, enabled, !held);
-    let due = if enabled == 0 {
+    let due = if (enabled).is_empty() {
         Some(Refused::NoneOn)
-    } else if let Some(w) = wanted.filter(|&w| enabled & bit(w) == 0) {
+    } else if let Some(w) = wanted.filter(|&w| (enabled & bit(w)).is_empty()) {
         Some(Refused::NotOn(w))
     } else if n > enabled.count_ones() {
         Some(Refused::TooMany { asked: n, on: enabled.count_ones() })
-    } else if let Some(w) = wanted.filter(|&w| own && held & bit(topo.core(w)) != 0) {
+    } else if let Some(w) = wanted.filter(|&w| own && !(held & bit(topo.core(w))).is_empty()) {
         Some(Refused::CoreTaken(w))
     } else if own && n > free.count_ones() {
         Some(Refused::NoCores { asked: n, room: free.count_ones() })
@@ -139,7 +148,7 @@ fn check(topo: &Topology, own: bool, enabled: u64, online: u64, taken_by: &Taken
         (Ok(p), None) => p,
     };
 
-    let mine = p.vcpus.iter().fold(0u64, |m, &c| m | bit(c));
+    let mine = p.vcpus.iter().fold(CpuSet::EMPTY, |m, &c| m | bit(c));
     /* What the guest is told of where its CPUs sit: threads of a core in
      * twos exactly where each host core it has holds the pair 2k and 2k+1
      * of its CPUs, or its last alone; one cache exactly where all of them
@@ -163,12 +172,12 @@ fn check(topo: &Topology, own: bool, enabled: u64, online: u64, taken_by: &Taken
                "vCPUs {:?} told {:?}: threads in twos {}, one cache {}", p.vcpus, p.shape, twos, one_cache);
     invariant!(p.vcpus.len() as u32 == n && mine.count_ones() == n,
                "{} cpus asked for and given {:?}: not that many, each its own", n, p.vcpus);
-    invariant!(mine & !enabled == 0, "vCPUs {:?} on CPUs the extension is not on for ({:#x})", p.vcpus, enabled);
+    invariant!((mine & !enabled).is_empty(), "vCPUs {:?} on CPUs the extension is not on for ({:#x})", p.vcpus, enabled);
     if let Some(w) = wanted {
         invariant!(p.vcpus.first() == Some(&w), "cpu {} asked for and the first given {:?}", w, p.vcpus);
     }
     if disks {
-        invariant!(online & bit(p.disk) != 0, "the disks' task on cpu {}, which is not online", p.disk);
+        invariant!(!(online & bit(p.disk)).is_empty(), "the disks' task on cpu {}, which is not online", p.disk);
     }
     if !own {
         if disks {
@@ -179,7 +188,7 @@ fn check(topo: &Topology, own: bool, enabled: u64, online: u64, taken_by: &Taken
 
     /* One kind of core where one has room: the CPU asked for's, or the
      * faster, then the slower. */
-    let slow = (0..CPUS).filter(|&c| topo.slow(c)).fold(0u64, |m, c| m | bit(c));
+    let slow = (0..CPUS).filter(|&c| topo.slow(c)).fold(CpuSet::EMPTY, |m, c| m | bit(c));
     let (fast_room, slow_room) = ((free & !slow).count_ones(), (free & slow).count_ones());
     let one_kind = match wanted {
         Some(w) if topo.slow(w) => (slow_room >= n).then_some(slow),
@@ -189,20 +198,20 @@ fn check(topo: &Topology, own: bool, enabled: u64, online: u64, taken_by: &Taken
         None => None,
     };
     if let Some(kind) = one_kind {
-        invariant!(mine & !kind == 0, "vCPUs {:?} of both kinds of core, or of the slower, where one kind ({:#x}) has \
+        invariant!((mine & !kind).is_empty(), "vCPUs {:?} of both kinds of core, or of the slower, where one kind ({:#x}) has \
                                        room for all {} -- the faster {}, the slower {}", p.vcpus, kind, n, fast_room,
                    slow_room);
-    } else if mine & slow != 0 && mine & !slow != 0 {
+    } else if !(mine & slow).is_empty() && !(mine & !slow).is_empty() {
         placed("place: own cores, both kinds");
     }
 
     /* Its cores are its own. */
     let cores = cores_of(topo, mine);
-    invariant!(cores & held == 0, "vCPUs {:?} on cores another guest has a CPU on ({:#x})", p.vcpus, held);
+    invariant!((cores & held).is_empty(), "vCPUs {:?} on cores another guest has a CPU on ({:#x})", p.vcpus, held);
     /* Filled: every core of its but one with no thread the extension is on
      * for left over. */
-    let partial = (0..CPUS).filter(|&c| cores & bit(c) != 0)
-        .filter(|&core| on_cores(topo, free & !mine, bit(core)) != 0).count();
+    let partial = (0..CPUS).filter(|&c| !(cores & bit(c)).is_empty())
+        .filter(|&core| !(on_cores(topo, free & !mine, bit(core))).is_empty()).count();
     invariant!(partial <= 1, "vCPUs {:?} leave {} of their cores with threads unused: not filled before the next \
                               was taken", p.vcpus, partial);
     if partial == 1 {
@@ -212,26 +221,26 @@ fn check(topo: &Topology, own: bool, enabled: u64, online: u64, taken_by: &Taken
         return;
     }
     let disk_core = bit(topo.core(p.disk));
-    invariant!(disk_core & held == 0, "the disks' task on cpu {}, whose core another guest has a CPU on", p.disk);
+    invariant!((disk_core & held).is_empty(), "the disks' task on cpu {}, whose core another guest has a CPU on", p.disk);
     let spare = on_cores(topo, online & !mine, cores);
     let elsewhere = on_cores(topo, online & !mine, !cores & !held);
-    if spare != 0 {
-        invariant!(spare & bit(p.disk) != 0, "the disks' task on cpu {} with a thread of its own cores spare ({:#x})",
+    if !(spare).is_empty() {
+        invariant!(!(spare & bit(p.disk)).is_empty(), "the disks' task on cpu {} with a thread of its own cores spare ({:#x})",
                    p.disk, spare);
         placed("place: disks on a spare thread of its own");
-    } else if elsewhere != 0 {
-        invariant!(elsewhere & bit(p.disk) != 0, "the disks' task on cpu {}, with no thread of its own cores spare \
+    } else if !(elsewhere).is_empty() {
+        invariant!(!(elsewhere & bit(p.disk)).is_empty(), "the disks' task on cpu {}, with no thread of its own cores spare \
                                                   and a core no guest has ({:#x})", p.disk, elsewhere);
         /* Its first vCPU's cache, where it has one of those; and of them a
          * slow core's, where there is one. */
         let home = topo.llc(p.vcpus[0]);
-        let near = (0..CPUS).filter(|&c| elsewhere & bit(c) != 0 && topo.llc(c) == home).fold(0u64, |m, c| m | bit(c));
-        let pool = if near != 0 { near } else { elsewhere };
-        invariant!(pool & slow == 0 || slow & bit(p.disk) != 0, "the disks' task on cpu {}, a fast core, where a \
+        let near = (0..CPUS).filter(|&c| !(elsewhere & bit(c)).is_empty() && topo.llc(c) == home).fold(CpuSet::EMPTY, |m, c| m | bit(c));
+        let pool = if !(near).is_empty() { near } else { elsewhere };
+        invariant!((pool & slow).is_empty() || !(slow & bit(p.disk)).is_empty(), "the disks' task on cpu {}, a fast core, where a \
                                                                     slow one was free ({:#x})", p.disk, pool & slow);
         placed("place: disks on a core no guest had");
     } else {
-        invariant!(mine & bit(p.disk) != 0, "the disks' task on cpu {}, with nowhere but its own vCPUs' CPUs",
+        invariant!(!(mine & bit(p.disk)).is_empty(), "the disks' task on cpu {}, with nowhere but its own vCPUs' CPUs",
                    p.disk);
         placed("place: disks beside a vCPU of its own");
     }
@@ -243,21 +252,21 @@ fn check(topo: &Topology, own: bool, enabled: u64, online: u64, taken_by: &Taken
 /// the fewest on the CPU itself; on a vCPU's CPU only where every online CPU
 /// has one. Chosen by the other guests' load alone, it went to the guest's
 /// own second vCPU's CPU while others stood idle.
-fn shared_disk(topo: &Topology, online: u64, taken: &Taken, mine: u64, p: &Placement) {
-    let load = |cpu: u32| taken.load[cpu as usize] + u32::from(mine & bit(cpu) != 0);
+fn shared_disk(topo: &Topology, online: CpuSet, taken: &Taken, mine: CpuSet, p: &Placement) {
+    let load = |cpu: u32| taken.load[cpu as usize] + u32::from(!(mine & bit(cpu)).is_empty());
     let core_load = |cpu: u32| (0..CPUS).filter(|&c| topo.core(c) == topo.core(cpu)).map(load).sum::<u32>();
     let free = online & !mine;
-    if free & !1 != 0 {
-        let pool = free & !1;
-        let best = (0..CPUS).filter(|&c| pool & bit(c) != 0).map(|c| (core_load(c), load(c))).min();
-        invariant!(pool & bit(p.disk) != 0 && Some((core_load(p.disk), load(p.disk))) == best,
+    if !(free & !bit(0)).is_empty() {
+        let pool = free & !bit(0);
+        let best = (0..CPUS).filter(|&c| !(pool & bit(c)).is_empty()).map(|c| (core_load(c), load(c))).min();
+        invariant!(!(pool & bit(p.disk)).is_empty() && Some((core_load(p.disk), load(p.disk))) == best,
                    "the disks' task on cpu {} (vCPUs {:?}): wanted one of {:#x} with the fewest vCPUs on its core, \
                     then on it -- {:?}", p.disk, p.vcpus, pool, best);
         placed("place: shared, disks on a CPU of no vCPU of its own");
-    } else if free != 0 {
+    } else if !(free).is_empty() {
         invariant!(p.disk == 0, "the disks' task on cpu {}, where cpu 0 alone has no vCPU of its own", p.disk);
     } else {
-        invariant!(mine & bit(p.disk) != 0, "the disks' task on cpu {}, with nowhere but its own vCPUs' CPUs", p.disk);
+        invariant!(!(mine & bit(p.disk)).is_empty(), "the disks' task on cpu {}, with nowhere but its own vCPUs' CPUs", p.disk);
         placed("place: shared, disks beside a vCPU of its own");
     }
 }

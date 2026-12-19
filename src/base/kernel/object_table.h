@@ -93,7 +93,9 @@ private:
     ObjectTable& operator=(const ObjectTable& other) = delete;
     ObjectTable& operator=(ObjectTable&& other) = delete;
 
-    static const ulong MAX_OBJECT_ID = 256;
+    /* One idle task per CPU is permanent. Boot alone can start two
+       workers on every CPU at once, alongside the service tasks. */
+    static const ulong MAX_OBJECT_ID = 4096;
 
     Object* object_array_[MAX_OBJECT_ID];
 

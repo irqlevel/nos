@@ -48,11 +48,11 @@ SoftIrq::~SoftIrq()
 
 bool SoftIrq::init()
 {
-    ulong cpu_mask = CpuTable::get_instance().get_running_cpus();
+    CpuSet cpu_mask = CpuTable::get_instance().get_running_cpus();
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(cpu_mask & (1UL << i)))
+        if (!cpu_mask.contains(i))
             continue;
 
         char name[TASK_NAME_LEN];
@@ -176,7 +176,7 @@ void SoftIrq::raise_mask(ulong mask)
 {
     /* A bit past the types is none */
     mask &= ALL_TYPES;
-    if (mask == 0)
+    if (!mask)
         return;
 
     ulong cpu = CpuTable::get_instance().get_current_cpu_id();

@@ -5492,7 +5492,7 @@ impl Tcp {
             return true;
         }
         let online = kcore::cpu::online_mask();
-        let first = online & online.wrapping_neg();
+        let first = kcore::cpu::CpuSet::one(online.iter().next().unwrap_or(0) as usize);
         match kcore::task::spawn_on_with("tcp/timer", first, self, Tcp::timer_task) {
             Some(task) => {
                 *self.timer_task.lock() = Some(task);

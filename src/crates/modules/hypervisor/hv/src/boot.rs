@@ -286,7 +286,7 @@ pub fn boot(machine: &Arc<Machine>, args: &str, cores: &Cores, unloading: &Arc<A
     });
     /* On a task of its own, bound to that CPU, so a long boot does not sit
      * on the shell's stack; dropping the handle waits for it. */
-    match kcore::task::spawn_on_with("hv/linux", 1u64 << cpu, job.clone(), Boot::run) {
+    match kcore::task::spawn_on_with("hv/linux", kcore::cpu::CpuSet::one(cpu as usize), job.clone(), Boot::run) {
         Some(task) => drop(task),
         None => {
             let _ = writeln!(out, "hv: no task for the guest");

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <kernel/cpu_set.h>
+
 #include <lib/stdlib.h>
 #include <lib/list_entry.h>
 #include <lib/printer.h>
@@ -29,7 +31,7 @@ public:
 
     /* Checked against MAX_CPUS in the .cpp; kept here so this header does not
        have to pull in cpu.h. */
-    static const ulong SLICE_CPUS = 64;
+    static const ulong SLICE_CPUS = kernel::MAX_CPUS;
 
 private:
     Watchdog(const Watchdog& other) = delete;
@@ -63,9 +65,9 @@ private:
     /* How many locks held too long a walk says of one bucket */
     static constexpr ulong LATE_MAX = 4;
 
-    // Last CPU set each tick actually saw. A single snapshot gives dump
+    // Rank and stride seen by each tick. A single snapshot gives dump
     // both the rank and the stride, even during concurrent AP startup.
-    Atomic slice_mask_[SLICE_CPUS];
+    Atomic slice_[SLICE_CPUS];
 
     Atomic check_counter_;
     Atomic spin_lock_counter_;

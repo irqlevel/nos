@@ -1,7 +1,7 @@
 //! Where the host's CPUs sit: which are threads of one core, and which share
 //! the last-level cache -- what a guest's CPUs are placed by.
 //!
-//! On x86 the kernel numbers a CPU by its APIC ID, and an APIC ID is a
+//! On x86 the logical CPU number is dense. Its APIC ID is a
 //! topology in itself: shifted right by the width of the SMT level it is the
 //! core, by the width of the cache's sharing it is the cache domain. CPUID
 //! gives both widths, the same on every CPU of the one package design the
@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use hvarch::x86::cpu;
 use kcore::consts::MAX_CPUS;
+use kcore::cpu::CpuSet;
 
 pub use crate::place::Topology;
 
@@ -55,21 +56,22 @@ const CORE_TYPE_ATOM: u32 = 0x20;
 /// every CPU is a core of its own, all of one kind, sharing one cache. Task
 /// context: on a hybrid part it asks every CPU by an IPI, which waits.
 pub fn host() -> Topology {
-    Topology::of(smt_shift(), llc_shift()).hybrid(slow_cpus())
+    let ids = core::array::from_fn(|i| kcore::cpu::hardware_id(i as u32));
+    Topology::from_ids(smt_shift(), llc_shift(), &ids).hybrid(slow_cpus())
 }
 
 /// The CPUs of a hybrid part's slower kind -- Intel's E-cores -- each asked
 /// on itself, the hybrid leaf answering for the CPU that runs it; none on
 /// a part of one kind.
-fn slow_cpus() -> u64 {
+fn slow_cpus() -> CpuSet {
     if !leaf(LEAF_STRUCTURED, 0).is_some_and(|r| r.edx & EDX_HYBRID != 0) {
-        return 0;
+        return CpuSet::EMPTY;
     }
     let online = kcore::cpu::online_mask();
-    let mut slow = 0u64;
+    let mut slow = CpuSet::EMPTY;
     for cpu in 0..MAX_CPUS as u32 {
-        let cpu_bit = 1u64.checked_shl(cpu).unwrap_or(0);
-        if online & cpu_bit == 0 {
+        let cpu_bit = CpuSet::one(cpu as usize);
+        if (online & cpu_bit).is_empty() {
             continue;
         }
         let kind = AtomicU32::new(0);

@@ -1,6 +1,15 @@
 # More than 64 CPUs, and x2APIC
 
-**In progress.** The MADT reader now accepts type 9, and the local APIC can run in x2APIC mode. CPU indices still equal APIC IDs 0–63. The survey below describes the starting point on 2026-11-19. Met while bringing nos up on Newton,
+**Implemented for up to 256 logical CPUs.** The boot processor is CPU 0
+and the rest follow MADT order. The kernel translates APIC IDs for interrupt
+delivery, NUMA and hypervisor placement. The four-word CPU set crosses the
+module ABI. The soft IRQ raise mask still selects interrupt types. The
+x86 trampoline uses two low pages and starts the APs serially. Boot, park
+and double-fault stacks remain statically allocated. See the [KVM
+gate](../docs/testing.md#many-cpus-on-kvm) and [the EPYC
+machine](../docs/real-hardware.md#yandex-y4n-with-two-epyc-7713-processors).
+
+The survey below describes the starting point on 2026-11-19. Met while bringing nos up on Newton,
 a two-socket Supermicro X10DRi ([NUMA](../docs/numa.md),
 [Real hardware](../docs/real-hardware.md#newton-a-supermicro-x10dri-of-two-sockets)):
 its 48 threads fit under the limit -- their APIC ids end at 59 -- and the

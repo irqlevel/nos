@@ -192,16 +192,18 @@ bool Tsc::setup_kvm_clock()
         return false;
     }
 
-    /* Allocate a page of pvclock entries (one per APIC id) */
+    /* Allocate contiguous pvclock entries, one per logical CPU */
+    constexpr ulong bytes = PV_CLOCK_ENTRY_COUNT * sizeof(PvClockVcpuTimeInfo);
+    static_assert(bytes % consts::PAGE_SIZE == 0);
     pv_clock_ = static_cast<PvClockVcpuTimeInfo*>(
-        mm::alloc_map_pages(1, &pv_clock_phys_));
+        mm::alloc_map_pages(bytes / consts::PAGE_SIZE, &pv_clock_phys_));
     if (!pv_clock_)
     {
         klog(0, "TSC: failed to allocate pvclock page");
         return false;
     }
 
-    stdlib::mem_set(pv_clock_, 0, consts::PAGE_SIZE);
+    stdlib::mem_set(pv_clock_, 0, bytes);
 
     /* Enable kvmclock for the BSP; each AP arms its own entry in ap_main2 */
     if (!enable_kvm_clock_self())
@@ -226,7 +228,7 @@ bool Tsc::enable_kvm_clock_self()
     ulong idx = hal::get_current_cpu_hw_id();
     if (idx >= PV_CLOCK_ENTRY_COUNT)
     {
-        klog(0, "TSC: apic id %lu exceeds pvclock entries", idx);
+        klog(0, "TSC: cpu %lu exceeds pvclock entries", idx);
         return false;
     }
 

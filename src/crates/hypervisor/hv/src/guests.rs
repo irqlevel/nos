@@ -35,6 +35,7 @@ use core::fmt::Write;
 
 use hvarch::Result;
 use kcore::time;
+use kcore::cpu::CpuSet;
 
 use crate::devices::Uart;
 use crate::machine::Machine;
@@ -89,7 +90,7 @@ enum Stop {
 
 /// What happened while a guest ran.
 struct Run {
-    cpus: u64,
+    cpus: CpuSet,
     said: String,
     port_in: u32,
     port_out: u32,
@@ -145,7 +146,7 @@ fn cpuid_words() -> [u64; 4] {
 /// Run `vm` until it stops, answering what a guest of this harness asks.
 fn run(vm: &mut Vm, machine: &Machine, budget_ms: u64) -> Run {
     let mut run = Run {
-        cpus: 0,
+        cpus: CpuSet::EMPTY,
         said: String::new(),
         port_in: 0,
         port_out: 0,
@@ -177,7 +178,7 @@ fn run(vm: &mut Vm, machine: &Machine, budget_ms: u64) -> Run {
             Ok(entered) => entered,
             Err(refusal) => break Stop::Refused(refusal),
         };
-        run.cpus |= 1u64 << (cpu as u64 % u64::BITS as u64);
+        run.cpus |= CpuSet::one(cpu as usize);
         let rip = vm.vcpu().save().rip;
 
         match exit {
@@ -571,7 +572,7 @@ const ASID_BUDGET_MS: u64 = 5000;
 /// What the several VMs of a check did between them.
 #[derive(Default)]
 struct Tally {
-    cpus: u64,
+    cpus: CpuSet,
     cpuid: u32,
     host: u32,
     /// The CPU the extension was not on for, when nothing ran at all.
@@ -609,13 +610,13 @@ fn asid_step(vm: &mut Vm, machine: &Machine, tally: &mut Tally, deadline: u64)
         }
         let (exit, cpu) = match vm.enter(machine, None) {
             Ok(entered) => entered,
-            Err(Refusal::NotOn(cpu)) if tally.cpus == 0 => {
+            Err(Refusal::NotOn(cpu)) if tally.cpus.is_empty() => {
                 tally.not_on = Some(cpu);
                 return Err(String::from("not run"));
             }
             Err(refusal) => return Err(alloc::format!("not entered: {:?}", refusal)),
         };
-        tally.cpus |= 1u64 << (cpu as u64 % u64::BITS as u64);
+        tally.cpus |= CpuSet::one(cpu as usize);
         match exit {
             Exit::Host => tally.host += 1,
             Exit::Cpuid => {
@@ -688,7 +689,7 @@ fn asid_check(machine: &Machine, tally: &mut Tally) -> core::result::Result<Stri
     }
 
     let (cpu_after, after) = hvarch::x86::svm::asid_generation().ok_or_else(|| String::from("no ASIDs on this CPU"))?;
-    if tally.cpus != 1u64 << cpu || cpu_after != cpu {
+    if tally.cpus != CpuSet::one(cpu as usize) || cpu_after != cpu {
         return Err(alloc::format!("they ran on cpus {:#x}, the ASIDs' generations read on cpu {} and {}: not one CPU, \
                                    whose generations are what is checked", tally.cpus, cpu, cpu_after));
     }
@@ -743,12 +744,12 @@ fn run_several(machine: &Machine, spec: &SeveralSpec, out: &mut dyn Write) -> bo
         return false;
     }
     let _ = write!(out, "  ran on     cpu");
-    for cpu in 0..u64::BITS {
-        if s.tally.cpus & (1u64 << cpu) != 0 {
+    for cpu in 0..kcore::consts::MAX_CPUS as u32 {
+        if !(s.tally.cpus & (CpuSet::one(cpu as usize))).is_empty() {
             let _ = write!(out, " {}", cpu);
         }
     }
-    let _ = writeln!(out, "{}, {} us", if s.tally.cpus == 0 { " none" } else { "" }, s.ns / kcore::consts::NS_PER_US);
+    let _ = writeln!(out, "{}, {} us", if s.tally.cpus.is_empty() { " none" } else { "" }, s.ns / kcore::consts::NS_PER_US);
     let _ = writeln!(out, "  exits      {} cpuid, {} host interrupt", s.tally.cpuid, s.tally.host);
     match s.verdict {
         Ok(checked) => {
@@ -857,19 +858,19 @@ fn run_spec(machine: &Machine, spec: &Spec, out: &mut dyn Write) -> bool {
     };
 
     let r = run(vm, machine, spec.budget_ms);
-    if let (Stop::Refused(Refusal::NotOn(cpu)), 0) = (r.stop, r.cpus) {
+    if let (Stop::Refused(Refusal::NotOn(cpu)), CpuSet::EMPTY) = (r.stop, r.cpus) {
         /* Not a finding about the guest: nothing ran. */
         let _ = writeln!(out, "hv: guest {} not run -- the extension is not on for cpu {}: hv on first",
                          spec.name, cpu);
         return false;
     }
     let _ = write!(out, "  ran on     cpu");
-    for cpu in 0..u64::BITS {
-        if r.cpus & (1u64 << cpu) != 0 {
+    for cpu in 0..kcore::consts::MAX_CPUS as u32 {
+        if !(r.cpus & (CpuSet::one(cpu as usize))).is_empty() {
             let _ = write!(out, " {}", cpu);
         }
     }
-    let _ = writeln!(out, "{}, {} us", if r.cpus == 0 { " none" } else { "" }, r.ns / kcore::consts::NS_PER_US);
+    let _ = writeln!(out, "{}, {} us", if r.cpus.is_empty() { " none" } else { "" }, r.ns / kcore::consts::NS_PER_US);
     if !r.said.is_empty() {
         let _ = writeln!(out, "  said       \"{}\"", r.said);
     }
@@ -1195,11 +1196,11 @@ fn run_smp(machine: &Arc<Machine>, spec: &SmpGuest, out: &mut dyn Write) -> bool
 
     let here = kcore::cpu::id();
     let enabled = machine.enabled_mask();
-    let ap_cpu = (0..u64::BITS).find(|&c| c != here && enabled & (1u64 << c) != 0).unwrap_or(here);
+    let ap_cpu = enabled.iter().find(|&c| c != here).unwrap_or(here);
     let start = time::boot_time_ns();
     let deadline = start.saturating_add(SMP_BUDGET_MS * kcore::consts::NS_PER_MS);
     let run = SmpAp { guest: guest.clone(), cpus: ap, machine: machine.clone(), deadline, counts: ap_counts.clone() };
-    let Some(task) = kcore::task::spawn_on_with("hv/2cpu/cpu1", 1u64 << ap_cpu, run, smp_ap) else {
+    let Some(task) = kcore::task::spawn_on_with("hv/2cpu/cpu1", CpuSet::one(ap_cpu as usize), run, smp_ap) else {
         return fail(out, "no task for its second CPU");
     };
     let bsp_counts = guest.run(&mut *bsp, machine, deadline, &Quiet);
@@ -1682,11 +1683,11 @@ fn run_ioapic(machine: &Arc<Machine>, spec: &IoGuest, out: &mut dyn Write) -> bo
 
     let here = kcore::cpu::id();
     let enabled = machine.enabled_mask();
-    let ap_cpu = (0..u64::BITS).find(|&c| c != here && enabled & (1u64 << c) != 0).unwrap_or(here);
+    let ap_cpu = enabled.iter().find(|&c| c != here).unwrap_or(here);
     let start = time::boot_time_ns();
     let deadline = start.saturating_add(SMP_BUDGET_MS * kcore::consts::NS_PER_MS);
     let run = SmpAp { guest: guest.clone(), cpus: ap, machine: machine.clone(), deadline, counts: ap_counts.clone() };
-    let Some(task) = kcore::task::spawn_on_with("hv/io/cpu1", 1u64 << ap_cpu, run, smp_ap) else {
+    let Some(task) = kcore::task::spawn_on_with("hv/io/cpu1", CpuSet::one(ap_cpu as usize), run, smp_ap) else {
         return fail(out, "no task for its second CPU");
     };
     let counts = guest.run(&mut *bsp, machine, deadline, &Quiet);
@@ -2453,20 +2454,19 @@ const CACHE_GUEST: IoGuest =
 
 /// The host CPUs whose own CR0 has CD or NW set, a bit a CPU: each asked on
 /// itself, the guest's among them wherever its task ran.
-fn host_cache_bits_set() -> u64 {
-    fn look(seen: &core::sync::atomic::AtomicU64) {
-        if hvarch::x86::cpu::read_cr0() & CACHE_BITS != 0 {
-            seen.fetch_or(1u64 << kcore::cpu::id(), core::sync::atomic::Ordering::Relaxed);
+fn host_cache_bits_set() -> CpuSet {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    fn look(seen: &AtomicBool) {
+        seen.store(hvarch::x86::cpu::read_cr0() & CACHE_BITS != 0, Ordering::Relaxed);
+    }
+    let mut set = CpuSet::EMPTY;
+    for cpu in kcore::cpu::online_mask().iter() {
+        let seen = AtomicBool::new(false);
+        if kcore::cpu::run_on_with(cpu, &seen, look) && seen.load(Ordering::Relaxed) {
+            set |= CpuSet::one(cpu as usize);
         }
     }
-    let seen = core::sync::atomic::AtomicU64::new(0);
-    let online = kcore::cpu::online_mask();
-    for cpu in 0..u64::BITS {
-        if online & (1u64 << cpu) != 0 {
-            kcore::cpu::run_on_with(cpu, &seen, look);
-        }
-    }
-    seen.load(core::sync::atomic::Ordering::Relaxed)
+    set
 }
 
 fn check_cache(m: &GuestMemory, stopped: &Stopped, _stats: &crate::devices::ioapic::Stats, _counts: &Counts,
@@ -2484,7 +2484,7 @@ fn check_cache(m: &GuestMemory, stopped: &Stopped, _stats: &crate::devices::ioap
         return Err(alloc::format!("it read CR0 back as {:#x}, without the CD and NW it wrote", read));
     }
     let set = host_cache_bits_set();
-    if set != 0 {
+    if !set.is_empty() {
         return Err(alloc::format!("the host's own CR0 has CD or NW on cpu(s) {:#x} after it: the guest's write \
                                    reached the CPU's", set));
     }
@@ -3792,7 +3792,7 @@ fn run_avx(machine: &Arc<Machine>, out: &mut dyn Write) -> bool {
 
     /* Both on this CPU: the second first, waiting for its start-up IPI, so
      * that the first never starts a CPU that has no task. */
-    let here = 1u64 << kcore::cpu::id();
+    let here = CpuSet::one(kcore::cpu::id() as usize);
     let start = time::boot_time_ns();
     let deadline = start.saturating_add(AVX_BUDGET_MS * kcore::consts::NS_PER_MS);
     let second = AvxCpu { guest: guest.clone(), cpus: ap, machine: machine.clone(), deadline, ran: ran[1].clone(),
@@ -5167,7 +5167,7 @@ fn run_pkru(machine: &Arc<Machine>, out: &mut dyn Write) -> bool {
 
     /* Both on this CPU: the second first, waiting for its start-up IPI, so
      * that the first never starts a CPU that has no task. */
-    let here = 1u64 << kcore::cpu::id();
+    let here = CpuSet::one(kcore::cpu::id() as usize);
     let start = time::boot_time_ns();
     let deadline = start.saturating_add(PKRU_BUDGET_MS * kcore::consts::NS_PER_MS);
     let second = AvxCpu { guest: guest.clone(), cpus: ap, machine: machine.clone(), deadline, ran: ran[1].clone(),
@@ -6518,7 +6518,7 @@ fn check_refused(vm: &Vm, r: &Run) -> core::result::Result<String, String> {
         };
     }
     match r.stop {
-        Stop::Refused(Refusal::Vmcb(rule)) if rule.contains("CR0.NW") && r.cpus == 0 => {
+        Stop::Refused(Refusal::Vmcb(rule)) if rule.contains("CR0.NW") && r.cpus.is_empty() => {
             Ok(String::from("the VMCB never reached the CPU, and the refusal named the rule"))
         }
         _ => Err(String::from("it was not refused for the rule it breaks")),
@@ -6566,7 +6566,7 @@ fn check_tpr(vm: &Vm, r: &Run) -> core::result::Result<String, String> {
     /* The host's CR8 is read where this runs: the CPU the guest ran on, or
      * what it reads says nothing of the guest's run. */
     let here = kcore::cpu::id();
-    if r.cpus != 1u64 << here {
+    if r.cpus != CpuSet::one(here as usize) {
         return Err(alloc::format!("it ran on cpus {:#x}, and the host's CR8 would be read on cpu {}", r.cpus, here));
     }
     let read: u64 = read(vm, RESULTS)?;

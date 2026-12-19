@@ -18,12 +18,12 @@ namespace kernel
    There is no user mode in this kernel, so GS never has to be swapped: it is
    set once per CPU and left alone.
  
-   The slot holds the APIC ID biased by one, so that the all-zero BSS a CPU
+   The slot holds the logical index biased by one, so that the all-zero BSS a CPU
    sees before it has published anything means "not set up yet" rather than
-   "APIC ID 0", which is a real CPU. */
+   "CPU 0", which is a real CPU. */
 struct PerCpuData
 {
-    ulong apic_id_plus_one;
+    ulong index_plus_one;
 };
 
 /* Point GS at a shared slot that reads as "not set up". Must run before
@@ -31,7 +31,7 @@ struct PerCpuData
    whatever firmware had would make that question a wild read. */
 void per_cpu_setup_boot();
 
-/* Give this CPU its own slot, once its APIC ID is known. */
-void per_cpu_publish(ulong apic_id);
+/* Give this CPU its own slot, once its logical index is known. */
+void per_cpu_publish(ulong index);
 
 }

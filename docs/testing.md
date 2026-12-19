@@ -157,6 +157,20 @@ lock the control fails it (`a call waited behind one held on another
 mount`). The C++ `test_vfs` runs the same self-test over a ramfs before
 there are tasks, and that part says it is not tried there.
 
+## Many CPUs on KVM
+
+Run `python3 tests/many-cpus-test.py` on an x86-64 KVM host with 256 hardware
+threads and 6 GiB free for a guest. Build `nos.iso` first. The first boot
+has 96 processors on two NUMA nodes with a gap between APIC IDs 47 and 64.
+The second has 256 processors and exercises APIC ID 255 in x2APIC mode.
+The test checks every `lscpu` row against the virtual topology, the frame
+self-test on all running CPUs and scheduler probes on both sides of each
+64-bit word boundary. Each boot writes its own serial log. No guest disk
+or network is needed. To check for dropped boot messages, build
+`make nos-test.iso TEST_ISO_ARGS="disklog=on"` and pass
+`--iso nos-test.iso --disklog-tool scripts/disklog.py`. Each guest then
+gets a new temporary disk for its log.
+
 ## Smoke boots
 
 `./tests/smoke-test.sh` (x86-64) and `./tests/smoke-arm64.sh` (arm64)

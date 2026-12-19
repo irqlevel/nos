@@ -579,7 +579,10 @@ beside a spinner of nice -20, one of nice 19 has 15/88776 of the CPU, a
 3 ms slice every 18 seconds, and this says so. So would a scheduler gone
 wrong.
 
-Affinity is a `ulong` bitmask, which is one of the reasons `MAX_CPUS` is 64.
+Affinity is a `CpuSet` of four 64-bit words. Its bits name logical CPUs
+0–255. A short IRQ-safe lock keeps updates and reads of a task's mask
+whole. The running set only grows during startup, so the tick can read
+the four cached words independently.
 Idle tasks and softirq tasks are pinned to their own CPU; everything else
 runs anywhere. `top` prints the number of migrations since boot, which is
 the only way to know whether "rare" is actually true.

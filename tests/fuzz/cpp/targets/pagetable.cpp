@@ -1568,7 +1568,7 @@ void make_topology(fuzz::Input& in)
     const ulong want = in.chance(128) ? 1 : 2 + in.below(2);
     if (want == 1 && in.boolean())
     {
-        numa.seal((1UL << topo.cpus) - 1);
+        numa.seal(kernel::CpuSet{{(1UL << topo.cpus) - 1}});
         topo.nodes = 1;
         topo.fallback.assign(1, std::vector<ulong>(1, 0));
         INVARIANT(numa.get_node_count() == 1, "no SRAT, and %lu nodes", numa.get_node_count());
@@ -1590,7 +1590,7 @@ void make_topology(fuzz::Input& in)
     /* Every domain a CPU at least, so that every one is a node, the one of
        CPUs alone too */
     topo.cpus = std::max<ulong>(topo.cpus, want);
-    const ulong cpu_mask = (1UL << topo.cpus) - 1;
+    const kernel::CpuSet cpu_mask{{(1UL << topo.cpus) - 1}};
 
     const ulong with_memory = (want > 1 && in.chance(16)) ? want - 1 : want;
     if (with_memory < want)

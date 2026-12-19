@@ -39,8 +39,8 @@ tasks, and the load balancer spreads the multitasking self-test across them.
 The hybrid topology is what makes it worth recording. The APIC IDs are sparse
 and non-contiguous — `0, 1, 8, 9 … 40, 41` for the SMT pairs on the P-cores,
 then `48, 50 … 62`, even-numbered, for the E-cores — so the largest apic id is
-62 on a 20-CPU machine. That is why `MAX_CPUS` is 64 rather than a number near
-the CPU count, and why IOAPIC redirection entries are only aimed at apic ids a
+62 on a 20-CPU machine. Logical CPUs now run from 0 to 19. IOAPIC
+redirection entries are only aimed at APIC IDs a
 physical-mode entry can actually name: that field is four bits wide, ids 0..15,
 so round-robining an IOAPIC line onto an E-core silently aliased it onto an id
 no CPU has and the line stopped being delivered. MSI-X keeps the full 8-bit
@@ -450,11 +450,10 @@ of more than one NUMA node, and the one they were measured on
   `numabench`, a line of the other socket's memory takes 193 ns against 138,
   and one CPU reads it at 6.4-6.8 GB/s against 8.2-8.7; every page a node's
   memory was given was that node's.
-- **Its CPUs are numbered with gaps**: the MADT lists the APIC ids 0x00 to
-  0x3B, a socket's twelve cores being 0-5 and 8-13 -- the first threads of
-  both sockets' cores, then the second -- and a CPU's number in nos is its
-  APIC id, so the 48 are 0-11, 16-27, 32-43 and 48-59, well under
-  `MAX_CPUS`. The firmware has x2APIC opted out: xAPIC.
+- **The APIC IDs have gaps.** The MADT lists 0–11, 16–27, 32–43 and
+  48–59, the first threads of both sockets' cores followed by the second
+  threads. NOS now exposes these as logical CPUs 0–47. The firmware opts
+  out of x2APIC, so this machine uses xAPIC.
 - **Its TCO watchdog is a version-2 TCO**, at PMBASE + 0x60 (0x460), its
   NO_REBOOT bit in the chipset's GCS register (RCBA + 0x3410), set by the
   firmware. nos used to take the LPC bridge's config register 0x50 as the
@@ -638,9 +637,18 @@ and `trace=vga` to see the log over the BMC's video console.
 
 The firmware leaves x2APIC enabled. All 256 threads are type 9 entries
 in the MADT, including the boot processor. Reading only type 0 left the
-CPU table empty even with `smp=off`. The current 64-bit CPU masks keep
-APIC IDs 0–63 on node 0. Both memory nodes remain usable. The first
-successful boot used `maxcpus=4`.
+CPU table empty even with `smp=off`. The first successful boot used
+`maxcpus=4`. The full machine needs four 64-bit CPU mask words and
+x2APIC to reach thread 255. It also needs room for more than 256 tasks,
+since each logical CPU has a permanent idle task.
+
+The full boot reached the SSH shell with 256 running CPUs. The MADT
+lists the even APIC IDs before the odd IDs. Logical CPUs 0–63 and
+128–191 are on NUMA node 0, and 64–127 and 192–255 on node 1. In
+particular, CPU 128 has APIC ID 1. Scheduler probes on 64, 128, 192
+and 255 answered every signal. An SFTP transfer of 16 MiB in each
+direction compared equal. The boot also filled the old 2048-line disk
+log queue before the writer started. The queue now holds 8192 lines.
 
 The first attempt stopped with `Can't setup page allocator`. The eight
 heap classes and five large DMA classes shared a size computed for eight

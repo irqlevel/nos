@@ -1,3 +1,4 @@
+#include <arch/x86_64/apic_map.h>
 #include "interrupt.h"
 #include <arch/x86_64/idt.h>
 #include "cpu.h"
@@ -51,7 +52,7 @@ bool Interrupt::register_handler(InterruptHandler& handler, u8 irq, u8 vector)
     /* A GSI past the IO-APIC's pins is another IO-APIC's, or nobody's: the
        write for it used to go out all the same, the register's index a
        byte that wrapped -- onto the IO-APIC's id, or another pin's entry */
-    if (!IoApic::get_instance().set_irq(irq, CpuTable::get_instance().get_current_cpu_id(), vector))
+    if (!IoApic::get_instance().set_irq(irq, ApicMap::id(CpuTable::get_instance().get_current_cpu_id()), vector))
     {
         klog(0, "Register interrupt: gsi 0x%lX is no pin of the IO-APIC's, refused", (ulong)irq);
         return false;
@@ -159,7 +160,7 @@ bool Interrupt::register_level(InterruptHandler& handler, u8 irq, u8 vector)
     Idt::get_instance().set_descriptor(vector, IdtDescriptor::encode(handler.get_handler_fn()));
 
     ulong cpu = IrqBalance::get_instance().assign_io_apic_irq(gsi);
-    BUG_ON(!IoApic::get_instance().set_irq_level(gsi, cpu, vector, active_high));
+    BUG_ON(!IoApic::get_instance().set_irq_level(gsi, ApicMap::id(cpu), vector, active_high));
     return true;
 }
 

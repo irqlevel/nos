@@ -24,7 +24,7 @@ const PIECES: [usize; 7] = [1, 7, 8, 63, 64, 100, 511];
 /// What each CPU reads back, and which of them found something else.
 struct Check<'a> {
     frame: &'a Frame,
-    bad: AtomicU64,
+    bad: [AtomicU64; MAX_CPUS / 64],
 }
 
 /// Read the whole frame back on this CPU and compare: in interrupt context,
@@ -36,7 +36,8 @@ fn check_here(check: &Check<'_>) {
         let n = buf.len().min(PAGE_SIZE - at);
         let read = check.frame.read(at, &mut buf[..n]);
         if !read || buf[..n].iter().enumerate().any(|(i, &b)| b != pattern(at + i)) {
-            check.bad.fetch_or(1u64 << (kcore::cpu::id() % u64::BITS), Ordering::Relaxed);
+            let cpu = kcore::cpu::id() as usize;
+            check.bad[cpu / 64].fetch_or(1u64 << (cpu % 64), Ordering::Relaxed);
             return;
         }
         at += n;
@@ -77,17 +78,17 @@ pub fn selftest() {
         "frame selftest: a refused write changed the page");
 
     /* Read back on every running CPU, each through its own slot. */
-    let check = Check { frame: &frame, bad: AtomicU64::new(0) };
+    let check = Check { frame: &frame, bad: [const { AtomicU64::new(0) }; MAX_CPUS / 64] };
     let online = kcore::cpu::online_mask();
     for cpu in 0..MAX_CPUS as u32 {
         /* A CPU that never ran the check read nothing wrong, and is no pass */
-        if online & (1u64 << cpu) != 0 {
+        if online.contains(cpu as usize) {
             assert!(kcore::cpu::run_on_with(cpu, &check, check_here),
                 "frame selftest: cpu {} never ran the check", cpu);
         }
     }
-    let bad = check.bad.load(Ordering::Relaxed);
-    assert!(bad == 0, "frame selftest: cpus {:#x} read the frame back wrong", bad);
+    let bad = kcore::cpu::CpuSet(check.bad.map(|w| w.load(Ordering::Relaxed)));
+    assert!(bad.is_empty(), "frame selftest: cpus {:#x} read the frame back wrong", bad);
 
     klog!(0, "frame selftest: passed on cpus {:#x}", online);
     huge_selftest();

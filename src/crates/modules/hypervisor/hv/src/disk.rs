@@ -714,7 +714,7 @@ impl QueuedDisk {
         let queue = served.queue.clone();
         let start = Serve { pipe: pipe.clone(), queue: queue.clone(), disk: index, cpu: runner.cpu, new, finished,
                             flying };
-        let task = kcore::task::spawn_on_with(&name, 1u64 << runner.cpu, start, serve)
+        let task = kcore::task::spawn_on_with(&name, kcore::cpu::CpuSet::one(runner.cpu as usize), start, serve)
             .ok_or_else(|| alloc::format!("{}: no task to serve it", word))?;
         Ok(QueuedDisk { pipe, queue, size: served.size, read_only, discard_sectors: served.discard_sectors,
                         discards: served.discards, writes_zeroes: served.writes_zeroes,

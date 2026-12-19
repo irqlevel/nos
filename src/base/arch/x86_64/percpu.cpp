@@ -25,16 +25,13 @@ void per_cpu_setup_boot()
     write_msr(GS_BASE_MSR, (ulong)&boot_slot);
 }
 
-void per_cpu_publish(ulong apic_id)
+void per_cpu_publish(ulong index)
 {
-    /* An APIC ID this kernel cannot index is already fatal elsewhere (it is
-       the CPU index); here it just means this CPU keeps paying for the MMIO
-       read rather than scribbling outside the array. */
-    if (BUG_ON(apic_id >= MAX_CPUS))
+    if (BUG_ON(index >= MAX_CPUS))
         return;
 
-    slot[apic_id].apic_id_plus_one = apic_id + 1;
-    write_msr(GS_BASE_MSR, (ulong)&slot[apic_id]);
+    slot[index].index_plus_one = index + 1;
+    write_msr(GS_BASE_MSR, (ulong)&slot[index]);
 }
 
 }

@@ -692,10 +692,10 @@ void bp_startup(void* ctx)
 
         screen::printf("IPI test...\n");
 
-        ulong cpu_mask = cpus.get_running_cpus();
+        CpuSet cpu_mask = cpus.get_running_cpus();
         for (ulong i = 0; i < MAX_CPUS; i++)
         {
-            if (cpu_mask & (1UL << i))
+            if (cpu_mask.contains(i))
             {
                 if (i != cpu.get_index())
                 {

@@ -355,7 +355,7 @@ fn measure(workload: Workload, cpus: &[u32], ms: u64, roam: bool) -> Result<Meas
     /* Roaming, the workers are bound to the run's CPUs as a set, each free
        to be on any of them */
     let n = if roam { cpus.len() * ROAMERS_PER_CPU } else { cpus.len() };
-    let set = cpus.iter().fold(0u64, |mask, &cpu| mask | (1u64 << cpu));
+    let set = cpus.iter().fold(kcore::cpu::CpuSet::EMPTY, |mask, &cpu| mask | (kcore::cpu::CpuSet::one(cpu as usize)));
     let no_memory = |_| String::from("no memory for the run");
     let mut ops = Vec::new();
     let mut ns = Vec::new();
@@ -396,7 +396,7 @@ fn measure(workload: Workload, cpus: &[u32], ms: u64, roam: bool) -> Result<Meas
             let (name, mask) = if roam {
                 (format!("heapbench/r{}", slot), set)
             } else {
-                (format!("heapbench/{}", cpus[slot]), 1u64 << cpus[slot])
+                (format!("heapbench/{}", cpus[slot]), kcore::cpu::CpuSet::one(cpus[slot] as usize))
             };
             match kcore::task::spawn_on_with(&name, mask, (run.clone(), slot), worker) {
                 Some(task) => tasks.push(task),
@@ -478,7 +478,7 @@ fn tenths(value: u64) -> String {
 fn run(args: &str, out: &mut Output) -> Result<(), String> {
     let opts = parse(args)?;
     let online = kcore::cpu::online_mask();
-    let all: Vec<u32> = (0..u64::BITS).filter(|&cpu| online & (1u64 << cpu) != 0).collect();
+    let all: Vec<u32> = online.iter().collect();
     let n = opts.cpus.unwrap_or(all.len());
     if n == 0 || n > all.len() {
         return Err(format!("cpus={} with {} online", n, all.len()));

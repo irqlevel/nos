@@ -26,7 +26,7 @@ only where `udpshell=` is given -- `nos-install --udpshell`,
 
 ## CPUs
 
-- `x2apic=auto` keeps the firmware's APIC mode on x86-64. `x2apic=on` asks for x2APIC even when the boot CPU came up in xAPIC mode, if the processor supports it and DMAR permits it. Both modes accept MADT types 0 and 9. CPU indices are still APIC IDs 0–63.
+- `x2apic=auto` keeps x2APIC when enabled by firmware and requests it when an APIC ID exceeds 254. `x2apic=on` requests it even on smaller machines. Enabling it requires processor support and permission from DMAR. If xAPIC remains active, startup stops before an ID of 255 or higher. Both modes accept MADT types 0 and 9. `lscpu` shows the mapping from logical CPUs 0–255 to hardware IDs.
 
 - `smp=off` — disable SMP, run on BSP only
 - `maxcpus=N` — bring up at most N CPUs, the BSP included (`maxcpus=2` = BSP + one AP); the rest stay parked. Bisects an SMP bring-up failure without giving up SMP entirely

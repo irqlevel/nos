@@ -39,11 +39,11 @@ bool Profiler::allocate()
     /* Only the CPUs that are up: a buffer for every slot MAX_CPUS allows
        would be megabytes held for the life of the kernel to serve cores this
        machine does not have. */
-    ulong running = CpuTable::get_instance().get_running_cpus();
+    CpuSet running = CpuTable::get_instance().get_running_cpus();
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(running & (1UL << i)))
+        if (!running.contains(i))
             continue;
 
         /* One an earlier try got is kept: a try that ran out of memory

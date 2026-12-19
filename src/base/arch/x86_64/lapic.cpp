@@ -1,3 +1,4 @@
+#include <arch/x86_64/apic_map.h>
 #include "lapic.h"
 #include "percpu.h"
 #include "cpuid.h"
@@ -57,7 +58,7 @@ void Lapic::enable(bool bsp)
         /* Leave the firmware's mode in place by default. In particular
            do not drop a large machine back into eight-bit addressing. */
         x2apic_ = (msr & BASE_MSR_X2_APIC_ENABLE) != 0;
-        if (!x2apic_ && Parameters::get_instance().request_x2apic())
+        if (!x2apic_ && (ApicMap::needs_x2apic() || Parameters::get_instance().request_x2apic()))
         {
             if (!(cpuid(FEATURES_LEAF).ecx & FEATURE_X2APIC))
                 klog(0, "Lapic: x2apic=on unavailable on this CPU");
@@ -99,7 +100,10 @@ void Lapic::enable(bool bsp)
 
     const u32 id = get_apic_id();
     klog(LAPIC_LL, "Lapic: apic_id 0x%X", id);
-    per_cpu_publish(id);
+    const ulong cpu = ApicMap::index(id);
+    if (cpu == MAX_CPUS || (bsp && cpu != 0))
+        PANIC("Lapic: unexpected local APIC ID %u", id);
+    per_cpu_publish(cpu);
 
     mask_all_lvt();
 
@@ -183,6 +187,8 @@ u32 Lapic::get_apic_id()
 
 void Lapic::send_icr(u32 apic_id, u32 command)
 {
+    if (apic_id == ~0U || (!x2apic_ && apic_id >= 255))
+        PANIC("Lapic: invalid unicast destination %u", apic_id);
     const u32 low = command | ICR_PHYSICAL | ICR_ASSERT | ICR_EDGE | ICR_NO_SHORTHAND;
     if (x2apic_)
     {

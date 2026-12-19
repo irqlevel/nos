@@ -4,6 +4,9 @@
 #include "klog.h"
 #include "tracepoint.h"
 #include <hal/cpu.h>
+#ifdef __x86_64__
+#include <arch/x86_64/apic_map.h>
+#endif
 #include <hal/console.h>
 #include "dmesg.h"
 #include "cpu.h"
@@ -118,18 +121,18 @@ static void cmd_lscpu(const char* args, stdlib::Printer& con)
     (void)args;
 
     auto& cpus = CpuTable::get_instance();
-    ulong mask = cpus.get_running_cpus();
+    CpuSet mask = cpus.get_running_cpus();
 
-    ulong count = 0;
-    for (ulong i = 0; i < MAX_CPUS; i++)
-    {
-        if (mask & (1UL << i))
-            count++;
-    }
+    const ulong count = mask.count();
 
-    con.printf("cpus %lu running, id mask 0x%lX, bsp %lu\n",
-        count, mask, cpus.get_bsp_index_no_lock());
+    con.printf("cpus %lu running, id mask 0x%s, bsp %lu\n",
+        count, mask.hex().data, cpus.get_bsp_index_no_lock());
 
+#ifdef __x86_64__
+    for (ulong cpu = 0; cpu < MAX_CPUS; cpu++)
+        if (mask.contains(cpu))
+            con.printf("cpu %lu apic %u node %lu\n", cpu, ApicMap::id(cpu), Numa::get_instance().get_cpu_node(cpu));
+#endif
     hal::print_cpu_info(con);
 }
 
@@ -377,13 +380,13 @@ static void read_clocks_here(void* ctx, Context*)
 /* Each CPU of `mask` that runs read into `samples` -- MAX_CPUS of them -- by
    an IPI to it that this waits for, one CPU after another; one that does
    not run left unread */
-static void read_clocks(ClockSample* samples, ulong mask)
+static void read_clocks(ClockSample* samples, CpuSet mask)
 {
     auto& cpus = CpuTable::get_instance();
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
         samples[i].ok = false;
-        if (!(mask & (1UL << i)))
+        if (!mask.contains(i))
             continue;
         auto& target = cpus.get_cpu(i);
         ulong state = target.get_state();
@@ -445,7 +448,7 @@ static void cmd_cpufreq(const char* args, stdlib::Printer& con)
         return;
     }
 
-    ulong mask = CpuTable::get_instance().get_running_cpus();
+    CpuSet mask = CpuTable::get_instance().get_running_cpus();
     read_clocks(before, mask);
     sleep(ms * consts::NANO_SECS_IN_MS);
     read_clocks(after, mask);
@@ -597,10 +600,10 @@ static void cmd_top(const char* args, stdlib::Printer& con)
     }
 
     ulong cpus = 0;
-    ulong mask = CpuTable::get_instance().get_running_cpus();
+    CpuSet mask = CpuTable::get_instance().get_running_cpus();
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (mask & (1UL << i))
+        if (mask.contains(i))
             cpus++;
     }
 
@@ -855,7 +858,7 @@ static ulong sched_probe_runtime(Task* task)
 static void cmd_sched_probe(const char* args, stdlib::Printer& con)
 {
     auto& cpus = CpuTable::get_instance();
-    ulong mask = cpus.get_running_cpus();
+    CpuSet mask = cpus.get_running_cpus();
     ulong self = cpus.get_current_cpu_id();
 
     ulong spinners = 2;
@@ -865,7 +868,7 @@ static void cmd_sched_probe(const char* args, stdlib::Printer& con)
     ulong cpu = ~0UL;
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if ((mask & (1UL << i)) && i != self)
+        if (mask.contains(i) && i != self)
             cpu = i;
     }
 
@@ -893,7 +896,7 @@ static void cmd_sched_probe(const char* args, stdlib::Printer& con)
         }
         else if (stdlib::mem_cmp(buf, "cpu=", 4) == 0)
         {
-            ok = stdlib::parse_ulong(buf + 4, value) && value < MAX_CPUS && (mask & (1UL << value));
+            ok = stdlib::parse_ulong(buf + 4, value) && value < MAX_CPUS && (mask.contains(value));
             if (ok)
                 cpu = value;
         }
@@ -1034,7 +1037,7 @@ static const ulong SCHED_QUEUE_MAX = 64;
 static void cmd_sched_queue(const char* args, stdlib::Printer& con)
 {
     auto& cpus = CpuTable::get_instance();
-    ulong mask = cpus.get_running_cpus();
+    CpuSet mask = cpus.get_running_cpus();
     ulong cpu = cpus.get_current_cpu_id();
 
     const char* end;
@@ -1043,7 +1046,7 @@ static void cmd_sched_queue(const char* args, stdlib::Printer& con)
     {
         char buf[16];
         stdlib::token_copy(tok, end, buf, sizeof(buf));
-        if (!stdlib::parse_ulong(buf, cpu) || cpu >= MAX_CPUS || !(mask & (1UL << cpu)))
+        if (!stdlib::parse_ulong(buf, cpu) || cpu >= MAX_CPUS || !mask.contains(cpu))
         {
             con.printf("usage: sched queue [cpu]\n");
             return;
@@ -1148,9 +1151,9 @@ static bool parse_cpu_number(const char*& p, ulong& value)
 /* CPUs as `sched affinity` takes them: a list of CPUs and ranges,
    "8,9,24-25", or a mask in hex, "0x3000300" -- every CPU below MAX_CPUS,
    and one at least. False for anything else. */
-static bool parse_cpus(const char* text, ulong& mask)
+static bool parse_cpus(const char* text, CpuSet& mask)
 {
-    mask = 0;
+    mask = {};
     if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
     {
         const char* p = text + 2;
@@ -1159,12 +1162,10 @@ static bool parse_cpus(const char* text, ulong& mask)
         for (; *p != '\0'; p++)
         {
             u8 nibble = stdlib::hex_char_to_nibble(*p);
-            /* A digit more would push bits past the 64 a mask has */
-            if (nibble == 0xFF || (mask >> 60) != 0)
+            if (!mask.append_hex(nibble))
                 return false;
-            mask = (mask << 4) | nibble;
         }
-        return mask != 0;
+        return static_cast<bool>(mask);
     }
     const char* p = text;
     while (*p != '\0')
@@ -1182,7 +1183,7 @@ static bool parse_cpus(const char* text, ulong& mask)
         if (first > last || last >= MAX_CPUS)
             return false;
         for (ulong c = first; c <= last; c++)
-            mask |= 1UL << c;
+            mask |= CpuSet::one(c);
         if (*p == ',')
         {
             p++;
@@ -1194,19 +1195,19 @@ static bool parse_cpus(const char* text, ulong& mask)
             return false;
         }
     }
-    return mask != 0;
+    return static_cast<bool>(mask);
 }
 
 /* `mask` the way parse_cpus takes it: "8,9,24-25" */
-static void print_cpus(stdlib::Printer& con, ulong mask)
+static void print_cpus(stdlib::Printer& con, CpuSet mask)
 {
     bool first = true;
     for (ulong c = 0; c < MAX_CPUS; c++)
     {
-        if (!(mask & (1UL << c)))
+        if (!mask.contains(c))
             continue;
         ulong end = c;
-        while (end + 1 < MAX_CPUS && (mask & (1UL << (end + 1))))
+        while (end + 1 < MAX_CPUS && (mask.contains(end + 1)))
             end++;
         if (!first)
             con.printf(",");
@@ -1256,7 +1257,7 @@ static void cmd_sched_affinity(const char* args, stdlib::Printer& con)
         stdlib::token_copy(tok, end, buf, sizeof(buf));
     bool ok = tok && stdlib::parse_ulong(buf, pid);
 
-    ulong mask = 0;
+    CpuSet mask;
     bool set = false;
     if (ok)
     {
@@ -1283,7 +1284,7 @@ static void cmd_sched_affinity(const char* args, stdlib::Printer& con)
         return;
     }
 
-    ulong was = task->get_cpu_affinity();
+    CpuSet was = task->get_cpu_affinity();
     if (!set)
     {
         con.printf("%s (pid %lu): cpus ", task->get_name(), pid);
@@ -1315,7 +1316,7 @@ static void cmd_sched_affinity(const char* args, stdlib::Printer& con)
     ulong cpu = 0;
     for (ulong waited = 0; waited < SETTLE_MS; waited += SETTLE_STEP_MS)
     {
-        if (!task_home_cpu(task.get(), cpu) || (mask & (1UL << cpu)) || task->is_blocked())
+        if (!task_home_cpu(task.get(), cpu) || mask.contains(cpu) || task->is_blocked())
             break;
         sleep(SETTLE_STEP_MS * consts::NANO_SECS_IN_MS);
     }
@@ -1326,7 +1327,7 @@ static void cmd_sched_affinity(const char* args, stdlib::Printer& con)
     print_cpus(con, was & CpuTable::get_instance().get_running_cpus_no_lock());
     con.printf("), ");
     print_task_cpu(con, task.get());
-    if (task_home_cpu(task.get(), cpu) && !(mask & (1UL << cpu)))
+    if (task_home_cpu(task.get(), cpu) && !mask.contains(cpu))
     {
         if (task->is_blocked())
             con.printf(" -- it moves when it next runs");
@@ -1403,11 +1404,11 @@ static void cmd_sched(const char* args, stdlib::Printer& con)
     SchedStats::Snapshot* diff = &snaps[2 * MAX_CPUS];
 
     auto& cpus = CpuTable::get_instance();
-    ulong mask = cpus.get_running_cpus();
+    CpuSet mask = cpus.get_running_cpus();
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (mask & (1UL << i))
+        if (mask.contains(i))
             cpus.get_cpu(i).get_task_queue().read_stats(before[i]);
     }
 
@@ -1415,7 +1416,7 @@ static void cmd_sched(const char* args, stdlib::Printer& con)
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (mask & (1UL << i))
+        if (mask.contains(i))
             cpus.get_cpu(i).get_task_queue().read_stats(after[i]);
     }
 
@@ -1432,7 +1433,7 @@ static void cmd_sched(const char* args, stdlib::Printer& con)
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(mask & (1UL << i)))
+        if (!mask.contains(i))
             continue;
 
         sched_diff(diff[i], before[i], after[i]);
@@ -1453,7 +1454,7 @@ static void cmd_sched(const char* args, stdlib::Printer& con)
        another task, or the idle one (nobody gave it the CPU sooner) */
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(mask & (1UL << i)))
+        if (!mask.contains(i))
             continue;
         TaskQueue::LateWake late;
         cpus.get_cpu(i).get_task_queue().read_late(late);
@@ -1696,7 +1697,7 @@ static void cmd_numa(const char* args, stdlib::Printer& con)
     auto& numa = Numa::get_instance();
     auto& pt = mm::PageTable::get_instance();
     const ulong nodes = numa.get_node_count();
-    static const size_t CPU_TEXT_BYTES = 192;
+    static const size_t CPU_TEXT_BYTES = 4 * MAX_CPUS;
     char cpus[CPU_TEXT_BYTES];
 
     if (nodes == 1)
@@ -1710,10 +1711,10 @@ static void cmd_numa(const char* args, stdlib::Printer& con)
 
     for (ulong node = 0; node < nodes; node++)
     {
-        const ulong mask = numa.get_node_cpus(node);
+        const CpuSet mask = numa.get_node_cpus(node);
         Numa::format_cpus(mask, cpus, sizeof(cpus));
         con.printf("node %lu (domain %lu): CPUs %s (%lu)\n", node, (ulong)numa.get_node_domain(node), cpus,
-            (ulong)__builtin_popcountl(mask));
+            mask.count());
         for (ulong i = 0; i < numa.get_range_count(); i++)
         {
             ulong base = 0;

@@ -83,7 +83,7 @@ fn second_refused(event: &SharedEvent) -> bool {
 fn other_cpu() -> u32 {
     let me = kcore::cpu::id();
     let online = kcore::cpu::online_mask();
-    (0..u64::BITS).find(|&c| c != me && online & (1u64 << c) != 0).unwrap_or(me)
+    online.iter().find(|&c| c != me).unwrap_or(me)
 }
 
 /// A command of buffer 0's finished in another CPU's interrupt, as the

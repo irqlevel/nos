@@ -533,8 +533,8 @@ impl Tunnel {
         let instance = kcore::random::random_u64()?;
         let mut out = CpuLocal::new();
         let online = kcore::cpu::online_mask();
-        for cpu in 0..u64::BITS {
-            if online & (1u64 << cpu) != 0 {
+        for cpu in 0..kcore::consts::MAX_CPUS as u32 {
+            if online.contains(cpu as usize) {
                 *out.get_mut(cpu as usize)? = Some(SendBatch::try_boxed()?);
             }
         }

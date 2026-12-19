@@ -99,6 +99,8 @@ pub mod const_init;
 pub mod percpu;
 #[path = "../../../../src/crates/base/kcore/src/once.rs"]
 pub mod once;
+#[path = "../../../../src/crates/base/kcore/src/cpu_set.rs"]
+mod cpu_set;
 mod cpu;
 pub use cpu::{machine, svm, vm, x86, Caps, Error, Ext, Result, Vendor};
 pub mod memory;

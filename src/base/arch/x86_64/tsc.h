@@ -1,5 +1,7 @@
 #pragma once
 
+#include <kernel/cpu_set.h>
+
 #include <kernel/atomic.h>
 
 #include <include/types.h>
@@ -108,11 +110,11 @@ private:
     bool invariant_;
     bool calibrated_;
 
-    /* One 32-byte pvclock entry per APIC id in a single shared page */
-    static const ulong PV_CLOCK_ENTRY_COUNT = 128;
+    /* One 32-byte pvclock entry per logical CPU */
+    static const ulong PV_CLOCK_ENTRY_COUNT = MAX_CPUS;
 
     bool kvm_clock_avail_;
-    PvClockVcpuTimeInfo* pv_clock_; /* page base: entry array indexed by APIC id */
+    PvClockVcpuTimeInfo* pv_clock_; /* page base: entry array indexed by logical CPU */
     ulong pv_clock_phys_;
 
     /* Highest ns ever returned; enforces monotonicity when the host does

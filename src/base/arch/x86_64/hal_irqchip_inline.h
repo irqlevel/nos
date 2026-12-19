@@ -1,11 +1,13 @@
 #pragma once
 
+#include <arch/x86_64/apic_map.h>
 #include <include/types.h>
 #include <arch/x86_64/lapic.h>
 #include <drivers/acpi.h>
 
 // x86_64 bodies for the hal:: irqchip wrappers (see hal/irqchip.h).
-// "hw_id" is the LAPIC id, which this kernel keeps equal to the cpu index.
+// The scheduler and all callers use logical CPU indices. Only the local
+// APIC and interrupt controllers address processors by APIC ID.
 
 namespace hal
 {
@@ -62,6 +64,14 @@ static inline __attribute__((always_inline)) bool irq_is_in_service(u8 vector)
     return kernel::Lapic::check_isr(vector);
 }
 
+/* Device topology for a logical CPU. The scheduler, GS or TPIDR_EL1,
+   and all HAL IPI entry points use the logical index. */
+static inline u32 cpu_topology_id(u32 cpu)
+{
+    return kernel::ApicMap::id(cpu);
+}
+
+/* This HAL entry returns the current logical index on both architectures. */
 static inline __attribute__((always_inline)) ulong get_current_cpu_hw_id()
 {
     /* One load through GS instead of an uncached MMIO read of the APIC's ID
@@ -77,12 +87,15 @@ static inline __attribute__((always_inline)) ulong get_current_cpu_hw_id()
     if (biased != 0)
         return biased - 1;
 
-    return kernel::Lapic::get_apic_id();
+    if (kernel::ApicMap::count() == 0)
+        return 0;
+    const ulong index = kernel::ApicMap::index(kernel::Lapic::get_apic_id());
+    return index == kernel::MAX_CPUS ? 0 : index;
 }
 
 static inline __attribute__((always_inline)) void send_ipi(ulong hw_id, u8 vector)
 {
-    kernel::Lapic::send_ipi(hw_id, vector);
+    kernel::Lapic::send_ipi(kernel::ApicMap::id(hw_id), vector);
 }
 
 /* An NMI reaches a CPU that has interrupts disabled -- which is exactly the
@@ -95,7 +108,7 @@ static inline __attribute__((always_inline)) bool nmi_ipi_supported()
 
 static inline __attribute__((always_inline)) void send_nmi_ipi(ulong hw_id)
 {
-    kernel::Lapic::send_nmi(hw_id);
+    kernel::Lapic::send_nmi(kernel::ApicMap::id(hw_id));
 }
 
 }

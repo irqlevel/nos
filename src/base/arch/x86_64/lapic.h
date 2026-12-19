@@ -15,6 +15,7 @@ public:
     static const u8 SPURIOUS_VECTOR = 0xFF;
 
     static void enable(bool bsp);
+    static bool x2apic() { return x2apic_; }
 
     static void eoi();
 

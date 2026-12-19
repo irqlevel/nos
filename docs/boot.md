@@ -31,10 +31,11 @@ all — without the tag GRUB reports no framebuffer and everything written to
 1. Saves the Multiboot signature (`eax`) and info pointer (`ebx`) into
    `mbsig`/`mbinfo` — the only two registers the protocol hands over.
 2. Takes a stack slot out of `.trampolinedata` with a `lock xadd` on
-   `stack_counter`. The same code runs on the BSP and on every AP, so the
-   allocation has to be atomic; there is one 4 KiB page per CPU, and the
-   linker script asserts the whole reservation stays clear of the top of low
-   memory.
+   `stack_counter`. The BSP takes one 4 KiB page and the APs reuse a
+   second page. The BSP starts one AP at a time and waits for it to
+   report running on its own stack before the next start. A timeout ends
+   the sequence. This keeps both pages below the low-memory limit even
+   with 256 CPUs.
 3. `check_multiboot`, `check_cpuid`, `check_long_mode` — each prints `ERR:`
    and a digit to the screen and hangs, which is all the diagnosis available
    before there is a console.
@@ -88,7 +89,7 @@ The order below is load-bearing; the notes say why.
 | `test::test()` | The boot self-tests (`kernel/test.cpp`). `After test` is printed immediately after |
 | `Pci::scan()` | Enumerate the bus |
 | Console observers | `console=` decides whether the shell listens on the keyboard, the serial line, or both |
-| `Lapic::enable()`, `set_bsp_index` | The BSP keeps the firmware's x2APIC mode, or takes it with `x2apic=on`. APs take the same mode before accessing their local APIC. The ID is still the CPU index, limited to 0–63. Split lock detection records CPUs by APIC ID ([below](#split-locks)) |
+| `Lapic::enable()`, `set_bsp_index` | The BSP keeps x2APIC when active or requests it for IDs above 254 or `x2apic=on`. APs follow the BSP. GS holds the logical index. CPU 0 is the BSP and the remaining enabled CPUs follow MADT order. Split lock detection uses these indices ([below](#split-locks)) |
 | `cpu.Run(bp_startup)` | The BSP turns itself into its own idle task and never returns from here |
 
 (The GDT, the exception table and the IDT are re-saved once more after the

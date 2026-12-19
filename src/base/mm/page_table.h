@@ -1,5 +1,7 @@
 #pragma once
 
+#include <kernel/cpu_set.h>
+
 #include <lib/stdlib.h>
 #include <lib/printer.h>
 #include <kernel/spin_lock.h>
@@ -594,7 +596,7 @@ private:
        ones any CPU takes under tmp_map_lock_ (tmp_map_page, tmp_map_range), then a
        slot for each CPU, for copying a frame (map_frame_slot). */
     static const size_t TMP_MAP_PAGE_COUNT = 512;
-    static const size_t FRAME_SLOT_COUNT = 64;
+    static const size_t FRAME_SLOT_COUNT = kernel::MAX_CPUS;
     static const size_t TMP_MAP_SHARED_COUNT = TMP_MAP_PAGE_COUNT - FRAME_SLOT_COUNT;
     Page *tmp_map_page_array_[TMP_MAP_SHARED_COUNT];
 

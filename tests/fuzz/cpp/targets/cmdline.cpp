@@ -435,7 +435,7 @@ const char* const STRAYS[] = {"quiet", "splash", "r", "=", "a=", "=b", "foo=bar"
 const char* const VALUES[] = {"on", "off", "com1", "com2", "vga", "serial", "both", "auto", "text", "heap", "warn", "mwait",
                               "verify", "verif", "verifys", "VERIFY",
                               "mwai", "mwaits", "MWAIT", "halt", "hal", "halts", "HALT", "", "0", "1",
-                              "64", "65", "65535", "65536", "1024", "1025", "3600", "3601", "5", "6",
+                              "64", "65", "255", "256", "257", "65535", "65536", "1024", "1025", "3600", "3601", "5", "6",
                               "18446744073709551615", "18446744073709551616", "-1", "1x", "abc"};
 
 std::string value(fuzz::Input& in, const std::string& key)

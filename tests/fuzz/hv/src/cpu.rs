@@ -77,8 +77,14 @@ pub fn count() -> u32 {
     1
 }
 
-pub fn online_mask() -> u64 {
-    1 << id()
+pub use crate::cpu_set::CpuSet;
+
+pub fn hardware_id(cpu: u32) -> u32 {
+    cpu
+}
+
+pub fn online_mask() -> CpuSet {
+    CpuSet::one(id() as usize)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

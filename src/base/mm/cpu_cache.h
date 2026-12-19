@@ -1,5 +1,7 @@
 #pragma once
 
+#include <kernel/cpu_set.h>
+
 #include <hal/irqchip.h>
 #include <include/types.h>
 
@@ -10,10 +12,8 @@ namespace mm
 {
 
 /* The CPUs the heap keeps a cache for -- AllocatorImpl's in front of the
-   pools, PageAllocatorImpl's in front of its kept blocks: kernel::MAX_CPUS
-   (kernel/cpu.h), which mm's headers cannot include; allocator.cpp checks
-   that the two agree. */
-static constexpr size_t CACHE_CPUS = 64;
+   pools, PageAllocatorImpl's in front of its kept blocks. */
+static constexpr size_t CACHE_CPUS = kernel::MAX_CPUS;
 
 /* This CPU's index into the heap's per-CPU caches; false while it cannot
    yet say which CPU it is -- on x86 a CPU learns that from its local APIC

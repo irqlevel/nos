@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cpu_set.h"
+
 #include <lib/stdlib.h>
 #include <lib/list_entry.h>
 #include <lib/printer.h>
@@ -173,7 +175,7 @@ public:
         bool waking;
         ulong cpu;
         ulong pc;
-        ulong silent_cpus;
+        CpuSet silent_cpus;
         ulong answer_ns;
         size_t count;
         ulong frames[WHERE_FRAMES];
@@ -220,12 +222,12 @@ public:
 
     void update_runtime();
 
-    /* The CPUs it may run on, a bit each. One word, stored and loaded whole:
+    /* The CPUs it may run on, a bit each. The IRQ-safe lock protects all words.
        set_task_affinity changes it under a task that runs, and the
        scheduler reads it on the task's CPU at every decision and every
        move. */
-    void set_cpu_affinity(ulong affinity);
-    ulong get_cpu_affinity();
+    void set_cpu_affinity(CpuSet affinity);
+    CpuSet get_cpu_affinity();
 
     /* Bound to one CPU for what it is -- that CPU's idle task, its softirq
        task, a measurement made on it (trace bench, sched probe): its
@@ -392,7 +394,8 @@ public:
 
     Task* prev_;
     ulong magic_;
-    ulong cpu_affinity_;
+    RawSpinLock affinity_lock_;
+    CpuSet cpu_affinity_;
     ulong pid_;
 
 private:
