@@ -1083,6 +1083,9 @@ struct Inner {
     nic: Option<Nic>,
     peer_mac: Mac,
     arp_revision: u64,
+    // Logical CPU that processed the handshake or a recent valid group.
+    rx_cpu: Option<u32>,
+    rx_countdown: u8,
 
     state: State,
 
@@ -1216,7 +1219,7 @@ impl Inner {
         Inner {
             slot: 0,
             local_ip: 0, local_port: 0, remote_ip: 0, remote_port: 0,
-            nic: None, peer_mac: [0; 6], arp_revision: 0,
+            nic: None, peer_mac: [0; 6], arp_revision: 0, rx_cpu: None, rx_countdown: 0,
             state: State::Free,
             snd_una: 0, snd_nxt: 0, snd_wnd: 0, snd_wl1: 0, snd_wl2: 0,
             rcv_nxt: 0, rcv_wnd: RECV_BUF as u32, advertised_wnd: RECV_BUF as u32, rcv_adv: 0,
@@ -1334,6 +1337,8 @@ impl Inner {
         self.remote_ip = 0;
         self.remote_port = 0;
         self.nic = None;
+        self.rx_cpu = None;
+        self.rx_countdown = 0;
         self.peer_mac = [0; 6];
         self.arp_revision = 0;
         self.state = State::Free;
@@ -4099,6 +4104,7 @@ impl Tcp {
             let mut paired = 0u64;
             let mut owed = false;
             let mut report = Event::None;
+            let mut accepted = false;
             let mut packet = first;
             for i in 0..=more {
                 let next = if i < more { tail[i] } else { None };
@@ -4112,6 +4118,7 @@ impl Tcp {
                     (inner.rcv_nxt, inner.recv_buf.free() as u32, if (owed as i32) > 0 { owed } else { 0 })
                 });
                 let (event, verdict) = self.handle(conn, &mut inner, segment, payload, defer);
+                accepted |= matches!(verdict, TcpVerdict::Taken);
                 if let Some((rcv_nxt, free, owed)) = before {
                     let mut blocks = [(0u32, 0u32); seg::MAX_SACK_BLOCKS];
                     trace::emit(&TcpRecv {
@@ -4135,6 +4142,16 @@ impl Tcp {
                 }
                 if let Some(p) = next {
                     packet = p;
+                }
+            }
+            // The input lane can run elsewhere than the device poller.
+            // Sample here under Inner, once at open and every 64 groups.
+            if accepted && matches!(inner.state, State::Established | State::CloseWait) {
+                if inner.rx_countdown == 0 {
+                    inner.rx_cpu = Some(kcore::cpu::id());
+                    inner.rx_countdown = 63;
+                } else {
+                    inner.rx_countdown -= 1;
                 }
             }
             let peer_mss = inner.peer_mss;
@@ -5591,6 +5608,16 @@ impl Tcp {
             return Some("the window offered reaches past the receive buffer");
         }
         None
+    }
+
+    /// The receive CPU belongs to this incarnation of the slot alone.
+    pub fn rx_cpu(&'static self, word: usize) -> Option<u32> {
+        let conn = self.by_word(word)?;
+        let inner = conn.inner.lock();
+        if self.word_of(conn) != word || !inner.owned_by_app {
+            return None;
+        }
+        inner.rx_cpu
     }
 
     /// Who a connection is with, for a server that logs it.

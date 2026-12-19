@@ -5429,6 +5429,46 @@ bool test_event_let_go()
     return ok;
 }
 
+/* Equal loads on a sparse set of logical CPUs across all four mask
+   words. Exercise fallback even on a uniprocessor smoke boot. */
+static bool test_preferred_cpu()
+{
+    CpuPeers p;
+    p.threads = CpuSet::one(65);
+    p.threads |= CpuSet::one(193);
+    p.l3 = p.threads;
+    p.l3 |= CpuSet::one(66);
+    p.node = p.l3;
+    p.node |= CpuSet::one(130);
+    if (p.preferred() != CpuSet::one(66))
+        return false;
+
+    QueueChoice pick;
+    pick.consider(65, 0, 0, QueueChoice::priority(p, 65, false));
+    pick.consider(193, 0, 0, QueueChoice::priority(p, 193, false));
+    pick.consider(2, 0, 1, QueueChoice::priority(p, 2, false));
+    if (pick.cpu != 2)
+        return false;
+    pick.consider(130, 0, 2, QueueChoice::priority(p, 130, false));
+    pick.consider(66, 0, 0, QueueChoice::priority(p, 66, true));
+    if (pick.cpu != 130)
+        return false;
+    pick.consider(66, 0, 3, QueueChoice::priority(p, 66, false));
+    if (pick.cpu != 66)
+        return false;
+
+    QueueChoice loaded;
+    loaded.consider(66, 2, 3, QueueChoice::priority(p, 66, false));
+    loaded.consider(2, 0, 1, QueueChoice::priority(p, 2, false));
+    p.l3 = {};
+    CpuSet expected = CpuSet::one(66);
+    expected |= CpuSet::one(130);
+    if (loaded.cpu != 2 || p.preferred() != expected)
+        return false;
+    p.node = p.threads;
+    return p.preferred() == p.threads;
+}
+
 /* ---- affinity changed under a task (set_task_affinity) ---- */
 
 /* How long a move may take before it is a failure -- a spinner's is the
@@ -5492,6 +5532,11 @@ static ulong affinity_wait_on(Task* task, AffinityProbe* p, ulong cpu, ulong fro
    and skipped. */
 bool test_affinity()
 {
+    if (!test_preferred_cpu())
+    {
+        klog(0, "test_affinity: wrong core, L3 or NUMA preference");
+        return false;
+    }
     auto& cpus = CpuTable::get_instance();
     CpuSet running = cpus.get_running_cpus();
     ulong self = cpus.get_current_cpu_id();
@@ -5540,7 +5585,9 @@ bool test_affinity()
         if (task != nullptr)
         {
             task->set_cpu_affinity(CpuSet::one(a));
-            if (!task->start(affinity_task_func, p))
+            /* The sleeper wants a core near b, yet its hard mask
+               requires a, then b itself. Leave the spinner unhinted. */
+            if (!task->start(affinity_task_func, p, sleeps ? b : MAX_CPUS))
             {
                 task->put();
                 task = nullptr;

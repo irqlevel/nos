@@ -403,6 +403,9 @@ impl Socket for Conn {
 fn connect((client, lines): (Arc<Client>, Vec<Vec<u8>>)) -> Outcome {
     let Some(nic) = kcore::net::Nic::find("eth0") else { return Outcome::NoConnection };
     let Some(stream) = TcpStream::connect(&nic, SERVER_IP, PORT) else { return Outcome::NoConnection };
+    let cpu = stream.rx_cpu().expect("active open on a receive CPU");
+    assert_eq!(stream.numa_node(), Some(0));
+    assert_eq!(stream.preferred_cpus(), kcore::cpu::l3_siblings(cpu) & !kcore::cpu::peers(cpu).threads);
     let mut s = match client.connect(Conn(stream), SERVER_IP, HANDSHAKE_MS) {
         Ok(s) => s,
         Err((sock, why)) => {

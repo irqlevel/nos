@@ -89,6 +89,20 @@ pub extern "C" fn kernel_cpu_count() -> u32 {
 const ONLINE: [u64; 4] = [0xF, 0, 0, 0];
 
 /// # Safety
+/// Three disjoint four-word CPU masks. Simulate two SMT cores sharing L3.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_cpu_peers(cpu: u32, threads: *mut u64, l3: *mut u64, preferred: *mut u64) {
+    let core = if cpu < 4 { 3u64 << (cpu & !1) } else { 0 };
+    let cache = if cpu < 4 { ONLINE[0] } else { 0 };
+    // SAFETY: the three buffers are those supplied by kcore.
+    unsafe {
+        threads.cast::<[u64; 4]>().write([core, 0, 0, 0]);
+        l3.cast::<[u64; 4]>().write([cache, 0, 0, 0]);
+        preferred.cast::<[u64; 4]>().write([cache & !core, 0, 0, 0]);
+    }
+}
+
+/// # Safety
 /// The caller supplies four writable words.
 #[no_mangle]
 pub unsafe extern "C" fn kernel_cpu_online_mask(out: *mut u64) {
@@ -322,6 +336,16 @@ pub unsafe extern "C" fn kernel_task_spawn(
 #[no_mangle]
 pub unsafe extern "C" fn kernel_task_spawn_on(
     name: *const u8, name_len: usize, func: extern "C" fn(*mut u8), ctx: *mut u8, _affinity: *const u64,
+) -> usize {
+    // SAFETY: the caller's contract, passed on.
+    unsafe { kernel_task_spawn(name, name_len, func, ctx) }
+}
+
+/// # Safety
+/// As `kernel_task_spawn`. The harness picks its own simulated CPU.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_task_spawn_near(
+    name: *const u8, name_len: usize, func: extern "C" fn(*mut u8), ctx: *mut u8, _cpu: u32,
 ) -> usize {
     // SAFETY: the caller's contract, passed on.
     unsafe { kernel_task_spawn(name, name_len, func, ctx) }

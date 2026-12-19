@@ -55,6 +55,7 @@ pub fn stream(_: &mut Input) {
     let mut w = World::new(Link::perfect(), Client);
     let listener = TCP.listen(&dev, PORT).unwrap();
     let mut port = 30000;
+    let mut stale = 0;
     for first in [1000u32, u32::MAX - 2] {
         /* Finish the handshake with data, FIN or both. Neither must
          * require a retransmission, even before accept. */
@@ -63,6 +64,9 @@ pub fn stream(_: &mut Input) {
             let ack = syn(&mut w, port, first);
             receive(&mut w, port, first, ack, flags, data);
             let conn = TCP.accept(listener, 1).unwrap();
+            assert_eq!(TCP.rx_cpu(stale), None);
+            stale = TCP.word_of(conn);
+            assert_eq!(TCP.rx_cpu(stale), Some(sched::cpu()));
             let reply = ipv4_parts(w.net.sent.last().unwrap()).unwrap().l4;
             let closed = flags == FIN;
             assert_eq!(seg::ack(reply), first.wrapping_add(data.len() as u32 + u32::from(closed)));
@@ -74,8 +78,32 @@ pub fn stream(_: &mut Input) {
             }
             if closed {
                 assert_eq!(TCP.recv(conn, &mut buf, 1), 0);
+            } else {
+                // A different input CPU processes 63 valid ACKs and one
+                // corrupt frame. Only the next valid group can refresh the
+                // sample, and the same slot's previous word stays stale.
+                let old = sched::cpu();
+                let next = (old + 1) % 4;
+                let seq = first.wrapping_add(data.len() as u32);
+                let ip = Ip::new(IP, ETH0_IP, IP_PROTO_TCP);
+                let packet = |sum| frames::ipv4(ETH0_MAC, MAC, &ip,
+                    &frames::tcp(IP, ETH0_IP, port, PORT, seq, ack, ACK, u16::MAX, &[], &[], sum));
+                let good = packet(Sum::Right);
+                let bad = packet(Sum::Wrong);
+                let app = crate::world::App::spawn("tcp/rx", next, move || {
+                    for _ in 0..63 {
+                        TCP.process(&dev, &good);
+                    }
+                    TCP.process(&dev, &bad);
+                    assert_eq!(TCP.rx_cpu(stale), Some(old));
+                    TCP.process(&dev, &good);
+                    TCP.rx_cpu(stale)
+                });
+                w.run_for(SEC / 100);
+                assert_eq!(app.take(), Some(Some(next)));
             }
             TCP.abort(conn);
+            assert_eq!(TCP.rx_cpu(stale), None);
             w.pump();
         }
 

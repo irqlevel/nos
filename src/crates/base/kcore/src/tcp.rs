@@ -184,6 +184,23 @@ pub struct TcpStream {
 
 
 impl TcpStream {
+    /// Logical CPU that processed the handshake or a recent input group.
+    pub fn rx_cpu(&self) -> Option<u32> {
+        let cpu = tcp::kernel_tcp_rx_cpu(self.conn);
+        (cpu < crate::consts::MAX_CPUS as u32).then_some(cpu)
+    }
+
+    /// NUMA node of the sampled CPU. The NIC's DMA memory can be elsewhere.
+    pub fn numa_node(&self) -> Option<usize> {
+        self.rx_cpu().map(crate::numa::cpu_node)
+    }
+
+    /// Closest online cores. For load-aware soft placement pass `rx_cpu()`
+    /// to `task::spawn_near_with` instead of imposing a hard mask.
+    pub fn preferred_cpus(&self) -> crate::cpu::CpuSet {
+        self.rx_cpu().map_or(crate::cpu::CpuSet::EMPTY, |cpu| crate::cpu::peers(cpu).preferred)
+    }
+
     /// What wakes a task waiting in this stream's `recv`, from another task.
     pub fn waker(&self) -> TcpWaker {
         TcpWaker { conn: self.conn, generation: tcp::kernel_tcp_generation(self.conn) }

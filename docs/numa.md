@@ -161,6 +161,29 @@ reserve. Both controls start enabled. `tcpstat batch=off` disables grouping
 and `tcpstat local=off` bypasses the reserve on subsequent allocations.
 Use `batch=on` and `local=on` separately to restore the defaults.
 
+### Following a TCP receiver
+
+Each connection records the logical CPU that handled its handshake and
+samples again after 64 accepted input groups. The sample belongs to the
+connection generation. A different connection can use the same slot
+without inheriting it. The CPU processing TCP can differ from the CPU
+polling a port and from the node holding the NIC's DMA pages.
+
+A caller with a dedicated worker can pass the sample when starting it.
+
+```rust
+let task = kcore::task::spawn_near_with("reader", stream.rx_cpu(), stream, read_stream);
+```
+
+`TcpStream::numa_node()` reports the sampled CPU's node. Both queries
+return `None` without a sample. `TcpStream::preferred_cpus()` returns
+the other cores sharing its L3 and node, falling back to other cores of
+the node, then the node itself. An unknown source gives an empty set.
+This is a description of locality. The scheduler also considers load and
+the task's allowed CPUs. The worker takes its hint once, as it starts.
+Reading a stream leaves the current task's policy alone, including
+when one task handles streams on different nodes.
+
 ## The scheduler
 
 `Task::select_next_task_queue` (`kernel/task.cpp`, [Scheduler](scheduler.md)):

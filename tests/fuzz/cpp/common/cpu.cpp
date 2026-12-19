@@ -52,8 +52,9 @@ Task::Task(const char* name)
     fuzz::host_hal_unreachable("Task::Task");
 }
 
-bool Task::start(Func func, void* ctx)
+bool Task::start(Func func, void* ctx, ulong near_cpu)
 {
+    (void)near_cpu;
     (void)func;
     (void)ctx;
     fuzz::host_hal_unreachable("Task::start");

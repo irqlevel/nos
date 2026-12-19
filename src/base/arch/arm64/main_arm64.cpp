@@ -304,6 +304,7 @@ static void bp_startup_arm(void* ctx)
         klog(0, "smp=off: the other cpus are left parked");
     }
 
+    cpus.build_peers();
     preempt_on();
     klog(0, "Preempt is now on");
 

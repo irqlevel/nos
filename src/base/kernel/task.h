@@ -125,7 +125,9 @@ public:
     // Diagnostic snapshot. Only an owned reference keeps a task alive.
     long reference_count() { return ref_counter_.get(); }
 
-    bool start(Func func, void* ctx);
+    /* near_cpu is a preference only, immutable after publication. */
+    bool start(Func func, void* ctx, ulong near_cpu = MAX_CPUS);
+    ulong preferred_cpu() const { return near_cpu_; }
 
     /* Waits for the task to exit, and says so when that takes long: once
        report_ns have passed -- who waits, for which task, for how long, and
@@ -396,6 +398,7 @@ public:
     ulong magic_;
     RawSpinLock affinity_lock_;
     CpuSet cpu_affinity_;
+    ulong near_cpu_ = MAX_CPUS;
     ulong pid_;
 
 private:

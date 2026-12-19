@@ -35,6 +35,7 @@ unsafe extern "C" {
     /// not -- both there already, the connection not open, or the heap or
     /// the kernel's count of them (32) has none to give.
     pub safe fn kernel_tcp_grow(conn: usize) -> i32;
+    pub safe fn kernel_tcp_rx_cpu(conn: usize) -> u32;
     /// An active open to ip:port (host byte order) through the device, from
     /// an ephemeral port: null when nothing answered in time. Sleeps.
     pub safe fn kernel_tcp_connect(owner: usize, dev: usize, ip: u32, port: u16) -> usize;

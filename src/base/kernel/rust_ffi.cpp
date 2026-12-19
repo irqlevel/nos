@@ -539,18 +539,24 @@ static kernel::Task* new_rust_task(const unsigned char* name, unsigned long name
     return kernel::mm::talloc<kernel::Task, RUST_ALLOC_TAG>(buf);
 }
 
-unsigned long kernel_task_spawn(const unsigned char* name, unsigned long name_len,
-    void (*func)(void*), void* ctx)
+unsigned long kernel_task_spawn_near(const unsigned char* name, unsigned long name_len,
+    void (*func)(void*), void* ctx, unsigned int cpu)
 {
     kernel::Task* t = new_rust_task(name, name_len);
     if (!t)
         return 0;
-    if (!t->start(func, ctx))
+    if (!t->start(func, ctx, cpu))
     {
         t->put();
         return 0;
     }
     return (unsigned long)t;
+}
+
+unsigned long kernel_task_spawn(const unsigned char* name, unsigned long name_len,
+    void (*func)(void*), void* ctx)
+{
+    return kernel_task_spawn_near(name, name_len, func, ctx, kernel::MAX_CPUS);
 }
 
 unsigned long kernel_task_spawn_on(const unsigned char* name, unsigned long name_len,
@@ -632,6 +638,16 @@ unsigned int kernel_cpu_hardware_id(unsigned int cpu)
 unsigned int kernel_cpu_count()
 {
     return kernel::CpuTable::get_instance().get_running_cpus().count();
+}
+
+void kernel_cpu_peers(unsigned int cpu, unsigned long* threads, unsigned long* l3, unsigned long* preferred)
+{
+    const auto* p = kernel::CpuTable::get_instance().peers(cpu);
+    kernel::CpuSet empty;
+    const auto near = p ? p->preferred() : empty;
+    stdlib::mem_cpy(threads, p ? p->threads.words : empty.words, sizeof(empty.words));
+    stdlib::mem_cpy(l3, p ? p->l3.words : empty.words, sizeof(empty.words));
+    stdlib::mem_cpy(preferred, near.words, sizeof(empty.words));
 }
 
 void kernel_cpu_online_mask(unsigned long* out)

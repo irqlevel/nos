@@ -4,6 +4,9 @@
 
 pub use crate::cpu_set::CpuSet;
 
+#[cfg(target_arch = "x86_64")]
+pub mod x86;
+
 /// Returns the logical index of the current CPU.
 #[inline]
 pub fn id() -> u32 {
@@ -26,6 +29,29 @@ pub fn prefetch_read<T>(_address: *const T) {
 /// APIC ID for topology queries on x86. Tasks and IPIs take logical indices.
 pub fn hardware_id(cpu: u32) -> u32 {
     ffi::cpu::kernel_cpu_hardware_id(cpu)
+}
+
+/// Logical CPU sets computed at boot. Both sharing sets include the
+/// queried CPU when that level is known. Missing CPUs give empty sets.
+#[derive(Default)]
+pub struct Peers {
+    pub threads: CpuSet,
+    pub l3: CpuSet,
+    pub preferred: CpuSet,
+}
+
+pub fn peers(cpu: u32) -> Peers {
+    let mut p = Peers::default();
+    // SAFETY: three disjoint, writable CPU sets, each four words.
+    unsafe {
+        ffi::cpu::kernel_cpu_peers(cpu, p.threads.0.as_mut_ptr(), p.l3.0.as_mut_ptr(),
+            p.preferred.0.as_mut_ptr());
+    }
+    p
+}
+
+pub fn l3_siblings(cpu: u32) -> CpuSet {
+    peers(cpu).l3
 }
 
 /// Returns the number of CPUs currently in the running state.

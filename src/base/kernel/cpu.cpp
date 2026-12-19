@@ -1,4 +1,5 @@
 #include "cpu.h"
+#include "numa.h"
 #include "interrupt.h"
 #include "panic.h"
 #include "preempt.h"
@@ -20,6 +21,9 @@
 /* The network layer is Rust (src/crates/layers/net): a receive pass offered from the
    tick, which it takes only with rxpoll=on. */
 extern "C" void rust_net_poll_rx();
+#ifdef __x86_64__
+extern "C" unsigned long rust_cpu_sharing();
+#endif
 
 namespace kernel
 {
@@ -204,6 +208,9 @@ void Cpu::set_running()
     if (BUG_ON(state_ & STATE_RUNNING))
         return;
 
+#ifdef __x86_64__
+    sharing_ = rust_cpu_sharing();
+#endif
     state_ |= STATE_RUNNING;
     // A reader of STATE_RUNNING also sees this CPU in the atomic mask.
     CpuTable::get_instance().note_cpu_running(index_);
@@ -1082,6 +1089,44 @@ CpuSet CpuTable::get_running_cpus_no_lock()
     for (ulong i = 0; i < CpuSet::WORDS; i++)
         result.words[i] = (ulong)running_mask_cached_[i].get();
     return result;
+}
+
+/* Compare hardware IDs only at boot. In particular CPU i and i+1
+   need not share a core, and hardware IDs may be sparse. */
+static bool share_domain(u32 a, u32 b, u32 width_a, u32 width_b)
+{
+    return width_a == width_b && width_a < 32 && (a >> width_a) == (b >> width_a);
+}
+
+/* Once, on the BSP after the last AP has published its widths. The
+   masks stay immutable, so the scheduler need not take the table lock. */
+void CpuTable::build_peers()
+{
+    BUG_ON(peers_ready_.get());
+    CpuSet online = get_running_cpus();
+    for (ulong i = 0; i < MAX_CPUS; i++)
+    {
+        if (!online.contains(i))
+            continue;
+        auto& p = peers_[i];
+        const ulong a = cpu_array_[i].sharing();
+        const u32 id = hal::cpu_topology_id(i);
+        auto& numa = Numa::get_instance();
+        p.node = online & numa.get_node_cpus(numa.get_cpu_node(i));
+        p.threads = CpuSet::one(i);
+        for (ulong j = 0; j < MAX_CPUS; j++)
+        {
+            if (!online.contains(j))
+                continue;
+            const ulong b = cpu_array_[j].sharing();
+            const u32 other = hal::cpu_topology_id(j);
+            if (share_domain(id, other, (u32)a, (u32)b))
+                p.threads |= CpuSet::one(j);
+            if (share_domain(id, other, a >> 32, b >> 32))
+                p.l3 |= CpuSet::one(j);
+        }
+    }
+    peers_ready_.set(1);
 }
 
 void CpuTable::note_cpu_running(ulong index)

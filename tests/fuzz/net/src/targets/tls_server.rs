@@ -175,7 +175,11 @@ fn listen(side: Arc<Side>) -> bool {
             continue;
         }
         let done = Arc::new(AtomicBool::new(false));
-        match kcore::task::spawn_with("tls/conn", (side.clone(), conn, done.clone()), serve) {
+        let cpu = conn.rx_cpu().expect("handshake on a receive CPU");
+        assert_eq!(conn.numa_node(), Some(0));
+        assert_eq!(conn.preferred_cpus().count_ones(), 2);
+        assert!(!conn.preferred_cpus().contains(cpu as usize));
+        match kcore::task::spawn_near_with("tls/conn", Some(cpu), (side.clone(), conn, done.clone()), serve) {
             Some(task) => conns.push((task, done)),
             None => return false,
         }

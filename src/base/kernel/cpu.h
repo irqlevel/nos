@@ -47,6 +47,7 @@ public:
     void init(ulong index);
 
     void set_running();
+    ulong sharing() const { return sharing_; }
     void set_exiting();
 
     ulong get_index();
@@ -168,6 +169,9 @@ private:
     void drain_and_close_ipi_tasks(Context* ctx);
 
     ulong index_;
+    /* APIC bit widths from this CPU, written before STATE_RUNNING.
+       Width 32 means no cache information. */
+    ulong sharing_ = 32UL << 32;
     ulong state_;
     SpinLock lock_;
     Task* idle_task_ptr_;
@@ -209,6 +213,55 @@ private:
     static constexpr ulong TIMER_MIN_NS = consts::NANO_SECS_IN_USEC;
 
     static const ulong TAG = 'Cpu ';
+};
+
+/* Inclusive logical CPU sets. An unknown L3 is an empty set. */
+struct CpuPeers
+{
+    CpuSet threads;
+    CpuSet l3;
+    CpuSet node;
+
+    /* The closest CPUs on another core, or this core as a last resort. */
+    CpuSet preferred() const
+    {
+        if (CpuSet near = l3 & node & ~threads)
+            return near;
+        if (CpuSet local = node & ~threads)
+            return local;
+        return node;
+    }
+};
+
+/* For tasks that opt in. Among equally loaded queues take a free
+   physical core before an SMT slot, and leave the producer's core
+   alone if possible. Within either group, prefer shared L3 then NUMA. */
+struct QueueChoice
+{
+    ulong cpu = MAX_CPUS;
+    long load = 0;
+    long count = 0;
+    unsigned rank = 0;
+
+    static unsigned priority(const CpuPeers& source, ulong i, bool shared)
+    {
+        if (source.threads.contains(i))
+            return 6;
+        unsigned distance = !source.node.contains(i) ? 2 : (source.l3.contains(i) ? 0 : 1);
+        return (shared ? 3 : 0) + distance;
+    }
+
+    void consider(ulong i, long runnable, long tasks, unsigned distance)
+    {
+        if (cpu == MAX_CPUS || runnable < load || (runnable == load &&
+            (distance < rank || (distance == rank && tasks < count))))
+        {
+            cpu = i;
+            load = runnable;
+            count = tasks;
+            rank = distance;
+        }
+    }
 };
 
 class CpuTable final
@@ -262,6 +315,14 @@ public:
        Nothing clears STATE_RUNNING today, so no bit goes back down. */
     CpuSet get_running_cpus_no_lock();
 
+    void build_peers();
+    const CpuPeers* peers(ulong cpu)
+    {
+        if (cpu >= MAX_CPUS || !peers_ready_.get() || !peers_[cpu].threads)
+            return nullptr;
+        return &peers_[cpu];
+    }
+
     void note_cpu_running(ulong index);
 
     void exit_all_except_self();
@@ -312,6 +373,8 @@ private:
 
     SpinLock lock_;
     Cpu cpu_array_[MAX_CPUS];
+    CpuPeers peers_[MAX_CPUS];
+    Atomic peers_ready_;
 
     ulong bsp_index_;
     /* Mirror of bsp_index_ readable without taking Lock */

@@ -410,6 +410,12 @@ pub extern "C" fn kernel_tcp_grow(conn: ConnWord) -> i32 {
     if TCP.grow(conn) { 0 } else { -1 }
 }
 
+/// Logical CPU of an accepted RX group, or the sentinel for no sample.
+#[no_mangle]
+pub extern "C" fn kernel_tcp_rx_cpu(conn: ConnWord) -> u32 {
+    TCP.rx_cpu(conn).unwrap_or(u32::MAX)
+}
+
 /// An active open, for a module: to `ip`:`port` (host byte order) through the
 /// device `dev` names -- a `kernel_net_find` handle -- from an ephemeral port.
 /// Blocks until the connection is up or the connect timeout has passed: null

@@ -4,36 +4,8 @@
 //! again.
 
 use core::arch::asm;
-use core::arch::x86_64::{CpuidResult, __cpuid, __cpuid_count};
-
-/// CPUID leaf `leaf`, or None when the CPU does not have that leaf.
-///
-/// The check is the point. CPUID answers a leaf past its own maximum with
-/// whatever the highest leaf it does have returns, so an unchecked read of
-/// `0x8000_000A` on a CPU that stops at `0x8000_0008` reports a feature
-/// bitmap that is really a cache descriptor -- a "yes" from a CPU that never
-/// heard the question.
-pub fn cpuid(leaf: u32) -> Option<CpuidResult> {
-    /* Leaf 0 gives the top of the basic range, leaf 0x8000_0000 the top of
-     * the extended one -- and on a CPU with no extended leaves at all it
-     * answers with a number below 0x8000_0000, so the same comparison
-     * covers that too. */
-    let base = if leaf >= 0x8000_0000 { 0x8000_0000 } else { 0 };
-    /* Leaf 0 and leaf 0x8000_0000 exist on every CPU this kernel runs on --
-     * CPUID itself is checked for at boot. */
-    let max = __cpuid(base).eax;
-    if leaf > max || max < base {
-        return None;
-    }
-    Some(__cpuid(leaf))
-}
-
-/// CPUID leaf `leaf`, subleaf `sub`, or None when the CPU does not have the
-/// leaf -- as [`cpuid`], for the leaves ECX selects a part of.
-pub fn cpuid_count(leaf: u32, sub: u32) -> Option<CpuidResult> {
-    cpuid(leaf)?;
-    Some(__cpuid_count(leaf, sub))
-}
+use core::arch::x86_64::__cpuid;
+pub use kcore::cpu::x86::{cpuid, cpuid_count};
 
 /// The signature in the CPUID leaf of a hypervisor this kernel runs under,
 /// 0x4000_0000 -- `TCGTCGTCGTCG` for QEMU's TCG, `KVMKVMKVM` and three NULs

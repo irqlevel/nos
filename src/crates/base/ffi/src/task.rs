@@ -5,6 +5,13 @@ unsafe extern "C" {
         func: extern "C" fn(*mut u8),
         ctx: *mut u8,
     ) -> usize;
+    pub fn kernel_task_spawn_near(
+        name: *const u8,
+        name_len: usize,
+        func: extern "C" fn(*mut u8),
+        ctx: *mut u8,
+        cpu: u32,
+    ) -> usize;
     pub fn kernel_task_spawn_on(
         name: *const u8,
         name_len: usize,

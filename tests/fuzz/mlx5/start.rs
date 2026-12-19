@@ -98,6 +98,14 @@ extern "C" fn kernel_task_spawn(
 }
 
 #[no_mangle]
+extern "C" fn kernel_task_spawn_near(
+    _: *const u8, _: usize, _: extern "C" fn(*mut u8), _: *mut u8, _: u32,
+) -> usize {
+    note("unexpected placement");
+    0
+}
+
+#[no_mangle]
 extern "C" fn kernel_task_spawn_on(
     _: *const u8, _: usize, _: extern "C" fn(*mut u8), _: *mut u8, _: *const u64,
 ) -> usize {

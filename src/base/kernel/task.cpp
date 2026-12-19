@@ -635,8 +635,9 @@ bool Task::prepare_start(Func func, void* ctx)
     return true;
 }
 
-bool Task::start(Func func, void* ctx)
+bool Task::start(Func func, void* ctx, ulong near_cpu)
 {
+    near_cpu_ = near_cpu;
     /* Where it will go, before anything is taken for it: with no CPU of its
        affinity running there is nowhere, and found out after prepare_start
        -- as it used to be -- the stack, the pid and the task table's two
@@ -830,6 +831,62 @@ bool Task::is_pinned()
     return flags_.test_bit(FLAG_PINNED_BIT);
 }
 
+/* Only a hinted task pays for checking occupancy of both threads of
+   a core. Count the runnable task on its own queue for migration, but
+   discount it when comparing the other work it would have to share. */
+static TaskQueue* select_near(const CpuPeers& source, CpuSet allowed, TaskQueue* current)
+{
+    auto& cpus = CpuTable::get_instance();
+    CpuSet online = cpus.get_running_cpus_no_lock();
+    CpuSet busy;
+    for (ulong i = 0; i < MAX_CPUS; i++)
+    {
+        if (!online.contains(i))
+            continue;
+        auto& q = cpus.get_cpu(i).get_task_queue();
+        if (q.get_runnable_count() > (&q == current ? 1 : 0))
+            busy |= CpuSet::one(i);
+    }
+
+    QueueChoice best;
+    unsigned here_rank = 0;
+    long here = 0;
+    for (ulong i = 0; i < MAX_CPUS; i++)
+    {
+        if (!allowed.contains(i))
+            continue;
+        auto& q = cpus.get_cpu(i).get_task_queue();
+        const auto* peers = cpus.peers(i);
+        const bool shared = peers && (peers->threads & ~CpuSet::one(i) & busy);
+        unsigned rank = QueueChoice::priority(source, i, shared);
+        long load = q.get_runnable_count();
+        if (&q == current)
+        {
+            here_rank = rank;
+            here = load;
+            if (load > 0)
+                load--;
+        }
+        best.consider(i, load, q.get_task_count(), rank);
+    }
+    if (best.cpu == MAX_CPUS)
+        return nullptr;
+    auto* to = &cpus.get_cpu(best.cpu).get_task_queue();
+    if (!current || !allowed.contains(current->index()))
+        return to;
+    if (current == to)
+        return nullptr;
+
+    /* Recover locality when a closer core becomes idle. Otherwise keep
+       the usual hysteresis, including the cost of a cross-node move. */
+    if (best.load == 0 && best.rank < here_rank)
+        return to;
+    auto& numa = Numa::get_instance();
+    bool remote = numa.get_cpu_node(current->index()) != numa.get_cpu_node(best.cpu);
+    long threshold = Task::MIGRATE_THRESHOLD + (remote ? Task::NUMA_MIGRATE_EXTRA : 0);
+    return best.load + threshold <= here ? to : nullptr;
+}
+
 TaskQueue* Task::select_next_task_queue()
 {
     /* The mirror, not the locked walk: this runs on every context switch,
@@ -843,6 +900,11 @@ TaskQueue* Task::select_next_task_queue()
 
     /* Read once: remove() clears it, and the caller may be about to. */
     class TaskQueue* current = task_queue_;
+    if (near_cpu_ < MAX_CPUS)
+    {
+        if (const auto* source = CpuTable::get_instance().peers(near_cpu_))
+            return select_near(*source, cpu_mask, current);
+    }
 
     /* The node it is on: its queue's CPU's, or for a first placing the
        placing CPU's, where its creator or its waker runs. The lightest queue

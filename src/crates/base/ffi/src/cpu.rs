@@ -3,6 +3,7 @@ unsafe extern "C" {
     pub safe fn kernel_cpu_hardware_id(cpu: u32) -> u32;
     pub safe fn kernel_cpu_count() -> u32;
     pub fn kernel_cpu_online_mask(out: *mut u64);
+    pub fn kernel_cpu_peers(cpu: u32, threads: *mut u64, l3: *mut u64, preferred: *mut u64);
     /// `handler(ctx)` on `cpu`, waited for: 1 when it ran there, 0 when it
     /// did not -- `cpu` out of range, not running, or closed to IPI work
     /// before it came. Task context: it waits.

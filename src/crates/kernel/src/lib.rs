@@ -29,6 +29,15 @@ fn alloc_error(layout: core::alloc::Layout) -> ! {
     ffi::panic::alloc_error(layout)
 }
 
+/// Called once on each CPU before publishing it. Low word for SMT,
+/// high word for L3, both in bits of the hardware ID.
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "C" fn rust_cpu_sharing() -> u64 {
+    use kcore::cpu::x86::{cache_shifts, smt_shift};
+    u64::from(smt_shift()) | (u64::from(cache_shifts().0) << 32)
+}
+
 #[no_mangle]
 pub extern "C" fn rust_init() {
     hello::hello();
@@ -153,9 +162,33 @@ pub extern "C" fn rust_tco_init() {
     }
 }
 
+fn test_cpu_peers() {
+    use kcore::cpu;
+    let online = cpu::online_mask();
+    for index in online.iter() {
+        let p = cpu::peers(index);
+        assert!(p.threads.contains(index as usize));
+        assert!(p.l3.is_empty() || p.l3.contains(index as usize));
+        assert!(!(p.preferred & online).is_empty());
+        assert_eq!(p.preferred & !online, cpu::CpuSet::EMPTY);
+        for other in p.threads.iter() {
+            assert_eq!(cpu::peers(other).threads, p.threads);
+        }
+        for other in p.l3.iter() {
+            assert_eq!(cpu::l3_siblings(other), p.l3);
+        }
+    }
+    assert!(cpu::peers(u32::MAX).preferred.is_empty());
+    let worker = kcore::task::spawn_near_with("test/near", Some(cpu::id()), online, |cpus| {
+        assert!(cpus.contains(cpu::id() as usize));
+    }).expect("spawn with soft affinity");
+    drop(worker);
+}
+
 #[no_mangle]
 pub extern "C" fn rust_test() {
     hello::test();
+    test_cpu_peers();
     deadman::selftest();
     mgmt::selftest();
     ipc::selftest();

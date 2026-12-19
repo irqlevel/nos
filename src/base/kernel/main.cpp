@@ -695,6 +695,8 @@ void bp_startup(void* ctx)
             }
         }
 
+        cpus.build_peers();
+
         /* All CPUs are running: spread device IRQs across them */
         IrqBalance::get_instance().balance();
 

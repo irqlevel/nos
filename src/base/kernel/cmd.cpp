@@ -116,13 +116,27 @@ static void cmd_reboot(const char* args, stdlib::Printer& con)
     Cmd::get_instance().request_reboot();
 }
 
+static void print_cpus(stdlib::Printer& con, CpuSet mask);
+
 static void cmd_lscpu(const char* args, stdlib::Printer& con)
 {
-    (void)args;
-
     auto& cpus = CpuTable::get_instance();
+    if (args && stdlib::str_cmp(args, "topology") == 0)
+    {
+        for (ulong cpu = 0; cpu < MAX_CPUS; cpu++)
+        {
+            if (const auto* p = cpus.peers(cpu))
+            {
+                con.printf("cpu %lu node %lu threads ", cpu, Numa::get_instance().get_cpu_node(cpu));
+                print_cpus(con, p->threads);
+                con.printf(" l3 ");
+                print_cpus(con, p->l3);
+                con.printf("\n");
+            }
+        }
+        return;
+    }
     CpuSet mask = cpus.get_running_cpus();
-
     const ulong count = mask.count();
 
     con.printf("cpus %lu running, id mask 0x%s, bsp %lu\n",
@@ -1290,6 +1304,8 @@ static void cmd_sched_affinity(const char* args, stdlib::Printer& con)
         con.printf("%s (pid %lu): cpus ", task->get_name(), pid);
         print_cpus(con, was & CpuTable::get_instance().get_running_cpus_no_lock());
         con.printf("%s, ", task->is_pinned() ? " (bound to it)" : "");
+        if (task->preferred_cpu() < MAX_CPUS)
+            con.printf("near cpu %lu, ", task->preferred_cpu());
         print_task_cpu(con, task.get());
         con.printf("\n");
         return;
@@ -2616,7 +2632,7 @@ static void cmd_help(const char* args, stdlib::Printer& con);
 static const CmdEntry COMMANDS[] = {
     { "cls",       cmd_cls,       "cls - clear screen" },
     { "cpu",       cmd_cpu,       "cpu - dump cpu state" },
-    { "lscpu",     cmd_lscpu,     "lscpu - identify the cpu and the features the kernel needs" },
+    { "lscpu",     cmd_lscpu,     "lscpu [topology] - identify the cpu or list its core and L3 peers" },
     { "dmesg",     cmd_dmesg,     "dmesg [lines] [filter] - dump kernel log" },
     { "loglevel",  cmd_loglevel,  "loglevel [N] - show or set the log level" },
     { "mark",      cmd_mark,      "mark <text> - a line of your own into the kernel log" },

@@ -117,6 +117,11 @@ slices, since at a fixed rhythm a lag reckoned wrong slipped under the bound
 -- and a spinner of nice 0 has 2.4 to 3.9 times the CPU of one of nice 5,
 for 3.06. Its line gives both medians and the share; a control run with the
 lag reckoned wrong waited 1256 us beside one spinner and failed the boot.
+A synthetic placement test checks L3, SMT, node and load ordering across
+all four words of a CPU set. The Rust boot self-test checks symmetry of
+the actual sharing sets and starts a worker with a soft CPU preference.
+The sleeper below has a preference that conflicts with its hard mask.
+
 Then `test_affinity`, on two CPUs other than the boot's, gives a task that
 spins and one that sleeps a millisecond at a time another CPU for its
 affinity and fails the boot if either is not on it within 100 ms, or is
@@ -170,6 +175,13 @@ or network is needed. To check for dropped boot messages, build
 `make nos-test.iso TEST_ISO_ARGS="disklog=on"` and pass
 `--iso nos-test.iso --disklog-tool scripts/disklog.py`. Each guest then
 gets a new temporary disk for its log.
+
+`python3 tests/many-cpus-test.py --tcg` exercises a smaller topology
+without KVM. Its two sockets have three cores each and two threads per
+core. It checks the gaps in APIC IDs and every SMT pair and L3 set in
+`lscpu topology`. A second boot with one core per socket and no L3
+checks that the kernel ignores cache leaves the CPU does not advertise.
+The KVM runs also check the SMT pairs.
 
 ## Smoke boots
 
@@ -2180,7 +2192,11 @@ own, TCP's flags in combinations that mean something. The targets:
   from its own device alone, so no SYN-ACK may go out to it on either wire
   (the first input of the control run with the device left out of the
   listener's lookup got one);
-- `tcp_stream` checks data and FIN on the final handshake ACK and a FIN
+- The TLS client and server exercise the TCP receive CPU, its node and
+  preferred peers for active and passive opens. The server hands the
+  sample to the worker. The simulated scheduler chooses its own CPU.
+- `tcp_stream` checks for stale receive CPU hints across connection reuse,
+  data and FIN on the final handshake ACK and a FIN
   received ahead of a gap, including across sequence wrap. It checks that
   buffered bytes precede the error on reset, ICMP failure and timeout.
   Nine simultaneous bulk connections exercise the verified queue-node

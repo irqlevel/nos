@@ -9,14 +9,19 @@ struct Start<C> {
     entry: fn(C),
 }
 
-/// A task that is handed `ctx` by value, on every CPU `affinity` names (any,
-/// when it names none). The one place a start is boxed, and the one place it
+enum Placement {
+    Any,
+    On(crate::cpu::CpuSet),
+    Near(u32),
+}
+
+/// The one place a start is boxed, and the one place it
 /// is unboxed: in the task, or here if no task was made to hand it to. `ctx`
 /// is the task's from then on, and dropped when `entry` returns. None when
 /// the kernel has no task to give; the box of the start is the heap's, a
 /// failure of which panics as every infallible allocation does.
 fn spawn_owned<C: Send + 'static>(
-    name: &str, affinity: Option<crate::cpu::CpuSet>, ctx: C, entry: fn(C),
+    name: &str, placement: Placement, ctx: C, entry: fn(C),
 ) -> Option<TaskHandle> {
     extern "C" fn trampoline<C>(raw: *mut u8) {
         /* Made below and handed over exactly once: to this task. */
@@ -27,9 +32,11 @@ fn spawn_owned<C: Send + 'static>(
 
     let raw = Box::into_raw(Box::new(Start { ctx, entry })).cast::<u8>();
     let h = unsafe {
-        match affinity {
-            None => task::kernel_task_spawn(name.as_ptr(), name.len(), trampoline::<C>, raw),
-            Some(mask) => task::kernel_task_spawn_on(
+        match placement {
+            Placement::Any => task::kernel_task_spawn(name.as_ptr(), name.len(), trampoline::<C>, raw),
+            Placement::Near(cpu) => task::kernel_task_spawn_near(
+                name.as_ptr(), name.len(), trampoline::<C>, raw, cpu),
+            Placement::On(mask) => task::kernel_task_spawn_on(
                 name.as_ptr(), name.len(), trampoline::<C>, raw, mask.0.as_ptr()),
         }
     };
@@ -111,7 +118,7 @@ impl Drop for TaskHandle {
 /// `ps` and `top` show for the task -- cut to the 31 bytes a task has room
 /// for.
 pub fn spawn(name: &str, f: fn()) -> Option<TaskHandle> {
-    spawn_owned(name, None, f, |f| f())
+    spawn_owned(name, Placement::Any, f, |f| f())
 }
 
 pub fn sleep(dur: Duration) {
@@ -142,7 +149,7 @@ pub fn yield_to_runnable() {
 pub fn spawn_for<T: Sync + 'static>(
     name: &str, target: &'static T, entry: fn(&'static T),
 ) -> Option<TaskHandle> {
-    spawn_owned(name, None, (target, entry), |(target, entry)| entry(target))
+    spawn_owned(name, Placement::Any, (target, entry), |(target, entry)| entry(target))
 }
 
 /// Spawn a task that owns what it starts from: `ctx` is moved into the task
@@ -150,14 +157,23 @@ pub fn spawn_for<T: Sync + 'static>(
 /// nothing of a module lives for good, so its task holds an `Arc` of the
 /// state it works on, and the state outlives the task however the two end.
 pub fn spawn_with<C: Send + 'static>(name: &str, ctx: C, entry: fn(C)) -> Option<TaskHandle> {
-    spawn_owned(name, None, ctx, entry)
+    spawn_owned(name, Placement::Any, ctx, entry)
+}
+
+/// Prefer another core near the producer of this task's data. The
+/// scheduler can use any allowed CPU. An unknown source gives ordinary
+/// placement. The hint is a snapshot taken before the task starts.
+pub fn spawn_near_with<C: Send + 'static>(
+    name: &str, source: Option<u32>, ctx: C, entry: fn(C),
+) -> Option<TaskHandle> {
+    spawn_owned(name, source.map_or(Placement::Any, Placement::Near), ctx, entry)
 }
 
 /// As `spawn_with`, bound to the CPUs `affinity_mask` names.
 pub fn spawn_on_with<C: Send + 'static>(
     name: &str, affinity_mask: crate::cpu::CpuSet, ctx: C, entry: fn(C),
 ) -> Option<TaskHandle> {
-    spawn_owned(name, Some(affinity_mask), ctx, entry)
+    spawn_owned(name, Placement::On(affinity_mask), ctx, entry)
 }
 
 /// Spawn a task that receives a raw context pointer.

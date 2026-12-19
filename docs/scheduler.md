@@ -587,6 +587,29 @@ Idle tasks and softirq tasks are pinned to their own CPU; everything else
 runs anywhere. `top` prints the number of migrations since boot, which is
 the only way to know whether "rare" is actually true.
 
+### Soft placement near a producer
+
+A worker started with `kcore::task::spawn_near_with` can name the logical
+CPU producing its data. The ordinary task mask still decides which CPUs
+are allowed. At equal runnable load the scheduler first looks for a
+free physical core, then for a free thread of a busy core. Within each
+group, CPUs sharing the producer's L3 and NUMA node come first, then
+the rest of that node, then other nodes. The producer's own core comes
+last at equal load. The number of tasks breaks remaining ties.
+
+During balancing the worker discounts itself when comparing queues.
+It can return to an idle CPU with a better locality ranking. Other moves
+use the usual load thresholds. A new hard mask still evicts it from a
+disallowed CPU. Ordinary tasks and tasks with an unknown source keep
+the original scheduling path.
+
+On x86 each CPU reads its SMT and L3 sharing widths from CPUID before
+publishing itself. After startup the BSP compares hardware IDs at each
+width, publishes immutable sets of logical CPUs and keeps the NUMA
+node sets separately. Missing L3 information skips the cache tier.
+Without SMT information each CPU is treated as its own core. This is
+also the fallback on arm64. See [TCP placement](numa.md#tcp-placement).
+
 ### Changing a task's affinity
 
 `set_task_affinity(task, mask)` -- the shell's `sched affinity <pid> <cpus>`
