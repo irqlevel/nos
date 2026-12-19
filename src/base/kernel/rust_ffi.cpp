@@ -555,12 +555,14 @@ unsigned long kernel_task_spawn(const unsigned char* name, unsigned long name_le
 
 unsigned long kernel_task_spawn_on(const unsigned char* name, unsigned long name_len,
     void (*func)(void*), void* ctx,
-    unsigned long affinity_mask)
+    const unsigned long* affinity_mask)
 {
     kernel::Task* t = new_rust_task(name, name_len);
     if (!t)
         return 0;
-    t->set_cpu_affinity(affinity_mask);
+    kernel::CpuSet mask;
+    stdlib::mem_cpy(mask.words, affinity_mask, sizeof(mask.words));
+    t->set_cpu_affinity(mask);
     if (!t->start(func, ctx))
     {
         t->put();
@@ -622,17 +624,20 @@ unsigned int kernel_get_cpu_id()
     return (unsigned int)kernel::get_cpu().get_index();
 }
 
-unsigned int kernel_cpu_count()
+unsigned int kernel_cpu_hardware_id(unsigned int cpu)
 {
-    ulong mask = kernel::CpuTable::get_instance().get_running_cpus();
-    unsigned int count = 0;
-    while (mask) { count += mask & 1; mask >>= 1; }
-    return count;
+    return hal::cpu_topology_id(cpu);
 }
 
-unsigned long kernel_cpu_online_mask()
+unsigned int kernel_cpu_count()
 {
-    return kernel::CpuTable::get_instance().get_running_cpus();
+    return kernel::CpuTable::get_instance().get_running_cpus().count();
+}
+
+void kernel_cpu_online_mask(unsigned long* out)
+{
+    const auto mask = kernel::CpuTable::get_instance().get_running_cpus();
+    stdlib::mem_cpy(out, mask.words, sizeof(mask.words));
 }
 
 } /* extern "C" */
@@ -801,7 +806,7 @@ void kernel_cpu_latency(unsigned int cpu, int hold)
 static bool cpu_takes_ipis(unsigned int cpu)
 {
     return cpu < (unsigned int)kernel::MAX_CPUS &&
-        (kernel::CpuTable::get_instance().get_running_cpus_no_lock() & (1UL << cpu)) != 0;
+        kernel::CpuTable::get_instance().get_running_cpus_no_lock().contains(cpu);
 }
 
 /* An interrupt to `cpu`, now, and nothing waited for: what makes a vCPU that
@@ -977,9 +982,10 @@ unsigned long kernel_numa_cpu_node(unsigned long cpu)
     return kernel::Numa::get_instance().get_cpu_node(cpu);
 }
 
-unsigned long kernel_numa_node_cpus(unsigned long node)
+void kernel_numa_node_cpus(unsigned long node, unsigned long* out)
 {
-    return kernel::Numa::get_instance().get_node_cpus(node);
+    const auto mask = kernel::Numa::get_instance().get_node_cpus(node);
+    stdlib::mem_cpy(out, mask.words, sizeof(mask.words));
 }
 
 unsigned int kernel_numa_distance(unsigned long from, unsigned long to)
@@ -1004,7 +1010,7 @@ unsigned long kernel_numa_node_free(unsigned long node)
 struct RustNumaNode
 {
     unsigned long long domain;
-    unsigned long long cpus;
+    unsigned long long cpus[4];
     unsigned long long usable_bytes;
     unsigned long long free_pages;
     unsigned long long zeroed_pages;
@@ -1013,7 +1019,7 @@ struct RustNumaNode
 };
 
 /* As many words as ffi::numa::NumaNode, which checks the same */
-static_assert(sizeof(RustNumaNode) == 7 * sizeof(unsigned long long), "RustNumaNode is not ffi's NumaNode");
+static_assert(sizeof(RustNumaNode) == 10 * sizeof(unsigned long long), "RustNumaNode is not ffi's NumaNode");
 
 int kernel_numa_node_info(unsigned long node, RustNumaNode* out)
 {
@@ -1032,7 +1038,9 @@ int kernel_numa_node_info(unsigned long node, RustNumaNode* out)
     pt.get_node_free(node, free, zeroed);
     pt.get_node_huge_pool(node, blocks, blocks_free);
     out->domain = numa.get_node_domain(node);
-    out->cpus = numa.get_node_cpus(node);
+    const auto mask = numa.get_node_cpus(node);
+    static_assert(sizeof(out->cpus) == sizeof(mask.words));
+    stdlib::mem_cpy(out->cpus, mask.words, sizeof(mask.words));
     out->usable_bytes = pt.get_node_usable_bytes(node);
     out->free_pages = free;
     out->zeroed_pages = zeroed;
@@ -2536,7 +2544,7 @@ unsigned long kernel_task_snapshot(kernel::TaskTable::TaskSnapshot* out, unsigne
 unsigned long long kernel_cpu_idle_ns(unsigned int cpu)
 {
     auto& cpus = kernel::CpuTable::get_instance();
-    if (cpu >= kernel::MAX_CPUS || (cpus.get_running_cpus() & (1UL << cpu)) == 0)
+    if (cpu >= kernel::MAX_CPUS || !cpus.get_running_cpus().contains(cpu))
         return 0;
 
     kernel::Task* idle = cpus.get_cpu(cpu).get_idle_task();

@@ -57,6 +57,50 @@ ulong BuiltinPageTable::get_mapped_limit()
     return mapped_limit_;
 }
 
+/* Both architectures start with 2 MiB leaves below 4 GiB. Keep
+   their low MMIO holes and memory types intact. Above that line
+   only install a 1 GiB leaf when the firmware names RAM in it. */
+void BuiltinPageTable::extend_high_ram(ulong ram_end)
+{
+    static constexpr ulong LOW_LIMIT = 4 * consts::GB;
+    BUG_ON(mapped_limit_ != LOW_LIMIT);
+    if (ram_end > PHYS_LIMIT)
+    {
+        klog(0, "mm: usable RAM ends at 0x%lX, clipping bootstrap map to 0x%lX", ram_end, PHYS_LIMIT);
+        ram_end = PHYS_LIMIT;
+    }
+
+    ulong blocks = 0;
+    for (ulong phys = LOW_LIMIT; phys < ram_end; phys += consts::GB)
+    {
+        if (!MemoryMap::get_instance().has_usable_ram_in(phys, phys + consts::GB))
+            continue;
+
+        const ulong va = phys_to_virt(phys);
+        auto& table = p3_kernel_page_[phys / ROOT_SPAN];
+        auto& upper = p4_page_.entry[Pte::l4_index(va)];
+        if (!upper.present())
+        {
+            upper.set_address(virt_to_phys(reinterpret_cast<ulong>(&table)));
+            upper.set_writable();
+            upper.set_present();
+        }
+        auto& leaf = table.entry[Pte::l3_index(va)];
+        BUG_ON(leaf.present());
+        leaf.set_address(phys);
+        leaf.set_writable();
+        leaf.set_huge();
+        leaf.set_present();
+        hal::tlb_flush_page(va);
+        blocks++;
+    }
+    if (blocks != 0)
+    {
+        mapped_limit_ = ram_end;
+        klog(0, "mm: bootstrap map extended to 0x%lX with %lu 1GiB blocks", mapped_limit_, blocks);
+    }
+}
+
 BuiltinPageTable::~BuiltinPageTable()
 {
 }
@@ -1380,8 +1424,7 @@ ulong PageTable::reserve_huge_pool_keeping(ulong bytes, ulong keep_pages)
 
     /* Each node's share of the blocks asked for and of the pages kept free:
        as much as it has of the free pages. The products fit: what is asked
-       is held to the pool's most, 2^18 blocks, and a machine is 2^27 pages
-       at the most. One node's share is the lot. */
+       is below 2^21 blocks and a machine has fewer than 2^30 pages. One node's share is the lot. */
     const ulong asked = stdlib::min(want, HUGE_POOL_MAX_BLOCKS);
     ulong quota[MAX_NODES];
     ulong keep[MAX_NODES];
@@ -1431,9 +1474,11 @@ ulong PageTable::reserve_huge_pool_keeping(ulong bytes, ulong keep_pages)
 
 bool PageTable::huge_pool_find(const ulong* bits, const ulong* minus, ulong& block)
 {
-    for (ulong n = 0; n < HUGE_POOL_WORDS; n++)
+    const ulong blocks = stdlib::min(page_array_count_ / HUGE_FRAME_PAGES, HUGE_POOL_MAX_BLOCKS);
+    const ulong words = (blocks + HUGE_POOL_WORD_BITS - 1) / HUGE_POOL_WORD_BITS;
+    for (ulong n = 0; n < words; n++)
     {
-        const ulong w = (huge_pool_hint_ + n) % HUGE_POOL_WORDS;
+        const ulong w = (huge_pool_hint_ + n) % words;
         const ulong word = bits[w] & ~(minus != nullptr ? minus[w] : 0UL);
         if (word == 0)
             continue;
@@ -1862,39 +1907,43 @@ PtePage* PageTable::walk_to_l2_locked(ulong virt_addr)
     return table;
 }
 
-/* The window's top-level entry was empty before map_huge_pool_window, so
-   every table under it is the window's own: the entry cleared first, so
-   that the walker reaches none of them, this CPU's TLB -- the only one
-   there is yet -- flushed of whatever of them it cached, and only then
-   each L2 table and the L3 table back on the free list. A tmp_map slot at a
-   time: a walk cut short for want of a second slot is one way here. */
+/* Only the BSP is running. Detach all the window's roots before
+   flushing the TLB, then return their tables one mapping at a time.
+   An exhausted second tmp_map slot may be what brought us here. */
 void PageTable::unmap_huge_pool_window_locked()
 {
     PtePage* top = (PtePage*)tmp_map_page(root_);
     if (top == nullptr)
         PANIC("mm: no tmp_map slot to undo the huge pool's window");
-    Pte* l4_entry = &top->entry[Pte::l4_index(HUGE_POOL_WINDOW)];
-    const bool present = l4_entry->present();
-    const ulong l3_phys = l4_entry->address();
-    l4_entry->clear();
+    ulong roots[POOL_SLOTS] = {};
+    for (ulong slot = 0; slot < POOL_SLOTS; slot++)
+    {
+        auto& entry = top->entry[Pte::l4_index(HUGE_POOL_WINDOW) + slot];
+        if (entry.present())
+        {
+            roots[slot] = entry.address();
+            entry.clear();
+        }
+    }
     tmp_unmap_page((ulong)top);
     hal::tlb_flush_all();
-    if (!present)
-        return;
-
-    PtePage* l3 = (PtePage*)tmp_map_page(l3_phys);
-    if (l3 == nullptr)
-        PANIC("mm: no tmp_map slot to undo the huge pool's window");
-    for (size_t i = 0; i < stdlib::array_size(l3->entry); i++)
+    for (ulong phys : roots)
     {
-        if (!l3->entry[i].present())
+        if (phys == 0)
             continue;
-        /* Each a table of the window's, made by walk_to_l2_locked */
-        BUG_ON(l3->entry[i].huge());
-        free_page_no_lock(&page_array_[l3->entry[i].address() / consts::PAGE_SIZE]);
+        PtePage* l3 = (PtePage*)tmp_map_page(phys);
+        if (l3 == nullptr)
+            PANIC("mm: no tmp_map slot to undo the huge pool's window");
+        for (auto& entry : l3->entry)
+        {
+            if (!entry.present())
+                continue;
+            BUG_ON(entry.huge());
+            free_page_no_lock(&page_array_[entry.address() / consts::PAGE_SIZE]);
+        }
+        tmp_unmap_page((ulong)l3);
+        free_page_no_lock(&page_array_[phys / consts::PAGE_SIZE]);
     }
-    tmp_unmap_page((ulong)l3);
-    free_page_no_lock(&page_array_[l3_phys / consts::PAGE_SIZE]);
 }
 
 bool PageTable::map_huge_pool_window()
@@ -1907,15 +1956,17 @@ bool PageTable::map_huge_pool_window()
     if (huge_pool_count_ == 0)
         return false;
 
-    /* Its top-level entry its own: nothing else is mapped under it, and the
-       undoing of a window cut short frees every table there. */
+    /* Verify every slot before mapping the first leaf. Rollback owns
+       all tables below these slots, including a partial final tree. */
     PtePage* top = (PtePage*)tmp_map_page(root_);
     if (top == nullptr)
     {
         klog(0, "mm: no tmp_map slot for the huge pool's window: guests' memory is copied through frame slots");
         return false;
     }
-    const bool taken = top->entry[Pte::l4_index(HUGE_POOL_WINDOW)].present();
+    bool taken = false;
+    for (ulong slot = 0; slot < POOL_SLOTS; slot++)
+        taken |= top->entry[Pte::l4_index(HUGE_POOL_WINDOW) + slot].present();
     tmp_unmap_page((ulong)top);
     if (taken)
     {
@@ -2497,8 +2548,6 @@ ulong PageTable::map_mmio_region(ulong phys_addr, ulong size_bytes, MmioCachePol
 {
     static_assert(MMIO_WINDOW == MemoryMap::KERNEL_SPACE_BASE + 48 * 1024 * consts::GB,
         "the window 48 TiB into the kernel's half, as page_table.h says");
-    static_assert(IMAGE_ENTRY_END == MemoryMap::KERNEL_SPACE_BASE + TOP_ENTRY_SPAN,
-        "the image's top-level entry is the kernel half's first");
 
     const bool write_combining =
         (policy == MmioWriteCombining) && hal::is_write_combining_available();

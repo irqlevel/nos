@@ -77,13 +77,29 @@ pub extern "C" fn kernel_get_cpu_id() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn kernel_cpu_hardware_id(cpu: u32) -> u32 {
+    cpu
+}
+
+#[no_mangle]
 pub extern "C" fn kernel_cpu_count() -> u32 {
     4
 }
 
+const ONLINE: [u64; 4] = [0xF, 0, 0, 0];
+
+/// # Safety
+/// The caller supplies four writable words.
 #[no_mangle]
-pub extern "C" fn kernel_cpu_online_mask() -> usize {
-    0xF
+pub unsafe extern "C" fn kernel_cpu_online_mask(out: *mut u64) {
+    unsafe { out.cast::<[u64; 4]>().write(ONLINE) };
+}
+
+/// # Safety
+/// The caller supplies four writable words.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_numa_node_cpus(node: usize, out: *mut u64) {
+    unsafe { out.cast::<[u64; 4]>().write(if node == 0 { ONLINE } else { [0; 4] }) };
 }
 
 #[no_mangle]
@@ -305,7 +321,7 @@ pub unsafe extern "C" fn kernel_task_spawn(
 /// As `kernel_task_spawn`; the affinity is the fuzzer's to ignore.
 #[no_mangle]
 pub unsafe extern "C" fn kernel_task_spawn_on(
-    name: *const u8, name_len: usize, func: extern "C" fn(*mut u8), ctx: *mut u8, _affinity: usize,
+    name: *const u8, name_len: usize, func: extern "C" fn(*mut u8), ctx: *mut u8, _affinity: *const u64,
 ) -> usize {
     // SAFETY: the caller's contract, passed on.
     unsafe { kernel_task_spawn(name, name_len, func, ctx) }
@@ -671,7 +687,7 @@ pub extern "C" fn kernel_numa_distance(from: usize, to: usize) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn kernel_numa_node_info(node: usize, out: *mut ffi::numa::NumaNode) -> i32 {
     let info = if node == 0 {
-        ffi::numa::NumaNode { domain: 0, cpus: kernel_cpu_online_mask() as u64, usable_bytes: (1 << 18) * 4096,
+        ffi::numa::NumaNode { domain: 0, cpus: ONLINE, usable_bytes: (1 << 18) * 4096,
                               free_pages: 1 << 17, zeroed_pages: 0, huge_blocks: 0, huge_free: 0 }
     } else {
         ffi::numa::NumaNode::default()

@@ -1568,7 +1568,7 @@ void make_topology(fuzz::Input& in)
     const ulong want = in.chance(128) ? 1 : 2 + in.below(2);
     if (want == 1 && in.boolean())
     {
-        numa.seal((1UL << topo.cpus) - 1);
+        numa.seal(kernel::CpuSet{{(1UL << topo.cpus) - 1}});
         topo.nodes = 1;
         topo.fallback.assign(1, std::vector<ulong>(1, 0));
         INVARIANT(numa.get_node_count() == 1, "no SRAT, and %lu nodes", numa.get_node_count());
@@ -1590,7 +1590,7 @@ void make_topology(fuzz::Input& in)
     /* Every domain a CPU at least, so that every one is a node, the one of
        CPUs alone too */
     topo.cpus = std::max<ulong>(topo.cpus, want);
-    const ulong cpu_mask = (1UL << topo.cpus) - 1;
+    const kernel::CpuSet cpu_mask{{(1UL << topo.cpus) - 1}};
 
     const ulong with_memory = (want > 1 && in.chance(16)) ? want - 1 : want;
     if (with_memory < want)
@@ -1784,10 +1784,77 @@ void boot(fuzz::Input& in)
     }
 }
 
+/* A firmware map reaching above 2 TiB, without allocating the RAM.
+   Only the real page tables need backing. The high huge pages are leaf
+   addresses, never read through the model's small array of descriptors. */
+void high_ram(bool short_of_tables)
+{
+    using kernel::mm::BuiltinPageTable;
+    constexpr ulong SPAN = 512 * consts::GB;
+    constexpr ulong HIGH = 2048 * consts::GB;
+    constexpr ulong END = HIGH + 2 * consts::GB;
+    auto& mmap = MemoryMap::get_instance();
+    auto* boot_pt = new BuiltinPageTable();
+    boot_pt->mapped_limit_ = 4 * consts::GB;
+    const ulong addresses[] = {SPAN - consts::GB, SPAN, 2 * SPAN, 3 * SPAN, HIGH, END - consts::GB};
+    for (ulong phys : addresses)
+        INVARIANT(mmap.add_region(phys, consts::GB, MemoryMap::USABLE_RAM_TYPE), "adding high RAM");
+    boot_pt->extend_high_ram(END);
+    INVARIANT(boot_pt->get_mapped_limit() == END, "RAM clipped at 0x%lx", boot_pt->get_mapped_limit());
+    for (ulong phys : addresses)
+    {
+        const ulong va = boot_pt->phys_to_virt(phys);
+        Pte upper = boot_pt->p4_page_.entry[Pte::l4_index(va)];
+        const PtePage& table = boot_pt->p3_kernel_page_[phys / SPAN];
+        Pte leaf = table.entry[Pte::l3_index(va)];
+        INVARIANT(upper.present() && upper.address() == boot_pt->virt_to_phys(reinterpret_cast<ulong>(&table)) &&
+            leaf.present() && leaf.huge() && leaf.address() == phys, "no bootstrap leaf for 0x%lx", phys);
+    }
+    INVARIANT(!boot_pt->p3_kernel_page_[1].entry[1].present(), "a GiB hole mapped");
+    delete boot_pt;
+
+    auto& pt = tested_pt();
+    if (short_of_tables)
+    {
+        while (pt.get_free_pages_count() > 3)
+            INVARIANT(pt.alloc_page() != nullptr, "setting up a partial pool window");
+    }
+    const ulong before = pt.get_free_pages_count();
+    pt.page_array_count_ = END / PAGE_BYTES;
+    for (ulong phys : addresses)
+    {
+        pt.huge_pool_set(pt.huge_pool_in_, phys / HUGE_BYTES, true);
+        pt.huge_pool_count_++;
+    }
+    const bool made = pt.map_huge_pool_window();
+    INVARIANT(made == !short_of_tables, "unexpected high pool mapping result");
+    if (made)
+    {
+        for (ulong phys : addresses)
+        {
+            const ulong va = PageTable::HUGE_POOL_WINDOW + phys;
+            Pte leaf = l2_of(va);
+            INVARIANT(leaf.present() && leaf.huge() && leaf.address() == phys &&
+                pt.huge_pool_window(phys) == va, "huge leaf for 0x%lx", phys);
+        }
+        pt.unmap_huge_pool_window_locked();
+    }
+    INVARIANT(pt.get_free_pages_count() == before, "high pool leaked tables");
+    std::set<ulong> tables;
+    collect_tables(tables);
+    INVARIANT(tables.size() == 1, "high pool left a root slot behind");
+    fuzz::reached(short_of_tables ? "high pool rollback" : "RAM above 2 TiB");
+}
+
 void run(fuzz::Input& in)
 {
     boot(in);
     check("the boot");
+    if (in.chance(128) && !tested_pt().huge_pool_count_ && tested_pt().get_free_pages_count() >= 16)
+    {
+        high_ram(in.boolean());
+        return;
+    }
     for (int ops = 0; ops < 64 && in.more(); ops++)
     {
         switch (in.u8() % 16)

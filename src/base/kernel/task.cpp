@@ -36,7 +36,7 @@ Task::Task()
     , switched_in_at_(0)
     , prev_(nullptr)
     , magic_(TASK_MAGIC)
-    , cpu_affinity_(~(0UL))
+    , cpu_affinity_(~CpuSet{})
     , pid_(INVALID_OBJECT_ID)
     , stack_ptr_(nullptr)
     , stack_guard_(nullptr)
@@ -367,13 +367,13 @@ static void task_probe_ipi(void* ctx, Context* ipi_ctx)
 static bool locate_running(Task* task, Task::Where& where, ulong answer_ns)
 {
     auto& cpus = CpuTable::get_instance();
-    ulong ask = cpus.get_running_cpus_no_lock() & ~(1UL << cpus.get_current_cpu_id());
-    ulong asked = 0;
-    ulong silent = 0;
+    CpuSet ask = cpus.get_running_cpus_no_lock() & ~(CpuSet::one(cpus.get_current_cpu_id()));
+    CpuSet asked;
+    CpuSet silent;
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(ask & (1UL << i)))
+        if (!ask.contains(i))
             continue;
 
         if (task_probes[i] == nullptr)
@@ -388,7 +388,7 @@ static bool locate_running(Task* task, Task::Where& where, ulong answer_ns)
             if (probe->ipi.completion.get_counter() != 0)
             {
                 /* Still has not taken the one asked before */
-                silent |= 1UL << i;
+                silent |= CpuSet::one(i);
                 continue;
             }
             probe->pending = false;
@@ -400,7 +400,7 @@ static bool locate_running(Task* task, Task::Where& where, ulong answer_ns)
         probe->count = 0;
         probe->ipi.completion.add(1);
         cpus.get_cpu(i).queue_ipi_task_async(probe->ipi);
-        asked |= 1UL << i;
+        asked |= CpuSet::one(i);
     }
 
     const ulong deadline = get_boot_time().get_value() + answer_ns;
@@ -408,7 +408,7 @@ static bool locate_running(Task* task, Task::Where& where, ulong answer_ns)
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(asked & (1UL << i)))
+        if (!asked.contains(i))
             continue;
 
         TaskProbe* probe = task_probes[i];
@@ -421,7 +421,7 @@ static bool locate_running(Task* task, Task::Where& where, ulong answer_ns)
         if (probe->ipi.completion.get_counter() != 0)
         {
             probe->pending = true;
-            silent |= 1UL << i;
+            silent |= CpuSet::one(i);
             continue;
         }
 
@@ -439,7 +439,7 @@ static bool locate_running(Task* task, Task::Where& where, ulong answer_ns)
     if (found)
         return true;
 
-    if (silent == 0)
+    if (!silent)
         return false;
 
     where.what = Task::Where::Silent;
@@ -490,7 +490,7 @@ void Task::locate_locked(Where& where, ulong answer_ns)
     where.waking = false;
     where.cpu = 0;
     where.pc = 0;
-    where.silent_cpus = 0;
+    where.silent_cpus = {};
     where.answer_ns = answer_ns;
     where.count = 0;
 
@@ -558,8 +558,8 @@ void Task::Where::describe(char* buf, size_t size)
             stdlib::sn_printf(buf, size, "running on cpu %lu", cpu);
         break;
     case Silent:
-        stdlib::sn_printf(buf, size, "on a cpu that would not answer: cpus 0x%lX took no interrupt in %lu ms",
-            silent_cpus, answer_ns / consts::NANO_SECS_IN_MS);
+        stdlib::sn_printf(buf, size, "on a cpu that would not answer: cpus 0x%s took no interrupt in %lu ms",
+            silent_cpus.hex().data, answer_ns / consts::NANO_SECS_IN_MS);
         break;
     case Unknown:
     default:
@@ -803,20 +803,25 @@ void Task::update_runtime()
 
 /* Sequentially consistent: set_task_affinity interrupts the task's CPU
    after this, for a decision that is to see it */
-void Task::set_cpu_affinity(ulong affinity)
+void Task::set_cpu_affinity(CpuSet affinity)
 {
-    __atomic_store_n(&cpu_affinity_, affinity, __ATOMIC_SEQ_CST);
+    ulong flags = affinity_lock_.lock_irq_save();
+    cpu_affinity_ = affinity;
+    affinity_lock_.unlock_irq_restore(flags);
 }
 
-ulong Task::get_cpu_affinity()
+CpuSet Task::get_cpu_affinity()
 {
-    return __atomic_load_n(&cpu_affinity_, __ATOMIC_SEQ_CST);
+    ulong flags = affinity_lock_.lock_irq_save();
+    CpuSet mask = cpu_affinity_;
+    affinity_lock_.unlock_irq_restore(flags);
+    return mask;
 }
 
 void Task::pin_to_cpu(ulong cpu)
 {
     BUG_ON(cpu >= MAX_CPUS);
-    set_cpu_affinity(1UL << cpu);
+    set_cpu_affinity(CpuSet::one(cpu));
     flags_.set_bit(FLAG_PINNED_BIT);
 }
 
@@ -828,12 +833,12 @@ bool Task::is_pinned()
 TaskQueue* Task::select_next_task_queue()
 {
     /* The mirror, not the locked walk: this runs on every context switch,
-       and get_running_cpus takes the table lock and then each of the 64 CPUs'
+       and get_running_cpus takes the table lock and then each of the CPUs'
        own locks to read one flag apiece. Nothing ever clears STATE_RUNNING,
        so the two answers agree once a CPU has published itself. */
-    ulong affinity = get_cpu_affinity();
-    ulong cpu_mask = CpuTable::get_instance().get_running_cpus_no_lock() & affinity;
-    if (cpu_mask == 0)
+    CpuSet affinity = get_cpu_affinity();
+    CpuSet cpu_mask = CpuTable::get_instance().get_running_cpus_no_lock() & affinity;
+    if (!cpu_mask)
         return nullptr;
 
     /* Read once: remove() clears it, and the caller may be about to. */
@@ -857,7 +862,7 @@ TaskQueue* Task::select_next_task_queue()
 
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(cpu_mask & (1UL << i)))
+        if (!cpu_mask.contains(i))
             continue;
 
         /* What could run there is what a task placed there competes with:
@@ -910,7 +915,7 @@ TaskQueue* Task::select_next_task_queue()
        the lightest it has, of its node unless another's is lighter, whatever
        the loads -- with the rule below a task taken off a CPU kept coming
        back to it while its own queue was the lighter one. */
-    if (!(affinity & (1UL << current->index())))
+    if (!(affinity.contains(current->index())))
         return (local_load <= best_load) ? local : best;
 
     /* This task is runnable and still counted on its own queue, so moving

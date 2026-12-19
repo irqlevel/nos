@@ -36,6 +36,8 @@ public:
     static const ulong GUEST_PCI_MAX = 16;
 
     bool is_trace_vga();
+    bool use_com2() const { return com2_; }
+    bool request_x2apic() const { return x2apic_; }
     bool is_panic_vga();
 
     /* panic=N -- reset the machine N seconds after a panic's report, 1 to
@@ -265,6 +267,8 @@ private:
 
     char cmdline_[CMDLINE_LEN];
     bool trace_vga_;
+    bool com2_;
+    bool x2apic_;
     bool panic_vga_;
     ulong panic_reset_secs_;
     bool smp_off_;

@@ -16,7 +16,7 @@ public:
     virtual void on_char(char c, u8 code) = 0;
 };
 
-/* The 16550 at COM1. What is written goes into a ring and out of it into
+/* The 16550 at COM1 or COM2. What is written goes into a ring and out of it into
    the UART's FIFO. Until its interrupt is set up a write waits for all of
    it to go out, as it always did; after that, a write takes what the FIFO
    can take at once and the interrupt for "FIFO empty" sends the rest. At
@@ -67,6 +67,10 @@ public:
     /* False when nothing decodes the UART port -- the machine has no
        serial console and the screen is the only diagnostic channel. */
     bool is_present();
+    /* BSP only, after reading the command line and before registering
+       the interrupt or starting any other CPU. */
+    void select_com2();
+    u8 irq() const { return port_ == COM2 ? COM2_IRQ : COM1_IRQ; }
 
     bool register_observer(SerialObserver& observer);
     void unregister_observer(SerialObserver& observer);
@@ -116,7 +120,12 @@ private:
     stdlib::RingBuffer<char, TX_RING_BYTES> buf_;
     SpinLock lock_;
 
-    static const int PORT = 0x3F8;
+    static const u16 COM1 = 0x3F8;
+    static const u16 COM2 = 0x2F8;
+    static const u8 COM1_IRQ = 4;
+    static const u8 COM2_IRQ = 3;
+    u16 port_ = COM1;
+    void configure();
 
     static const size_t MAX_OBSERVER = 4;
     SerialObserver* rx_observer_[MAX_OBSERVER];

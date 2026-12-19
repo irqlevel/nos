@@ -3874,11 +3874,43 @@ bool test_module_ipc()
     return ok;
 }
 
+/* Stress the word transitions even on the ordinary four-CPU smoke boot.
+   The high nibble is CPU 255, the low one CPU 0. */
+static bool test_cpu_set()
+{
+    CpuSet mask;
+    if (!mask.append_hex(8))
+        return false;
+    for (ulong i = 1; i < MAX_CPUS / 4 - 1; i++)
+        if (!mask.append_hex(0))
+            return false;
+    if (!mask.append_hex(1) || mask.append_hex(0) || mask.count() != 2 ||
+        !mask.contains(0) || !mask.contains(MAX_CPUS - 1) || mask.contains(MAX_CPUS))
+        return false;
+    const auto text = mask.hex();
+    if (text.data[0] != '8' || text.data[MAX_CPUS / 4 - 1] != '1' || text.data[MAX_CPUS / 4] != 0)
+        return false;
+    for (ulong i = CpuSet::WORD_BITS; i < MAX_CPUS; i += CpuSet::WORD_BITS)
+    {
+        mask |= CpuSet::one(i - 1);
+        mask |= CpuSet::one(i);
+        if (!mask.contains(i - 1) || !mask.contains(i) || mask.count(i) != 2 * (i / CpuSet::WORD_BITS))
+            return false;
+    }
+    return mask.count() == 2 * CpuSet::WORDS && !CpuSet::one(MAX_CPUS) && !(mask & ~mask);
+}
+
 stdlib::Error test()
 {
     stdlib::Error err;
 
     klog(0, "Self-test in progress, please wait...");
+
+    if (!test_cpu_set())
+    {
+        klog(0, "CPU set self-test failed");
+        return make_error(stdlib::Error::UNSUCCESSFUL);
+    }
 
     err = test_allocator();
     if (!err.ok())
@@ -4151,7 +4183,7 @@ static bool test_event()
        of a second of boot */
     if (ok)
     {
-        ulong self = 1UL << CpuTable::get_instance().get_current_cpu_id();
+        CpuSet self = CpuSet::one(CpuTable::get_instance().get_current_cpu_id());
         ponger->set_cpu_affinity(self);
         pinger->set_cpu_affinity(self);
     }
@@ -4221,7 +4253,7 @@ static bool test_event_wait_for()
     Task* task = mm::talloc<Task, TAG>("waitfor");
     bool ok = (p != nullptr && task != nullptr);
     if (ok)
-        task->set_cpu_affinity(1UL << CpuTable::get_instance().get_current_cpu_id());
+        task->set_cpu_affinity(CpuSet::one(CpuTable::get_instance().get_current_cpu_id()));
     if (ok && task->start(wait_for_task, p))
     {
         while (p->phase.get() == 0)
@@ -4276,7 +4308,7 @@ static bool test_sleep_blocks()
 
     if (ok)
     {
-        ulong self = 1UL << CpuTable::get_instance().get_current_cpu_id();
+        CpuSet self = CpuSet::one(CpuTable::get_instance().get_current_cpu_id());
         task[0]->set_cpu_affinity(self);
         task[1]->set_cpu_affinity(self);
     }
@@ -4372,7 +4404,7 @@ static bool test_sleep_prompt()
     bool ok = (p != nullptr && task != nullptr);
 
     if (ok)
-        task->set_cpu_affinity(1UL << cpu.get_index());
+        task->set_cpu_affinity(CpuSet::one(cpu.get_index()));
     if (ok && task->start(sleep_prompt_task, p))
     {
         while (p->done.get() == 0)
@@ -4548,7 +4580,7 @@ static Task* locate_start(const char* name, Task::Func func, LocateProbe* p, ulo
         return nullptr;
 
     if (cpu != ~0UL)
-        task->set_cpu_affinity(1UL << cpu);
+        task->set_cpu_affinity(CpuSet::one(cpu));
     if (!task->start(func, p))
     {
         task->put();
@@ -4606,7 +4638,7 @@ static bool test_locate_on_cpu(ulong cpu)
     {
         Task::Where where;
         task->locate(where, LOCATE_TEST_ANSWER_NS);
-        ok = (where.what == Task::Where::Silent && (where.silent_cpus & (1UL << cpu)));
+        ok = (where.what == Task::Where::Silent && (where.silent_cpus.contains(cpu)));
         if (!ok)
             locate_trace("test_locate_on_cpu silent", where);
 
@@ -4684,11 +4716,11 @@ bool test_task_locate()
        to be the BSP's */
     auto& cpus = CpuTable::get_instance();
     ulong self = cpus.get_current_cpu_id();
-    ulong mask = cpus.get_running_cpus();
+    CpuSet mask = cpus.get_running_cpus();
     ulong other = ~0UL;
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if ((mask & (1UL << i)) && i != self)
+        if (mask.contains(i) && i != self)
             other = i;
     }
 
@@ -4734,7 +4766,7 @@ bool test_idle_takes_turns()
     Task* task = mm::talloc<Task, TAG>("turn-spin");
     bool ok = (p != nullptr && task != nullptr);
     if (ok)
-        task->set_cpu_affinity(1UL << CpuTable::get_instance().get_current_cpu_id());
+        task->set_cpu_affinity(CpuSet::one(CpuTable::get_instance().get_current_cpu_id()));
     if (ok && task->start(turn_spin_task, p))
     {
         ulong start = get_boot_time().get_value();
@@ -4836,7 +4868,7 @@ static Task* eevdf_start(const char* name, ulong cpu, Task::Func func, void* ctx
     if (task == nullptr)
         return nullptr;
 
-    task->set_cpu_affinity(1UL << cpu);
+    task->set_cpu_affinity(CpuSet::one(cpu));
     set_task_nice(task, nice);
     if (!task->start(func, ctx))
     {
@@ -4958,11 +4990,11 @@ bool test_eevdf()
     /* The highest CPU that is not this one: the boot's own runs this */
     auto& cpus = CpuTable::get_instance();
     ulong self = cpus.get_current_cpu_id();
-    ulong mask = cpus.get_running_cpus();
+    CpuSet mask = cpus.get_running_cpus();
     ulong cpu = ~0UL;
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if ((mask & (1UL << i)) && i != self)
+        if (mask.contains(i) && i != self)
             cpu = i;
     }
     if (cpu == ~0UL)
@@ -5074,7 +5106,7 @@ static Task* storm_start(const char* name, ulong cpu, Task::Func func, void* ctx
     if (task == nullptr)
         return nullptr;
 
-    task->set_cpu_affinity(1UL << cpu);
+    task->set_cpu_affinity(CpuSet::one(cpu));
     if (!task->start(func, ctx))
     {
         task->put();
@@ -5091,8 +5123,8 @@ bool test_reap_exited()
 {
     auto& cpus = CpuTable::get_instance();
     const ulong cpu = cpus.get_current_cpu_id();
-    const ulong online = cpus.get_running_cpus_no_lock();
-    if (online != cpus.get_running_cpus() || !(online & (1UL << cpu)))
+    const CpuSet online = cpus.get_running_cpus_no_lock();
+    if (online != cpus.get_running_cpus() || !online.contains(cpu))
         return false;
 
     /* The BSP cannot return to its idle loop until this test returns.
@@ -5120,12 +5152,12 @@ bool test_reap_exited()
 bool test_wake_storm()
 {
     auto& cpus = CpuTable::get_instance();
-    ulong mask = cpus.get_running_cpus();
+    CpuSet mask = cpus.get_running_cpus();
     ulong cpu_list[MAX_CPUS];
     ulong cpu_count = 0;
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (mask & (1UL << i))
+        if (mask.contains(i))
             cpu_list[cpu_count++] = i;
     }
     if (cpu_count == 0)
@@ -5300,16 +5332,16 @@ bool test_event_let_go()
 {
     auto& cpus = CpuTable::get_instance();
     ulong self = cpus.get_current_cpu_id();
-    ulong others = cpus.get_running_cpus() & ~(1UL << self);
+    CpuSet others = cpus.get_running_cpus() & ~(CpuSet::one(self));
     ulong home = MAX_CPUS;
     for (ulong cpu = 0; cpu < MAX_CPUS && home == MAX_CPUS; cpu++)
     {
-        if (others & (1UL << cpu))
+        if (others.contains(cpu))
             home = cpu;
     }
     if (home != MAX_CPUS)
-        others &= ~(1UL << home);
-    if (others == 0)
+        others &= ~CpuSet::one(home);
+    if (!others)
     {
         klog(0, "test_event_let_go: fewer than three CPUs -- this one, the waiters' and a signaller's: not run");
         return true;
@@ -5327,7 +5359,7 @@ bool test_event_let_go()
     bool ok = true;
     for (ulong cpu = 0; ok && cpu < MAX_CPUS && count < LET_GO_SIGNALLERS_MAX; cpu++)
     {
-        if (!(others & (1UL << cpu)))
+        if (!others.contains(cpu))
             continue;
 
         char name[TASK_NAME_LEN];
@@ -5461,13 +5493,13 @@ static ulong affinity_wait_on(Task* task, AffinityProbe* p, ulong cpu, ulong fro
 bool test_affinity()
 {
     auto& cpus = CpuTable::get_instance();
-    ulong running = cpus.get_running_cpus();
+    CpuSet running = cpus.get_running_cpus();
     ulong self = cpus.get_current_cpu_id();
     ulong a = MAX_CPUS;
     ulong b = MAX_CPUS;
     for (ulong i = 0; i < MAX_CPUS && b == MAX_CPUS; i++)
     {
-        if (!(running & (1UL << i)) || i == self)
+        if (!running.contains(i) || i == self)
             continue;
         if (a == MAX_CPUS)
             a = i;
@@ -5482,8 +5514,8 @@ bool test_affinity()
 
     /* An idle task: refused, as it was */
     Task* idle = cpus.get_cpu(a).get_idle_task();
-    ulong idle_was = idle->get_cpu_affinity();
-    if (set_task_affinity(idle, 1UL << b) != AffinityResult::Pinned || idle->get_cpu_affinity() != idle_was)
+    CpuSet idle_was = idle->get_cpu_affinity();
+    if (set_task_affinity(idle, CpuSet::one(b)) != AffinityResult::Pinned || idle->get_cpu_affinity() != idle_was)
     {
         klog(0, "test_affinity: cpu %lu's idle task taken another affinity", a);
         return false;
@@ -5507,7 +5539,7 @@ bool test_affinity()
         Task* task = mm::talloc<Task, TAG>(p->sleeps ? "affinity/sleep" : "affinity/spin");
         if (task != nullptr)
         {
-            task->set_cpu_affinity(1UL << a);
+            task->set_cpu_affinity(CpuSet::one(a));
             if (!task->start(affinity_task_func, p))
             {
                 task->put();
@@ -5530,12 +5562,12 @@ bool test_affinity()
         }
 
         /* A mask of no CPU that runs, where there is one: refused, as it was */
-        if (ok && ~running != 0)
+        if (ok && ~running)
         {
-            ulong none = ~running & (0UL - ~running);
-            if (set_task_affinity(task, none) != AffinityResult::NoCpu || task->get_cpu_affinity() != (1UL << a))
+            CpuSet none = ~running;
+            if (set_task_affinity(task, none) != AffinityResult::NoCpu || task->get_cpu_affinity() != (CpuSet::one(a)))
             {
-                klog(0, "test_affinity: the %s task taken a mask of no cpu that runs, 0x%lX", what, none);
+                klog(0, "test_affinity: the %s task taken a mask of no cpu that runs, 0x%s", what, none.hex().data);
                 ok = false;
             }
         }
@@ -5546,7 +5578,7 @@ bool test_affinity()
             p->looks_there.set(0);
             p->watched.set((long)a + 1);
             ulong from = get_boot_time().get_value();
-            if (set_task_affinity(task, 1UL << b) != AffinityResult::Set)
+            if (set_task_affinity(task, CpuSet::one(b)) != AffinityResult::Set)
             {
                 klog(0, "test_affinity: the %s task refused cpu %lu", what, b);
                 ok = false;
@@ -5616,7 +5648,7 @@ bool test_affinity()
             p->stop.set(1);
             p->sleeps = true;
             task->pin_to_cpu(a);
-            if (set_task_affinity(task, 1UL << b) != AffinityResult::Pinned || task->get_cpu_affinity() != (1UL << a))
+            if (set_task_affinity(task, CpuSet::one(b)) != AffinityResult::Pinned || task->get_cpu_affinity() != (CpuSet::one(a)))
             {
                 klog(0, "test_affinity: a task bound to cpu %lu taken another affinity", a);
                 ok = false;
@@ -5741,11 +5773,11 @@ static bool test_tracepoints()
        writes it. */
     auto& cpus = CpuTable::get_instance();
     ulong self = cpus.get_current_cpu_id();
-    ulong running = cpus.get_running_cpus();
+    CpuSet running = cpus.get_running_cpus();
     ulong other = MAX_CPUS;
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if ((running & (1UL << i)) && i != self)
+        if (running.contains(i) && i != self)
             other = i;
     }
     if (other != MAX_CPUS)
@@ -5761,7 +5793,7 @@ static bool test_tracepoints()
         }
         /* The writer there; this task -- the boot's, its CPU's idle task,
            which never moves -- reads here. */
-        writer->set_cpu_affinity(1UL << other);
+        writer->set_cpu_affinity(CpuSet::one(other));
         if (!writer->start(trace_writer_task, &w))
         {
             writer->put();
@@ -5929,18 +5961,18 @@ static bool test_heap_usage_cpus()
     static mm::HeapUsage usage;
 
     auto& cpus = CpuTable::get_instance();
-    const ulong mask = cpus.get_running_cpus();
+    const CpuSet mask = cpus.get_running_cpus();
     Task* tasks[MAX_CPUS] = {};
     ulong started = 0;
     bool ok = true;
     for (ulong cpu = 0; cpu < MAX_CPUS && ok; cpu++)
     {
-        if ((mask & (1UL << cpu)) == 0)
+        if (!mask.contains(cpu))
             continue;
         Task* task = mm::talloc<Task, TAG>("heapusage");
         ok = (task != nullptr);
         if (ok)
-            task->set_cpu_affinity(1UL << cpu);
+            task->set_cpu_affinity(CpuSet::one(cpu));
         if (ok && !task->start(heap_usage_task, &usage))
         {
             task->put();

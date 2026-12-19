@@ -113,6 +113,8 @@ private:
     static const size_t DMA_PAGE_LOG_LIMIT = stdlib::const_log2(PageTable::MAX_DMA_CONTIGUOUS_PAGES) + 1;
     static const size_t LARGE_DMA_LOGS = DMA_PAGE_LOG_LIMIT - PAGE_LOG_LIMIT;
 
+    static ulong class_bytes(ulong start, ulong free_pages, ulong frame_bytes);
+
     /* Free and Alloc keep a block of the heap's freed with its pages still
        mapped, and hand it out again: a block that comes back costs neither
        a map nor -- on x86, where each unmap is an IPI to every other CPU and

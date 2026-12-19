@@ -258,9 +258,9 @@ fn run(capacity: usize, producers: usize, consumers: usize, per_producer: usize,
     for k in 0..producers + consumers {
         let cpu = cpus[k % cpus.len()];
         let task = if k < producers {
-            task::spawn_on_with("ringtest", 1u64 << cpu, (shared.clone(), k), produce)
+            task::spawn_on_with("ringtest", kcore::cpu::CpuSet::one(cpu as usize), (shared.clone(), k), produce)
         } else {
-            task::spawn_on_with("ringtest", 1u64 << cpu, shared.clone(), consume)
+            task::spawn_on_with("ringtest", kcore::cpu::CpuSet::one(cpu as usize), shared.clone(), consume)
         };
         let Some(task) = task else {
             panic!("ring selftest: cannot start a task on cpu {}", cpu);
@@ -301,7 +301,7 @@ pub fn selftest() {
     let mut cpus = [0u32; MAX_TASKS];
     let mut found = 0;
     for cpu in 0..MAX_CPUS as u32 {
-        if found < MAX_TASKS && online & (1u64 << cpu) != 0 {
+        if found < MAX_TASKS && online.contains(cpu as usize) {
             cpus[found] = cpu;
             found += 1;
         }
@@ -316,7 +316,7 @@ pub fn selftest() {
     let each = if apart { TWO_TO_TWO } else { ONE_CPU };
     let crowd = run(16, MAX_PRODUCERS, 2, each, cpus);
 
-    let used = cpus.iter().fold(0u64, |mask, &cpu| mask | 1u64 << cpu);
+    let used = cpus.iter().fold(kcore::cpu::CpuSet::EMPTY, |mask, &cpu| mask | kcore::cpu::CpuSet::one(cpu as usize));
     klog!(0, "ring selftest: passed on cpus {:#x}: {} values one to one through 2 cells in {} us, \
         {} values two to two through 16 in {} us; a push and a pop {}.{} ns on one cpu",
         used, one, pair, MAX_PRODUCERS * each, crowd, tenths / 10, tenths % 10);

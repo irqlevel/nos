@@ -158,12 +158,12 @@ const u64 CORE_CAPABILITIES_SPLIT_LOCK_DETECT = 1ULL << 5;
 const u32 TEST_CTRL_MSR = 0x33;
 const u64 TEST_CTRL_SPLIT_LOCK_DETECT = 1ULL << 29;
 
-/* The CPUs, by local APIC id, whose bring-up turned detection on: a bit
+/* The logical CPUs whose bring-up turned detection on: a bit
    each, set once and never cleared -- what the MSR says at any moment is
    not it, a hypervisor's step past a guest's split lock turning the core's
    off for an instruction */
-const ulong SPLIT_LOCK_CPUS = 64;
-u64 split_lock_cpus;
+const ulong SPLIT_LOCK_CPUS = kernel::MAX_CPUS;
+u64 split_lock_cpus[kernel::CpuSet::WORDS];
 /* The boot CPU's turned on: the APs follow it, and none where it did not */
 bool split_lock_boot;
 
@@ -205,7 +205,7 @@ bool setup_split_lock_detect(bool boot_cpu)
     if ((read_msr(TEST_CTRL_MSR) & TEST_CTRL_SPLIT_LOCK_DETECT) == 0)
         return false;
 
-    __atomic_fetch_or(&split_lock_cpus, 1ULL << cpu, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&split_lock_cpus[cpu / 64], 1ULL << (cpu % 64), __ATOMIC_RELEASE);
     if (boot_cpu)
         __atomic_store_n(&split_lock_boot, true, __ATOMIC_RELEASE);
     return true;
@@ -214,7 +214,7 @@ bool setup_split_lock_detect(bool boot_cpu)
 bool split_lock_detect_here()
 {
     const ulong cpu = get_current_cpu_hw_id();
-    return cpu < SPLIT_LOCK_CPUS && (__atomic_load_n(&split_lock_cpus, __ATOMIC_ACQUIRE) & (1ULL << cpu)) != 0;
+    return cpu < SPLIT_LOCK_CPUS && (__atomic_load_n(&split_lock_cpus[cpu / 64], __ATOMIC_ACQUIRE) & (1ULL << (cpu % 64))) != 0;
 }
 
 bool split_lock_detect_set(bool on)
@@ -231,7 +231,10 @@ bool split_lock_detect_set(bool on)
 
 ulong split_lock_detect_cpus()
 {
-    return __atomic_load_n(&split_lock_cpus, __ATOMIC_ACQUIRE);
+    ulong count = 0;
+    for (auto& bits : split_lock_cpus)
+        count += __builtin_popcountll(__atomic_load_n(&bits, __ATOMIC_ACQUIRE));
+    return count;
 }
 
 bool split_lock()

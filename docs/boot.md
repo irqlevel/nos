@@ -31,10 +31,11 @@ all — without the tag GRUB reports no framebuffer and everything written to
 1. Saves the Multiboot signature (`eax`) and info pointer (`ebx`) into
    `mbsig`/`mbinfo` — the only two registers the protocol hands over.
 2. Takes a stack slot out of `.trampolinedata` with a `lock xadd` on
-   `stack_counter`. The same code runs on the BSP and on every AP, so the
-   allocation has to be atomic; there is one 4 KiB page per CPU, and the
-   linker script asserts the whole reservation stays clear of the top of low
-   memory.
+   `stack_counter`. The BSP takes one 4 KiB page and the APs reuse a
+   second page. The BSP starts one AP at a time and waits for it to
+   report running on its own stack before the next start. A timeout ends
+   the sequence. This keeps both pages below the low-memory limit even
+   with 256 CPUs.
 3. `check_multiboot`, `check_cpuid`, `check_long_mode` — each prints `ERR:`
    and a digit to the screen and hangs, which is all the diagnosis available
    before there is a console.
@@ -81,14 +82,14 @@ The order below is load-bearing; the notes say why.
 | `PageTable::setup()` + `set_cr3` + `setup_free_pages_list()` | The real 4-level page table, the page-descriptor array, and the free list. See [Paging](paging.md) |
 | W^X | `enable_wx_support` (EFER.NXE), `setup_memory_types` (PAT entry 4 = write-combining), `setup_serializing_lfence` (AMD: DE_CFG bit 1, traced when the firmware left it clear), `setup_cpu_performance` (Intel: HWP on, the CPU asked for its whole range of clocks, turbo included, and left to pick in it -- see below), then `protect_range` three times: text RX, rodata RO+NX, data RW+NX. The first two must precede the first `map_mmio_region` — an NX bit without NXE faults as reserved, and a write-combining PTE needs the PAT entry to exist. The third makes `lfence; rdtsc` ordered on an AMD CPU, as Linux makes it: without it a guest's TSC read runs ahead of the load before it, and a guest across two CCXs measured its CPUs' TSCs 2052 cycles apart and gave the TSC up |
 | `Screen::setup()` | Picks EGA text (BIOS) or the pixel framebuffer (UEFI). Needs `map_mmio_region`, so it cannot be earlier; must be on the BSP before the APs start, so it cannot be later |
-| `Acpi::parse()` | RSDP, the RSDT or XSDT, and of the tables it lists the four this kernel reads -- the MADT, the FADT, the HPET table, the WDAT: the LAPIC address, the IOAPIC (the one whose pins start at GSI 0), the IRQ→GSI overrides, and one `CpuTable::insert_cpu` per LAPIC entry — which is how the kernel learns how many CPUs it has. The tables are read once, through the tmp_map window, and let go of: what is kept is the values, and the two APICs' pages. A table past the physical address space or longer than 64 KiB is skipped and said; a MADT that is missing, malformed or names no IO-APIC is the one failure, and a panic here |
+| `Acpi::parse()` | RSDP, the RSDT or XSDT, and of the tables it lists the four this kernel reads -- the MADT, the FADT, the HPET table, the WDAT: the LAPIC address, the IOAPIC (the one whose pins start at GSI 0), the IRQ→GSI overrides, and one `CpuTable::insert_cpu` per enabled local APIC or local x2APIC entry — which is how the kernel learns how many CPUs it has. The tables are read once, through the tmp_map window, and let go of: what is kept is the values, and the two APICs' pages. A table past the physical address space or longer than 64 KiB is skipped and said; a MADT that is missing, malformed or names no IO-APIC is the one failure, and a panic here |
 | `PageAllocatorImpl::setup()` + `AllocatorImpl` | The heap. Nothing may allocate before this line |
 | `Hpet::setup()` | Needs the heap for its MMIO mapping |
 | `halt_tco_watchdog()` | Stops the PCH's TCO watchdog before the self-tests. Both this code and the Rust driver write zero to `NMI_NOW`. The driver keeps the watchdog halted until it has a periodic timer to service it and has loaded the new timeout. |
 | `test::test()` | The boot self-tests (`kernel/test.cpp`). `After test` is printed immediately after |
 | `Pci::scan()` | Enumerate the bus |
 | Console observers | `console=` decides whether the shell listens on the keyboard, the serial line, or both |
-| `Lapic::enable()`, `set_bsp_index` | This CPU's local APIC and its identity; then split lock detection, which keeps the CPUs that have it by their APIC ids ([below](#split-locks)) |
+| `Lapic::enable()`, `set_bsp_index` | The BSP keeps x2APIC when active or requests it for IDs above 254 or `x2apic=on`. APs follow the BSP. GS holds the logical index. CPU 0 is the BSP and the remaining enabled CPUs follow MADT order. Split lock detection uses these indices ([below](#split-locks)) |
 | `cpu.Run(bp_startup)` | The BSP turns itself into its own idle task and never returns from here |
 
 (The GDT, the exception table and the IDT are re-saved once more after the

@@ -250,8 +250,9 @@ register later join the rotation immediately. System IRQs are not recorded
 and stay on the BSP.
 
 IOAPIC lines and MSI-X vectors get **separate cursors**, because they cannot
-address the same set of CPUs: an MSI-X entry carries a full 8-bit
-destination, while an IOAPIC redirection entry in physical mode has four
+address the same set of CPUs. The balancer looks up the APIC ID for
+each logical CPU. MSI-X uses IDs 0–254, reserving 255 for broadcast.
+An IOAPIC redirection entry in physical mode has four
 bits and reaches APIC IDs 0–15 only. Handing an IOAPIC line a higher ID does
 not spread it — it aliases it onto another CPU, or on a hybrid part onto an
 ID no CPU has, which loses the interrupt for good. The round-robin starts
@@ -259,7 +260,9 @@ after the BSP so device IRQs prefer the other cores.
 
 ## IPIs, and the NMI
 
-`hal::send_ipi(cpu, vector)` is a LAPIC ICR write on x86 and an SGI on arm64.
+`hal::send_ipi(cpu, vector)` takes a logical CPU index. On x86 the HAL
+looks up its full APIC ID before the LAPIC ICR write. On arm64 it sends
+an SGI. The same mapping is used for x86 INIT, SIPI and NMI delivery.
 The IPI handler runs any queued `IPITask`s for this CPU and ends in
 `schedule()`, which is what makes an IPI a reschedule request — and also why
 a softirq raise on the CPU that is already running the softirq task must

@@ -14,7 +14,7 @@ namespace kernel
 namespace
 {
 
-/* The registers, at PORT plus these */
+/* The registers, at port_ plus these */
 const int REG_DATA = 0;
 const int REG_IER = 1;
 const int REG_IIR = 2;      /* read */
@@ -74,29 +74,50 @@ Serial::Serial()
     for (size_t i = 0; i < MAX_OBSERVER; i++)
         rx_observer_[i] = nullptr;
 
+    configure();
+}
+
+void Serial::select_com2()
+{
+    if (BUG_ON(int_vector_ != -1 || tx_irq_ || !buf_.is_empty()))
+        return;
+    if (present_)
+        outb(port_ + REG_IER, 0);
+    port_ = COM2;
+    fifo_depth_ = 1;
+    configure();
+    if (!present_)
+    {
+        port_ = COM1;
+        configure();
+    }
+}
+
+void Serial::configure()
+{
     /* Scratch-register probe before anything is configured: a 16550 holds
        whatever is written to register 7, an undecoded port reads back 0xFF
        (or 0x00 when something else answers). Laptops that expose no UART
        fail this, and every serial write below is then skipped -- otherwise
        wait() burns its full ~1M pause budget per character on a port whose
        transmitter never reports empty. */
-    outb(PORT + 7, 0xAE);
-    present_ = (inb(PORT + 7) == 0xAE);
+    outb(port_ + 7, 0xAE);
+    present_ = (inb(port_ + 7) == 0xAE);
 
     if (!present_)
         return;
 
-    outb(PORT + 1, 0x00);    // Disable all interrupts
-    outb(PORT + 3, 0x80);    // Enable DLAB (set baud rate divisor)
-    outb(PORT + 0, 0x01);    // Set divisor to 1 (lo byte) 115200 baud
-    outb(PORT + 1, 0x00);    //                  (hi byte)
-    outb(PORT + 3, 0x03);    // 8 bits, no parity, one stop bit
-    outb(PORT + REG_FCR, 0xC7);    // Enable FIFO, clear them, with 14-byte threshold
-    outb(PORT + 4, 0x0B);    // IRQs enabled, RTS/DSR set
+    outb(port_ + 1, 0x00);    // Disable all interrupts
+    outb(port_ + 3, 0x80);    // Enable DLAB (set baud rate divisor)
+    outb(port_ + 0, 0x01);    // Set divisor to 1 (lo byte) 115200 baud
+    outb(port_ + 1, 0x00);    //                  (hi byte)
+    outb(port_ + 3, 0x03);    // 8 bits, no parity, one stop bit
+    outb(port_ + REG_FCR, 0xC7);    // Enable FIFO, clear them, with 14-byte threshold
+    outb(port_ + 4, 0x0B);    // IRQs enabled, RTS/DSR set
 
     /* The FIFOs are there when IIR says so; a UART without them takes a
        byte at a time */
-    if ((inb(PORT + REG_IIR) & IIR_FIFOS) == IIR_FIFOS)
+    if ((inb(port_ + REG_IIR) & IIR_FIFOS) == IIR_FIFOS)
         fifo_depth_ = FIFO_BYTES;
 }
 
@@ -119,7 +140,7 @@ void Serial::pump_locked()
     while (sent < PUMP_MAX_BYTES && !buf_.is_empty() && is_transmit_empty())
     {
         for (size_t i = 0; i < fifo_depth_ && !buf_.is_empty(); i++, sent++)
-            outb(PORT + REG_DATA, buf_.get());
+            outb(port_ + REG_DATA, buf_.get());
     }
 }
 
@@ -129,7 +150,7 @@ void Serial::arm_locked()
     if (want != ier_)
     {
         ier_ = want;
-        outb(PORT + REG_IER, ier_);
+        outb(port_ + REG_IER, ier_);
     }
 }
 
@@ -145,12 +166,12 @@ bool Serial::drain_once()
     else if (is_transmit_empty())
     {
         for (size_t i = 0; i < fifo_depth_ && !buf_.is_empty(); i++)
-            outb(PORT + REG_DATA, buf_.get());
+            outb(port_ + REG_DATA, buf_.get());
     }
     else if (!ready)
     {
         // Preserve the single-byte fallback for a transmitter that timed out.
-        outb(PORT + REG_DATA, buf_.get());
+        outb(port_ + REG_DATA, buf_.get());
     }
     lock_.unlock(flags);
     return empty;
@@ -179,7 +200,7 @@ void Serial::stop_tx_interrupt()
     lock_.lock(flags);
     tx_irq_ = false;
     ier_ = static_cast<u8>(ier_ & ~IER_TX_EMPTY);
-    outb(PORT + REG_IER, ier_);
+    outb(port_ + REG_IER, ier_);
 
     /* The newest of what is waiting, the rest said and skipped: going down
        is no time to wait twenty seconds for a ring */
@@ -255,7 +276,7 @@ bool Serial::wait()
 
 bool Serial::is_transmit_empty()
 {
-    return (inb(PORT + REG_LSR) & LSR_TX_EMPTY) ? true : false;
+    return (inb(port_ + REG_LSR) & LSR_TX_EMPTY) ? true : false;
 }
 
 Serial::~Serial()
@@ -330,7 +351,7 @@ void Serial::panic_print_string(const char *str)
     {
         panic_started_ = true;
         ier_ = 0;
-        outb(PORT + REG_IER, ier_);
+        outb(port_ + REG_IER, ier_);
 
         size_t pending = buf_.get_size();
         if (pending > PANIC_TAIL_BYTES)
@@ -345,13 +366,13 @@ void Serial::panic_print_string(const char *str)
             for (const char* n = note; *n; n++)
             {
                 wait();
-                outb(PORT + REG_DATA, *n);
+                outb(port_ + REG_DATA, *n);
             }
         }
         while (!buf_.is_empty())
         {
             wait();
-            outb(PORT + REG_DATA, buf_.get());
+            outb(port_ + REG_DATA, buf_.get());
         }
     }
 
@@ -366,10 +387,10 @@ void Serial::panic_print_string(const char *str)
         if (c == '\n')
         {
             wait();
-            outb(PORT, '\r');
+            outb(port_, '\r');
         }
         wait();
-        outb(PORT, c);
+        outb(port_, c);
     }
 }
 
@@ -444,7 +465,7 @@ void Serial::on_interrupt_register(u8 irq, u8 vector)
     ulong flags;
     lock_.lock(flags);
     ier_ = static_cast<u8>(ier_ | IER_RX_DATA);
-    outb(PORT + REG_IER, ier_);
+    outb(port_ + REG_IER, ier_);
     lock_.unlock(flags);
 }
 
@@ -457,7 +478,7 @@ bool Serial::receive()
 {
     for (ulong n = 0; n < RX_DRAIN_MAX; n++)
     {
-        u8 lsr = inb(PORT + REG_LSR);
+        u8 lsr = inb(port_ + REG_LSR);
 
         /* Every bit of the status up at once is no UART's status: break,
            both errors, an overrun and an empty transmitter with data ready.
@@ -467,13 +488,13 @@ bool Serial::receive()
            are turned off, should anything be there to hear it. */
         if (lsr == LSR_NOTHING_THERE)
         {
-            outb(PORT + REG_IER, 0x00);
+            outb(port_ + REG_IER, 0x00);
             return false;
         }
         if (!(lsr & LSR_DATA_READY))
             return true;
 
-        u8 data = inb(PORT + REG_DATA);
+        u8 data = inb(port_ + REG_DATA);
         char c = (char)data;
         u8 code = 0;
 
@@ -516,7 +537,7 @@ void Serial::interrupt(Context* ctx)
        left raised behind a cause not seen to raises no edge for the next */
     for (ulong round = 0; round < IRQ_ROUNDS_MAX; round++)
     {
-        u8 iir = inb(PORT + REG_IIR);
+        u8 iir = inb(port_ + REG_IIR);
         if (iir & IIR_NONE)
             break;
 
@@ -537,7 +558,7 @@ void Serial::interrupt(Context* ctx)
         }
         if (id == IIR_ID_MODEM)
         {
-            (void)inb(PORT + REG_MSR);
+            (void)inb(port_ + REG_MSR);
             continue;
         }
         if (id != IIR_ID_RX_DATA && id != IIR_ID_RX_TIMEOUT && id != IIR_ID_LINE)

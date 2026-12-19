@@ -1,5 +1,8 @@
+#include <arch/x86_64/apic_map.h>
 #include "lapic.h"
 #include "percpu.h"
+#include "cpuid.h"
+#include <kernel/parameters.h>
 #include <kernel/time.h>
 #include <drivers/acpi.h>
 
@@ -11,6 +14,7 @@
 namespace kernel
 {
 
+bool Lapic::x2apic_ = false;
 ulong Lapic::timer_ticks_per_sec_ = 0;
 
 void* Lapic::get_reg_base(ulong index)
@@ -27,52 +31,79 @@ void* Lapic::get_reg_base(ulong index)
    that traced itself until the stack ran out. */
 u32 Lapic::read_reg(ulong index)
 {
+    if (x2apic_)
+        return static_cast<u32>(read_msr(X2APIC_MSR + index));
     hal::dma_rmb();
     return mmio_read32(get_reg_base(index));
 }
 
 void Lapic::write_reg(ulong index, u32 value)
 {
+    if (x2apic_)
+    {
+        write_msr(X2APIC_MSR + index, value);
+        return;
+    }
     mmio_write32(get_reg_base(index), value);
     hal::dma_wmb();
 }
 
-void Lapic::enable()
+void Lapic::enable(bool bsp)
 {
+    static const u32 FEATURES_LEAF = 1;
+    static const u32 FEATURE_X2APIC = 1U << 21;
     ulong msr = read_msr(BASE_MSR);
-
-    klog(LAPIC_LL, "Lapic: msr 0x%lX base 0x%p", msr, Acpi::get_instance().get_lapic_address());
-
-    /* Firmware may hand off with the APIC in x2APIC mode, where the
-       MMIO window is dead. The SDM forbids switching x2APIC->xAPIC
-       directly: go through the globally-disabled state first. */
-    if (msr & BASE_MSR_X2_APIC_ENABLE)
+    if (bsp)
     {
-        klog(0, "Lapic: firmware left x2APIC mode, switching to xAPIC");
-        write_msr(BASE_MSR, msr & ~(BASE_MSR_X2_APIC_ENABLE | BASE_MSR_GLOBAL_ENABLE));
-        msr = msr & ~(BASE_MSR_X2_APIC_ENABLE | BASE_MSR_GLOBAL_ENABLE);
+        /* Leave the firmware's mode in place by default. In particular
+           do not drop a large machine back into eight-bit addressing. */
+        x2apic_ = (msr & BASE_MSR_X2_APIC_ENABLE) != 0;
+        if (!x2apic_ && (ApicMap::needs_x2apic() || Parameters::get_instance().request_x2apic()))
+        {
+            if (!(cpuid(FEATURES_LEAF).ecx & FEATURE_X2APIC))
+                klog(0, "Lapic: x2apic=on unavailable on this CPU");
+            else if (Acpi::get_instance().get_dmar_flags() & Acpi::DMAR_X2APIC_OPT_OUT)
+                klog(0, "Lapic: x2apic=on refused by DMAR");
+            else
+                x2apic_ = true;
+        }
+        klog(0, "Lapic: %s", x2apic_ ? "x2APIC" : "xAPIC");
     }
 
-    /* Make sure the APIC is globally enabled (xAPIC MMIO mode) */
-    if (!(msr & BASE_MSR_GLOBAL_ENABLE))
+    /* INIT can leave an AP in xAPIC even with an x2APIC BSP. A change
+       the other way has to pass through the disabled state. */
+    if (!x2apic_ && (msr & BASE_MSR_X2_APIC_ENABLE))
     {
-        msr = msr | BASE_MSR_GLOBAL_ENABLE;
+        msr &= ~(BASE_MSR_X2_APIC_ENABLE | BASE_MSR_GLOBAL_ENABLE);
         write_msr(BASE_MSR, msr);
     }
+    if (!(msr & BASE_MSR_GLOBAL_ENABLE))
+    {
+        msr |= BASE_MSR_GLOBAL_ENABLE;
+        write_msr(BASE_MSR, msr);
+    }
+    if (x2apic_ && !(msr & BASE_MSR_X2_APIC_ENABLE))
+    {
+        if (!(cpuid(FEATURES_LEAF).ecx & FEATURE_X2APIC))
+            PANIC("Lapic: AP cannot use the BSP's x2APIC mode");
+        write_msr(BASE_MSR, msr | BASE_MSR_X2_APIC_ENABLE);
+    }
 
-    write_reg(DFR_INDEX, 0xffffffff);// Flat mode
-    write_reg(LDR_INDEX, 0x01000000);// All cpus use logical id 1
-    write_reg(TPR_INDEX, 0xFF);// Disable all interrupts
-    write_reg(SP_IV_INDEX, 0x100 | SPURIOUS_VECTOR);// bit 8 = APIC software enable
+    /* x2APIC has no DFR and its LDR is read-only. */
+    if (!x2apic_)
+    {
+        write_reg(DFR_INDEX, 0xffffffff);
+        write_reg(LDR_INDEX, 0x01000000);
+    }
+    write_reg(TPR_INDEX, 0xFF);
+    write_reg(SP_IV_INDEX, 0x100 | SPURIOUS_VECTOR);
 
-    klog(LAPIC_LL, "Lapic: tpr 0x%lX dfr 0x%lX ldr 0x%lX spiv 0x%lX",
-        (ulong)read_reg(TPR_INDEX), (ulong)read_reg(DFR_INDEX), (ulong)read_reg(LDR_INDEX), (ulong)read_reg(SP_IV_INDEX));
-
-    klog(LAPIC_LL, "Lapic: apic_id 0x%lX", (ulong)get_apic_id());
-
-    /* The ID is known and the MMIO window is live: give this CPU its GS slot
-       so nothing has to come back here to ask again. */
-    per_cpu_publish(get_apic_id());
+    const u32 id = get_apic_id();
+    klog(LAPIC_LL, "Lapic: apic_id 0x%X", id);
+    const ulong cpu = ApicMap::index(id);
+    if (cpu == MAX_CPUS || (bsp && cpu != 0))
+        PANIC("Lapic: unexpected local APIC ID %u", id);
+    per_cpu_publish(cpu);
 
     mask_all_lvt();
 
@@ -145,61 +176,53 @@ void Lapic::eoi(u8 vector)
         write_reg(EOI_INDEX, 0x0);
 }
 
-u8 Lapic::get_apic_id()
+u32 Lapic::get_apic_id()
 {
-    return read_reg(APIC_ID_INDEX) >> 24;
+    /* The fallback before this CPU has published GS. During startup its
+       mode need not yet be the BSP's. */
+    if (read_msr(BASE_MSR) & BASE_MSR_X2_APIC_ENABLE)
+        return static_cast<u32>(read_msr(X2APIC_MSR + APIC_ID_INDEX));
+    return mmio_read32(get_reg_base(APIC_ID_INDEX)) >> ICR_DESTINATION_SHIFT;
+}
+
+void Lapic::send_icr(u32 apic_id, u32 command)
+{
+    if (apic_id == ~0U || (!x2apic_ && apic_id >= 255))
+        PANIC("Lapic: invalid unicast destination %u", apic_id);
+    const u32 low = command | ICR_PHYSICAL | ICR_ASSERT | ICR_EDGE | ICR_NO_SHORTHAND;
+    if (x2apic_)
+    {
+        /* A single write, with no delivery-status bit. A WRMSR to the
+           x2APIC is not serializing: publish the work before its IPI. */
+        hal::smp_mb();
+        asm volatile("lfence" ::: "memory");
+        write_msr(X2APIC_MSR + ICR_LOW_INDEX, (static_cast<u64>(apic_id) << X2APIC_DEST_SHIFT) | low);
+        return;
+    }
+
+    /* No interrupt between the two writes may change the destination. */
+    ulong flags = get_rflags();
+    interrupt_disable();
+    write_reg(ICR_HIGH_INDEX, apic_id << ICR_DESTINATION_SHIFT);
+    write_reg(ICR_LOW_INDEX, low);
+    while (read_reg(ICR_LOW_INDEX) & ICR_SEND_PENDING)
+        cpu_relax();
+    set_rflags(flags);
 }
 
 void Lapic::send_init(u32 apic_id)
 {
-    /* Same ICR interleaving hazard as send_ipi below */
-    ulong flags = get_rflags();
-    interrupt_disable();
-
-    write_reg(ICR_HIGH_INDEX, apic_id << ICR_DESTINATION_SHIFT);
-    write_reg(ICR_LOW_INDEX, ICR_INIT | ICR_PHYSICAL | ICR_ASSERT | ICR_EDGE | ICR_NO_SHORTHAND);
-
-    while (read_reg(ICR_LOW_INDEX) & ICR_SEND_PENDING)
-    {
-        cpu_relax();
-    }
-
-    set_rflags(flags);
+    send_icr(apic_id, ICR_INIT);
 }
 
 void Lapic::send_startup(u32 apic_id, u32 vector)
 {
-    /* Same ICR interleaving hazard as send_ipi below */
-    ulong flags = get_rflags();
-    interrupt_disable();
-
-    write_reg(ICR_HIGH_INDEX, apic_id << ICR_DESTINATION_SHIFT);
-    write_reg(ICR_LOW_INDEX, vector | ICR_STARTUP | ICR_PHYSICAL | ICR_ASSERT | ICR_EDGE | ICR_NO_SHORTHAND);
-
-    while (read_reg(ICR_LOW_INDEX) & ICR_SEND_PENDING)
-    {
-        cpu_relax();
-    }
-
-    set_rflags(flags);
+    send_icr(apic_id, ICR_STARTUP | vector);
 }
 
-/* Delivery mode NMI: reaches a CPU with interrupts disabled, which an
-   ordinary IPI cannot. No vector -- NMI is always vector 2. */
 void Lapic::send_nmi(u32 apic_id)
 {
-    ulong flags = get_rflags();
-    interrupt_disable();
-
-    write_reg(ICR_HIGH_INDEX, apic_id << ICR_DESTINATION_SHIFT);
-    write_reg(ICR_LOW_INDEX, ICR_NMI | ICR_PHYSICAL | ICR_ASSERT | ICR_EDGE | ICR_NO_SHORTHAND);
-
-    while (read_reg(ICR_LOW_INDEX) & ICR_SEND_PENDING)
-    {
-        cpu_relax();
-    }
-
-    set_rflags(flags);
+    send_icr(apic_id, ICR_NMI);
 }
 
 void Lapic::write_lvt_perf_counter_nmi()
@@ -308,21 +331,7 @@ void Lapic::arm_timer(ulong delta_ns)
 
 void Lapic::send_ipi(u32 apic_id, u32 vector)
 {
-    /* The two ICR writes must not be interleaved with another send_ipi
-       on this CPU (e.g. from an interrupt handler): the second sender
-       would clobber IcrHigh and redirect the first IPI. */
-    ulong flags = get_rflags();
-    interrupt_disable();
-
-    write_reg(ICR_HIGH_INDEX, apic_id << ICR_DESTINATION_SHIFT);
-    write_reg(ICR_LOW_INDEX, vector | ICR_PHYSICAL | ICR_ASSERT | ICR_EDGE | ICR_NO_SHORTHAND);
-
-    while (read_reg(ICR_LOW_INDEX) & ICR_SEND_PENDING)
-    {
-        cpu_relax();
-    }
-
-    set_rflags(flags);
+    send_icr(apic_id, vector);
 }
 
 }

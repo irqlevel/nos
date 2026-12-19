@@ -149,7 +149,7 @@ bool split_lock_detect_here();
    throughout. False, nothing written, where this CPU has it not. */
 bool split_lock_detect_set(bool on);
 
-/* The CPUs, by hardware id, whose bring-up turned split lock detection on:
+/* Count of CPUs whose bring-up turned split lock detection on:
    for the boot's line of how many have it */
 ulong split_lock_detect_cpus();
 

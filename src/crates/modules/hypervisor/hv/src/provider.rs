@@ -835,7 +835,15 @@ fn host(state: &State, p: Params, call: &mut Call) -> Status {
             Ok(ext) => w.str(ext.vendor().name()),
             Err(_) => w.null(),
         }
-        w.field_uint("on_cpu_mask", machine.hardware_mask());
+        let enabled = machine.hardware_mask();
+        // Keep the low word for clients predating the full list.
+        w.field_uint("on_cpu_mask", enabled.0[0]);
+        w.key("on_cpus");
+        w.begin_list();
+        for cpu in enabled.iter() {
+            w.uint(u64::from(cpu));
+        }
+        w.end_list();
         w.field_str("vms_root", &state.vms_root);
         w.field_uint("stop_secs", state.stop_secs);
         w.field_str("cores", if state.cores.own() { "own" } else { "shared" });

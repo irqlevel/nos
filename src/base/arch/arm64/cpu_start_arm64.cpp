@@ -61,7 +61,7 @@ void clean_dcache_line(const void* p)
 
 extern "C" char secondary_entry[];
 extern "C" ulong arm64_ap_ttbr1;
-extern "C" ulong arm64_ap_stack_top[64];
+extern "C" ulong arm64_ap_stack_top[256];
 /* sizeof arithmetic rather than stdlib::array_size: that helper is not
    constexpr, so it cannot be used in a static_assert. */
 static_assert(sizeof(arm64_ap_stack_top) / sizeof(arm64_ap_stack_top[0]) == MAX_CPUS,
@@ -147,7 +147,7 @@ bool CpuTable::start_all()
     const ulong max_cpus = Parameters::get_instance().get_max_cpus();
     /* Only the CPUs CPU_ON actually accepted are waited for below: with
        maxcpus=N the rest stay parked in the firmware and never report in. */
-    ulong started_mask = 0;
+    CpuSet started;
     ulong running = 1; /* the BSP */
 
     for (ulong index = 0; index < MAX_CPUS; index++)
@@ -174,7 +174,7 @@ bool CpuTable::start_all()
             return false;
         }
 
-        started_mask |= 1UL << index;
+        started |= CpuSet::one(index);
         running++;
     }
 
@@ -194,7 +194,7 @@ bool CpuTable::start_all()
         bool all_running = true;
         for (ulong index = 0; index < MAX_CPUS; index++)
         {
-            if (!(started_mask & (1UL << index)))
+            if (!started.contains(index))
                 continue;
 
             if (!(get_cpu(index).get_state() & Cpu::STATE_RUNNING))
@@ -209,7 +209,7 @@ bool CpuTable::start_all()
 
     for (ulong index = 0; index < MAX_CPUS; index++)
     {
-        if (!(started_mask & (1UL << index)))
+        if (!started.contains(index))
             continue;
 
         if (!(get_cpu(index).get_state() & Cpu::STATE_RUNNING))

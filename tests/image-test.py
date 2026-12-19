@@ -184,6 +184,8 @@ cat img/lib/licenses/CRYPTOGAMS > img-license.out 2>/dev/null || echo none > img
 cat img/lib/licenses/CLOUDHV > img-cloudhv-license.out 2>/dev/null || echo none > img-cloudhv-license.out
 cat img/lib/licenses/MLX4 > img-mlx4-license.out 2>/dev/null || echo none > img-mlx4-license.out
 cat img/lib/licenses/MLX4-NOTICE > img-mlx4-notice.out 2>/dev/null || echo none > img-mlx4-notice.out
+cat img/lib/licenses/MLX5 > img-mlx5-license.out 2>/dev/null || echo none > img-mlx5-license.out
+cat img/lib/licenses/MLX5-NOTICE > img-mlx5-notice.out 2>/dev/null || echo none > img-mlx5-notice.out
 """
 
 PREPARE = r"""
@@ -1231,6 +1233,9 @@ def run(tmp, image):
     check("the image carries stormnic-mlx4's MIT license and hardware-source acknowledgement",
           "Copyright (c) 2026 glennswest" in linux.read("img-mlx4-license.out") and
           "OpenIB.org BSD" in linux.read("img-mlx4-notice.out"))
+    check("the image carries stormnic-mlx5's MIT license and hardware-source acknowledgement",
+          "Copyright (c) 2026 glennswest" in linux.read("img-mlx5-license.out") and
+          "OpenIB.org BSD" in linux.read("img-mlx5-notice.out"))
     env2 = linux.read("grubenv2.out")
     check("update takes the UDP shell it was given, and arms a boot",
           "nos_cmdline=udpshell=9000" in env2 and "nos_next=nos" in env2, env2)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <kernel/cpu_set.h>
+
 #include <include/types.h>
 
 #include "fdt.h"
@@ -46,7 +48,7 @@ public:
     static const ulong MAX_VIRTIO_MMIO = 32;
     /* CPUs taken from the device tree. Kept at kernel::MAX_CPUS so the FDT
        parser is not the thing that silently caps SMP. */
-    static const ulong MAX_BOARD_CPUS = 64;
+    static const ulong MAX_BOARD_CPUS = kernel::MAX_CPUS;
 
     ulong mem_region_count_ = 0;
     Region mem_regions_[MAX_MEM_REGIONS];

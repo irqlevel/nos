@@ -44,14 +44,14 @@ bool BuiltinPageTable::setup()
 
     auto& l0_entry = p4_page_.entry[256];
 
-    l0_entry.set_address(virt_to_phys((ulong)&p3_kernel_page_));
+    l0_entry.set_address(virt_to_phys((ulong)&p3_kernel_page_[0]));
     l0_entry.set_writable();
     l0_entry.set_present();
 
     ulong addr = MemoryMap::KERNEL_SPACE_BASE;
     for (size_t i = 0; i < 4; i++)
     {
-        auto& l1_entry = p3_kernel_page_.entry[i];
+        auto& l1_entry = p3_kernel_page_[0].entry[i];
         auto& l2_page = p2_kernel_page_[i];
 
         l1_entry.set_address(virt_to_phys((ulong)&l2_page));
@@ -91,55 +91,8 @@ bool BuiltinPageTable::setup()
 
 void BuiltinPageTable::map_high_ram()
 {
-    /* The first 4GiB is what setup()'s four L2 tables cover. Past that one
-       L1 block per GiB is enough, and with a 4KiB granule an L1 block
-       descriptor is architectural -- no feature bit to test, unlike x86. */
-    static const ulong LOW_MAP_LIMIT = 4 * consts::GB;
-    static const ulong BLOCK_BYTES = consts::GB;
-
-    const ulong top_limit = stdlib::array_size(p3_kernel_page_.entry) * BLOCK_BYTES;
-
-    BUG_ON(mapped_limit_ != LOW_MAP_LIMIT);
-
-    auto& mmap = MemoryMap::get_instance();
-    ulong ram_end = mmap.get_usable_ram_end();
-    if (ram_end <= LOW_MAP_LIMIT)
-        return;
-
-    if (ram_end > top_limit)
-    {
-        klog(0, "mm: usable RAM ends at 0x%lX, past what one L1 table covers",
-            ram_end);
-        ram_end = top_limit;
-    }
-
-    ulong blocks = 0;
-    for (ulong block = LOW_MAP_LIMIT; block < ram_end; block += BLOCK_BYTES)
-    {
-        /* Normal-cacheable over a GiB with no RAM in it would license
-           speculative reads of unbacked bus space -- the same reason setup()
-           leaves the space past ram_end alone. */
-        if (!mmap.has_usable_ram_in(block, block + BLOCK_BYTES))
-            continue;
-
-        auto& l1_entry = p3_kernel_page_.entry[block / BLOCK_BYTES];
-        BUG_ON(l1_entry.present());
-
-        l1_entry.set_address(block);
-        l1_entry.set_writable();
-        l1_entry.set_huge();
-        l1_entry.set_present();
-        hal::tlb_flush_page(phys_to_virt(block));
-
-        blocks++;
-    }
-
-    if (blocks == 0)
-        return;
-
-    mapped_limit_ = ram_end;
-    klog(0, "mm: bootstrap map extended to 0x%lX with %lu 1GiB blocks",
-        mapped_limit_, blocks);
+    const ulong ram_end = MemoryMap::get_instance().get_usable_ram_end();
+    extend_high_ram(ram_end);
 }
 
 /* Install one 1GiB Device-nGnRE L1 block covering phys [0, ram_base-ish)

@@ -112,8 +112,9 @@ const MSG_SIZE: usize = 256;
 /// Lines the writer has not taken yet. Before the area is found that is the
 /// whole boot log, which is the part that matters and the part no other
 /// channel can carry -- and a real machine prints far more of a boot than
-/// QEMU does.
-const MSG_COUNT: usize = 2048;
+/// QEMU does. On a two-socket EPYC with 256 CPUs, 4886 lines arrived
+/// before the writer could drain the first batch. Keep a power of two.
+const MSG_COUNT: usize = 8192;
 
 /// One page per transfer. Not a tuning choice: a DMA buffer has to be
 /// physically contiguous, and one page is the largest block the allocator

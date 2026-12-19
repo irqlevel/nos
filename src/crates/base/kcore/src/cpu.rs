@@ -2,10 +2,17 @@
  * per-CPU array is sized by. There used to be a second one here, at 8,
  * which no longer matched the kernel and which nothing used. */
 
+pub use crate::cpu_set::CpuSet;
+
 /// Returns the logical index of the current CPU.
 #[inline]
 pub fn id() -> u32 {
     ffi::cpu::kernel_get_cpu_id()
+}
+
+/// APIC ID for topology queries on x86. Tasks and IPIs take logical indices.
+pub fn hardware_id(cpu: u32) -> u32 {
+    ffi::cpu::kernel_cpu_hardware_id(cpu)
 }
 
 /// Returns the number of CPUs currently in the running state.
@@ -14,25 +21,28 @@ pub fn count() -> u32 {
 }
 
 /// Returns a bitmask of running CPUs (bit i = CPU i is running).
-pub fn online_mask() -> u64 {
-    ffi::cpu::kernel_cpu_online_mask() as u64
+pub fn online_mask() -> CpuSet {
+    let mut set = CpuSet::EMPTY;
+    // The kernel fills exactly the four words of one CPU set.
+    unsafe { ffi::cpu::kernel_cpu_online_mask(set.0.as_mut_ptr()) };
+    set
 }
 
 /// A set of CPUs, a bit each, onto `out` as the shell writes one: runs,
 /// `0-11,16-27`, and `none` for none.
-pub fn write_runs(out: &mut dyn core::fmt::Write, mask: u64) -> core::fmt::Result {
-    if mask == 0 {
+pub fn write_runs(out: &mut dyn core::fmt::Write, mask: CpuSet) -> core::fmt::Result {
+    if mask.is_empty() {
         return out.write_str("none");
     }
     let mut cpu = 0u32;
     let mut first = true;
-    while cpu < u64::BITS {
-        if mask & (1u64 << cpu) == 0 {
+    while cpu < crate::consts::MAX_CPUS as u32 {
+        if !mask.contains(cpu as usize) {
             cpu += 1;
             continue;
         }
         let start = cpu;
-        while cpu < u64::BITS && mask & (1u64 << cpu) != 0 {
+        while cpu < crate::consts::MAX_CPUS as u32 && mask.contains(cpu as usize) {
             cpu += 1;
         }
         let sep = if first { "" } else { "," };
@@ -148,10 +158,8 @@ extern "C" fn nothing(_ctx: *mut u8) {}
 /// no handler any more, and is not waited for.
 pub fn synchronize() {
     let mask = online_mask();
-    for cpu in 0..u64::BITS {
-        if mask & (1u64 << cpu) != 0 {
-            let _ = run_on(cpu, nothing, core::ptr::null_mut());
-        }
+    for cpu in mask.iter() {
+        let _ = run_on(cpu, nothing, core::ptr::null_mut());
     }
 }
 

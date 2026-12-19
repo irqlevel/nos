@@ -116,6 +116,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use hv::Machine;
 use kcore::cmd::{Command, Output};
+use kcore::cpu::CpuSet;
 use work::Shell;
 use kcore::consts::MAX_CPUS;
 use kcore::sync::Mutex;
@@ -354,14 +355,14 @@ impl Drop for Hv {
          * failure this shape must not have: the code that would turn it off
          * has just been freed. */
         let machine = &self.state.machine;
-        let was = machine.disable(u64::MAX);
-        if was.busy != 0 {
+        let was = machine.disable(CpuSet::ALL);
+        if !was.busy.is_empty() {
             /* Cannot be: every guest was stopped and dropped above, and a
              * dropped guest's VMCS is current nowhere. Said anyway. */
             kcore::klog!(0, "hv: WARNING -- a guest's VMCS is still current on cpu mask 0x{:x}", was.busy);
         }
         let left = machine.hardware_mask();
-        if left != 0 {
+        if !left.is_empty() {
             kcore::klog!(0, "hv: WARNING -- unloading with the extension still on for cpu mask 0x{:x}", left);
         }
         kcore::klog!(0, "hv: unloaded, extension off for cpu mask 0x{:x}", was.off);
@@ -508,7 +509,7 @@ fn init(given: &kmod::Params, out: &mut Output) -> kcore::error::Result<Box<dyn 
              * not clean up -- worth a line, since the pages it was using are
              * gone and the next `hv on` would hand it different ones. */
             let left_on = machine.hardware_mask();
-            if left_on != 0 {
+            if !left_on.is_empty() {
                 kcore::klog!(0, "hv: WARNING -- already on for cpu mask 0x{:x} before this load", left_on);
             }
             kcore::klog!(0, "hv: loaded -- {}, ready", ext.vendor().name());
@@ -791,20 +792,20 @@ fn keep_forward(state: &State, vm: u32, port: u16, guest_port: Option<u16>, out:
 /// IA32_SPEC_CTRL is not what the host runs with there -- what `hv on` set
 /// undone, or a guest's left over it -- asked of each CPU's register.
 #[cfg(target_arch = "x86_64")]
-fn speculation(out: &mut Output, hardware: u64) {
+fn speculation(out: &mut Output, hardware: CpuSet) {
     use hv::spec::Ibrs;
-    let mut undone = 0u64;
+    let mut undone = CpuSet::EMPTY;
     for i in 0..MAX_CPUS {
-        if hardware & (1u64 << i) == 0 {
+        if !hardware.contains(i) {
             continue;
         }
         let answer = AtomicU32::new(SPEC_UNASKED);
         kcore::cpu::run_on_with(i as u32, &answer, ask_spec_ctrl);
         if answer.load(Ordering::Acquire) == SPEC_UNDONE {
-            undone |= 1u64 << i;
+            undone |= CpuSet::one(i);
         }
     }
-    if undone != 0 {
+    if !undone.is_empty() {
         let _ = write!(out, "hv: WARNING -- IA32_SPEC_CTRL on cpu ");
         write_mask(out, undone);
         let _ = writeln!(out, " is not what the host runs with there: what hv on set undone, or a guest's bits \
@@ -950,13 +951,13 @@ fn status(machine: &Machine, out: &mut Output) {
              * on its own, naming the CPUs. */
             let ours = machine.enabled_mask();
             let stray = hardware & !ours;
-            if stray != 0 {
+            if !stray.is_empty() {
                 let _ = write!(out, "hv: WARNING -- on for cpu ");
                 write_mask(out, stray);
                 let _ = writeln!(out, " without a page from this module: left on by an earlier load? hv off clears it");
             }
             let lost = ours & !hardware;
-            if lost != 0 {
+            if !lost.is_empty() {
                 let _ = write!(out, "hv: WARNING -- off for cpu ");
                 write_mask(out, lost);
                 let _ = writeln!(out, " though this module turned it on: something turned it off behind its back");
@@ -1029,10 +1030,10 @@ fn run(machine: &Arc<Machine>, which: Option<&str>, cpu: Option<&str>, out: &mut
     let affinity = match cpu {
         None => {
             let (here, on) = (kcore::cpu::id(), machine.enabled_mask());
-            if on & (1u64 << here) != 0 || on == 0 { 1u64 << here } else { 1u64 << on.trailing_zeros() }
+            CpuSet::one(if on.contains(here as usize) { here } else { on.iter().next().unwrap_or(here) } as usize)
         }
         Some(word) => match word.parse::<usize>() {
-            Ok(cpu) if cpu < MAX_CPUS && kcore::cpu::online_mask() & (1u64 << cpu) != 0 => 1u64 << cpu,
+            Ok(cpu) if kcore::cpu::online_mask().contains(cpu) => CpuSet::one(cpu),
             _ => {
                 let _ = writeln!(out, "hv: \"{}\" is not a running CPU", word);
                 return;
@@ -1092,17 +1093,17 @@ fn bench<'a>(machine: &Arc<Machine>, words: impl Iterator<Item = &'a str>, out: 
         return;
     }
     let enabled = machine.enabled_mask();
-    if enabled == 0 {
+    if enabled.is_empty() {
         let _ = writeln!(out, "hv: the extension is on for no cpu -- hv on first");
         return;
     }
-    let mut cpu = u64::BITS - 1 - enabled.leading_zeros();
+    let mut cpu = enabled.iter().next_back().unwrap_or(0);
     let (mut exits, mut pages, mut flush, mut profile, mut mmio) = (BENCH_DEFAULT, 0u32, false, false, false);
     for word in words {
         let (key, value) = word.split_once('=').unwrap_or((word, ""));
         let number = value.parse::<u32>();
         match (key, number) {
-            ("cpu", Ok(c)) if c < u64::BITS && enabled & (1u64 << c) != 0 => cpu = c,
+            ("cpu", Ok(c)) if enabled.contains(c as usize) => cpu = c,
             ("cpu", _) => {
                 let _ = writeln!(out, "hv: the extension is not on for cpu \"{}\"", value);
                 return;
@@ -1136,7 +1137,7 @@ fn bench<'a>(machine: &Arc<Machine>, words: impl Iterator<Item = &'a str>, out: 
         return;
     };
     let job = Arc::new(BenchJob { machine: machine.clone(), exits, pages, flush, profile, mmio, result });
-    let task = kcore::task::spawn_on_with("hv/bench", 1u64 << cpu, job.clone(), |job: Arc<BenchJob>| {
+    let task = kcore::task::spawn_on_with("hv/bench", CpuSet::one(cpu as usize), job.clone(), |job: Arc<BenchJob>| {
         let r = hv::guests::bench(&job.machine, job.exits, job.pages, job.flush, job.profile, job.mmio);
         *job.result.lock() = Some(r);
     });
@@ -1202,12 +1203,13 @@ fn bench<'a>(machine: &Arc<Machine>, words: impl Iterator<Item = &'a str>, out: 
 /// running, which `hv off` will not turn the extension off under.
 fn switch(state: &State, which: Option<&str>, on: bool, out: &mut Output) {
     let machine = &*state.machine;
+    let online = kcore::cpu::online_mask();
     let mask = match which {
-        None | Some("all") => kcore::cpu::online_mask(),
+        None | Some("all") => online,
         Some(word) => match word.parse::<usize>() {
-            Ok(cpu) if cpu < MAX_CPUS => 1u64 << cpu,
+            Ok(cpu) if online.contains(cpu) => CpuSet::one(cpu),
             _ => {
-                let _ = writeln!(out, "hv: \"{}\" is not a CPU -- a number under {}, or all",
+                let _ = writeln!(out, "hv: \"{}\" is not a CPU -- an online number under {}, or all",
                                  word, MAX_CPUS);
                 return;
             }
@@ -1242,7 +1244,7 @@ fn switch(state: &State, which: Option<&str>, on: bool, out: &mut Output) {
         }
     } else {
         let was = machine.disable(mask);
-        if was.busy != 0 {
+        if !was.busy.is_empty() {
             /* What the courtesy check above did not see -- an `hv boot` or
              * `hv run` in another shell, a guest started since: the CPU
              * itself refused, and stays on. */
@@ -1260,31 +1262,8 @@ fn switch(state: &State, which: Option<&str>, on: bool, out: &mut Output) {
 }
 
 /// A CPU mask as people read one: `0-3`, `0,2-5`, or `none`.
-fn write_mask(out: &mut Output, mask: u64) {
-    if mask == 0 {
-        let _ = write!(out, "none");
-        return;
-    }
-
-    let mut first = true;
-    let mut i = 0usize;
-    while i < u64::BITS as usize {
-        if mask & (1u64 << i) == 0 {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < u64::BITS as usize && mask & (1u64 << i) != 0 {
-            i += 1;
-        }
-        let _ = write!(out, "{}", if first { "" } else { "," });
-        first = false;
-        if start == i - 1 {
-            let _ = write!(out, "{}", start);
-        } else {
-            let _ = write!(out, "{}-{}", start, i - 1);
-        }
-    }
+fn write_mask(out: &mut Output, mask: CpuSet) {
+    let _ = kcore::cpu::write_runs(out, mask);
 }
 
 kmod::module!(name: "hv", init_with_params: init);

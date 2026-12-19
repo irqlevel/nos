@@ -1,11 +1,14 @@
 #pragma once
 
+#include <kernel/cpu_set.h>
+
 #include <lib/stdlib.h>
 #include <lib/printer.h>
 #include <kernel/spin_lock.h>
 #include <kernel/mutex.h>
 #include <kernel/panic.h>
 #include <hal/pte.h>
+#include "memory_map.h"
 
 namespace kernel
 {
@@ -103,6 +106,12 @@ public:
        after setup(). */
     void map_high_ram();
 
+    /* One extra root slot covers RAM displaced above the installed
+       capacity by the PCI hole and the gaps between NUMA nodes. */
+    static constexpr ulong ROOT_SPAN = 512 * consts::GB;
+    static constexpr ulong RAM_SLOTS = consts::MAX_RAM_GIB * consts::GB / ROOT_SPAN + 1;
+    static constexpr ulong PHYS_LIMIT = RAM_SLOTS * ROOT_SPAN;
+
 private:
     BuiltinPageTable(const BuiltinPageTable& other) = delete;
     BuiltinPageTable(BuiltinPageTable&& other) = delete;
@@ -111,8 +120,10 @@ private:
     BuiltinPageTable();
     ~BuiltinPageTable();
 
+    void extend_high_ram(ulong ram_end);
+
     PtePage p4_page_ __attribute__((aligned(consts::PAGE_SIZE)));
-    PtePage p3_kernel_page_ __attribute__((aligned(consts::PAGE_SIZE)));
+    PtePage p3_kernel_page_[RAM_SLOTS] __attribute__((aligned(consts::PAGE_SIZE)));
     PtePage p3_user_page_ __attribute__((aligned(consts::PAGE_SIZE)));
     PtePage p2_kernel_page_[4] __attribute__((aligned(consts::PAGE_SIZE)));
     PtePage p2_user_page_[4] __attribute__((aligned(consts::PAGE_SIZE)));
@@ -476,20 +487,19 @@ public:
        not handed out is a guest's that has gone, as a freed frame's is.
 
        map_huge_pool_window: the window made, once, before there is another
-       CPU; all of it or none -- a table that cannot be had, or the window's
-       top-level entry taken already, unmaps what was made and leaves the
+       CPU; all of it or none -- a table that cannot be had, or one of the window's
+       root slots taken already, unmaps what was made and leaves the
        copies to the frame slots, said. Whether it is made. huge_pool_window:
        phy_addr's address in the window, or 0 when there is no window or
        phy_addr is in no block of the pool. */
     bool map_huge_pool_window();
     ulong huge_pool_window(ulong phy_addr);
 
-    /* Where the image's top-level entry ends. Everything a machine's RAM
-       sizes -- page_array_, the allocators' ranges -- stays below it
-       (PageAllocatorImpl::setup holds its ranges to it), and the windows --
-       MMIO's, the huge pool's -- are entries of their own above: nothing of
-       the one kind can be given an address of the other's. */
-    static const ulong IMAGE_ENTRY_END = 0xFFFF808000000000UL;
+    /* The heap and DMA classes may take more VA than there is RAM.
+       Keep the image, descriptors and all allocation windows well
+       below the separate MMIO window. */
+    static constexpr ulong IMAGE_WINDOW_END = MemoryMap::KERNEL_SPACE_BASE +
+        (BuiltinPageTable::RAM_SLOTS + 1) * BuiltinPageTable::ROOT_SPAN;
 
 private:
     PageTable(const PageTable& other) = delete;
@@ -586,7 +596,7 @@ private:
        ones any CPU takes under tmp_map_lock_ (tmp_map_page, tmp_map_range), then a
        slot for each CPU, for copying a frame (map_frame_slot). */
     static const size_t TMP_MAP_PAGE_COUNT = 512;
-    static const size_t FRAME_SLOT_COUNT = 64;
+    static const size_t FRAME_SLOT_COUNT = kernel::MAX_CPUS;
     static const size_t TMP_MAP_SHARED_COUNT = TMP_MAP_PAGE_COUNT - FRAME_SLOT_COUNT;
     Page *tmp_map_page_array_[TMP_MAP_SHARED_COUNT];
 
@@ -644,9 +654,8 @@ private:
     /* The huge pool's bitmaps, a bit a 2MiB block of physical memory: in
        the pool, written only by reserve_huge_pool before there is another
        CPU; free in it; and known zero, of what is free. Sized for the most
-       RAM the bootstrap map can reach on either arch, one PDPT of 1GiB
-       blocks: 512 GiB, 32 KiB a bitmap. */
-    static const ulong HUGE_POOL_MAX_BYTES = 512 * consts::GB;
+       physical space the bootstrap map can reach, gaps included. */
+    static const ulong HUGE_POOL_MAX_BYTES = BuiltinPageTable::PHYS_LIMIT;
     static const ulong HUGE_POOL_MAX_BLOCKS = HUGE_POOL_MAX_BYTES / HUGE_FRAME_SIZE;
     static const ulong HUGE_POOL_WORD_BITS = 8 * sizeof(ulong);
     static const ulong HUGE_POOL_WORDS = HUGE_POOL_MAX_BLOCKS / HUGE_POOL_WORD_BITS;
@@ -696,13 +705,15 @@ private:
     void zero_huge_page(ulong phy_addr);
     void check_huge_page_zeroed(ulong phy_addr);
 
-    /* Where the window is: a top-level entry of its own, 64 TiB into the
+    /* Where the window is: its own root slots, 64 TiB into the
        kernel's half -- far past the image, page_array_ and the allocators'
        ranges, which a machine's RAM sizes -- and as big as the pool may be. */
     static const ulong HUGE_POOL_WINDOW = 0xFFFFC00000000000UL;
-    static const ulong TOP_ENTRY_SPAN = 512 * consts::GB;
+    static const ulong TOP_ENTRY_SPAN = BuiltinPageTable::ROOT_SPAN;
     static_assert(HUGE_POOL_WINDOW % TOP_ENTRY_SPAN == 0, "the window starts a top-level entry");
-    static_assert(HUGE_POOL_MAX_BYTES <= TOP_ENTRY_SPAN, "the pool fits one top-level entry");
+    static constexpr ulong POOL_SLOTS = HUGE_POOL_MAX_BYTES / TOP_ENTRY_SPAN;
+    static_assert(POOL_SLOTS * TOP_ENTRY_SPAN == HUGE_POOL_MAX_BYTES, "whole slots");
+    static_assert(HUGE_POOL_MAX_BYTES <= ~HUGE_POOL_WINDOW, "pool addresses cannot wrap");
     /* Set once by map_huge_pool_window, before there is another CPU, and
        never again: read without the lock. */
     bool huge_pool_window_on_;
@@ -714,8 +725,8 @@ private:
     static const ulong MMIO_WINDOW = 0xFFFFB00000000000UL;
     static_assert(MMIO_WINDOW % TOP_ENTRY_SPAN == 0, "the window starts a top-level entry");
     static_assert(MMIO_WINDOW + TOP_ENTRY_SPAN <= HUGE_POOL_WINDOW, "the two windows apart");
-    static_assert(IMAGE_ENTRY_END % TOP_ENTRY_SPAN == 0, "the image's entry ends where the next starts");
-    static_assert(IMAGE_ENTRY_END <= MMIO_WINDOW, "the windows above the image's entry");
+    static_assert(IMAGE_WINDOW_END % TOP_ENTRY_SPAN == 0, "the image's entry ends where the next starts");
+    static_assert(IMAGE_WINDOW_END <= MMIO_WINDOW, "the windows above the image's entry");
     /* Serialize MMIO transactions without holding IRQs off across a large
        range. The cursor advances only after all leaves are installed. */
     Mutex mmio_map_lock_;

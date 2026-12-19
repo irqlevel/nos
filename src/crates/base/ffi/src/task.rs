@@ -10,7 +10,7 @@ unsafe extern "C" {
         name_len: usize,
         func: extern "C" fn(*mut u8),
         ctx: *mut u8,
-        affinity_mask: usize,
+        affinity_mask: *const u64,
     ) -> usize;
     pub fn kernel_task_wait(handle: usize);
     pub fn kernel_task_set_stopping(handle: usize);

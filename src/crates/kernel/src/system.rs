@@ -46,7 +46,7 @@ const ARCH: &str = "x86_64";
 #[cfg(target_arch = "aarch64")]
 const ARCH: &str = "aarch64";
 
-/// Tasks listed at most: a thousand is more than a machine of 64 CPUs runs.
+/// Maximum tasks per response. The complete flag tells the caller when this limit was reached.
 const MAX_TASKS: usize = 1024;
 /// Modules listed at most.
 const MAX_MODULES: usize = 64;
@@ -178,9 +178,9 @@ fn info(call: &mut Call) -> Status {
 fn cpus(call: &mut Call) -> Status {
     let mask = kcore::cpu::online_mask();
     let uptime_ns = kcore::time::boot_time_ns();
-    let mut idle = [0u64; 64];
+    let mut idle = [0u64; kcore::consts::MAX_CPUS];
     for (cpu, ns) in idle.iter_mut().enumerate() {
-        if mask & (1 << cpu) != 0 {
+        if mask.contains(cpu) {
             *ns = system::cpu_idle_ns(cpu as u32);
         }
     }
@@ -189,7 +189,7 @@ fn cpus(call: &mut Call) -> Status {
         w.field_uint("uptime_ns", uptime_ns);
         w.key("cpus");
         w.begin_list();
-        for (cpu, ns) in idle.iter().enumerate().filter(|(cpu, _)| mask & (1 << cpu) != 0) {
+        for (cpu, ns) in idle.iter().enumerate().filter(|(cpu, _)| mask.contains(*cpu)) {
             w.begin_object();
             w.field_uint("cpu", cpu as u64);
             w.field_uint("idle_ns", *ns);
@@ -228,8 +228,8 @@ fn memory(call: &mut Call) -> Status {
     })
 }
 
-/// Room for a node's CPUs as runs: 64 CPUs every other one, three bytes each.
-const CPU_RUNS_MAX: usize = 192;
+/// Room for three digits and a comma per CPU, including disjoint runs.
+const CPU_RUNS_MAX: usize = kcore::consts::MAX_CPUS * 4;
 /// Room for one distance and the space before it.
 const DISTANCE_BYTES: usize = 4;
 
@@ -253,7 +253,7 @@ fn numa(call: &mut Call) -> Status {
         if cpus.try_reserve(CPU_RUNS_MAX).is_err() || distances.try_reserve(DISTANCE_BYTES * count).is_err() {
             return call.refuse(Status::Busy, "no memory for the nodes", None);
         }
-        let _ = kcore::cpu::write_runs(&mut cpus, info.cpus);
+        let _ = kcore::cpu::write_runs(&mut cpus, kcore::cpu::CpuSet(info.cpus));
         for to in 0..count {
             let _ = write!(distances, "{}{}", if to == 0 { "" } else { " " }, kcore::numa::distance(node, to));
         }
@@ -268,7 +268,7 @@ fn numa(call: &mut Call) -> Status {
             w.field_uint("node", *node as u64);
             w.field_uint("domain", info.domain);
             w.field_str("cpus", cpus);
-            w.field_uint("cpu_count", u64::from(info.cpus.count_ones()));
+            w.field_uint("cpu_count", u64::from(kcore::cpu::CpuSet(info.cpus).count_ones()));
             w.field_uint("memory_bytes", info.usable_bytes);
             w.field_uint("free_bytes", info.free_pages.saturating_mul(m.page_bytes));
             w.field_uint("zeroed_bytes", info.zeroed_pages.saturating_mul(m.page_bytes));

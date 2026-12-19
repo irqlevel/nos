@@ -31,8 +31,11 @@ pub fn cpu_node(cpu: u32) -> usize {
 
 /// The CPUs of node `node`, a bit each.
 #[inline]
-pub fn node_cpus(node: usize) -> u64 {
-    numa::kernel_numa_node_cpus(node)
+pub fn node_cpus(node: usize) -> crate::cpu::CpuSet {
+    let mut set = crate::cpu::CpuSet::EMPTY;
+    // The kernel fills exactly one set, including for a missing node.
+    unsafe { numa::kernel_numa_node_cpus(node, set.0.as_mut_ptr()) };
+    set
 }
 
 /// The distance from node `from` to node `to`: 10 a node's to itself, more

@@ -1638,12 +1638,12 @@ impl Vms {
 
     /// A running VM with a CPU on a host CPU in `mask`, if there is one, and
     /// that host CPU: what `hv off` will not turn the extension off under.
-    pub fn running_on(&self, mask: u64) -> Option<(u32, u32)> {
+    pub fn running_on(&self, mask: kcore::cpu::CpuSet) -> Option<(u32, u32)> {
         let table = self.table.lock();
         table.vms.iter()
             .filter(|vm| vm.shared.running())
             .find_map(|vm| vm.cpus.iter()
-                .find(|&&cpu| cpu < u64::BITS && mask & (1u64 << cpu) != 0)
+                .find(|&&cpu| mask.contains(cpu as usize))
                 .map(|&cpu| (vm.shared.id, cpu)))
     }
 
@@ -2284,7 +2284,7 @@ impl Vms {
             shared: shared.clone(), built, machine: machine.clone(), spec, runner, placement, hold: core_hold,
         };
         /* The start -- the guest in it -- goes with a spawn that fails. */
-        let task = kcore::task::spawn_on_with(&task_name, 1u64 << cpu, start, vcpu)
+        let task = kcore::task::spawn_on_with(&task_name, kcore::cpu::CpuSet::one(cpu as usize), start, vcpu)
             .ok_or_else(|| not_started(&"no task for it"))?;
 
         /* Its log from its first byte on: the ring has everything the guest

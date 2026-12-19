@@ -12,7 +12,7 @@
 pub struct NumaNode {
     pub domain: u64,
     /// A bit each, by index.
-    pub cpus: u64,
+    pub cpus: [u64; 4],
     pub usable_bytes: u64,
     pub free_pages: u64,
     pub zeroed_pages: u64,
@@ -22,7 +22,7 @@ pub struct NumaNode {
 }
 
 /* As many words as the C++'s RustNumaNode, which checks the same */
-const _: () = assert!(core::mem::size_of::<NumaNode>() == 7 * 8);
+const _: () = assert!(core::mem::size_of::<NumaNode>() == 10 * 8);
 
 unsafe extern "C" {
     /// Node `node` into `out`: 1, or 0 -- `out` zeroed -- for a node past
@@ -30,11 +30,11 @@ unsafe extern "C" {
     pub fn kernel_numa_node_info(node: usize, out: *mut NumaNode) -> i32;
     /// How many nodes: 1 on a machine of one.
     pub safe fn kernel_numa_node_count() -> usize;
-    /// The node of CPU `cpu` (its index; the APIC id on x86-64): 0 for a CPU
+    /// The node of CPU `cpu`: 0 for a CPU
     /// past the machine's, or the firmware placed nowhere.
     pub safe fn kernel_numa_cpu_node(cpu: usize) -> usize;
     /// The CPUs of node `node`, a bit each: 0 for a node past the machine's.
-    pub safe fn kernel_numa_node_cpus(node: usize) -> u64;
+    pub fn kernel_numa_node_cpus(node: usize, out: *mut u64);
     /// The distance from node `from` to node `to`, 10 a node's to itself as
     /// ACPI has it: 255 for a node past the machine's.
     pub safe fn kernel_numa_distance(from: usize, to: usize) -> u32;

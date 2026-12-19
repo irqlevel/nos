@@ -49,13 +49,13 @@ public:
     /* What the SLIT says of two domains with no way between them */
     static const u8 UNREACHABLE_DISTANCE = 0xFF;
 
-    /* What the SRAT says, entry by entry: a CPU, by its APIC id -- its index
-       in CpuTable on x86-64 -- in a proximity domain; a range of memory in
-       one. False for an entry not kept (an APIC id past MAX_CPUS, a range
+    /* One SRAT proximity domain entry for a logical CPU or memory range.
+       The ACPI reader translates hardware IDs before calling add_cpu.
+       False for an entry not kept (a missing CPU, a range
        empty or wrapping, more domains or ranges than kept), which the caller
        says; an entry past a table this kernel cannot keep whole makes the
        machine one node at seal(). Before seal() only. */
-    bool add_cpu(u32 domain, ulong apic_id);
+    bool add_cpu(u32 domain, ulong cpu);
     bool add_memory(u32 domain, ulong base, ulong len);
 
     /* The tables do not hold together -- one cut short, an entry of no
@@ -75,7 +75,7 @@ public:
     /* What was said, made the topology, once: `cpus` are the CPUs the MADT
        gave CpuTable, a bit each by index. A CPU the SRAT did not place is
        node 0's; so is memory no range of it covers. */
-    void seal(ulong cpus);
+    void seal(CpuSet cpus);
 
     bool is_sealed() const;
 
@@ -96,7 +96,7 @@ public:
     ulong get_phys_node(ulong phys) const;
 
     /* The CPUs of a node, a bit each by index */
-    ulong get_node_cpus(ulong node) const;
+    CpuSet get_node_cpus(ulong node) const;
 
     /* Distance from one node to another, as the SLIT gives it (or the
        defaults): the local one is 10 */
@@ -125,7 +125,7 @@ public:
 
     /* `cpus`, a bit each, as runs -- "0-11,24-35", "none" -- into buf, cut
        to fit len and ended with a NUL whatever it is */
-    static void format_cpus(ulong cpus, char* buf, size_t len);
+    static void format_cpus(CpuSet cpus, char* buf, size_t len);
 
 private:
     Numa();
@@ -141,7 +141,7 @@ private:
     bool add_domain(u32 domain);
     /* domain's place in domain_: there, after add_domain */
     ulong domain_place(u32 domain) const;
-    void make_one_node(ulong cpus, const char* reason);
+    void make_one_node(CpuSet cpus, const char* reason);
     /* The ranges sorted, a domain's touching ones merged: false where two
        domains' overlap */
     bool sort_ranges();
@@ -167,11 +167,11 @@ private:
 
     /* Each CPU's domain, as the SRAT said it, for those of cpu_said_ */
     u32 cpu_domain_[MAX_CPUS];
-    ulong cpu_said_;
+    CpuSet cpu_said_;
 
     /* From seal() on: each CPU's node, and each node's CPUs */
     u8 cpu_node_[MAX_CPUS];
-    ulong node_cpus_[MAX_NODES];
+    CpuSet node_cpus_[MAX_NODES];
 
     ulong node_count_;
 

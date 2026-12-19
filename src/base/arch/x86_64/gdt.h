@@ -1,5 +1,7 @@
 #pragma once
 
+#include <kernel/cpu_set.h>
+
 #include "gdt_descriptor.h"
 #include <lib/stdlib.h>
 
@@ -61,7 +63,7 @@ public:
 
     /* Must equal MAX_CPUS (static_assert in gdt.cpp); gdt.h cannot include
        cpu.h without an include cycle. */
-    static const ulong TSS_MAX_CPUS = 64;
+    static const ulong TSS_MAX_CPUS = kernel::MAX_CPUS;
 
 private:
     Gdt();

@@ -1434,7 +1434,7 @@ void swap_rings(TraceRing* fresh[MAX_CPUS], RingSet* set)
 bool make_rings(stdlib::Printer& con)
 {
     ulong chunks = ring_size_kib() / MIN_RING_KIB;
-    ulong running = CpuTable::get_instance().get_running_cpus();
+    CpuSet running = CpuTable::get_instance().get_running_cpus();
 
     void* memory = mm::alloc(sizeof(RingSet), TAG);
     if (memory == nullptr)
@@ -1452,7 +1452,7 @@ bool make_rings(stdlib::Printer& con)
     TraceRing* fresh[MAX_CPUS] = {};
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(running & (1UL << i)))
+        if (!running.contains(i))
             continue;
         if (!set->ring[i].init(chunks, TAG))
         {
@@ -3237,7 +3237,7 @@ bool window_args(char words[WORDS_MAX][WORD_LEN], ulong n, WindowArgs& out, bool
         if (stdlib::mem_cmp(words[w], "cpu=", CPU_PREFIX_LEN) == 0)
         {
             if (!stdlib::parse_ulong(words[w] + CPU_PREFIX_LEN, value) || value >= MAX_CPUS
-                || (CpuTable::get_instance().get_running_cpus() & (1UL << value)) == 0)
+                || !CpuTable::get_instance().get_running_cpus().contains(value))
             {
                 con.printf("trace: no running cpu %s\n", words[w] + CPU_PREFIX_LEN);
                 return false;
@@ -3596,7 +3596,7 @@ void command(const char* args, stdlib::Printer& con)
         {
             if (n > 2 || stdlib::mem_cmp(words[1], "cpu=", CPU_PREFIX_LEN) != 0
                 || !stdlib::parse_ulong(words[1] + CPU_PREFIX_LEN, cpu) || cpu >= MAX_CPUS
-                || (CpuTable::get_instance().get_running_cpus() & (1UL << cpu)) == 0)
+                || !CpuTable::get_instance().get_running_cpus().contains(cpu))
             {
                 con.printf("usage: trace bench [cpu=N], N a running cpu\n");
                 return;

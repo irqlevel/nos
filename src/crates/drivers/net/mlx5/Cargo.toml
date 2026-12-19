@@ -1,0 +1,12 @@
+[package]
+name = "mlx5"
+version = "0.1.0"
+edition = "2021"
+
+license = "MIT"
+
+[lib]
+
+[dependencies]
+kcore = { path = "../../../base/kcore" }
+net = { path = "../../../layers/net" }

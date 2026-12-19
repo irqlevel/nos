@@ -54,7 +54,8 @@ distance under 10, is set aside for 10 and 20. A CPU the SRAT does not place
 is node 0's, and so is memory no range of it covers. arm64 boots from a
 device tree, which says nothing of nodes here: one node.
 
-`numa` in the shell says what was made of it -- Newton's, booted with
+The shell's `numa` command groups logical CPU numbers by node. This
+historical capture from Newton used the old APIC numbering, booted with
 `hugepages=16G`, half a minute after `boot: complete`, its free pages still
 being zeroed:
 
@@ -70,11 +71,12 @@ being zeroed:
        0   10   21
        1   21   10
 
-A CPU's number is its APIC id, and Haswell-EP numbers a socket's twelve
-cores 0-5 and 8-13: hence the gaps. The boot says the same in its log
-(`numa: node 0 (domain 0): CPUs 0-11,16-27 (24), 131072 MiB the firmware
-placed in 2 ranges`), and `mm: node N: ... MiB free` once the pages are
-spread.
+Haswell-EP numbers a socket's twelve cores 0–5 and 8–13, hence the gaps
+in this capture. The kernel now assigns CPU 0 to the boot processor and
+numbers the other CPUs consecutively in MADT order. It translates each
+SRAT APIC ID to the same index before building the node's CPU set. Use
+`lscpu` to see the mapping. The `numa` command shows the firmware's
+topology, including CPUs parked by `maxcpus`.
 
 ## The page allocator
 

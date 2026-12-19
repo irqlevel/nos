@@ -4,12 +4,10 @@ extern ap_main
 global Start32
 global ap_start16
 
-; Must equal kernel::MAX_CPUS (kernel/cpu.h). Each CPU gets one CPU_STACK_SIZE
-; page of .trampolinedata to run on between the SIPI and the switch to its
-; real stack in kernel/main.cpp, so this directly sizes a low-memory
-; reservation: 64 CPUs put the end of .trampolinedata at 0x55000. The linker
-; script asserts it stays clear of the top of low memory.
-%define MAX_CPUS 64
+; The BSP keeps its own page. CpuTable::start_all starts APs one at a
+; time, waiting for STATE_RUNNING (on the AP's own stack) before the next
+; SIPI. A failed start aborts the sequence. Keep both pages in low memory.
+%define MAX_CPUS 256
 %define CPU_STACK_SIZE 4096
 
 ; Control-register bits touched by enable_paging (SDM Vol. 3, 2.5)
@@ -38,7 +36,7 @@ p2_high_table:
     resb 4 * 4096
 align 4096
 stack_bottom:
-    resb CPU_STACK_SIZE * MAX_CPUS
+    resb CPU_STACK_SIZE * 2
 stack_top:
 
 section .trampolinerodata
@@ -130,6 +128,8 @@ mbsig:
     lock xadd dword [stack_counter], eax
     cmp eax, MAX_CPUS
     jge .nostack
+    test eax, eax
+    setnz al
     mov ebx, CPU_STACK_SIZE
     mul ebx
     mov edx, stack_top

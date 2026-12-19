@@ -1,3 +1,4 @@
+#include <arch/x86_64/apic_map.h>
 #include "msix.h"
 
 #include "mmio.h"
@@ -269,7 +270,14 @@ u8 MsixTable::enable_vector(u16 index, InterruptHandler& handler)
     /* assign_msix takes the IrqBalance lock; it must complete before
        entry_lock_ is taken because balance() nests them the other way
        around (IrqBalance lock -> Retarget -> entry_lock_). */
-    u32 apic_id = (u32)IrqBalance::get_instance().assign_msix(this, index);
+    u32 apic_id = ApicMap::id(IrqBalance::get_instance().assign_msix(this, index));
+    if (apic_id >= 255)
+    {
+        IrqBalance::get_instance().remove_msix(this, index);
+        free_vector(vector);
+        klog(0, "MsixTable: no CPU addressable by MSI");
+        return 0;
+    }
     u32 addr_low = MSIX_ADDR_BASE | (apic_id << 12);
     u32 data = (u32)vector;
 

@@ -157,6 +157,20 @@ lock the control fails it (`a call waited behind one held on another
 mount`). The C++ `test_vfs` runs the same self-test over a ramfs before
 there are tasks, and that part says it is not tried there.
 
+## Many CPUs on KVM
+
+Run `python3 tests/many-cpus-test.py` on an x86-64 KVM host with 256 hardware
+threads and 6 GiB free for a guest. Build `nos.iso` first. The first boot
+has 96 processors on two NUMA nodes with a gap between APIC IDs 47 and 64.
+The second has 256 processors and exercises APIC ID 255 in x2APIC mode.
+The test checks every `lscpu` row against the virtual topology, the frame
+self-test on all running CPUs and scheduler probes on both sides of each
+64-bit word boundary. Each boot writes its own serial log. No guest disk
+or network is needed. To check for dropped boot messages, build
+`make nos-test.iso TEST_ISO_ARGS="disklog=on"` and pass
+`--iso nos-test.iso --disklog-tool scripts/disklog.py`. Each guest then
+gets a new temporary disk for its log.
+
 ## Smoke boots
 
 `./tests/smoke-test.sh` (x86-64) and `./tests/smoke-arm64.sh` (arm64)
@@ -167,6 +181,23 @@ build in Docker, boot the kernel headless and assert the serial markers
 `SMOKE_LOG` where the serial log goes. The arm64 one runs under TCG so that
 it runs anywhere, CI included; `SMOKE_HVF=1` runs it under HVF on Apple
 Silicon, about four times as fast.
+
+To test COM2 and x2APIC together, build
+`make nos-test.iso TEST_ISO_ARGS="serial=com2 x2apic=on"` and run
+
+```sh
+SMOKE_ISO=nos-test.iso SMOKE_EXTRA="-serial null" SMOKE_CPU=max,+x2apic \
+    SMOKE_MARKER="Lapic: x2APIC" tests/smoke-test.sh --skip-build
+```
+
+QEMU sends COM1 to the null backend, so the boot markers have to arrive
+through COM2.
+
+The `pagetable` host test also builds a sparse firmware map through
+2 TiB plus a 2 GiB hole. It walks the bootstrap and huge-pool entries
+on both sides of 512 GiB boundaries and runs the rollback with only
+three pages left for tables. The `heap` target checks the virtual
+address budget at 512, 1024 and 2048 GiB with the largest frame pool.
 
 Both smoke tests require `test_reap_exited: complete`. The BSP starts
 short tasks on its own CPU and checks that the scheduler releases its
@@ -1253,6 +1284,19 @@ bits, the four-lane indirection table, hash fields and MSI-X mapping against
 Intel's published layout. The X552 has no emulator: the RX/TX path, both ports,
 static IPv4, ARP, SSH, `net lanes`, TCP/UDP throughput, reboot and link-loss
 recovery are the manual hardware checklist on the `15ac` server.
+
+### `mlx5-test.py` -- ConnectX-6 Lx command and queue formats
+
+The host gate checks the MT2894 command headers, mailbox and entry
+signatures, inline and DMA send segments, completion ownership across
+wrap, and the difference between a refused and a timed-out command.
+A simulated port also checks that a failed poller start tears down the
+data path before the HCA and never publishes a NIC, and that a refused
+registration quiesces the port.
+The hardware gate uses the two physical functions on a ConnectX-6 Lx
+(`15b3:101f`). Check each permanent MAC and link, ARP to the gateway,
+a remote SSH command over static IPv4 and a reboot to the original OS.
+This driver polls one receive and one send queue per port.
 
 ### `mlx4-test.py` -- ConnectX-3's formats and steering tables
 

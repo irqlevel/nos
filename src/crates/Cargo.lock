@@ -607,6 +607,7 @@ dependencies = [
  "mgmt",
  "mgmtwire",
  "mlx4",
+ "mlx5",
  "net",
  "nvme",
  "r8125",
@@ -682,6 +683,14 @@ dependencies = [
 
 [[package]]
 name = "mlx4"
+version = "0.1.0"
+dependencies = [
+ "kcore",
+ "net",
+]
+
+[[package]]
+name = "mlx5"
 version = "0.1.0"
 dependencies = [
  "kcore",

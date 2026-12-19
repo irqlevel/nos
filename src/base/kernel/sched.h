@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cpu_set.h"
+
 #include "spin_lock.h"
 #include "task.h"
 
@@ -450,7 +452,7 @@ enum class AffinityResult
    when it wakes, until that decision, which comes at once. Any task but
    one bound to its CPU -- a guest's vCPU, a disk's task, the shell -- and
    any mask with a CPU that runs. From task context. */
-AffinityResult set_task_affinity(Task* task, ulong mask);
+AffinityResult set_task_affinity(Task* task, CpuSet mask);
 
 /* The CPU whose queue `task` is on -- where it runs, waits, or sleeps --
    into `cpu`: false for one on none, not started or exited */

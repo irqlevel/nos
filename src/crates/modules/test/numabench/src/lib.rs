@@ -197,7 +197,7 @@ fn read(work: Arc<Work>) {
 /// A CPU running of node `node`, its last: None for a node of memory alone
 fn cpu_of(node: usize) -> Option<u32> {
     let cpus = kcore::numa::node_cpus(node) & kcore::cpu::online_mask();
-    (cpus != 0).then(|| 63 - cpus.leading_zeros())
+    cpus.iter().next_back()
 }
 
 fn parse(args: &str) -> Result<(usize, u64), String> {
@@ -225,7 +225,7 @@ fn parse(args: &str) -> Result<(usize, u64), String> {
 
 /// A task bound to `cpu` on `work`, waited for
 fn on(name: &str, cpu: u32, work: &Arc<Work>, entry: fn(Arc<Work>)) -> Result<(), String> {
-    match kcore::task::spawn_on_with(name, 1u64 << cpu, work.clone(), entry) {
+    match kcore::task::spawn_on_with(name, kcore::cpu::CpuSet::one(cpu as usize), work.clone(), entry) {
         /* Dropping the handle waits for the task */
         Some(task) => {
             drop(task);

@@ -16,7 +16,7 @@ struct Start<C> {
 /// the kernel has no task to give; the box of the start is the heap's, a
 /// failure of which panics as every infallible allocation does.
 fn spawn_owned<C: Send + 'static>(
-    name: &str, affinity: Option<u64>, ctx: C, entry: fn(C),
+    name: &str, affinity: Option<crate::cpu::CpuSet>, ctx: C, entry: fn(C),
 ) -> Option<TaskHandle> {
     extern "C" fn trampoline<C>(raw: *mut u8) {
         /* Made below and handed over exactly once: to this task. */
@@ -30,7 +30,7 @@ fn spawn_owned<C: Send + 'static>(
         match affinity {
             None => task::kernel_task_spawn(name.as_ptr(), name.len(), trampoline::<C>, raw),
             Some(mask) => task::kernel_task_spawn_on(
-                name.as_ptr(), name.len(), trampoline::<C>, raw, mask as usize),
+                name.as_ptr(), name.len(), trampoline::<C>, raw, mask.0.as_ptr()),
         }
     };
     if h == 0 {
@@ -46,6 +46,16 @@ pub struct TaskHandle {
 }
 
 impl TaskHandle {
+    /// Give up the caller's reference without waiting. For permanent
+    /// kernel workers started before the scheduler can run them.
+    pub fn detach(mut self) {
+        let handle = core::mem::take(&mut self.handle);
+        // SAFETY: this is the reference returned by a successful spawn.
+        // TaskQueue::insert takes its own reference until reap_exited.
+        // Clearing the handle also prevents Drop from releasing it again.
+        unsafe { task::kernel_task_put(handle) };
+    }
+
     pub fn wait(&self) {
         unsafe {
             task::kernel_task_wait(self.handle);
@@ -145,7 +155,7 @@ pub fn spawn_with<C: Send + 'static>(name: &str, ctx: C, entry: fn(C)) -> Option
 
 /// As `spawn_with`, bound to the CPUs `affinity_mask` names.
 pub fn spawn_on_with<C: Send + 'static>(
-    name: &str, affinity_mask: u64, ctx: C, entry: fn(C),
+    name: &str, affinity_mask: crate::cpu::CpuSet, ctx: C, entry: fn(C),
 ) -> Option<TaskHandle> {
     spawn_owned(name, Some(affinity_mask), ctx, entry)
 }

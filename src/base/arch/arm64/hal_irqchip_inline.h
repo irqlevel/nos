@@ -16,6 +16,14 @@ constexpr u8 IPI_VECTOR = 1;
 /* No posted interrupts here: a vCPU's notification is the IPI. */
 constexpr u8 POSTED_VECTOR = IPI_VECTOR;
 
+/* Device topology for a logical CPU. The scheduler, GS or TPIDR_EL1,
+   and all HAL IPI entry points use the logical index. */
+static inline u32 cpu_topology_id(u32 cpu)
+{
+    return cpu;
+}
+
+/* This HAL entry returns the current logical index on both architectures. */
 static inline __attribute__((always_inline)) ulong get_current_cpu_hw_id()
 {
     /* Per-CPU index cached in TPIDR_EL1 at CPU startup (boot.S), so this is

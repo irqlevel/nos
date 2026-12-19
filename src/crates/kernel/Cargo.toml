@@ -37,6 +37,7 @@ e1000e = { path = "../drivers/net/e1000e" }
 igb = { path = "../drivers/net/igb" }
 ixgbe = { path = "../drivers/net/ixgbe" }
 mlx4 = { path = "../drivers/net/mlx4" }
+mlx5 = { path = "../drivers/net/mlx5" }
 # For the sha256 shell command; the same crate the TLS client hashes with.
 # force-soft for the same reason .cargo/config.toml forces the other
 # RustCrypto crates onto their software backends: sha2 would otherwise pick

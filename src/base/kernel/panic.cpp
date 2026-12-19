@@ -212,7 +212,7 @@ void Panicker::collect_remote_stacks()
        an atomic. */
     auto& table = CpuTable::get_instance();
     ulong self = table.get_current_cpu().get_index();
-    ulong mask = table.get_running_cpus_no_lock();
+    CpuSet mask = table.get_running_cpus_no_lock();
 
     for (ulong i = 0; i < REMOTE_CPU_COUNT; i++)
         remote_done_[i].set(0);
@@ -220,11 +220,11 @@ void Panicker::collect_remote_stacks()
     collector_cpu_.set((long)self);
     collecting_.set(1);
 
-    ulong asked = 0;
-    ulong parked = 0;
+    CpuSet asked;
+    CpuSet parked;
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (!(mask & (1UL << i)) || i == self)
+        if (!mask.contains(i) || i == self)
             continue;
 
         /* Stopped for good in the halt path (Cpu::park): it has nothing to
@@ -232,11 +232,11 @@ void Panicker::collect_remote_stacks()
            report says so in a line. */
         if (table.get_cpu(i).is_parked())
         {
-            parked |= (1UL << i);
+            parked |= (CpuSet::one(i));
             continue;
         }
 
-        asked |= (1UL << i);
+        asked |= (CpuSet::one(i));
         hal::send_nmi_ipi(i);
     }
 
@@ -245,11 +245,11 @@ void Panicker::collect_remote_stacks()
     static const ulong SPIN_BUDGET = 20000000;
     for (ulong spin = 0; spin < SPIN_BUDGET; spin++)
     {
-        ulong done = 0;
+        CpuSet done;
         for (ulong i = 0; i < MAX_CPUS; i++)
         {
-            if ((asked & (1UL << i)) && remote_done_[i].get() == 2)
-                done |= (1UL << i);
+            if (asked.contains(i) && remote_done_[i].get() == 2)
+                done |= (CpuSet::one(i));
         }
 
         if (done == asked)
@@ -263,14 +263,14 @@ void Panicker::collect_remote_stacks()
     char buf[64];
     for (ulong i = 0; i < MAX_CPUS; i++)
     {
-        if (parked & (1UL << i))
+        if (parked.contains(i))
         {
             stdlib::sn_printf(buf, sizeof(buf), "Cpu %lu parked\n", i);
             print_output(buf);
             continue;
         }
 
-        if (!(asked & (1UL << i)))
+        if (!asked.contains(i))
             continue;
 
         if (remote_done_[i].get() != 2)

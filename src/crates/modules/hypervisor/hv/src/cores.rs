@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use hv::place::{self, Cores as Policy, Placement, Refused, Taken};
 use hv::Machine;
 use kcore::consts::MAX_CPUS;
+use kcore::cpu::CpuSet;
 use kcore::sync::Mutex;
 
 use crate::disk::Holder;
@@ -25,8 +26,8 @@ use crate::disk::Holder;
 #[derive(Clone, Copy)]
 struct Holding {
     id: u64,
-    vcpus: u64,
-    disk: u64,
+    vcpus: CpuSet,
+    disk: CpuSet,
     holder: Option<Holder>,
 }
 
@@ -72,9 +73,9 @@ impl Hold {
     }
 }
 
-/// The CPU `cpu`'s bit, 0 past a mask's 64.
-fn bit(cpu: u32) -> u64 {
-    1u64.checked_shl(cpu).unwrap_or(0)
+/// The CPU `cpu`'s bit, empty past the mask.
+fn bit(cpu: u32) -> CpuSet {
+    CpuSet::one(cpu as usize)
 }
 
 impl Cores {
@@ -108,11 +109,11 @@ impl Cores {
         let mut online = kcore::cpu::online_mask();
         if let Some(node) = node {
             let cpus = kcore::numa::node_cpus(node);
-            if let Some(cpu) = wanted.filter(|&cpu| cpus & bit(cpu) == 0) {
+            if let Some(cpu) = wanted.filter(|&cpu| (cpus & bit(cpu)).is_empty()) {
                 return Err(alloc::format!("cpu {} is node {}'s, not node {}'s", cpu, kcore::numa::cpu_node(cpu),
                                           node));
             }
-            if enabled & cpus == 0 {
+            if (enabled & cpus).is_empty() {
                 return Err(alloc::format!("the extension is on for no cpu of node {} -- hv on there first", node));
             }
             enabled &= cpus;
@@ -124,7 +125,7 @@ impl Cores {
         for h in &holds.list {
             taken.cpus |= h.vcpus | h.disk;
             for (cpu, load) in taken.load.iter_mut().enumerate() {
-                if h.vcpus & bit(cpu as u32) != 0 {
+                if !(h.vcpus & bit(cpu as u32)).is_empty() {
                     *load += 1;
                 }
             }
@@ -138,8 +139,8 @@ impl Cores {
         })?;
         let id = holds.next;
         holds.next += 1;
-        let vcpus = p.vcpus.iter().fold(0u64, |m, &cpu| m | bit(cpu));
-        holds.list.push(Holding { id, vcpus, disk: if disks { bit(p.disk) } else { 0 }, holder });
+        let vcpus = p.vcpus.iter().fold(CpuSet::EMPTY, |m, &cpu| m | bit(cpu));
+        holds.list.push(Holding { id, vcpus, disk: if disks { bit(p.disk) } else { CpuSet::EMPTY }, holder });
         drop(holds);
         Ok((p, Hold { inner: self.inner.clone(), id }))
     }
@@ -175,13 +176,13 @@ impl Cores {
             };
             let mut first = true;
             for cpu in 0..MAX_CPUS as u32 {
-                if h.vcpus & bit(cpu) != 0 {
+                if !(h.vcpus & bit(cpu)).is_empty() {
                     let _ = write!(out, "{}{}", if first { " " } else { "," }, cpu);
                     first = false;
                 }
             }
             for cpu in 0..MAX_CPUS as u32 {
-                if h.disk & bit(cpu) != 0 {
+                if !(h.disk & bit(cpu)).is_empty() {
                     let _ = write!(out, ", disks on cpu {}", cpu);
                 }
             }

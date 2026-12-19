@@ -1,5 +1,7 @@
 #pragma once
 
+#include <kernel/cpu_set.h>
+
 #include <lib/stdlib.h>
 #include <hal/context.h>
 #include "atomic.h"
@@ -53,7 +55,7 @@ private:
 
     /* Kept in step with kernel::MAX_CPUS by a static_assert in panic.cpp;
        including cpu.h here would be circular. */
-    static const size_t REMOTE_CPU_COUNT = 64;
+    static const size_t REMOTE_CPU_COUNT = kernel::MAX_CPUS;
 
     Panicker();
     virtual ~Panicker();

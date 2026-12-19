@@ -927,7 +927,7 @@ pub fn run_cpus<H: Host + Send + Sync + 'static>(
             guest: guest.clone(), cpu: ap, machine: machine.clone(), host: host.clone(), deadline,
             tally: tally.clone(),
         };
-        match kcore::task::spawn_on_with(&task_name, 1u64 << host_cpu, run, ap_task::<H>) {
+        match kcore::task::spawn_on_with(&task_name, kcore::cpu::CpuSet::one(host_cpu as usize), run, ap_task::<H>) {
             Some(task) => tasks.push(task),
             None => {
                 failed = Some(index);

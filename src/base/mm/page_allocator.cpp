@@ -182,27 +182,42 @@ PageAllocatorImpl::PageAllocatorImpl()
 {
 }
 
+/* Keep the general heap's usual size, but budget VA for *all* the
+   classes that take it, including large DMA. Leave the final, aligned
+   large-map window intact. Check this before installing any mappings. */
+ulong PageAllocatorImpl::class_bytes(ulong start, ulong free_pages, ulong frame_bytes)
+{
+    static constexpr ulong LARGE_BLOCK = PageTable::MAX_LARGE_MAP_PAGES * consts::PAGE_SIZE;
+    static constexpr ulong LIMIT = PageTable::IMAGE_WINDOW_END - LARGE_BLOCK_COUNT * LARGE_BLOCK;
+    static_assert(LIMIT % LARGE_BLOCK == 0, "room to round the last window up");
+    if (start >= LIMIT || frame_bytes >= LIMIT - start || free_pages > BuiltinPageTable::PHYS_LIMIT / consts::PAGE_SIZE)
+        return 0;
+
+    const ulong room = (LIMIT - start - frame_bytes) / (PAGE_LOG_LIMIT + LARGE_DMA_LOGS);
+    /* One block for alignment, one for the bitmap, one for the caller. */
+    const ulong minimum = 3 * PageTable::MAX_DMA_CONTIGUOUS_PAGES * consts::PAGE_SIZE;
+    if (room < minimum)
+        return 0;
+    const ulong heap_bytes = ((7 * free_pages) / 10) * consts::PAGE_SIZE;
+    return stdlib::min(room, stdlib::max(heap_bytes / PAGE_LOG_LIMIT, minimum));
+}
+
 bool PageAllocatorImpl::setup()
 {
     auto& pt = PageTable::get_instance();
-    ulong free_pages_count = pt.get_free_pages_count();
+    const ulong free_pages_count = pt.get_free_pages_count();
     if (free_pages_count == 0)
         return false;
 
-    /* Only the bitmap needs backing up front. After a large hugepage
-       reservation, sizing VA solely from free RAM can exhaust the 4 KiB
-       class at netpool startup or leave no usable large DMA block. Budget
-       one block for alignment, one for the bitmap and one for the caller
-       even in the largest class. */
-    const ulong min_class_bytes = 3 * PageTable::MAX_DMA_CONTIGUOUS_PAGES * consts::PAGE_SIZE;
-    const ulong heap_bytes = ((7 * free_pages_count) / 10) * consts::PAGE_SIZE;
-    const ulong size_per_balloc = stdlib::max(heap_bytes / stdlib::array_size(fixed_pg_alloc_), min_class_bytes);
     const ulong start_address = pt.get_va_end();
-    /* Each requested network frame occupies a one-page heap block for
-       the lifetime of the kernel. Leave the usual window for other users
-       of that class even on a small machine. Only the bitmap costs RAM
-       here. Parameters bounds the extra window at 65536 pages. */
+    /* The 4 KiB class also holds the permanent network frame pool. */
     const ulong frame_bytes = Parameters::get_instance().get_net_frame_count() * consts::PAGE_SIZE;
+    const ulong size_per_balloc = class_bytes(start_address, free_pages_count, frame_bytes);
+    if (size_per_balloc == 0)
+    {
+        klog(0, "mm: no space for heap and DMA windows at 0x%lX (%lu pages free)", start_address, free_pages_count);
+        return false;
+    }
     const ulong end_address = start_address + frame_bytes + size_per_balloc * stdlib::array_size(fixed_pg_alloc_);
 
     klog(0, "setup 0x%p start 0x%lX end 0x%lX free pages %lu", this, start_address, end_address, free_pages_count);
@@ -237,18 +252,7 @@ bool PageAllocatorImpl::setup()
     const ulong large_start = stdlib::round_up(large_dma_end, large_block);
     const ulong large_end = large_start + LARGE_BLOCK_COUNT * large_block;
 
-    /* All of it inside the image's top-level entry: the windows mapped by
-       address rather than handed out here -- MMIO's, the huge pool's -- are
-       entries of their own above it, and ranges that reached one would be
-       the heap and a device given the same addresses again. Seven tenths of
-       512 GiB of RAM fit; more is a machine this layout was not made for,
-       said rather than booted. */
-    if (large_end > PageTable::IMAGE_ENTRY_END)
-    {
-        klog(0, "setup 0x%p: the ranges end at 0x%lX, past the image's top-level entry at 0x%lX", this, large_end,
-            PageTable::IMAGE_ENTRY_END);
-        return false;
-    }
+    BUG_ON(large_end > PageTable::IMAGE_WINDOW_END);
 
     if (!large_pg_alloc_.setup(large_start, large_end, PageTable::MAX_LARGE_MAP_PAGES))
     {

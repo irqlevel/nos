@@ -31,24 +31,6 @@ void Watchdog::ListLock::unlock_irq_restore(ulong flags)
     preempt_irq_restore(flags);
 }
 
-namespace
-{
-
-/* Kernighan: one iteration per set bit, so at most the CPU count. Called once
-   per walk, not per lock. */
-ulong pop_count(ulong value)
-{
-    ulong count = 0;
-    while (value != 0)
-    {
-        value &= value - 1;
-        count++;
-    }
-    return count;
-}
-
-}
-
 Watchdog::Watchdog() = default;
 
 Watchdog::~Watchdog() = default;
@@ -89,25 +71,24 @@ void Watchdog::check()
     ulong stride = 1;
 
     auto& table = CpuTable::get_instance();
-    ulong mask = table.get_running_cpus_no_lock();
+    CpuSet mask = table.get_running_cpus_no_lock();
     ulong index = table.get_current_cpu().get_index();
 
-    if (index < MAX_CPUS && (mask & (1UL << index)) != 0)
+    if (index < MAX_CPUS && mask.contains(index))
     {
-        /* Rank among the running CPUs rather than the index itself: on x86
-           the index is the APIC ID, which a hybrid part leaves full of holes
-           (0,1,8,9,...,62 for twenty threads). Ranks are dense, so every
-           bucket falls to exactly one CPU. */
-        stride = pop_count(mask);
-        const ulong rank = pop_count(mask & ((1UL << index) - 1));
+        /* A CPU can start before one with a lower logical index. Use
+           ranks in the running set so every bucket has an owner. */
+        stride = mask.count();
+        const ulong rank = mask.count(index);
         /* The same tick's number on every CPU -- the clock's, not a count of
            this CPU's own ticks -- so that at any one tick the CPUs' slices
            are still all different */
         first = (rank + get_boot_time().get_value() / ROTATE_NS) % stride;
 
-        Atomic& seen = slice_mask_[index];
-        if ((ulong)seen.get_relaxed() != mask)
-            seen.set_relaxed((long)mask);
+        Atomic& seen = slice_[index];
+        const ulong slice = (rank << 32) | stride;
+        if ((ulong)seen.get_relaxed() != slice)
+            seen.set_relaxed((long)slice);
     }
 
     /* Once per walk. This used to be incremented for every lock examined --
@@ -223,11 +204,11 @@ void Watchdog::dump(stdlib::Printer& printer)
        never noticed. */
     for (ulong i = 0; i < SLICE_CPUS; i++)
     {
-        const ulong mask = (ulong)slice_mask_[i].get_relaxed();
+        const ulong mask = (ulong)slice_[i].get_relaxed();
         if (mask == 0)
             continue;
-        const ulong stride = pop_count(mask);
-        const ulong rank = pop_count(mask & ((1UL << i) - 1));
+        const ulong stride = mask & 0xFFFFFFFFUL;
+        const ulong rank = mask >> 32;
         const ulong buckets = (stdlib::array_size(spin_lock_list_) - rank + stride - 1) / stride;
         printer.printf("cpu %lu: %lu buckets, from %lu every %lu, moved on by one a tick\n", i,
             buckets, rank, stride);

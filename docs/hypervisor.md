@@ -724,9 +724,9 @@ finds the rest in the map. Its RAM
 must also end below what it is told a physical address is (CPUID
 0x80000008, the host's -- `policy::phys_bits`), or it could not reach it: a
 guest that would not fit there is refused rather than given RAM it cannot
-use. 512 GiB is the most RAM this kernel can take of a machine, so no guest
-is bigger than its host could be; what is refused below that is the host's
-memory, the kernel's reserve kept (a sixteenth of RAM, no less than 64 MiB).
+use. The 512 GiB limit applies to each guest. The host can use up to 2 TiB
+([Paging](paging.md)) and keeps a sixteenth of its RAM for the kernel,
+at least 64 MiB.
 
 Where its pages come from is the boot's to say. With no `hugepages=`, a
 guest's memory is frames taken a page at a time, as it always was, each a

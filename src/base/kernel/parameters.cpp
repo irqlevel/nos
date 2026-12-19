@@ -23,13 +23,15 @@ static const ulong NETCONSOLE_TAIL_KB_MAX = 1024;
    past that it is a typo, not a machine. Either is cut down at boot to what
    the machine can spare (PageTable::reserve_huge_pool). */
 static const ulong HUGE_POOL_PERCENT_MAX = 100;
-static const ulong HUGE_POOL_MAX_GIB = 512;
+static const ulong HUGE_POOL_MAX_GIB = consts::MAX_RAM_GIB;
 static const ulong PERCENT_WHOLE = 100;
 /* "1024G" and a NUL: the longest value worth reading. */
 static const size_t HUGE_POOL_VALUE_MAX = 16;
 
 Parameters::Parameters()
     : trace_vga_(false)
+    , com2_(false)
+    , x2apic_(false)
     , panic_vga_(false)
     , panic_reset_secs_(0)
     , smp_off_(false)
@@ -324,7 +326,7 @@ ulong Parameters::get_huge_pool_bytes(ulong total_bytes)
     if (huge_pool_percent_ != 0)
     {
         /* Both bounded -- the percent by HUGE_POOL_PERCENT_MAX, the machine by
-           what one PDPT maps -- so the product cannot wrap. */
+           the bootstrap map -- so the product cannot wrap. */
         return total_bytes * huge_pool_percent_ / PERCENT_WHOLE;
     }
     return huge_pool_bytes_;
@@ -643,6 +645,24 @@ bool Parameters::parse_parameter(const char *cmdline, size_t start, size_t end)
         {
             klog(0, "Invalid maxcpus %s", value);
         }
+    }
+    else if (stdlib::str_cmp(key, "serial") == 0)
+    {
+        if (stdlib::str_cmp(value, "com2") == 0)
+            com2_ = true;
+        else if (stdlib::str_cmp(value, "com1") == 0)
+            com2_ = false;
+        else
+            klog(0, "Invalid serial %s, expected com1 or com2", value);
+    }
+    else if (stdlib::str_cmp(key, "x2apic") == 0)
+    {
+        if (stdlib::str_cmp(value, "on") == 0)
+            x2apic_ = true;
+        else if (stdlib::str_cmp(value, "auto") == 0)
+            x2apic_ = false;
+        else
+            klog(0, "Invalid x2apic %s, expected auto or on", value);
     }
     else if (stdlib::str_cmp(key, "console") == 0)
     {
