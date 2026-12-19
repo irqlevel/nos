@@ -10,6 +10,7 @@ numbers are the CPUs' -- the handshake, and MB/s each way per cipher suite
     tests/tlsbench.py                     x86-64: KVM where the host has it, TCG otherwise
     tests/tlsbench.py --arch aarch64      arm64: HVF on an Apple Silicon Mac, TCG otherwise
     tests/tlsbench.py --mb 64 --suite chacha --cpus 2
+    tests/tlsbench.py --network --cpus 4  check raw TCP and worker placement through QEMU
 
 Run on the servers under KVM -- nos as a guest, nothing rebooted -- it says
 what their cores give a TLS session with no SSE; under TCG it says nothing
@@ -22,6 +23,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -89,9 +91,62 @@ def argv_arm64(image, log, cpus, accel):
         "-serial", "file:" + log, "-display", "none"]
 
 
+def network(args, accel):
+    """Use a loopback peer to check the four paths on the same connection size."""
+    modes = ["auto", "caller", "any", str(args.cpus - 1)]
+    with tempfile.TemporaryDirectory(prefix="nos-tlsbench-net-") as tmp, socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        port = sock.getsockname()[1]
+        run = f"tlsbench raw connect=10.0.2.2 nic=eth0 port={port} mb=1"
+        rc = ["insmod /tlsbench.ko", run + " cpu=invalid"]
+        rc += [run if m == "auto" else f"{run} cpu={m}" for m in modes]
+        rc += ["rmmod tlsbench", "poweroff"]
+        log = os.path.join(tmp, "serial.log")
+        image = rootfs(tmp, args.arch, rc)
+        build = argv_x86 if args.arch == "x86_64" else argv_arm64
+        nic = "virtio-net-pci" if args.arch == "x86_64" else "virtio-net-device"
+        argv = build(image, log, args.cpus, accel) + ["-netdev", "user,id=n0", "-device", nic + ",netdev=n0"]
+        p = subprocess.Popen(argv, cwd=ROOT, stdout=subprocess.DEVNULL)
+        try:
+            sock.settimeout(min(args.timeout, 120))
+            for mode in modes:
+                peer, _ = sock.accept()
+                with peer:
+                    peer.settimeout(30)
+                    left = 1 << 20
+                    while left:
+                        data = peer.recv(min(65536, left))
+                        if not data or data != b"Z" * len(data):
+                            raise RuntimeError(f"bad transfer in {mode}")
+                        left -= len(data)
+                    peer.sendall(b"Z" * (1 << 20))
+            p.wait(timeout=45)
+            with open(log, errors="replace") as f:
+                text = f.read()
+            samples = re.findall(r"rx_cpu=(\d+) rx_end=(\d+) app_cpu=(\d+) app_end=(\d+)", text)
+            if ("PANIC" in text or "cpu must be" not in text or "tlsbench unloaded" not in text
+                    or text.count("tlsbench: client sent 1 MB") != len(modes) or len(samples) != len(modes)):
+                raise RuntimeError("missing rate, CPU, validation or unload")
+            for mode, sample in zip(modes, samples):
+                if any(int(i) >= args.cpus for i in sample) or (mode.isdigit() and sample[2:] != (mode, mode)):
+                    raise RuntimeError((mode, sample))
+                print(f"PASS: cpu={mode} RX {sample[:2]} task {sample[2:]}")
+        except Exception:
+            if os.path.exists(log):
+                with open(log, errors="replace") as f:
+                    print(f.read()[-2500:])
+            raise
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], default="x86_64")
+    ap.add_argument("--network", action="store_true", help="test TCP worker placement with a loopback peer")
     ap.add_argument("--mb", type=int, default=16)
     ap.add_argument("--suite", choices=["all", "aes128", "aes256", "chacha"], default="all")
     ap.add_argument("--cpus", type=int, default=2)
@@ -107,6 +162,9 @@ def main():
         accel = "kvm"
     else:
         accel = "tcg"
+
+    if args.network:
+        return network(args, accel)
 
     cmd = "tlsbench mb=%d suite=%s" % (args.mb, args.suite)
     rc = ["insmod /tlsbench.ko", cmd, "poweroff"]

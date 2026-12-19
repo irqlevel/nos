@@ -716,9 +716,10 @@ fn admit(shared: &Arc<Shared>, stream: TcpStream) {
         })
     });
 
-    let ctx = Box::into_raw(Box::new(SessionCtx { shared: shared.clone(), stream, id })) as *mut u8;
-    /* Named by its peer, the way `sshd` lists it */
-    match kcore::task::spawn_with_ctx(&format!("sshd/{}", peer), session_main, ctx) {
+    let ctx = SessionCtx { shared: shared.clone(), stream, id };
+    /* Keep a dedicated session near its TCP input. The listener and
+       separate command tasks keep their own placement. */
+    match kcore::task::spawn_near_with(&format!("sshd/{}", peer), ctx.stream.rx_cpu(), ctx, session_main) {
         Some(task) => {
             let task_id = task.id();
             /* The listener alone takes entries out, so the session's is
@@ -731,7 +732,6 @@ fn admit(shared: &Arc<Shared>, stream: TcpStream) {
             });
         }
         None => {
-            drop(unsafe { Box::from_raw(ctx as *mut SessionCtx) });
             shared.sessions.with(|v| v.retain(|s| s.id != id));
             kcore::klog!(0, "sshd: no task for a session from {}", peer);
         }
@@ -744,9 +744,8 @@ struct SessionCtx {
     id: u64,
 }
 
-extern "C" fn session_main(ctx: *mut u8) {
-    let ctx = unsafe { Box::from_raw(ctx as *mut SessionCtx) };
-    let SessionCtx { shared, stream, id } = *ctx;
+fn session_main(ctx: SessionCtx) {
+    let SessionCtx { shared, stream, id } = ctx;
     let peer = Peer(stream.peer());
     let started = boot_time_ns();
 

@@ -1,5 +1,7 @@
 use super::{rate, send_all, BenchWrite, ALPN, CHUNK, DEFAULT_MB, MAX_MB, MB, WAIT_MS};
 use alloc::string::String;
+use alloc::sync::Arc;
+use kcore::{cpu, task, sync::TryLock};
 use alloc::vec;
 use core::fmt::Write;
 use kcore::cmd::Output;
@@ -10,7 +12,7 @@ use tls::pinned::{Client, ClientStream, Fingerprint, Flush, Read, Recv, Server, 
 use zeroize::Zeroizing;
 
 const USAGE: &str = "tlsbench [mb=16] [raw] listen|connect=IP [id=/etc/ipc/tls/identity.pem] \
-                     [peer=64hex] [nic=eth3] [port=39241] [rto=20]";
+                     [peer=64hex] [nic=eth3] [port=39241] [rto=20] [cpu=auto|any|caller|N]";
 const DEFAULT_IDENTITY: &str = "/etc/ipc/tls/identity.pem";
 const DEFAULT_PORT: u16 = 39241;
 const DEFAULT_RTO_MS: u32 = 20;
@@ -63,6 +65,14 @@ impl NetStream {
         }
     }
 
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Self::Raw(s) => &s.tcp,
+            Self::Client(s) => &s.socket().0,
+            Self::Server(s) => &s.socket().0,
+        }
+    }
+
     fn close(self) {
         match self {
             Self::Raw(_) => {}
@@ -106,6 +116,7 @@ impl BenchWrite for NetStream {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Side {
     Listen,
     Connect(u32),
@@ -191,42 +202,95 @@ fn receive_all(stream: &mut NetStream, total: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn serve(mut stream: NetStream, total: u64, out: &mut Output) -> Result<(), String> {
-    let read_start = boot_time_ns();
-    receive_all(&mut stream, total)?;
-    let read_done = boot_time_ns();
-    let write_start = boot_time_ns();
-    if !send_all(&mut stream, total) {
-        return Err(String::from("the server's sending failed"));
-    }
-    let write_done = boot_time_ns();
-    stream.close();
-    let up = rate(total, read_done - read_start);
-    let down = rate(total, write_done - write_start);
-    let _ = writeln!(out, "tlsbench: server received {} MB at {}.{} MB/s, sent at {}.{} MB/s",
-                     total / MB, up.0, up.1, down.0, down.1);
-    Ok(())
+#[derive(Clone, Copy)]
+enum Placement {
+    Auto,
+    Any,
+    Caller,
+    On(usize),
 }
 
-fn connect(mut stream: NetStream, total: u64, out: &mut Output) -> Result<(), String> {
-    let write_start = boot_time_ns();
-    if !send_all(&mut stream, total) {
-        return Err(String::from("the client's sending failed"));
+struct Transfer {
+    side: Side,
+    tcp: TcpStream,
+    total: u64,
+    tls: Option<(web::x509::Identity, Fingerprint)>,
+}
+
+struct Sample {
+    rx_start: u64,
+    rx_done: u64,
+    tx_start: u64,
+    tx_done: u64,
+    app_cpu: u32,
+    app_end: u32,
+    rx_end: Option<u32>,
+}
+
+fn transfer(job: Transfer) -> Result<Sample, String> {
+    let Transfer { side, tcp, total, tls } = job;
+    let app_cpu = cpu::id();
+    let mut stream = match (side, tls) {
+        (_, None) => NetStream::raw(tcp),
+        (Side::Listen, Some((id, peer))) => server_session(&id, peer, tcp)?,
+        (Side::Connect(ip), Some((id, peer))) => client_session(&id, peer, tcp, ip)?,
+    };
+    let (rx_start, rx_done, tx_start, tx_done);
+    if matches!(side, Side::Listen) {
+        rx_start = boot_time_ns();
+        receive_all(&mut stream, total)?;
+        rx_done = boot_time_ns();
+        tx_start = boot_time_ns();
+        if !send_all(&mut stream, total) {
+            return Err(String::from("the server's sending failed"));
+        }
+        tx_done = boot_time_ns();
+    } else {
+        tx_start = boot_time_ns();
+        if !send_all(&mut stream, total) {
+            return Err(String::from("the client's sending failed"));
+        }
+        tx_done = boot_time_ns();
+        rx_start = boot_time_ns();
+        receive_all(&mut stream, total)?;
+        rx_done = boot_time_ns();
     }
-    let write_done = boot_time_ns();
-    let read_start = boot_time_ns();
-    receive_all(&mut stream, total)?;
-    let read_done = boot_time_ns();
+    let app_end = cpu::id();
+    let rx_end = stream.tcp().rx_cpu();
     stream.close();
-    let up = rate(total, write_done - write_start);
-    let down = rate(total, read_done - read_start);
-    let _ = writeln!(out, "tlsbench: client sent {} MB at {}.{} MB/s, received at {}.{} MB/s",
-                     total / MB, up.0, up.1, down.0, down.1);
-    Ok(())
+    Ok(Sample { rx_start, rx_done, tx_start, tx_done, app_cpu, app_end, rx_end })
+}
+
+// Keep the command output on its caller. The worker owns both the
+// connection and the transfer buffers, and joins before module return.
+type Reply = Arc<TryLock<Option<Result<Sample, String>>>>;
+
+fn worker((job, reply): (Transfer, Reply)) {
+    let result = transfer(job);
+    *reply.try_lock().expect("single writer before join") = Some(result);
+}
+
+fn measure(job: Transfer, placement: Placement, source: Option<u32>) -> Result<Sample, String> {
+    if matches!(placement, Placement::Caller) {
+        return transfer(job);
+    }
+    let reply: Reply = Arc::new(TryLock::new(None));
+    let ctx = (job, reply.clone());
+    let name = "tlsbench/io";
+    let task = match placement {
+        Placement::Auto => task::spawn_near_with(name, source, ctx, worker),
+        Placement::Any => task::spawn_with(name, ctx, worker),
+        Placement::On(i) => task::spawn_on_with(name, cpu::CpuSet::one(i), ctx, worker),
+        Placement::Caller => unreachable!(),
+    }.ok_or("cannot start transfer task")?;
+    drop(task);
+    let result = reply.try_lock().expect("worker joined").take();
+    result.ok_or("transfer task did not report")?
 }
 
 pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
     let mut side = None;
+    let mut placement = None;
     let mut raw = false;
     let mut mb = DEFAULT_MB;
     let mut identity_path = None;
@@ -244,6 +308,17 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
             if side.replace(Side::Connect(ip)).is_some() {
                 return Err(String::from(USAGE));
             }
+        } else if let Some(text) = word.strip_prefix("cpu=") {
+            if placement.is_some() {
+                return Err(String::from(USAGE));
+            }
+            placement = Some(match text {
+                "auto" => Placement::Auto,
+                "caller" => Placement::Caller,
+                "any" => Placement::Any,
+                _ => Placement::On(text.parse().ok().filter(|&i| cpu::online_mask().contains(i))
+                    .ok_or("cpu must be auto, caller, any or an online logical CPU")?),
+            });
         } else if word == "raw" {
             raw = true;
         } else if let Some(text) = word.strip_prefix("mb=") {
@@ -269,39 +344,39 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
     if raw && (identity_path.is_some() || peer.is_some()) {
         return Err(String::from("id and peer belong to a TLS run, not raw TCP"));
     }
-    let identity = if raw {
+    let tls = if raw {
         None
     } else {
+        let peer = peer.ok_or("peer=<the other host's fingerprint> is required for TLS")?;
         let path = identity_path.as_deref().unwrap_or(DEFAULT_IDENTITY);
-        Some(load_identity(path)?)
+        Some((load_identity(path)?, peer))
     };
-    if !raw && peer.is_none() {
-        return Err(String::from("peer=<the other host's fingerprint> is required for TLS"));
-    }
     let nic = Nic::find(&nic_name).ok_or_else(|| alloc::format!("no NIC {}", nic_name))?;
     let total = mb * MB;
-    match side {
+    let tcp = match side {
         Side::Listen => {
             let listener = TcpListener::bind_bulk(&nic, port, 1).map_err(|e| alloc::format!("listen: {:?}", e))?;
             let _ = writeln!(out, "tlsbench: {} listening on {}:{}, {} MB each way",
                              if raw { "raw TCP" } else { "TLS" }, nic_name, port, mb);
-            let tcp = listener.accept(WAIT_MS).ok_or("accept timed out")?;
-            drop(listener);
-            let tcp = prepare(tcp, rto_ms)?;
-            let stream = match identity {
-                Some(id) => server_session(&id, peer.expect("checked above"), tcp)?,
-                None => NetStream::raw(tcp),
-            };
-            serve(stream, total, out)
+            listener.accept(WAIT_MS).ok_or("accept timed out")?
         }
-        Side::Connect(ip) => {
-            let tcp = TcpStream::connect_bulk(&nic, ip, port).ok_or("connect failed")?;
-            let tcp = prepare(tcp, rto_ms)?;
-            let stream = match identity {
-                Some(id) => client_session(&id, peer.expect("checked above"), tcp, ip)?,
-                None => NetStream::raw(tcp),
-            };
-            connect(stream, total, out)
-        }
-    }
+        Side::Connect(ip) => TcpStream::connect_bulk(&nic, ip, port).ok_or("connect failed")?,
+    };
+    let tcp = prepare(tcp, rto_ms)?;
+    let source = tcp.rx_cpu();
+    let job = Transfer { side, tcp, total, tls };
+    let s = measure(job, placement.unwrap_or(Placement::Auto), source)?;
+    let rx = rate(total, s.rx_done - s.rx_start);
+    let tx = rate(total, s.tx_done - s.tx_start);
+    let _ = match side {
+        Side::Listen => writeln!(out, "tlsbench: server received {} MB at {}.{} MB/s, sent at {}.{} MB/s",
+            mb, rx.0, rx.1, tx.0, tx.1),
+        Side::Connect(_) => writeln!(out, "tlsbench: client sent {} MB at {}.{} MB/s, received at {}.{} MB/s",
+            mb, tx.0, tx.1, rx.0, rx.1),
+    };
+    let _ = writeln!(out, "tcp sample rx_start_ns={} rx_done_ns={} tx_start_ns={} tx_done_ns={}",
+        s.rx_start, s.rx_done, s.tx_start, s.tx_done);
+    let _ = writeln!(out, "rx_cpu={} rx_end={} app_cpu={} app_end={}",
+        source.map_or(-1, i64::from), s.rx_end.map_or(-1, i64::from), s.app_cpu, s.app_end);
+    Ok(())
 }

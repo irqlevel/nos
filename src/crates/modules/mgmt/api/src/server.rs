@@ -266,7 +266,7 @@ fn admit(shared: &Arc<Shared>, stream: TcpStream, nic: &str) -> Option<(u64, Tas
     }
     Counters::add(&shared.counters.accepted);
     let ctx = ConnCtx { shared: shared.clone(), stream, id };
-    match kcore::task::spawn_with("api/conn", ctx, super::http::conn_main) {
+    match kcore::task::spawn_near_with("api/conn", ctx.stream.rx_cpu(), ctx, super::http::conn_main) {
         Some(task) => Some((id, task)),
         None => {
             /* The context, and the connection in it, went with the failed

@@ -830,6 +830,17 @@ send and receive rates. `raw` measures exactly the same stream without a TLS
 session around it, separating TCP from the pinned session and from ipcnet's
 message framing.
 
+On the wire the default `cpu=auto` starts a transfer task with a soft
+preference for the CPU that received the handshake. `cpu=any` starts the
+same task with ordinary scheduling. `cpu=caller` runs on the task that
+issued the command. `cpu=N` restricts the transfer to one online logical
+CPU. None of these change the listener or the caller's CPU mask. Both
+ends report local start and end times in nanoseconds for each direction
+and logical CPUs at the start and end of the run. `rx_cpu` and `rx_end`
+are TCP samples, with -1 for no sample. `app_cpu` and `app_end` are the
+task's CPUs. The clocks belong to each host. Compare intervals on the
+same host. See [TCP placement](numa.md#tcp-placement).
+
 ## ipcnet
 
 `ipcnet` (`src/crates/modules/cluster/ipcnet`) is the message channel between hosts

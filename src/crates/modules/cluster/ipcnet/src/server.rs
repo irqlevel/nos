@@ -338,7 +338,12 @@ fn sleep_unless_stopped(shared: &Shared, peer: Option<&Peer>, ms: u64) {
 /// A connection's task started; None when it could not be, the context --
 /// and the connection in it -- gone with the failed spawn.
 fn spawn_link(ctx: LinkCtx) -> Option<TaskHandle> {
-    kcore::task::spawn_with("ipcnet/link", ctx, link_main)
+    let source = match &ctx.side {
+        Side::Accepted { stream, .. } => stream.rx_cpu(),
+        // An outbound task must exist before it can open its connection.
+        Side::Dial { .. } => None,
+    };
+    kcore::task::spawn_near_with("ipcnet/link", source, ctx, link_main)
 }
 
 /// The listener: bound with the peers' addresses as its allowlist, taking
