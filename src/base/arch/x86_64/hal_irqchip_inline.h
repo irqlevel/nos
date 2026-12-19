@@ -69,8 +69,8 @@ static inline __attribute__((always_inline)) ulong get_current_cpu_hw_id()
        path to be worth a segment register.
 
        Zero means this CPU has not published its slot yet, which is the window
-       between entering C++ and Lapic::enable(); the MMIO read is still
-       correct there, and is what the whole kernel used to do. */
+       between entering C++ and Lapic::enable(). Read the ID according
+       to this CPU's current APIC mode until then. */
     ulong biased;
     asm volatile("movq %%gs:0x0, %0" : "=r"(biased));
 

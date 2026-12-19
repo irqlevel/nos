@@ -194,6 +194,8 @@ private:
     } __attribute__((packed));
 
     static const u8 MADT_ENTRY_TYPE_LAPIC = 0;
+    static const u8 MADT_ENTRY_TYPE_X2APIC = 9;
+    static const u32 MADT_CPU_ENABLED = 1;
     static const u8 MADT_ENTRY_TYPE_IO_APIC = 1;
     static const u8 MADT_ENTRY_TYPE_INT_SRC_OVERRIDE = 2;
 
@@ -209,6 +211,15 @@ private:
         u8 acpi_process_id;
         u8 apic_id;
         u32 flags;
+    } __attribute__((packed));
+
+    /* ACPI 6.5, 5.2.12.12, after the two-byte entry header */
+    struct MadtX2ApicEntry
+    {
+        u16 reserved;
+        u32 apic_id;
+        u32 flags;
+        u32 acpi_uid;
     } __attribute__((packed));
 
     struct MadtIoApicEntry

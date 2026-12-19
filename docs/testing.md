@@ -168,6 +168,17 @@ build in Docker, boot the kernel headless and assert the serial markers
 it runs anywhere, CI included; `SMOKE_HVF=1` runs it under HVF on Apple
 Silicon, about four times as fast.
 
+To test COM2 and x2APIC together, build
+`make nos-test.iso TEST_ISO_ARGS="serial=com2 x2apic=on"` and run
+
+```sh
+SMOKE_ISO=nos-test.iso SMOKE_EXTRA="-serial null" SMOKE_CPU=max,+x2apic \
+    SMOKE_MARKER="Lapic: x2APIC" tests/smoke-test.sh --skip-build
+```
+
+QEMU sends COM1 to the null backend, so the boot markers have to arrive
+through COM2.
+
 Both smoke tests require `test_reap_exited: complete`. The BSP starts
 short tasks on its own CPU and checks that the scheduler releases its
 reference to each one while the BSP is still busy running the test.

@@ -14,13 +14,13 @@ public:
        spurious interrupt; its handler must NOT issue an EOI. */
     static const u8 SPURIOUS_VECTOR = 0xFF;
 
-    static void enable();
+    static void enable(bool bsp);
 
     static void eoi();
 
     static void eoi(u8 vector);
 
-    static u8 get_apic_id();
+    static u32 get_apic_id();
 
     static void send_init(u32 apic_id);
 
@@ -65,6 +65,12 @@ private:
     Lapic& operator=(const Lapic& other) = delete;
     Lapic& operator=(Lapic&& other) = delete;
 
+    static void send_icr(u32 apic_id, u32 command);
+    /* Selected once on the BSP before any AP runs. All CPUs use the
+       same mode from enable() on. */
+    static bool x2apic_;
+    static const u32 X2APIC_MSR = 0x800;
+    static const u32 X2APIC_DEST_SHIFT = 32;
     static u32 read_reg(ulong index);
     static void write_reg(ulong index, u32 value);
     static void* get_reg_base(ulong index);

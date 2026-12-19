@@ -355,11 +355,22 @@ std::vector<uint8_t> madt_body(fuzz::Input& in)
     std::vector<std::vector<uint8_t>> entries;
 
     /* The CPUs, some disabled, now and then with ids past MAX_CPUS or twice */
-    size_t cpus = in.chance(16) ? in.below(100) : in.range(1, 16);
+    const bool x2 = in.boolean();
+    size_t cpus = x2 && in.chance(16) ? 256 : (in.chance(16) ? in.below(100) : in.range(1, 16));
     for (size_t i = 0; i < cpus; i++)
     {
-        std::vector<uint8_t> e = {0, 8, static_cast<uint8_t>(i), static_cast<uint8_t>(in.chance(16) ? in.u8() : i)};
-        put(e, 4, in.chance(24) ? in.u32() & ~1u : 1, 4);
+        bool wide = in.chance(8) ? !x2 : x2;
+        uint32_t id = in.chance(16) ? in.value32() : static_cast<uint32_t>(i);
+        std::vector<uint8_t> e;
+        if (wide)
+        {
+            e = {9, 16, 0, 0};
+            put(e, 4, id, 4);
+            put(e, 12, i, 4);
+        }
+        else
+            e = {0, 8, static_cast<uint8_t>(i), static_cast<uint8_t>(id)};
+        put(e, wide ? 8 : 4, in.chance(24) ? in.u32() & ~1u : 1, 4);
         entries.push_back(e);
     }
 
@@ -396,8 +407,8 @@ std::vector<uint8_t> madt_body(fuzz::Input& in)
     }
 
     /* What this kernel does not read: NMIs, the local APIC's 64-bit
-       address, x2APICs, and kinds past those */
-    static const uint8_t OTHERS[][2] = {{4, 6}, {5, 12}, {9, 16}, {10, 12}, {11, 80}, {13, 16}, {0x7F, 2}};
+       address, and kinds past those */
+    static const uint8_t OTHERS[][2] = {{4, 6}, {5, 12}, {10, 12}, {11, 80}, {13, 16}, {0x7F, 2}};
     for (size_t n = in.below(4); n > 0; n--)
     {
         const auto& o = OTHERS[in.below(sizeof(OTHERS) / sizeof(OTHERS[0]))];
@@ -1105,12 +1116,13 @@ bool read_madt(u64 madt, u64 len, Expected& e)
         const uint8_t type = peek(p), l = peek(p + 1);
         if (l == 0)
             break;
-        if (type == 0)
+        if (type == 0 || type == 9)
         {
-            if (l < 8)
+            if (l < (type == 9 ? 16 : 8))
                 return false;
-            ulong id = peek(p + 3);
-            if ((read(p + 4, 4) & 1) && id < MAX_CPUS && std::find(e.cpus.begin(), e.cpus.end(), id) == e.cpus.end())
+            ulong id = type == 9 ? read(p + 4, 4) : peek(p + 3);
+            bool enabled = read(p + (type == 9 ? 8 : 4), 4) & 1;
+            if (enabled && id < MAX_CPUS && std::find(e.cpus.begin(), e.cpus.end(), id) == e.cpus.end())
                 e.cpus.push_back(id);
         }
         else if (type == 1)

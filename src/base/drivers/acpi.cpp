@@ -478,22 +478,31 @@ stdlib::Error Acpi::parse_madt()
         switch (entry->type)
         {
         case MADT_ENTRY_TYPE_LAPIC:
+        case MADT_ENTRY_TYPE_X2APIC:
         {
-            if (entry->length < sizeof(MadtLapicEntry) + sizeof(*entry))
-                return make_error(stdlib::Error::INVALID_VALUE);
-            MadtLapicEntry* lapic_entry = reinterpret_cast<MadtLapicEntry*>(entry + 1);
-
-            klog(ACPI_LL, "Acpi: MADT lapic procId %lu apic_id %lu flags 0x%lX",
-                (ulong)lapic_entry->acpi_process_id, (ulong)lapic_entry->apic_id, (ulong)lapic_entry->flags);
-
-            if (lapic_entry->flags & 0x1)
+            /* Some firmware describes even CPU 0 by type 9 alone. Keep
+               the full ID until insert_cpu checks it against the CPU
+               table. A high ID truncated to a byte would name another CPU. */
+            u32 id, flags;
+            if (entry->type == MADT_ENTRY_TYPE_X2APIC)
             {
-                if (!CpuTable::get_instance().insert_cpu(lapic_entry->apic_id))
-                {
-                    klog(ACPI_LL, "Acpi: MADT lapic apic_id %lu ignored (max %lu)",
-                        (ulong)lapic_entry->apic_id, (ulong)MAX_CPUS);
-                }
+                if (entry->length < sizeof(MadtX2ApicEntry) + sizeof(*entry))
+                    return make_error(stdlib::Error::INVALID_VALUE);
+                auto* cpu = reinterpret_cast<const MadtX2ApicEntry*>(entry + 1);
+                id = cpu->apic_id;
+                flags = cpu->flags;
             }
+            else
+            {
+                if (entry->length < sizeof(MadtLapicEntry) + sizeof(*entry))
+                    return make_error(stdlib::Error::INVALID_VALUE);
+                auto* cpu = reinterpret_cast<const MadtLapicEntry*>(entry + 1);
+                id = cpu->apic_id;
+                flags = cpu->flags;
+            }
+            klog(ACPI_LL, "Acpi: MADT CPU apic_id %u flags 0x%X", id, flags);
+            if ((flags & MADT_CPU_ENABLED) && !CpuTable::get_instance().insert_cpu(id))
+                klog(ACPI_LL, "Acpi: MADT apic_id %u ignored (max %lu or duplicate)", id, MAX_CPUS);
             break;
         }
         case MADT_ENTRY_TYPE_IO_APIC:

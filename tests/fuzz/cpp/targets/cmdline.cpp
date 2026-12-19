@@ -55,6 +55,7 @@ struct Expected
     bool usb_off = false, rc_off = false, hwp_off = false, ucode_off = false, split_lock_off = false;
     bool idle_mwait = true; /* MWAIT unless the last idle= that says one way or the other says halt */
     ulong panic_reset_secs = 0;
+    bool com2 = false, x2apic = false;
     int console = 0; /* both, serial, vga */
     int zero_free = 0; /* on, off, verify -- the last of the three said */
     bool mem_sites = false; /* memsites=: the last of on and off said */
@@ -221,6 +222,10 @@ void take(Expected& e, const std::string& token)
         if (number(value, n) && n > 0 && n <= kernel::MAX_CPUS)
             e.max_cpus = n;
     }
+    else if (key == "serial" && (value == "com1" || value == "com2"))
+        e.com2 = value == "com2";
+    else if (key == "x2apic" && (value == "auto" || value == "on"))
+        e.x2apic = value == "on";
     else if (key == "console")
     {
         if (value == "serial")
@@ -413,7 +418,7 @@ Expected read(const std::string& line)
 /* ---- the line ---- */
 
 const char* const WORDS[] = {"trace", "panic", "its", "usb", "rc", "hwrng", "hwp", "ucode", "idle", "wxprobe", "smp",
-                             "maxcpus", "console", "dhcp", "udpshell", "netconsole", "rxpoll", "ubsan", "netframes",
+                             "maxcpus", "serial", "x2apic", "console", "dhcp", "udpshell", "netconsole", "rxpoll", "ubsan", "netframes",
                              "nctail", "loglevel", "root", "fstest", "disklog", "dns", "hugepages", "tracepoints",
                              "zerofree", "memsites", "guestpci", "splitlock", "ip", "gw"};
 
@@ -427,7 +432,7 @@ const char* const BAD_IPS[] = {"1.2.3", "1.2.3.4.5", "01.2.3.4", "1..2.3", "a.b.
 const char* const STRAYS[] = {"quiet", "splash", "r", "=", "a=", "=b", "foo=bar", "nokaslr", "console=ttyS0,115200",
                               "ro=1"};
 
-const char* const VALUES[] = {"on", "off", "vga", "serial", "both", "auto", "text", "heap", "warn", "mwait",
+const char* const VALUES[] = {"on", "off", "com1", "com2", "vga", "serial", "both", "auto", "text", "heap", "warn", "mwait",
                               "verify", "verif", "verifys", "VERIFY",
                               "mwai", "mwaits", "MWAIT", "halt", "hal", "halts", "HALT", "", "0", "1",
                               "64", "65", "65535", "65536", "1024", "1025", "3600", "3601", "5", "6",
@@ -590,6 +595,7 @@ void run(fuzz::Input& in)
         p.is_rc_off() == e.rc_off, "its, hwrng, usb or rc read wrong");
     INVARIANT(p.is_wx_probe_text() == (e.wx_probe == 1) && p.is_wx_probe_heap() == (e.wx_probe == 2), "wxprobe read wrong");
     INVARIANT(p.get_max_cpus() == e.max_cpus, "maxcpus %lu, not %lu", p.get_max_cpus(), e.max_cpus);
+    INVARIANT(p.use_com2() == e.com2 && p.request_x2apic() == e.x2apic, "wrong UART or APIC mode");
     INVARIANT(p.is_console_both() == (e.console == 0) && p.is_console_serial() == (e.console == 1) &&
         p.is_console_vga() == (e.console == 2), "console read wrong");
     INVARIANT(p.is_zero_free_off() == (e.zero_free == 1) && p.is_zero_free_verify() == (e.zero_free == 2),

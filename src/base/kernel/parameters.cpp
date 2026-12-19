@@ -30,6 +30,8 @@ static const size_t HUGE_POOL_VALUE_MAX = 16;
 
 Parameters::Parameters()
     : trace_vga_(false)
+    , com2_(false)
+    , x2apic_(false)
     , panic_vga_(false)
     , panic_reset_secs_(0)
     , smp_off_(false)
@@ -643,6 +645,24 @@ bool Parameters::parse_parameter(const char *cmdline, size_t start, size_t end)
         {
             klog(0, "Invalid maxcpus %s", value);
         }
+    }
+    else if (stdlib::str_cmp(key, "serial") == 0)
+    {
+        if (stdlib::str_cmp(value, "com2") == 0)
+            com2_ = true;
+        else if (stdlib::str_cmp(value, "com1") == 0)
+            com2_ = false;
+        else
+            klog(0, "Invalid serial %s, expected com1 or com2", value);
+    }
+    else if (stdlib::str_cmp(key, "x2apic") == 0)
+    {
+        if (stdlib::str_cmp(value, "on") == 0)
+            x2apic_ = true;
+        else if (stdlib::str_cmp(value, "auto") == 0)
+            x2apic_ = false;
+        else
+            klog(0, "Invalid x2apic %s, expected auto or on", value);
     }
     else if (stdlib::str_cmp(key, "console") == 0)
     {

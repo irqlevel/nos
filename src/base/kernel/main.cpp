@@ -297,7 +297,7 @@ __attribute__((noinline)) void ap_main2()
     if (Parameters::get_instance().is_smp_off())
         PANIC("AP cpu started while smp is off");
 
-    Lapic::enable();
+    Lapic::enable(false);
     atomic_read_and_inc(&ap_started_flag); /* 5: LAPIC enabled */
 
     /* Split lock detection as the boot CPU has it, now that the local APIC
@@ -577,7 +577,7 @@ void bp_startup(void* ctx)
            nothing decodes if the line ever moved */
         /* From here on a log line waits for no UART: the transmitter's
            interrupt sends what the ring holds */
-        if (serial.is_present() && Interrupt::register_handler(serial, acpi.get_gsi_by_irq(0x4), 0x24))
+        if (serial.is_present() && Interrupt::register_handler(serial, acpi.get_gsi_by_irq(serial.irq()), 0x24))
             serial.start_tx_interrupt();
 
         rust_virtio_blk_init();
@@ -1051,6 +1051,12 @@ __attribute__((noinline)) void main2(grub::MultiBootInfoHeader *mb_info)
 
     grub::parse_multi_boot_info((grub::MultiBootInfoHeader *)bpt.phys_to_virt((ulong)mb_info));
 
+    if (Parameters::get_instance().use_com2())
+    {
+        auto& uart = Serial::get_instance();
+        uart.select_com2();
+        klog(0, "Serial: requested COM2, IRQ %u, present %u", (u32)uart.irq(), (u32)uart.is_present());
+    }
     Klog::get_instance().set_level(Parameters::get_instance().get_log_level());
 
     /* Microcode, as early as it can be: this CPU's update from the module
@@ -1298,7 +1304,7 @@ __attribute__((noinline)) void main2(grub::MultiBootInfoHeader *mb_info)
         }
     }
 
-    Lapic::enable();
+    Lapic::enable(true);
 
     /* Split lock detection from here on, the local APIC saying which CPU
        this is: a split lock of the kernel's a panic, a guest's an exit

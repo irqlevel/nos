@@ -26,6 +26,8 @@ only where `udpshell=` is given -- `nos-install --udpshell`,
 
 ## CPUs
 
+- `x2apic=auto` keeps the firmware's APIC mode on x86-64. `x2apic=on` asks for x2APIC even when the boot CPU came up in xAPIC mode, if the processor supports it and DMAR permits it. Both modes accept MADT types 0 and 9. CPU indices are still APIC IDs 0–63.
+
 - `smp=off` — disable SMP, run on BSP only
 - `maxcpus=N` — bring up at most N CPUs, the BSP included (`maxcpus=2` = BSP + one AP); the rest stay parked. Bisects an SMP bring-up failure without giving up SMP entirely
 - `hwp=off` — x86-64: leave every CPU's clock where firmware left it, rather than turning on hardware P-states (HWP) and letting the CPU pick its own up to its turbo. Firmware's is usually the base clock: the EX44's cores ran at 2.5 GHz with it, their turbo being 4.8. See [Boot](boot.md)
@@ -44,6 +46,8 @@ only where `udpshell=` is given -- `nos-install --udpshell`,
 - `memsites=on` — the allocation-site tracker on from the first of Rust's allocations: every block Rust's allocator takes is given the stack that asked for it, for `memsites` to read the heap by -- which code holds what, to the file and the line with `scripts/memsites.py` ([memsites](memsites.md)). Off by default: on, an allocation pays a walk of its frames and a look in the table of stacks. `memsites on` starts it later, the blocks from before then without a site
 
 ## Console and logging
+
+- `serial=com2` selects the second 16550 (0x2F8, IRQ 3, 115200 8N1) for the x86-64 kernel's log and shell after it reads the Multiboot command line. The first lines, and all lines with the default `serial=com1`, go to COM1 (0x3F8, IRQ 4). If the second UART is absent the driver tries COM1 again. `console=` still decides where the shell runs.
 
 - `console=serial` — shell input and output on the serial port only
 - `console=vga` — shell input and output on the screen only (VGA text or framebuffer)

@@ -13,9 +13,7 @@ namespace kernel
    frame is taken and once when it comes back), from the profiler's NMI, and
    from every CpuTable::get_current_cpu -- which the watchdog, the scheduler and
    the timer wheel each reach on every tick. arm64 has always answered it from
-   TPIDR_EL1; this is the x86 twin. x2APIC, whose ID lives in an MSR, is not
-   an option here: this kernel deliberately switches the APIC back to xAPIC
-   MMIO mode when firmware hands it over in x2APIC mode.
+   TPIDR_EL1. Here GS holds the same ID in xAPIC and x2APIC modes.
  
    There is no user mode in this kernel, so GS never has to be swapped: it is
    set once per CPU and left alone.
