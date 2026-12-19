@@ -2,9 +2,10 @@
 //! queues have separate consumer counters and doorbell records. Only the
 //! control task owns the EQ and issues commands after bring-up.
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use kcore::barrier::{dma_rmb, dma_wmb};
 use kcore::dma::PhysMapping;
-use net::{Frame, RxQueue, TxQueue};
+use net::{Frame, FrameQueue, RxQueue, TxQueue};
 use crate::cmd::BAR;
 use crate::dma::{DmaBuf, Mem, PAGE};
 use crate::hca::{self, input, Failed, Hca};
@@ -12,15 +13,20 @@ use crate::layout::{cqe, get, op, put, put32, put64, wqe};
 use crate::pci::PciIo;
 
 const MAX_FRAME: usize = 1518;
-// Keep even a jumbo packet from throwing the receive queue into error.
-const RX_BUF: usize = 10 * 1024;
-const TX_BUF: usize = 2048;
+// One pooled frame plus space to absorb the tail of a jumbo packet.
+// The RQ would enter error on a short scatter list (PRM 7.4.4.3).
+const RX_DATA: usize = 2048;
+const RX_TAIL: usize = 8192;
+const _: () = assert!(RX_DATA >= MAX_FRAME);
 const LOG_EQ: u32 = 6;
-const LOG_SQ: u32 = 6;
-const LOG_TX_CQ: u32 = 6;
-const LOG_RQ: u32 = 8;
-const LOG_RX_CQ: u32 = 8;
-const LOG_RQ_STRIDE: u32 = 4;
+const LOG_SQ: u32 = 9;
+const LOG_TX_CQ: u32 = LOG_SQ;
+// Four 125 us polls of full frames at 25 Gb/s. Two ports together use
+// half the default frame pool while idle.
+const LOG_RQ: u32 = 10;
+const LOG_RX_CQ: u32 = LOG_RQ;
+const LOG_RQ_STRIDE: u32 = 5;
+const RQ_STRIDE: usize = 1 << LOG_RQ_STRIDE;
 const TX_SLOTS: usize = 1 << LOG_SQ;
 const RX_SLOTS: usize = 1 << LOG_RQ;
 const LOCAL_PORT: u32 = 1;
@@ -67,13 +73,13 @@ pub struct Tx {
     dbr: DmaBuf,
     cq: Ring,
     sq_buf: DmaBuf,
-    tx_bufs: DmaBuf,
+    // At the first block of each posted WQE, until its CQE arrives.
+    posted: Vec<Option<(Frame, u16)>>,
     uar: Arc<PhysMapping>,
     lkey: u32,
     sqn: u32,
     pc: u16,
     retired: u16,
-    sizes: [u16; TX_SLOTS],
     bf: usize,
     broken: bool,
 }
@@ -91,37 +97,48 @@ impl Tx {
                 self.broken = true;
                 break;
             }
-            self.retired = self.retired.wrapping_add(self.sizes[usize::from(counter) % TX_SLOTS]);
+            let (frame, blocks) = self.posted[usize::from(counter) % TX_SLOTS]
+                .take().expect("mlx5: completion without a frame");
+            self.retired = self.retired.wrapping_add(blocks);
+            queue.done(frame);
         }
         if first != self.cq.cc {
             dma_wmb();
             self.dbr.set_be32(DBR_TX_CQ, self.cq.cc & 0x00ff_ffff);
         }
+        let mut last = None;
         while !self.broken && usize::from(self.pc.wrapping_sub(self.retired)) + wqe::MAX / wqe::WQEBB <= TX_SLOTS {
             let Some(frame) = queue.dequeue() else { break };
             let bytes = frame.bytes();
             if (14..=MAX_FRAME).contains(&bytes.len()) {
                 let slot = usize::from(self.pc) % TX_SLOTS;
-                let b = self.tx_bufs.slice(slot * TX_BUF, TX_BUF);
-                b.write(0, bytes);
                 let mut w = [0u8; wqe::MAX];
-                let count = wqe::send(&mut w, self.pc, self.sqn, bytes, self.lkey, b.dev);
+                let count = wqe::send(&mut w, self.pc, self.sqn, bytes, self.lkey, frame.data_phys());
                 for block in 0..count {
                     let at = (slot + block) % TX_SLOTS;
-                    self.sq_buf.write(at * wqe::WQEBB, &w[block * wqe::WQEBB..(block + 1) * wqe::WQEBB]);
+                    let start = block * wqe::WQEBB;
+                    self.sq_buf.put_block(at, w[start..start + wqe::WQEBB].try_into().unwrap());
                 }
-                self.sizes[slot] = count as u16;
+                assert!(self.posted[slot].is_none());
+                self.posted[slot] = Some((frame, count as u16));
                 self.pc = self.pc.wrapping_add(count as u16);
-                dma_wmb();
-                self.dbr.set_be32(DBR_SQ, u32::from(self.pc));
-                self.dbr.set_be32(DBR_SQ + 4, u32::from(self.pc));
-                dma_wmb();
-                let db = u64::from_le_bytes(w[..8].try_into().unwrap());
-                self.uar.region().write64(UAR_BF[self.bf], db);
-                self.bf ^= 1;
+                last = Some(u64::from_le_bytes(w[..8].try_into().unwrap()));
+            } else {
+                queue.done(frame);
             }
-            // TX is a copy. Only our private slot stays with the device.
-            queue.done(frame);
+        }
+        // PRM 7.4.3.1: publish the next free block once, then ring with
+        // the first eight bytes of the last WQE, even across a wrap.
+        if let Some(db) = last {
+            dma_wmb();
+            self.dbr.set_be32(DBR_SQ, u32::from(self.pc));
+            self.dbr.set_be32(DBR_SQ + 4, u32::from(self.pc));
+            dma_wmb();
+            self.uar.region().write64(UAR_BF[self.bf], db);
+            self.bf ^= 1;
+        }
+        if !self.broken && self.retired != self.pc {
+            queue.request_reap();
         }
     }
 }
@@ -130,7 +147,8 @@ pub struct Rx {
     dbr: DmaBuf,
     cq: Ring,
     rq_buf: DmaBuf,
-    rx_bufs: DmaBuf,
+    frames: Vec<Frame>,
+    tails: DmaBuf,
     rqn: u32,
     pc: u16,
     mac: [u8; 6],
@@ -140,10 +158,13 @@ pub struct Rx {
 impl Rx {
     fn prepare(&mut self, lkey: u32) {
         for slot in 0..RX_SLOTS {
-            let w = self.rq_buf.slice(slot * 16, 16);
-            w.set_be32(0, RX_BUF as u32);
+            let w = self.rq_buf.slice(slot * RQ_STRIDE, RQ_STRIDE);
+            w.set_be32(0, RX_DATA as u32);
             w.set_be32(4, lkey);
-            w.set_be64(8, self.rx_bufs.dev + (slot * RX_BUF) as u64);
+            w.set_be64(8, self.frames[slot].data_phys());
+            w.set_be32(16, RX_TAIL as u32);
+            w.set_be32(20, lkey);
+            w.set_be64(24, self.tails.dev + (slot * RX_TAIL) as u64);
         }
         self.pc = RX_SLOTS as u16;
     }
@@ -153,6 +174,7 @@ impl Rx {
             return;
         }
         let first = self.cq.cc;
+        let mut batch = FrameQueue::new();
         for _ in 0..RX_BUDGET {
             let Some(e) = self.cq.next() else { break };
             let counter = e.be16(cqe::WQE_COUNTER);
@@ -170,25 +192,29 @@ impl Rx {
             if !(14..=MAX_FRAME).contains(&len) {
                 continue;
             }
-            let b = self.rx_bufs.slice(slot * RX_BUF, len);
-            let mut dst = [0u8; 6];
-            b.read(0, &mut dst);
+            // next() has acquired the completion. Leave a rejected slot
+            // intact, including on allocation failure, ready for repost.
+            let frame = &mut self.frames[slot];
+            let dst = &frame.data_raw_mut(len)[..6];
             if dst != self.mac && dst != [0xff; 6] {
                 continue;
             }
-            if let Some(mut f) = Frame::alloc_rx(len) {
-                b.read(0, f.data_raw_mut(len));
-                f.set_len(len);
-                queue.enqueue(f);
+            if let Some(fresh) = Frame::alloc_rx(RX_DATA) {
+                let w = self.rq_buf.slice(slot * RQ_STRIDE, RQ_STRIDE);
+                w.set_be64(8, fresh.data_phys());
+                let mut packet = core::mem::replace(frame, fresh);
+                packet.set_len(len);
+                batch.push(packet);
             }
         }
         if self.cq.cc != first {
             dma_wmb();
             self.dbr.set_be32(DBR_RX_CQ, self.cq.cc & 0x00ff_ffff);
-            // Cyclic RQ. The same addresses and LKey stay in each WQE.
+            // Publish all replacement addresses before reposting.
             dma_wmb();
             self.dbr.set_be32(DBR_RQ, u32::from(self.pc));
         }
+        queue.deliver(&mut batch);
         if self.cq.cc.wrapping_sub(first) == RX_BUDGET as u32 {
             kcore::softirq::raise(net::device::RX_TYPES[0]);
         }
@@ -265,15 +291,32 @@ pub fn open(h: &mut Hca, pci: &mut PciIo) -> Result<Eth, Failed> {
         return Err(Failed);
     }
     let uar = pci.tx_uar().ok_or(Failed)?;
-    let [tx_db, rx_db, eq, tx_cq, rx_cq, sq_buf, tx_bufs, rq_buf, rx_bufs] = buffers(pci)?;
+    let [tx_db, rx_db, eq, tx_cq, rx_cq, sq_buf, rq_buf, tails] = buffers(pci)?;
+    let mut posted = Vec::new();
+    posted.try_reserve_exact(TX_SLOTS).map_err(|_| {
+        alarm!("mlx5: cannot allocate TX ring shadow");
+        Failed
+    })?;
+    posted.resize_with(TX_SLOTS, || None);
+    let mut frames = Vec::new();
+    frames.try_reserve_exact(RX_SLOTS).map_err(|_| {
+        alarm!("mlx5: cannot allocate RX ring shadow");
+        Failed
+    })?;
+    for slot in 0..RX_SLOTS {
+        frames.push(Frame::alloc_rx(RX_DATA).ok_or_else(|| {
+            alarm!("mlx5: no receive frame for slot {slot}");
+            Failed
+        })?);
+    }
     let mut e = Eth {
         mac: [0; 6],
         tx: Tx {
-            dbr: tx_db, cq: Ring::new(tx_cq, LOG_TX_CQ), sq_buf, tx_bufs, uar,
-            lkey: h.lkey, sqn: 0, pc: 0, retired: 0, sizes: [0; TX_SLOTS], bf: 0, broken: false,
+            dbr: tx_db, cq: Ring::new(tx_cq, LOG_TX_CQ), sq_buf, posted, uar,
+            lkey: h.lkey, sqn: 0, pc: 0, retired: 0, bf: 0, broken: false,
         },
         rx: Rx {
-            dbr: rx_db, cq: Ring::new(rx_cq, LOG_RX_CQ), rq_buf, rx_bufs, rqn: 0,
+            dbr: rx_db, cq: Ring::new(rx_cq, LOG_RX_CQ), rq_buf, frames, tails, rqn: 0,
             pc: 0, mac: [0; 6], broken: false,
         },
         events: Events { eq: Ring::new(eq, LOG_EQ), link: false },
@@ -327,19 +370,18 @@ fn pas(i: &mut [u8], at: usize, b: &DmaBuf) {
 }
 
 /// The data path's DMA memory, all or none (#22): what each is, and its size.
-const BUFFERS: [(&str, usize); 9] = [
+const BUFFERS: [(&str, usize); 8] = [
     ("TX doorbell records", PAGE),
     ("RX doorbell records", PAGE),
     ("EQ", 64 << LOG_EQ),
     ("send CQ", 64 << LOG_TX_CQ),
     ("receive CQ", 64 << LOG_RX_CQ),
     ("SQ", wqe::WQEBB << LOG_SQ),
-    ("send buffers", TX_SLOTS * TX_BUF),
-    ("RQ", 16 << LOG_RQ),
-    ("receive buffers", RX_BUF << LOG_RQ),
+    ("RQ", RQ_STRIDE << LOG_RQ),
+    ("receive tails", RX_SLOTS * RX_TAIL),
 ];
 
-fn buffers(pci: &mut PciIo) -> Result<[DmaBuf; 9], Failed> {
+fn buffers(pci: &mut PciIo) -> Result<[DmaBuf; 8], Failed> {
     DmaBuf::all(pci, BUFFERS.map(|(_, n)| n)).map_err(|(i, e)| {
         let (what, bytes) = BUFFERS[i];
         alarm!("mlx5: {bytes} bytes for the {what}: {:?}; the {i} before it freed", e);

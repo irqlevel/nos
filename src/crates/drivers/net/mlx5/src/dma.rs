@@ -1,5 +1,5 @@
 //! One owner for each allocation. Views can never outlive their buffers.
-//! No Rust reference into shared device memory escapes a volatile access.
+//! Shared fields use volatile accesses. Packet frames belong to net.
 use core::cell::RefCell;
 use kcore::dma::DmaBuffer;
 use crate::pci::{Error, PciIo, Result};
@@ -49,8 +49,13 @@ impl DmaBuf {
         self.slice(off, 4).set_be32(0, v);
     }
 
-    pub fn write(&self, off: usize, data: &[u8]) {
-        self.slice(off, data.len()).write(0, data);
+    /// A whole, aligned send block, still ours until the doorbell record.
+    pub fn put_block(&mut self, slot: usize, data: &[u8; crate::layout::wqe::WQEBB]) {
+        let buf = self.buf.get_mut();
+        let off = slot * crate::layout::wqe::WQEBB;
+        for (i, word) in data.chunks_exact(8).enumerate() {
+            assert!(buf.store(off + i * 8, u64::from_ne_bytes(word.try_into().unwrap())));
+        }
     }
 }
 

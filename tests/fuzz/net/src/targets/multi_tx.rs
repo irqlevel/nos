@@ -1,7 +1,7 @@
 //! Several independent transmit lanes, and one-queue compatibility.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use netwire::IP_PROTO_UDP;
@@ -82,6 +82,33 @@ fn drain_all() {
 fn out_counts() -> [usize; 4] {
     let out = OUT.lock().unwrap_or_else(|e| e.into_inner());
     core::array::from_fn(|lane| out[lane].len())
+}
+
+// A polled NIC can have its last packet on the device when the software
+// queue is empty. The first poll finds no completion, the second does.
+struct PolledNic(AtomicUsize);
+static POLLED: PolledNic = PolledNic(AtomicUsize::new(0));
+
+impl net::NetDriver for PolledNic {
+    type Tx = Option<net::Frame>;
+    type Rx = ();
+
+    fn flush_tx(&'static self, posted: &mut Self::Tx, queue: &mut net::TxQueue<'_>) {
+        match self.0.fetch_add(1, Ordering::Relaxed) {
+            0 => {
+                *posted = Some(queue.dequeue().expect("a queued frame"));
+                queue.request_reap();
+            }
+            1 => {
+                assert!(queue.dequeue().is_none());
+                queue.request_reap();
+            }
+            2 => queue.done(posted.take().expect("the frame owned by the NIC")),
+            _ => panic!("a completed poll request was not cleared"),
+        }
+    }
+
+    fn process_rx(&'static self, _rx: &mut (), _queue: &mut net::RxQueue<'_>) {}
 }
 
 pub fn multi_tx(_r: &mut Input) {
@@ -184,5 +211,19 @@ pub fn multi_tx(_r: &mut Input) {
     assert_eq!(out[lane].back().and_then(|bytes| bytes.last()), Some(&43));
     drop(out);
 
+    POLLED.0.store(0, Ordering::Relaxed);
+    let polled = net::register_queues(
+        "polled0",
+        [2, 4, 6, 8, 10, 15],
+        &POLLED,
+        alloc::vec![None],
+        alloc::vec![()],
+    )
+    .expect("polled NIC registers");
+    assert_eq!(polled.submit_tx(one(udp_frame(1234, 5000, 7))), 1);
+    drain(0);
+    drain(0);
+    drain(0);
+    assert_eq!(POLLED.0.load(Ordering::Relaxed), 3);
     super::audit();
 }

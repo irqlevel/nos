@@ -1296,7 +1296,11 @@ registration quiesces the port.
 The hardware gate uses the two physical functions on a ConnectX-6 Lx
 (`15b3:101f`). Check each permanent MAC and link, ARP to the gateway,
 a remote SSH command over static IPv4 and a reboot to the original OS.
-This driver polls one receive and one send queue per port.
+This driver polls one receive and one send queue per port. For a sustained
+test, run `netload` in sink mode between two private ports. Compare the
+receiver's packet count to the sender's, and check `netpool` after traffic
+stops. Each port holds 1024 posted receive frames. Transmit frames should
+return to the pool even when the last send empties the software queue.
 
 ### `mlx4-test.py` -- ConnectX-3's formats and steering tables
 
@@ -2408,7 +2412,9 @@ own, TCP's flags in combinations that mean something. The targets:
 - `multi_tx`: up to four independent transmit lanes, with a flow held to one
   lane and different flows spread, non-IP on the first, a one-TX device held to
   its old behaviour, and a full lane's remainder kept in order until it can go.
-  A completion wakes the lane that owns it, not every CPU.
+  A polled driver holds its last frame across an empty poll, renews its
+  request and completes the send on the next poll. Draining the lane again
+  must leave the idle driver alone.
 - `aead`: the crypto crate's ChaCha20-Poly1305 -- CRYPTOGAMS' assembly, the
   TLS suites' AEAD -- held to RustCrypto's on its portable code, which
   shares nothing with it but the RFC: messages of any length to three

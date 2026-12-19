@@ -168,6 +168,7 @@ impl<D: NetDriver> RxHalf for RxOf<D> {
 pub struct TxQueue<'a> {
     queue: &'a mut FrameQueue,
     done: &'a mut FrameQueue,
+    reap: bool,
     /// What `dequeue` handed the driver, counted here and added to the
     /// device's counters once, when the flush is done: an atomic add per
     /// frame -- two, with the bytes -- is what the transmit path needs least.
@@ -195,6 +196,13 @@ impl TxQueue<'_> {
     /// a CPU spinning on this lock has interrupts off and never answers.
     pub fn done(&mut self, frame: Frame) {
         self.done.push(frame);
+    }
+
+    /// Ask for the next transmit softirq to call the driver even if no
+    /// new frames are waiting. A polling driver with DMA still in flight
+    /// renews this request until it has reaped its last completion.
+    pub fn request_reap(&mut self) {
+        self.reap = true;
     }
 }
 
@@ -384,6 +392,7 @@ impl ConstInit for RxLaneCounters {
 /// What the transmit lock guards.
 struct Tx {
     queue: FrameQueue,
+    reap: bool,
     /// Transmitted frames waiting to be released off the lock
     done: FrameQueue,
     /// The driver's transmit side, from registration on. In here because
@@ -396,10 +405,11 @@ impl Tx {
     /// The driver's turn: what is queued, into the hardware -- and what it
     /// took, onto the device's counters.
     fn flush(&mut self, sent: &Counted) {
-        let Tx { queue, done, driver } = self;
+        let Tx { queue, done, driver, reap } = self;
         if let Some(driver) = driver.as_mut() {
-            let mut q = TxQueue { queue, done, frames: 0, bytes: 0 };
+            let mut q = TxQueue { queue, done, reap: false, frames: 0, bytes: 0 };
             driver.flush(&mut q);
+            *reap = q.reap;
             sent.add(q.frames, q.bytes);
         }
     }
@@ -488,7 +498,7 @@ impl Device {
             gw: AtomicU32::new(0),
             tx: [const {
                 IrqSpinLock::new(Tx {
-                    queue: FrameQueue::new(), done: FrameQueue::new(), driver: None,
+                    queue: FrameQueue::new(), done: FrameQueue::new(), driver: None, reap: false,
                 })
             }; TX_LANES],
             tx_lane_count: AtomicUsize::new(0),
@@ -594,14 +604,10 @@ impl Device {
     /// The finished frames, released with the lock down and interrupts on.
     pub fn release_tx_done(&self) {
         for lane in 0..self.tx_lane_count.load(Ordering::Relaxed).max(1) {
-            loop {
-                let frame = self.tx[lane].lock().done.pop();
-                match frame {
-                    /* Outside the lock, always: see `tx_done` */
-                    Some(frame) => drop(frame),
-                    None => break,
-                }
-            }
+            // Keep the lock only for the splice. FrameQueue's destructor
+            // may free pages and must run after the guard is gone.
+            let finished = self.tx[lane].lock().done.take();
+            drop(finished);
         }
     }
 
@@ -725,7 +731,7 @@ impl Device {
     pub fn drain_tx_lane(&self, lane: usize) {
         {
             let mut guard = self.tx[lane].lock();
-            if !guard.queue.is_empty() {
+            if guard.reap || !guard.queue.is_empty() {
                 guard.flush(&self.tx_sent);
             }
         }

@@ -31,7 +31,7 @@ mod start;
 
 const MELLANOX: u16 = 0x15b3;
 const MT2894: u16 = 0x101f;
-const POLL_MS: u64 = 1;
+const POLL: Duration = Duration::from_nanos(125_000);
 
 fn stall(d: core::time::Duration) {
     kcore::time::delay_us(d.as_micros().min(u128::from(u64::MAX)) as u64);
@@ -64,19 +64,19 @@ fn poll_slot(slot: usize) {
             }
             return;
         }
-        task::sleep(Duration::from_millis(POLL_MS));
+        task::sleep(POLL);
     }
 }
 
 impl Port {
     fn poll(&'static self) {
         while !task::stopping() && !self.stopped.load(Ordering::Acquire) {
-            softirq::raise_mask(net::device::RX_MASK | (1 << softirq::TYPE_NET_TX));
+            softirq::raise_mask((1 << softirq::TYPE_NET_RX) | (1 << softirq::TYPE_NET_TX));
             if let Some(mut control) = self.control.try_lock() {
                 let Control { hca, pci, events } = &mut *control;
                 events.poll(hca, pci);
             }
-            task::sleep(Duration::from_millis(POLL_MS));
+            task::sleep(POLL);
         }
     }
 

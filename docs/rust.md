@@ -331,6 +331,11 @@ its rings as `type Tx` / `type Rx`.
   hardware is done, then hand it to `stack.done(frame)` -- the only way out
   of `flush_tx` a frame has. Never drop it there: that is a free with a
   spinlock held, and the net layer releases it off the lock instead.
+  A polling driver with frames still on the NIC calls `request_reap()`
+  on the transmit queue before returning. This asks the next transmit
+  softirq to call the driver even if the software queue has emptied.
+  The driver must arrange the softirq and renew the request on each pass
+  until the last frame completes.
 - On receive, `Frame::alloc_rx(max)` gives a frame of `len() == 0`; post its
   `data_phys()`, and once the hardware has filled it `set_len(received)` and
   hand it up with `RxQueue::enqueue`, or gather a `FrameQueue` and `deliver`
