@@ -179,6 +179,12 @@ SMOKE_ISO=nos-test.iso SMOKE_EXTRA="-serial null" SMOKE_CPU=max,+x2apic \
 QEMU sends COM1 to the null backend, so the boot markers have to arrive
 through COM2.
 
+The `pagetable` host test also builds a sparse firmware map through
+2 TiB plus a 2 GiB hole. It walks the bootstrap and huge-pool entries
+on both sides of 512 GiB boundaries and runs the rollback with only
+three pages left for tables. The `heap` target checks the virtual
+address budget at 512, 1024 and 2048 GiB with the largest frame pool.
+
 Both smoke tests require `test_reap_exited: complete`. The BSP starts
 short tasks on its own CPU and checks that the scheduler releases its
 reference to each one while the BSP is still busy running the test.

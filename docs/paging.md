@@ -18,7 +18,7 @@ deadlocking. The code lives in `src/base/mm/`, with the PTE encoding in
 | next huge-page boundary | `page_array_`, one 32-byte descriptor per 4 KiB frame, mapped in 2 MiB pages |
 | after `page_array_` | The general heap and DMA windows (at least 48 MiB of VA per size class), followed by a GiB of large runs |
 | `0xFFFFB00000000000` | `MMIO_WINDOW`: every device mapping `map_mmio_region` makes, a top-level entry of its own |
-| `0xFFFFC00000000000` + phys | `HUGE_POOL_WINDOW`: the huge pool's blocks, a top-level entry of its own too |
+| `0xFFFFC00000000000` + phys | `HUGE_POOL_WINDOW`: the huge pool's blocks in five dedicated top-level entries |
 
 ## Two page tables
 
@@ -33,8 +33,13 @@ block per GiB of RAM above 4 GiB, skipping blocks with no usable RAM in
 them. On x86 that needs CPUID PDPE1GB (everything since Nehalem and
 Barcelona has it; QEMU's default CPU model does not advertise it, so the
 fallback is a path that actually gets exercised); on arm64 a 1 GiB L1 block
-is always available at a 4 KiB granule. 512 GiB is where one PDPT/L1 table
-runs out, and that is the kernel's ceiling.
+is always available at a 4 KiB granule. The kernel supports 2 TiB of installed RAM. Five PDPT/L1
+tables span 2.5 TiB of physical addresses, leaving 512 GiB for holes in
+the firmware map. RAM beyond that address is clipped with a log message.
+A 2 TiB machine needs about 16 GiB of contiguous RAM for the descriptors,
+plus 8 MiB per GiB of holes. The huge pool's bitmaps cover the same address
+range. Setting up that pool checks all five root entries before mapping the
+first block and rolls back every table on failure.
 
 The low 4 GiB deliberately stays at 2 MiB granularity even after the
 extension: below that line the MTRRs describe MMIO holes with memory types
@@ -250,7 +255,10 @@ for 1, 2, 4 … 128 pages, and five large-DMA buckets for 256, 512, 1024,
 2048 and 4096 pages (1, 2, 4, 8 and 16 MiB). The general VA arena starts where
 `page_array_` ends. The allocator divides 70% of free RAM by eight and uses
 the result for the virtual size of each general and large-DMA bucket, with a
-minimum of 48 MiB per bucket. This leaves space for alignment, the bitmap
+minimum of 48 MiB per bucket. The image, descriptors and virtual allocation
+windows have 3 TiB of address space between them. The budget counts all
+thirteen buckets, the network frames and the aligned 1 GiB large-map
+window before any bitmap is allocated. This leaves space for alignment, the bitmap
 and one usable block even in the 16 MiB class. It also keeps the network
 pool from exhausting the 4 KiB class after a large hugepage reservation.
 An explicit `netframes=N` adds N pages of virtual space to the 4 KiB

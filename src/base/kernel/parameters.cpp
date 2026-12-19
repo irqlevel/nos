@@ -23,7 +23,7 @@ static const ulong NETCONSOLE_TAIL_KB_MAX = 1024;
    past that it is a typo, not a machine. Either is cut down at boot to what
    the machine can spare (PageTable::reserve_huge_pool). */
 static const ulong HUGE_POOL_PERCENT_MAX = 100;
-static const ulong HUGE_POOL_MAX_GIB = 512;
+static const ulong HUGE_POOL_MAX_GIB = consts::MAX_RAM_GIB;
 static const ulong PERCENT_WHOLE = 100;
 /* "1024G" and a NUL: the longest value worth reading. */
 static const size_t HUGE_POOL_VALUE_MAX = 16;
@@ -326,7 +326,7 @@ ulong Parameters::get_huge_pool_bytes(ulong total_bytes)
     if (huge_pool_percent_ != 0)
     {
         /* Both bounded -- the percent by HUGE_POOL_PERCENT_MAX, the machine by
-           what one PDPT maps -- so the product cannot wrap. */
+           the bootstrap map -- so the product cannot wrap. */
         return total_bytes * huge_pool_percent_ / PERCENT_WHOLE;
     }
     return huge_pool_bytes_;

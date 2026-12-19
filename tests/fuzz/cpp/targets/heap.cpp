@@ -728,6 +728,22 @@ void driver(fuzz::Input& in)
 
 void boot(fuzz::Input& in)
 {
+    /* Model a descriptor per physical page plus room for the firmware
+       hole. No need to back terabytes of virtual addresses on the host. */
+    for (ulong gib : {512UL, 1024UL, 2048UL})
+    {
+        const ulong pages = gib * consts::GB / PAGE_BYTES;
+        const ulong start = kernel::mm::MemoryMap::KERNEL_SPACE_BASE + consts::GB + pages * sizeof(Page);
+        const ulong extra = 65536 * PAGE_BYTES;
+        const ulong span = PageAllocatorImpl::class_bytes(start, pages, extra);
+        const ulong large = PageTable::MAX_LARGE_MAP_PAGES * PAGE_BYTES;
+        const ulong end = stdlib::round_up(start + extra + PageAllocatorImpl::DMA_PAGE_LOG_LIMIT * span, large)
+            + PageAllocatorImpl::LARGE_BLOCK_COUNT * large;
+        INVARIANT(span >= 3 * large && end <= PageTable::IMAGE_WINDOW_END,
+            "heap and DMA windows do not fit for %lu GiB", gib);
+    }
+    INVARIANT(PageAllocatorImpl::class_bytes(PageTable::IMAGE_WINDOW_END - PAGE_BYTES, 1, PAGE_BYTES) == 0,
+        "oversized frame pool went past the end of the window");
     /* 32 to 64 MiB free, as after a large hugepage reservation. */
     ulong pages = 8192 + in.below(8192);
     page_model.all.array = new Page[pages];

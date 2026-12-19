@@ -52,14 +52,14 @@ bool BuiltinPageTable::setup()
     //Map first 4GB of kernel address space
     auto& p4_entry = p4_page_.entry[256];
 
-    p4_entry.set_address(virt_to_phys((ulong)&p3_kernel_page_));
+    p4_entry.set_address(virt_to_phys((ulong)&p3_kernel_page_[0]));
     p4_entry.set_writable();
     p4_entry.set_present();
 
     ulong addr = MemoryMap::KERNEL_SPACE_BASE;
     for (size_t i = 0; i < 4; i++)
     {
-        auto& p3_entry = p3_kernel_page_.entry[i];
+        auto& p3_entry = p3_kernel_page_[0].entry[i];
         auto& p2_page = p2_kernel_page_[i];
 
         p3_entry.set_address(virt_to_phys((ulong)&p2_page));
@@ -123,70 +123,13 @@ bool BuiltinPageTable::setup()
 
 void BuiltinPageTable::map_high_ram()
 {
-    /* The low 4GiB stays exactly as setup() built it, at 2MiB granularity.
-       Below that line the MTRRs describe MMIO holes with memory types other
-       than write-back, and a large page spanning two MTRR types is left to
-       the implementation (SDM 11.11.9) -- in practice the most conservative
-       type wins, which would make a whole GiB of RAM uncached. Above 4GiB
-       the default MTRR type covers RAM, and only GiB blocks that carry RAM
-       are mapped at all, so the mixed case needs a firmware that puts MMIO
-       and RAM inside one GiB up there. Even then MTRRs still force the MMIO
-       part uncached; the cost would be speed, not correctness. */
-    static const ulong LOW_MAP_LIMIT = 4 * consts::GB;
-    static const ulong BLOCK_BYTES = consts::GB;
-
-    /* One PDPT entry per GiB, 512 of them under the kernel's P4 slot. */
-    const ulong top_limit = stdlib::array_size(p3_kernel_page_.entry) * BLOCK_BYTES;
-
-    BUG_ON(mapped_limit_ != LOW_MAP_LIMIT);
-
-    auto& mmap = MemoryMap::get_instance();
-    ulong ram_end = mmap.get_usable_ram_end();
-    if (ram_end <= LOW_MAP_LIMIT)
-        return;
-
-    if (!cpu_has_giant_pages())
+    const ulong ram_end = MemoryMap::get_instance().get_usable_ram_end();
+    if (ram_end > mapped_limit_ && !cpu_has_giant_pages())
     {
-        klog(0, "mm: no 1GiB page support, RAM above 0x%lX stays unusable",
-            LOW_MAP_LIMIT);
+        klog(0, "mm: no 1GiB page support, RAM above 0x%lX stays unusable", mapped_limit_);
         return;
     }
-
-    if (ram_end > top_limit)
-    {
-        klog(0, "mm: usable RAM ends at 0x%lX, past what one PDPT covers",
-            ram_end);
-        ram_end = top_limit;
-    }
-
-    ulong blocks = 0;
-    for (ulong block = LOW_MAP_LIMIT; block < ram_end; block += BLOCK_BYTES)
-    {
-        /* Skip a GiB with no RAM in it: mapping it write-back would license
-           speculative reads of unbacked bus space for nothing. Everything
-           usable below mapped_limit_ still ends up mapped, which is the
-           property get_free_pages relies on. */
-        if (!mmap.has_usable_ram_in(block, block + BLOCK_BYTES))
-            continue;
-
-        auto& p3_entry = p3_kernel_page_.entry[block / BLOCK_BYTES];
-        BUG_ON(p3_entry.present());
-
-        p3_entry.set_address(block);
-        p3_entry.set_writable();
-        p3_entry.set_huge();
-        p3_entry.set_present();
-        hal::tlb_flush_page(phys_to_virt(block));
-
-        blocks++;
-    }
-
-    if (blocks == 0)
-        return;
-
-    mapped_limit_ = ram_end;
-    klog(0, "mm: bootstrap map extended to 0x%lX with %lu 1GiB blocks",
-        mapped_limit_, blocks);
+    extend_high_ram(ram_end);
 }
 
 }

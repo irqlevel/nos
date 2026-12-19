@@ -292,7 +292,7 @@ void take(Expected& e, const std::string& token)
     else if (key == "hugepages")
     {
         /* A number and what it is: % of RAM, G or M of it; at most 100%,
-           512 GiB, and a value shorter than 16 */
+           2048 GiB, and a value shorter than 16 */
         if (value.size() < 2 || value.size() >= 16 || !number(value.substr(0, value.size() - 1), n) || n == 0)
             return;
         const char unit = value.back();
@@ -301,12 +301,12 @@ void take(Expected& e, const std::string& token)
             e.huge_percent = n;
             e.huge_bytes = 0;
         }
-        else if ((unit == 'G' || unit == 'g') && n <= 512)
+        else if ((unit == 'G' || unit == 'g') && n <= 2048)
         {
             e.huge_bytes = n << 30;
             e.huge_percent = 0;
         }
-        else if ((unit == 'M' || unit == 'm') && n <= 512 * 1024)
+        else if ((unit == 'M' || unit == 'm') && n <= 2048 * 1024)
         {
             e.huge_bytes = n << 20;
             e.huge_percent = 0;
@@ -422,7 +422,7 @@ const char* const WORDS[] = {"trace", "panic", "its", "usb", "rc", "hwrng", "hwp
                              "nctail", "loglevel", "root", "fstest", "disklog", "dns", "hugepages", "tracepoints",
                              "zerofree", "memsites", "guestpci", "splitlock", "ip", "gw"};
 
-const char* const HUGE_VALUES[] = {"50%", "100%", "101%", "0%", "1%", "32G", "512G", "513G", "0G", "512M", "524288M",
+const char* const HUGE_VALUES[] = {"50%", "100%", "101%", "0%", "1%", "32G", "512G", "513G", "2048G", "2049G", "2097152M", "2097153M", "0G", "512M", "524288M",
                                   "524289m", "1g", "2m", "G", "%", "M", "50", "50%%", "0050%", "%50", "18446744073709551615G",
                                   "99999999999999G", "9999999999999M", "5x", "-1G"};
 
@@ -631,7 +631,7 @@ void run(fuzz::Input& in)
     /* The pool asked of a machine of some size: the share of it, or the
        bytes, whichever the line said last */
     {
-        const ulong total = (in.chance(64) ? (512UL << 30) : (static_cast<ulong>(in.range(1, 1024)) << 26));
+        const ulong total = (in.chance(64) ? (2048UL << 30) : (static_cast<ulong>(in.range(1, 1024)) << 26));
         /* Keep the remainder when splitting the total into hundredths. */
         const ulong want = e.huge_percent != 0 ?
             (total / 100) * e.huge_percent + (total % 100) * e.huge_percent / 100 : e.huge_bytes;
