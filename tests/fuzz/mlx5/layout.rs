@@ -212,3 +212,66 @@ fn packet_lengths_and_high_dma_addresses() {
         }
     }
 }
+
+#[test]
+fn tcp_checksum_descriptors() {
+    let mut w = [0xffu8; wqe::MAX];
+    let payload = [0x55; 1514];
+    wqe::send(&mut w, 7, 9, &payload, 5, 0x3000);
+    let mut expected = w;
+    assert_eq!(expected[0x14], 0);
+    expected[0x14] = 0xc0;
+    wqe::tcp_checksum(&mut w);
+    assert_eq!(w, expected);
+    wqe::send(&mut w, 7, 9, &payload, 5, 0x3000);
+    assert_eq!(w[0x14], 0);
+
+    // L2/3/4 OK and IPv4. Verify all L4 encodings and every veto.
+    for kind in 0..8 {
+        let word = 0x0708_0000 | (kind << 20);
+        assert_eq!(cqe::tcp_verified(word, 0, 0x21), matches!(kind, 1 | 3 | 4));
+        for bit in [24, 25, 26, 23, 18, 19, 17, 16] {
+            assert!(!cqe::tcp_verified(word ^ (1 << bit), 0, 0x20));
+        }
+        assert!(!cqe::tcp_verified(word, 2, 0x20));
+        assert!(!cqe::tcp_verified(word, 0, 0x24));
+    }
+}
+
+#[test]
+fn tcp_rss_steers_only_ipv4_tcp_to_four_independent_queues() {
+    let ids = [0x345, 0x10000, 0xabcdef, 0x101010];
+    let r = rss::rqt(ids);
+    assert_eq!(&r[0..2], &[0x09, 0x16]);
+    assert_eq!(r.len(), 0x120);
+    assert_eq!(&r[0x34..0x3c], &[0, 0, 0, 4, 0, 0, 0, 4]);
+    for (n, id) in ids.iter().enumerate() {
+        let start = 0x110 + n * 4;
+        assert_eq!(&r[start..start + 4], &id.to_be_bytes());
+    }
+    let key = core::array::from_fn(|i| (i + 1) as u8);
+    let t = rss::tir(0x55, 0x1234, &key);
+    assert_eq!(t[0x24], 0x10);
+    assert_eq!(&t[0x3c..0x48], &[0, 0, 0, 0, 0, 0, 0x12, 0x34, 0x20, 0, 0, 0x55]);
+    assert_eq!(&t[0x48..0x70], &key);
+    assert_eq!(&t[0x70..0x78], &[0, 0, 0, 15, 0, 0, 0, 0]);
+    let g = rss::group(3);
+    assert_eq!(g[0x3f], 1);
+    let mut mask = [0; 512];
+    mask[6] = 0xff;
+    mask[7] = 0xff;
+    mask[16] = 0xff;
+    assert_eq!(&g[0x40..0x240], &mask);
+    let f = rss::enable(3, 5, 7);
+    let mut fields = [0; 512];
+    fields[6] = 8;
+    fields[16] = 6;
+    assert_eq!(&f[0x80..0x280], &fields);
+    assert_eq!(get(&f, 0x44, 31, 0), 5);
+    assert_eq!(&f[0x340..0x344], &[2, 0, 0, 7]);
+    let delete = rss::disable(3);
+    for cmd in [&f[..], &delete[..]] {
+        assert_eq!(get(cmd, 0x14, 23, 0), 3);
+        assert_eq!(get(cmd, 0x20, 31, 0), 0);
+    }
+}

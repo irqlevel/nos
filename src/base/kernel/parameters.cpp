@@ -57,6 +57,7 @@ Parameters::Parameters()
     , deadman_secs_(0)
     , net_frame_count_(0)
     , net_node_(~0UL)
+    , mlx5_rss_(~0UL)
     , huge_pool_percent_(0)
     , huge_pool_bytes_(0)
     , zero_free_md_(ZeroFreeOn)
@@ -771,6 +772,14 @@ bool Parameters::parse_parameter(const char *cmdline, size_t start, size_t end)
     {
         /* Meaningful in a UBSAN=1 build only, and harmless in any other. */
         ubsan::set_warn_only(stdlib::str_cmp(value, "warn") == 0);
+    }
+    else if (stdlib::str_cmp(key, "mlx5rss") == 0)
+    {
+        ulong slot = 0;
+        if (stdlib::parse_ulong(value, slot) && slot != ~0UL)
+            mlx5_rss_ = slot;
+        else
+            klog(0, "Invalid mlx5rss %s", value);
     }
     else if (stdlib::str_cmp(key, "netnode") == 0)
     {

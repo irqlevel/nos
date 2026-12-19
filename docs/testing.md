@@ -1311,10 +1311,10 @@ registration quiesces the port.
 The hardware gate uses the two physical functions on a ConnectX-6 Lx
 (`15b3:101f`). Check each permanent MAC and link, ARP to the gateway,
 a remote SSH command over static IPv4 and a reboot to the original OS.
-This driver polls one receive and one send queue per port. For a sustained
+By default the driver polls one receive and one send queue per port. For a sustained
 test, run `netload` in sink mode between two private ports. Compare the
 receiver's packet count to the sender's, and check `netpool` after traffic
-stops. Each port holds 1024 posted receive frames. Transmit frames should
+stops. Each receive queue holds 1024 posted frames. Transmit frames should
 return to the pool even when the last send empties the software queue.
 Read `mlx5stat <index>` on both hosts before and after each run. Match the
 PCI address to the private port. The CQ, RQ and SQ node numbers describe
@@ -1323,6 +1323,19 @@ buffers before traffic begins. Replacement frames can come from other
 nodes. Compare the changes in physical port discards, queue buffer
 shortages, completions and software rejections separately. The queue
 counter wraps at 32 bits and the snapshots are taken in succession.
+For the optional four-queue path, boot with `netframes=16384 mlx5rss=N`
+on both hosts. Match N to the private port and check `queues=4`.
+Start with `rss=off` and `csum=off`, then test TX against software RX,
+RX against software TX and both directions together. Check the bytes
+at the receiver and compare the offload counters. Between runs, enable
+`rss=on` on that port only. Run several concurrent `tlsbench raw`
+connections on different ports. Compare the per-queue frame counts,
+retransmissions, and bytes received over the interval from first receive
+start to last receive end on each host. Restore both settings to off.
+The host tests cover the flow table match, queue table, hash input,
+checksum flags and completion status. `python3 tests/tlsbench.py --network`
+runs the network worker modes in QEMU against a host loopback peer.
+
 The [firmware layouts](https://github.com/torvalds/linux/blob/master/include/linux/mlx5/mlx5_ifc.h)
 and [counter group IDs](https://github.com/torvalds/linux/blob/master/include/linux/mlx5/device.h)
 give the field positions used for these queries.

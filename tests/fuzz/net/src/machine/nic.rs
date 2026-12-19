@@ -9,6 +9,9 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+pub static TCP_OFFLOAD: AtomicBool = AtomicBool::new(false);
+pub static COMPLETED: AtomicUsize = AtomicUsize::new(0);
 
 use super::sched;
 
@@ -72,6 +75,10 @@ impl net::NetDriver for FuzzNic {
     // receive queue locality. All frames in the model are on node zero.
     fn receive_node(&self) -> Option<usize> { Some(0) }
 
+    fn tcp_tx_checksum(&'static self) -> Option<&'static AtomicBool> {
+        (self.index == 0).then_some(&TCP_OFFLOAD)
+    }
+
     type Tx = ();
     type Rx = ();
 
@@ -84,7 +91,17 @@ impl net::NetDriver for FuzzNic {
                 return;
             }
             while let Some(frame) = queue.dequeue() {
-                w.out[self.index].push_back(frame.bytes().to_vec());
+                let mut bytes = frame.bytes().to_vec();
+                if frame.needs_tcp_checksum() {
+                    let ip = &bytes[14..];
+                    assert_eq!(ip[0], 0x45);
+                    assert_eq!(ip[9], netwire::IP_PROTO_TCP);
+                    assert_eq!(&bytes[50..52], &[0, 0]);
+                    let sum = netwire::tcp::checksum(netwire::ip::src(ip), netwire::ip::dst(ip), &ip[20..]);
+                    bytes[50..52].copy_from_slice(&sum.to_be_bytes());
+                    COMPLETED.fetch_add(1, Ordering::Relaxed);
+                }
+                w.out[self.index].push_back(bytes);
                 /* Sent: the frame back to the stack, to release off the
                  * lock -- never dropped here. */
                 queue.done(frame);

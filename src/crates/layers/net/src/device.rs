@@ -115,6 +115,9 @@ pub trait NetDriver: Sync + 'static {
     /// Node of the driver's receive DMA, if known at registration.
     fn receive_node(&self) -> Option<usize> { None }
 
+    /// A driver that can complete IPv4 TCP frames marked on enqueue.
+    fn tcp_tx_checksum(&'static self) -> Option<&'static AtomicBool> { None }
+
     /// What only `flush_tx` touches: the transmit ring and what is on it.
     type Tx: Send + 'static;
     /// What only `process_rx` touches: the receive ring and what is posted.
@@ -450,6 +453,7 @@ pub struct Device {
     used: AtomicBool,
     identity: Once<Identity>,
     rx_node: Once<usize>,
+    tcp_tx_checksum: Once<&'static AtomicBool>,
 
     ip: AtomicU32,
     mask: AtomicU32,
@@ -498,6 +502,7 @@ impl Device {
             used: AtomicBool::new(false),
             identity: Once::new(),
             rx_node: Once::new(),
+            tcp_tx_checksum: Once::new(),
             ip: AtomicU32::new(0),
             mask: AtomicU32::new(0),
             gw: AtomicU32::new(0),
@@ -1040,7 +1045,7 @@ impl Device {
             }
             IP_PROTO_TCP => {
                 counters.tcp.add(1);
-                crate::tcp::TCP.process(&nic, data);
+                crate::tcp::TCP.process_frame(&nic, frame);
             }
             IP_PROTO_UDP => {
                 counters.udp.add(1);
@@ -1148,6 +1153,10 @@ impl Device {
 /* ---- listeners ---- */
 
 impl Device {
+    pub(crate) fn tcp_tx_checksum(&self) -> bool {
+        self.tcp_tx_checksum.get().is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
     /// The receive queue's node as reported by its driver at boot.
     pub(crate) fn rx_node(&self) -> Option<usize> {
         self.rx_node.get().copied()
@@ -1531,6 +1540,9 @@ impl DeviceTable {
             dev.tx[lane].lock().driver = tx_halves[lane].take();
         }
         dev.tx_lane_count.store(lane_count, Ordering::Release);
+        if let Some(enabled) = driver.tcp_tx_checksum() {
+            assert!(dev.tcp_tx_checksum.set(enabled).is_ok());
+        }
         if let Some(node) = driver.receive_node() {
             assert!(dev.rx_node.set(node).is_ok());
             crate::tcp::prepare_local(node);

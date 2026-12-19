@@ -461,7 +461,7 @@ void some_task_routine(void *ctx)
    All C++ objects with non-trivial destructors must go out of
    scope before those calls, so the body is wrapped in a block. */
 extern "C" void rust_init();
-extern "C" void rust_pci_nics_init();
+extern "C" void rust_pci_nics_init(unsigned long mlx5_rss);
 extern "C" void rust_tco_init();
 /* The network layer is Rust (src/crates/layers/net): the recycled frame pool, the
    log over UDP armed as soon as the command line is known, TCP, and the
@@ -610,7 +610,7 @@ void bp_startup(void* ctx)
         rust_init();
         {
             mm::PageTable::BootNode placement(net_node);
-            rust_pci_nics_init();
+            rust_pci_nics_init(Parameters::get_instance().get_mlx5_rss());
         }
         rust_tco_init();
         rust_virtio_net_init();

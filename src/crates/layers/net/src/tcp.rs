@@ -2195,11 +2195,18 @@ impl Tcp {
             bytes[at + hdr_len..at + tcp_len].copy_from_slice(data);
         }
 
-        let sum = seg::checksum(inner.local_ip, inner.remote_ip,
-            &bytes[at..at + tcp_len]);
-        wire::set_be16(&mut bytes[at..], seg::CHECKSUM, sum);
-
-        frame.set_len(frame_len);
+        // Preserve the software path for short packets and TCP options.
+        // Set the request on the frame itself before publishing it.
+        if data.len() >= 256 && hdr_len == seg::HDR_LEN && nic.tcp_tx_checksum() {
+            wire::set_be16(&mut bytes[at..], seg::CHECKSUM, 0);
+            frame.set_len(frame_len);
+            frame.request_tcp_checksum();
+        } else {
+            let sum = seg::checksum(inner.local_ip, inner.remote_ip,
+                &bytes[at..at + tcp_len]);
+            wire::set_be16(&mut bytes[at..], seg::CHECKSUM, sum);
+            frame.set_len(frame_len);
+        }
         nic.count_tx(&frame);
         frames.push(frame);
         self.tx_segments.fetch_add(1, Ordering::Relaxed);
@@ -3987,7 +3994,13 @@ impl Input<'_> {
 impl Tcp {
     /// A frame the receive path says carries TCP.
     pub fn process(&'static self, nic: &Nic, frame: &[u8]) {
-        if let Some(first) = self.decode(frame) {
+        if let Some(first) = self.decode(frame, false) {
+            self.input(nic, first, &[]);
+        }
+    }
+
+    pub(crate) fn process_frame(&'static self, nic: &Nic, frame: &Frame) {
+        if let Some(first) = self.decode(frame.bytes(), frame.tcp_verified()) {
             self.input(nic, first, &[]);
         }
     }
@@ -3997,7 +4010,8 @@ impl Tcp {
     pub(crate) fn process_group(&'static self, nic: &Nic, group: &[Option<Frame>]) {
         let mut packets = [None; RX_GROUP];
         for (packet, frame) in packets.iter_mut().zip(group) {
-            *packet = self.decode(frame.as_ref().expect("TCP group member").bytes());
+            let frame = frame.as_ref().expect("TCP group member");
+            *packet = self.decode(frame.bytes(), frame.tcp_verified());
         }
         let mut remaining = &packets[..group.len()];
         while let Some((&head, tail)) = remaining.split_first() {
@@ -4006,7 +4020,7 @@ impl Tcp {
         }
     }
 
-    fn decode<'a>(&self, frame: &'a [u8]) -> Option<Input<'a>> {
+    fn decode<'a>(&self, frame: &'a [u8], verified: bool) -> Option<Input<'a>> {
         if frame.len() < ETH_HDR_LEN + IP_HDR_LEN + seg::HDR_LEN {
             self.rx_too_short.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -4035,7 +4049,11 @@ impl Tcp {
         let (src_ip, dst_ip) = (ip::src(packet), ip::dst(packet));
         let segment = &frame[ETH_HDR_LEN + ip_len..ETH_HDR_LEN + total];
 
-        if seg::checksum(src_ip, dst_ip, segment) != 0 {
+        // Only a plain, exact-length IPv4 packet can use the completion.
+        // Device dispatch already checked the IP checksum and fragmentation.
+        let trusted = verified && ip_len == IP_HDR_LEN && total == packet.len()
+            && seg::header_len(segment) == seg::HDR_LEN && segment.len() >= seg::HDR_LEN + 256;
+        if !trusted && seg::checksum(src_ip, dst_ip, segment) != 0 {
             self.rx_checksum_err.fetch_add(1, Ordering::Relaxed);
             return None;
         }

@@ -19,7 +19,7 @@
 use core::alloc::Layout;
 use core::cell::Cell;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 
 use kcore::once::Once;
 use kcore::percpu::{ConstInit, CpuLocal, LocalCounter, PerCpu};
@@ -73,7 +73,13 @@ struct RawFrame {
     refcount: AtomicIsize,
     /// Back to the pool, that is, rather than to the allocator
     pooled: bool,
+    // Sideband only. The queue hand-off publishes this with the bytes.
+    tcp_checksum: AtomicU8,
 }
+
+const SOFTWARE: u8 = 0;
+const RX_VERIFIED: u8 = 1;
+const TX_REQUEST: u8 = 2;
 
 impl RawFrame {
     fn layout(capacity: usize) -> Option<Layout> {
@@ -122,6 +128,7 @@ impl RawFrame {
                 room: AtomicUsize::new(capacity),
                 refcount: AtomicIsize::new(0),
                 pooled,
+                tcp_checksum: AtomicU8::new(SOFTWARE),
             });
         }
         Some(IdleFrame(frame))
@@ -133,6 +140,7 @@ impl RawFrame {
 
     /// Never past the buffer, whoever asks: `bytes` trusts this.
     fn set_len(&self, len: usize) {
+        self.tcp_checksum.store(SOFTWARE, Ordering::Relaxed);
         self.len.store(len.min(self.capacity), Ordering::Relaxed);
     }
 
@@ -145,6 +153,7 @@ impl RawFrame {
     /// A module's length: never past its room, so that what it did not write
     /// does not go out with what it did.
     fn set_len_in_room(&self, len: usize) {
+        self.tcp_checksum.store(SOFTWARE, Ordering::Relaxed);
         self.len.store(len.min(self.room()), Ordering::Relaxed);
     }
 
@@ -173,6 +182,7 @@ impl IdleFrame {
         let header = self.header();
         header.next.set(core::ptr::null_mut());
         header.len.store(0, Ordering::Relaxed);
+        header.tcp_checksum.store(SOFTWARE, Ordering::Relaxed);
         header.room.store(header.capacity, Ordering::Relaxed);
         header.refcount.store(1, Ordering::Release);
         Frame(self.0)
@@ -290,6 +300,25 @@ impl Frame {
         Some(frame)
     }
 
+    /// Only after a hardware completion verified this particular frame.
+    /// Any mutable access or length change invalidates that observation.
+    pub fn mark_tcp_verified(&mut self) {
+        self.header().tcp_checksum.store(RX_VERIFIED, Ordering::Relaxed);
+    }
+
+    pub(crate) fn tcp_verified(&self) -> bool {
+        self.header().tcp_checksum.load(Ordering::Relaxed) == RX_VERIFIED
+    }
+
+    pub(crate) fn request_tcp_checksum(&mut self) {
+        self.header().tcp_checksum.store(TX_REQUEST, Ordering::Relaxed);
+    }
+
+    /// The driver must honor this even after the setting is switched off.
+    pub fn needs_tcp_checksum(&self) -> bool {
+        self.header().tcp_checksum.load(Ordering::Relaxed) == TX_REQUEST
+    }
+
     /// Where a device is pointed to read or write the buffer.
     pub fn data_phys(&self) -> u64 {
         self.header().data_phys as u64
@@ -306,6 +335,7 @@ impl Frame {
     /// kept, which the receive path holds a reference to and never reads
     /// again.
     pub fn data_mut(&mut self) -> &mut [u8] {
+        self.header().tcp_checksum.store(SOFTWARE, Ordering::Relaxed);
         let header = self.header();
         /* The buffer is `capacity` bytes for as long as the frame is, and
          * `len` is never more. */
@@ -315,6 +345,7 @@ impl Frame {
     /// The buffer itself, up to `capacity` bytes of it -- fewer if it has
     /// room for fewer: for writing into a fresh frame before `set_len`.
     pub fn data_raw_mut(&mut self, capacity: usize) -> &mut [u8] {
+        self.header().tcp_checksum.store(SOFTWARE, Ordering::Relaxed);
         let header = self.header();
         let len = capacity.min(header.capacity);
         unsafe { core::slice::from_raw_parts_mut(header.data.as_ptr(), len) }
@@ -823,7 +854,11 @@ pub extern "C" fn kernel_netframe_alloc_tx(len: usize) -> usize {
 /// `frame` is 0 or a reference the caller holds.
 #[no_mangle]
 pub unsafe extern "C" fn kernel_netframe_data(frame: usize) -> *mut u8 {
-    unsafe { peek(frame) }.map_or(core::ptr::null_mut(), |frame| frame.data.as_ptr())
+    unsafe { peek(frame) }.map_or(core::ptr::null_mut(), |frame| {
+        // This pointer permits writes outside the Frame accessors.
+        frame.tcp_checksum.store(SOFTWARE, Ordering::Relaxed);
+        frame.data.as_ptr()
+    })
 }
 
 /// # Safety
@@ -895,6 +930,15 @@ fn module_frame_selftest() {
     let capacity = old.capacity();
     old.data_raw_mut(capacity).fill(STALE);
     old.set_len(capacity);
+    old.mark_tcp_verified();
+    assert!(old.tcp_verified() && !old.needs_tcp_checksum());
+    old.data_mut()[0] = STALE;
+    assert!(!old.tcp_verified());
+    old.mark_tcp_verified();
+    old.set_len(capacity);
+    assert!(!old.tcp_verified());
+    old.request_tcp_checksum();
+    assert!(old.needs_tcp_checksum() && !old.tcp_verified());
     let was = old.as_lent();
     drop(old);
 
@@ -902,6 +946,7 @@ fn module_frame_selftest() {
         panic!("net frame selftest: no frame for a module");
     };
     assert!(frame.as_lent() == was, "net frame selftest: frame not reused");
+    assert!(!frame.needs_tcp_checksum() && !frame.tcp_verified());
     let capacity = frame.capacity();
     let bytes = frame.data_raw_mut(capacity);
     assert!(bytes[..ASK].iter().all(|&b| b == 0),
@@ -912,6 +957,7 @@ fn module_frame_selftest() {
         frame.room(), ASK);
     frame.set_len_in_room(capacity);
     assert!(frame.len() == ASK, "net frame selftest: a module's length went past its room to {}", frame.len());
+    frame.mark_tcp_verified();
     drop(frame);
 
     /* And the next user of it has the whole buffer again. */
@@ -919,6 +965,7 @@ fn module_frame_selftest() {
         panic!("net frame selftest: no frame after");
     };
     assert!(next.as_lent() == was, "net frame selftest: module frame not reused");
+    assert!(!next.tcp_verified() && !next.needs_tcp_checksum());
     assert!(next.room() == next.capacity(), "net frame selftest: a module's room outlived its frame");
     klog!(0, "net frame selftest: passed -- a module's frame zeroed in its room of {}, held to it", ASK);
 }

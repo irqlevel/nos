@@ -12,11 +12,18 @@ pub struct RxStats {
     sq_node: usize,
     initial_local: usize,
     total: usize,
+    pub lanes: [Lane; crate::layout::rss::LANES],
+    pub no_frame: AtomicU64,
+    pub rejected: AtomicU64,
+}
+
+#[derive(Default)]
+#[repr(align(64))]
+pub struct Lane {
+    pub initial_local: AtomicUsize,
     pub frames: AtomicU64,
     pub passes: AtomicU64,
     pub full: AtomicU64,
-    pub no_frame: AtomicU64,
-    pub rejected: AtomicU64,
     pub cpu: AtomicUsize,
 }
 
@@ -33,9 +40,27 @@ impl RxStats {
 }
 
 pub fn show(args: &str, out: &mut Output) {
-    let Ok(slot) = args.trim().parse::<usize>() else {
-        let _ = writeln!(out, "usage: mlx5stat <function index>");
+    let mut args = args.split_whitespace();
+    let usage = "usage: mlx5stat <function index> [rss=on|off|csum=off|tx|rx|both]";
+    let Some(slot) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
+        let _ = writeln!(out, "{usage}");
         return;
+    };
+    let mut steering = None;
+    let mode = match (args.next(), args.next()) {
+        (Some(arg @ ("rss=on" | "rss=off")), None) => {
+            steering = Some(arg == "rss=on");
+            None
+        }
+        (None, None) => None,
+        (Some("csum=off"), None) => Some((false, false)),
+        (Some("csum=tx"), None) => Some((true, false)),
+        (Some("csum=rx"), None) => Some((false, true)),
+        (Some("csum=both"), None) => Some((true, true)),
+        _ => {
+            let _ = writeln!(out, "{usage}");
+            return;
+        }
     };
     let Some(&Some(port)) = PORTS.get().and_then(|ports| ports.get(slot)) else {
         let _ = writeln!(out, "mlx5stat: no function {slot}");
@@ -50,6 +75,29 @@ pub fn show(args: &str, out: &mut Output) {
         return;
     }
     let Control { hca, pci, events } = &mut *control;
+    if let Some(on) = steering {
+        let Some(rss) = &mut events.rss else {
+            drop(control);
+            let _ = writeln!(out, "mlx5stat: no RSS queues, boot with mlx5rss={slot}");
+            return;
+        };
+        if let Err(e) = rss.switch(hca, pci, on) {
+            drop(control);
+            let _ = writeln!(out, "mlx5stat: cannot switch RSS: {e}");
+            return;
+        }
+    }
+    let rss = events.rss.as_ref().is_some_and(|r| r.enabled);
+    let capable = hca.caps.checksum;
+    if let Some((tx, rx)) = mode {
+        if (tx || rx) && !capable {
+            drop(control);
+            let _ = writeln!(out, "mlx5stat: checksum offload unavailable");
+            return;
+        }
+        port.tx_checksum.store(tx, Relaxed);
+        port.rx_checksum.store(rx, Relaxed);
+    }
     let mut p = [0; 0x110];
     let physical = hca.try_exec(pci, &counters::port_request(), &mut p);
     let mut q = [0; 256];
@@ -61,8 +109,18 @@ pub fn show(args: &str, out: &mut Output) {
     let _ = writeln!(out, "mlx5 {slot} pci={:02x}:{:02x}.{} rx_cq_node={} rq_node={} sq_node={} initial_rx_on_cq_node={}/{}",
         dev.bus, dev.slot, dev.func, s.cq_node, s.rq_node, s.sq_node, s.initial_local, s.total);
     let _ = writeln!(out, "rx_cqe={} batches={} budget_hits={} no_frame={} rejected={} last_cpu={}",
-        s.frames.load(Relaxed), s.passes.load(Relaxed), s.full.load(Relaxed),
-        s.no_frame.load(Relaxed), s.rejected.load(Relaxed), s.cpu.load(Relaxed));
+        s.lanes.iter().map(|l| l.frames.load(Relaxed)).sum::<u64>(),
+        s.lanes.iter().map(|l| l.passes.load(Relaxed)).sum::<u64>(),
+        s.lanes.iter().map(|l| l.full.load(Relaxed)).sum::<u64>(),
+        s.no_frame.load(Relaxed), s.rejected.load(Relaxed), s.lanes[0].cpu.load(Relaxed));
+    let _ = writeln!(out, "rss={} queues={}", usize::from(rss), port.lanes);
+    for (i, lane) in s.lanes[..port.lanes].iter().enumerate() {
+        let _ = writeln!(out, "rq{i}_frames={} rq{i}_cpu={} rq{i}_full={} rq{i}_local={}",
+            lane.frames.load(Relaxed), lane.cpu.load(Relaxed), lane.full.load(Relaxed), lane.initial_local.load(Relaxed));
+    }
+    let _ = writeln!(out, "csum_cap={} tx_csum={} rx_csum={} tx_offloaded={} rx_verified={}",
+        usize::from(capable), usize::from(port.tx_checksum.load(Relaxed)), usize::from(port.rx_checksum.load(Relaxed)),
+        port.tx_offloaded.load(Relaxed), port.rx_verified.load(Relaxed));
     match physical {
         Ok(()) => {
             let v = counters::port(&p);

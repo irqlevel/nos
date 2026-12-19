@@ -6,12 +6,12 @@ use kcore::{pci::PciDevice, sync::TryLock, task};
 
 use crate::{eth, hca, pci, poll_slot, Control, Port};
 
-pub(super) fn open(dev: PciDevice, slot: usize) -> Option<&'static Port> {
+pub(super) fn open(dev: PciDevice, slot: usize, rss: bool) -> Option<&'static Port> {
     let mut name = [0; net::device::ETH_NAME_MAX];
     let name = net::free_eth_name(&mut name)?;
     let mut pci = pci::PciIo::new(dev).ok()?;
     let mut hca = hca::open(&mut pci).ok()?;
-    let Ok(data) = eth::open(&mut hca, &mut pci) else {
+    let Ok(data) = eth::open(&mut hca, &mut pci, rss) else {
         hca::close(hca, &mut pci);
         return None;
     };
@@ -29,12 +29,17 @@ pub(super) fn open(dev: PciDevice, slot: usize) -> Option<&'static Port> {
     let eth::Eth { mac, tx, rx, events, .. } = data;
     let link = events.link;
     let port: &'static Port = Box::leak(Box::new(Port {
+        lanes: rx.len(),
         rx_node: events.diag.cq_node,
+        tx_checksum: AtomicBool::new(false),
+        rx_checksum: AtomicBool::new(false),
+        tx_offloaded: Default::default(),
+        rx_verified: Default::default(),
         control: TryLock::new(Control { hca, pci, events }),
         dev,
         stopped: AtomicBool::new(false),
     }));
-    if net::register(name, mac, port, tx, rx).is_none() {
+    if net::register_lanes(name, mac, port, tx, rx).is_none() {
         port.quiesce();
         return None;
     }

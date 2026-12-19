@@ -1,4 +1,4 @@
-//! ConnectX-6 Lx Ethernet, one polled queue pair per physical function.
+//! ConnectX-6 Lx Ethernet, polled transmit and one or four receive queues.
 //! Command layouts and device setup adapted from stormnic-mlx5 e532a3a.
 //! See LICENSE and NOTICE here for its MIT terms and PRM references.
 //! Section numbers and spec paths in this crate refer to that revision.
@@ -48,7 +48,12 @@ struct Control {
 
 struct Port {
     control: TryLock<Control>,
+    lanes: usize,
     rx_node: usize,
+    tx_checksum: AtomicBool,
+    rx_checksum: AtomicBool,
+    tx_offloaded: core::sync::atomic::AtomicUsize,
+    rx_verified: core::sync::atomic::AtomicUsize,
     dev: PciDevice,
     stopped: AtomicBool,
 }
@@ -92,17 +97,59 @@ fn poll_local(port: &'static Port) {
     port.poll(true);
 }
 
+fn poll_lane((port, lane): (&'static Port, usize)) {
+    while !task::stopping() && !port.stopped.load(Ordering::Acquire) {
+        softirq::raise(net::device::RX_TYPES[lane]);
+        task::sleep(POLL);
+    }
+}
+
 impl Port {
+    // Prefer separate cache domains on the DMA node. Keep polling a
+    // missing worker's lane here, so no queue can be left unserviced.
+    fn start_lanes(&'static self) -> usize {
+        if self.lanes == 1 {
+            return 0;
+        }
+        let local = kcore::numa::node_cpus(self.rx_node) & kcore::cpu::online_mask();
+        let mut unused = local;
+        let mut fallback = 0;
+        for lane in 0..self.lanes {
+            let group = unused.iter().next().map(|cpu| {
+                let peers = kcore::cpu::peers(cpu);
+                if peers.l3.is_empty() { peers.threads } else { peers.l3 }
+            }).unwrap_or(local) & local;
+            unused &= !group;
+            if lane == 0 {
+                continue;
+            }
+            let name = ["", "mlx5/rss1", "mlx5/rss2", "mlx5/rss3"][lane];
+            if let Some(worker) = task::spawn_on_with(name, group, (self, lane), poll_lane) {
+                worker.detach();
+            } else {
+                alarm!("mlx5: shared poll for RX lane {lane}");
+                fallback |= 1 << net::device::RX_TYPES[lane];
+            }
+        }
+        fallback
+    }
+
     fn poll(&'static self, data: bool) {
+        let extra = self.start_lanes();
+        let mask = if data {
+            extra | (1 << softirq::TYPE_NET_RX) | (1 << softirq::TYPE_NET_TX)
+        } else {
+            extra
+        };
         while !task::stopping() && !self.stopped.load(Ordering::Acquire) {
-            if data {
-                softirq::raise_mask((1 << softirq::TYPE_NET_RX) | (1 << softirq::TYPE_NET_TX));
+            if mask != 0 {
+                softirq::raise_mask(mask);
             }
             if let Some(mut control) = self.control.try_lock() {
                 let Control { hca, pci, events } = &mut *control;
                 events.poll(hca, pci);
             }
-            task::sleep(if data { POLL } else { Duration::from_millis(1) });
+            task::sleep(if mask != 0 { POLL } else { Duration::from_millis(1) });
         }
     }
 
@@ -125,29 +172,33 @@ impl net::NetDriver for Port {
         Some(self.rx_node)
     }
 
+    fn tcp_tx_checksum(&'static self) -> Option<&'static AtomicBool> {
+        Some(&self.tx_checksum)
+    }
+
     type Tx = eth::Tx;
     type Rx = eth::Rx;
 
     fn flush_tx(&'static self, tx: &mut eth::Tx, queue: &mut net::TxQueue<'_>) {
         if !self.stopped.load(Ordering::Acquire) {
-            tx.flush(queue);
+            tx.flush(queue, self);
         }
     }
 
     fn process_rx(&'static self, rx: &mut eth::Rx, queue: &mut net::RxQueue<'_>) {
         if !self.stopped.load(Ordering::Acquire) {
-            rx.receive(queue);
+            rx.receive(queue, self);
         }
     }
 }
 
-pub fn init() {
+pub fn init(rss_slot: usize) {
     let mut ports = Vec::new();
     let mut start = 0;
     while let Some((index, dev)) = kcore::pci::find_device_from(MELLANOX, MT2894, start) {
         start = index + 1;
         say!("mlx5: ConnectX-6 Lx at {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
-        let port = start::open(dev, ports.len());
+        let port = start::open(dev, ports.len(), ports.len() == rss_slot);
         ports.push(port);
         if port.is_none() {
             alarm!("mlx5: initialization failed for {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
@@ -156,7 +207,7 @@ pub fn init() {
     let active = ports.iter().any(Option::is_some);
     assert!(PORTS.set(ports).is_ok());
     if active {
-        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> - RX, port counters and DMA nodes", stats::show) {
+        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [rss=on|off|csum=off|tx|rx|both] - queues and counters", stats::show) {
             Ok(cmd) => assert!(STATS.set(cmd).is_ok()),
             Err(_) => alarm!("mlx5: cannot register mlx5stat"),
         }

@@ -53,9 +53,9 @@ mod eth {
     use crate::{hca::Hca, pci::PciIo};
     pub struct Diag { pub cq_node: usize }
     pub struct Events { pub link: bool, pub diag: Diag }
-    pub struct Eth { pub mac: u8, pub tx: u8, pub rx: u8, pub events: Events }
-    pub fn open(_: &mut Hca, _: &mut PciIo) -> Result<Eth, ()> {
-        Ok(Eth { mac: 1, tx: 2, rx: 3, events: Events { link: true, diag: Diag { cq_node: 1 } } })
+    pub struct Eth { pub mac: u8, pub tx: u8, pub rx: Vec<u8>, pub events: Events }
+    pub fn open(_: &mut Hca, _: &mut PciIo, _: bool) -> Result<Eth, ()> {
+        Ok(Eth { mac: 1, tx: 2, rx: vec![3], events: Events { link: true, diag: Diag { cq_node: 1 } } })
     }
     pub fn close(_: Eth, _: &mut Hca, _: &mut PciIo) { crate::note("close rings"); }
     pub use core::convert::identity as Mac;
@@ -129,7 +129,9 @@ fn poll_slot(slot: usize) {
 }
 
 struct Control { hca: hca::Hca, pci: pci::PciIo, events: eth::Events }
-struct Port { control: sync::TryLock<Control>, dev: pci::PciDevice, stopped: AtomicBool, rx_node: usize }
+struct Port { control: sync::TryLock<Control>, dev: pci::PciDevice, stopped: AtomicBool, rx_node: usize, lanes: usize,
+    tx_checksum: AtomicBool, rx_checksum: AtomicBool,
+    tx_offloaded: std::sync::atomic::AtomicUsize, rx_verified: std::sync::atomic::AtomicUsize }
 impl Port {
     fn quiesce(&self) {
         self.stopped.store(true, Ordering::Release);
@@ -137,8 +139,12 @@ impl Port {
     }
 }
 
-fn register(name: &str, mac: u8, port: &'static Port, tx: u8, rx: u8) -> Option<()> {
-    assert_eq!((name, mac, tx, rx), ("eth0", 1, 2, 3));
+fn register_lanes(name: &str, mac: u8, port: &'static Port, tx: u8, rx: Vec<u8>) -> Option<()> {
+    assert_eq!((name, mac, tx, rx), ("eth0", 1, 2, vec![3]));
+    assert_eq!(port.lanes, 1);
+    assert!(!port.tx_checksum.load(Ordering::Relaxed) && !port.rx_checksum.load(Ordering::Relaxed));
+    assert_eq!(port.tx_offloaded.load(Ordering::Relaxed), 0);
+    assert_eq!(port.rx_verified.load(Ordering::Relaxed), 0);
     assert_eq!(port.rx_node, 1);
     let state = port.control.lock().unwrap();
     let _ = (&state.hca, &state.pci, &port.dev);
@@ -149,7 +155,7 @@ fn register(name: &str, mac: u8, port: &'static Port, tx: u8, rx: u8) -> Option<
 
 fn probe(no_task: bool, no_slot: bool, expected: &[&str]) {
     BOOT.with_borrow_mut(|b| *b = Boot { no_task, no_slot, ..Boot::default() });
-    let port = start::open(pci::PciDevice, 3);
+    let port = start::open(pci::PciDevice, 3, false);
     assert_eq!(port.is_some(), !no_task && !no_slot);
     if let Some((entry, ctx)) = BOOT.with_borrow_mut(|b| b.pending.take()) {
         entry(ctx);

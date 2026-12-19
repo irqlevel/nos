@@ -184,6 +184,17 @@ the task's allowed CPUs. The worker takes its hint once, as it starts.
 Reading a stream leaves the current task's policy alone, including
 when one task handles streams on different nodes.
 
+The SSH session, API connection and inbound ipcnet link workers use
+this hint. An outbound ipcnet link starts before it connects, so it has
+no sample at spawn time. The listener and an SSH session's separate
+command tasks keep their own policies. To measure placement on both
+ends, use `tlsbench` in network mode with `cpu=auto`, then repeat with
+`cpu=any` for an ordinary worker or `cpu=caller` for the calling task.
+
+With `mlx5rss=N`, the three extra receive workers prefer separate L3
+groups on the completion ring's node. The common poller covers lanes
+whose worker could not start. All queues on a port share its send queue.
+
 ## The scheduler
 
 `Task::select_next_task_queue` (`kernel/task.cpp`, [Scheduler](scheduler.md)):

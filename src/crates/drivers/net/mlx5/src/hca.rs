@@ -62,6 +62,8 @@ pub struct Caps {
     pub pad_tx_eth_packet: bool,
     /// Ethernet offload caps, 0x00 13:12 (0 L2, 1 vport context, 2 none).
     pub wqe_inline_mode: u32,
+    pub checksum: bool,
+    pub rss: bool,
     /// NIC RX flow table properties (6.10).
     pub ft_support: bool,
     pub max_ft_level: u32,
@@ -272,6 +274,8 @@ impl Hca {
         if c.eth_net_offloads {
             let e = self.query_cap(pci, CAP_ETHERNET)?;
             c.wqe_inline_mode = get(&e, 0x00, 13, 12);
+            c.checksum = get(&e, 0, 31, 31) != 0;
+            c.rss = get(&g, 0x70, 12, 8) >= 2 && get(&e, 0, 11, 8) >= 2;
             trace!(
                 "    ethernet caps: wqe_inline_mode {} self_lb_uc {} self_lb_mc {}",
                 c.wqe_inline_mode,

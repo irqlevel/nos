@@ -137,6 +137,7 @@ pub mod op {
     pub const ACCESS_REG: u16 = 0x805;
     pub const ALLOC_TRANSPORT_DOMAIN: u16 = 0x816;
     pub const DEALLOC_TRANSPORT_DOMAIN: u16 = 0x817;
+    pub const CREATE_RQT: u16 = 0x916;
     pub const CREATE_TIR: u16 = 0x900;
     pub const DESTROY_TIR: u16 = 0x902;
     pub const CREATE_SQ: u16 = 0x904;
@@ -189,6 +190,7 @@ pub fn op_name(opcode: u16) -> &'static str {
         op::ACCESS_REG => "ACCESS_REG",
         op::ALLOC_TRANSPORT_DOMAIN => "ALLOC_TRANSPORT_DOMAIN",
         op::DEALLOC_TRANSPORT_DOMAIN => "DEALLOC_TRANSPORT_DOMAIN",
+        op::CREATE_RQT => "CREATE_RQT",
         op::CREATE_TIR => "CREATE_TIR",
         op::DESTROY_TIR => "DESTROY_TIR",
         op::CREATE_SQ => "CREATE_SQ",
@@ -286,6 +288,12 @@ pub mod wqe {
     /// Ctrl 08h bits 3:2: CQE on every completion.
     const CE_ALWAYS: u32 = 0b10;
 
+    /// Request the IPv4 and transport checksums in an ordinary SEND.
+    /// No segmentation, the MSS and reserved fields stay zero.
+    pub fn tcp_checksum(w: &mut [u8; MAX]) {
+        put(w, 0x14, 31, 30, 3);
+    }
+
     /// Build the send WQE for `frame` at WQE index `index` of SQ `sqn` into
     /// `w`: the first `INLINE_MAX` bytes (or the whole frame) inline, the
     /// rest by pointer at `addr + inlined` with `lkey`. Returns the WQE's
@@ -374,6 +382,19 @@ pub mod cqe {
     pub const OP_RESP_SEND: u8 = 0x2;
     pub const OP_INVALID: u8 = 0xf;
     pub const BYTE_CNT: usize = 0x2c;
+    pub const HEADERS: usize = 0x1c;
+    pub const LRO_COUNT: usize = 0x20;
+
+    /// PRM table 68. Only ordinary untagged, unfragmented IPv4 TCP
+    /// packets, with all three checksum/parser indications successful.
+    pub fn tcp_verified(headers: u32, lro: u8, op_own: u8) -> bool {
+        const OK: u32 = 7 << 24;
+        const FRAGMENT: u32 = 1 << 23;
+        const OPTS_OR_VLAN: u32 = 3 << 16;
+        headers & (OK | FRAGMENT | OPTS_OR_VLAN) == OK
+            && (headers >> 18) & 3 == 2 && matches!((headers >> 20) & 7, 1 | 3 | 4)
+            && lro == 0 && op_own & 0x0c == 0
+    }
     /// 3Ch 31:16.
     pub const WQE_COUNTER: usize = 0x3c;
     /// Error CQE 34h: vendor syndrome 15:8, syndrome 7:0.
@@ -391,5 +412,68 @@ pub mod cqe {
     /// The same for an EQE, which has no opcode (PRM 7.13.2.1).
     pub fn eqe_ready(owner_byte: u8, cc: u32, log_size: u32) -> bool {
         u32::from(owner_byte & 1) == (cc >> log_size) & 1
+    }
+}
+
+/// Indirect TIR for plain IPv4 TCP. Entry zero precedes the permanent
+/// direct catch-all at one. All offsets are from the command header.
+pub mod rss {
+    use super::{header, op, put, put32};
+
+    pub const LANES: usize = 4;
+    pub const KEY: usize = 40;
+
+    pub fn rqt(queues: [u32; LANES]) -> [u8; 0x110 + LANES * 4] {
+        let mut i = [0; 0x110 + LANES * 4];
+        header(&mut i, op::CREATE_RQT, 0);
+        put(&mut i, 0x34, 15, 0, LANES as u32);
+        put(&mut i, 0x38, 15, 0, LANES as u32);
+        for (index, rq) in queues.into_iter().enumerate() {
+            put(&mut i, 0x110 + index * 4, 23, 0, rq);
+        }
+        i
+    }
+
+    pub fn tir(td: u32, table: u32, key: &[u8; KEY]) -> [u8; 0x110] {
+        let mut i = [0; 0x110];
+        header(&mut i, op::CREATE_TIR, 0);
+        put(&mut i, 0x24, 31, 28, 1); // Indirect
+        put(&mut i, 0x40, 23, 0, table);
+        put(&mut i, 0x44, 31, 28, 2); // Toeplitz
+        put(&mut i, 0x44, 23, 0, td);
+        i[0x48..0x70].copy_from_slice(key);
+        put32(&mut i, 0x70, 0xf); // IPv4 TCP, both addresses and ports
+        i
+    }
+
+    pub fn group(ft: u32) -> [u8; 0x400] {
+        let mut i = [0; 0x400];
+        header(&mut i, op::CREATE_FLOW_GROUP, 0);
+        put(&mut i, 0x14, 23, 0, ft);
+        put(&mut i, 0x3c, 7, 0, 1);
+        put(&mut i, 0x44, 15, 0, 0xffff); // EtherType
+        put(&mut i, 0x50, 31, 24, 0xff); // IP protocol
+        i
+    }
+
+    pub fn enable(ft: u32, group: u32, tir: u32) -> [u8; 0x348] {
+        let mut i = [0; 0x348];
+        header(&mut i, op::SET_FLOW_TABLE_ENTRY, 0);
+        put(&mut i, 0x14, 23, 0, ft);
+        put32(&mut i, 0x44, group);
+        put32(&mut i, 0x4c, 4); // Forward to one TIR
+        put32(&mut i, 0x50, 1);
+        put(&mut i, 0x84, 15, 0, 0x0800);
+        put(&mut i, 0x90, 31, 24, 6);
+        put(&mut i, 0x340, 31, 24, 2);
+        put(&mut i, 0x340, 23, 0, tir);
+        i
+    }
+
+    pub fn disable(ft: u32) -> [u8; 0x40] {
+        let mut i = [0; 0x40];
+        header(&mut i, op::DELETE_FLOW_TABLE_ENTRY, 0);
+        put(&mut i, 0x14, 23, 0, ft);
+        i
     }
 }

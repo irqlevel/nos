@@ -186,6 +186,26 @@ pub fn stream(_: &mut Input) {
 }
 
 fn bulk_groups(w: &mut World<Client>, dev: net::Nic) {
+    // Hold the frame on the TX queue across a change to the setting.
+    // The WQE still needs the checksum that the stack promised.
+    {
+        use std::sync::atomic::Ordering;
+        let listener = TCP.listen(&dev, PORT).unwrap();
+        let ack = syn(w, 31888, 123);
+        receive(w, 31888, 123, ack, ACK, &[]);
+        let conn = TCP.accept(listener, 1).unwrap();
+        let before = nic::COMPLETED.load(Ordering::Relaxed);
+        nic::stall(0, true);
+        nic::TCP_OFFLOAD.store(true, Ordering::Relaxed);
+        assert_eq!(TCP.send(conn, &[7; 1200], 100), 1200);
+        nic::TCP_OFFLOAD.store(false, Ordering::Relaxed);
+        nic::stall(0, false);
+        w.pump();
+        assert_eq!(nic::COMPLETED.load(Ordering::Relaxed), before + 1);
+        TCP.abort(conn);
+        TCP.close(listener);
+        w.run_for(SEC);
+    }
     // Keep nine connections open. Eight fit in the node reserve, the
     // ninth uses the ordinary heap. Deliver the group's packets in one
     // harvest, including across sequence wrap and the end of the ring.

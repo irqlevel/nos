@@ -10,7 +10,7 @@ use net::{Frame, FrameQueue, RxQueue, TxQueue};
 use crate::cmd::BAR;
 use crate::dma::{DmaBuf, Mem, PAGE};
 use crate::hca::{self, input, Failed, Hca};
-use crate::layout::{cqe, get, op, put, put32, put64, wqe};
+use crate::layout::{cqe, get, op, put, put32, put64, rss, wqe};
 use crate::pci::PciIo;
 
 const MAX_FRAME: usize = 1518;
@@ -86,7 +86,7 @@ pub struct Tx {
 }
 
 impl Tx {
-    pub fn flush(&mut self, queue: &mut TxQueue<'_>) {
+    pub fn flush(&mut self, queue: &mut TxQueue<'_>, port: &crate::Port) {
         let first = self.cq.cc;
         while self.retired != self.pc && !self.broken {
             let Some(e) = self.cq.next() else { break };
@@ -108,6 +108,7 @@ impl Tx {
             self.dbr.set_be32(DBR_TX_CQ, self.cq.cc & 0x00ff_ffff);
         }
         let mut last = None;
+        let mut checksums = 0;
         while !self.broken && usize::from(self.pc.wrapping_sub(self.retired)) + wqe::MAX / wqe::WQEBB <= TX_SLOTS {
             let Some(frame) = queue.dequeue() else { break };
             let bytes = frame.bytes();
@@ -115,6 +116,10 @@ impl Tx {
                 let slot = usize::from(self.pc) % TX_SLOTS;
                 let mut w = [0u8; wqe::MAX];
                 let count = wqe::send(&mut w, self.pc, self.sqn, bytes, self.lkey, frame.data_phys());
+                if frame.needs_tcp_checksum() {
+                    wqe::tcp_checksum(&mut w);
+                    checksums += 1;
+                }
                 for block in 0..count {
                     let at = (slot + block) % TX_SLOTS;
                     let start = block * wqe::WQEBB;
@@ -138,6 +143,9 @@ impl Tx {
             self.uar.region().write64(UAR_BF[self.bf], db);
             self.bf ^= 1;
         }
+        if checksums > 0 {
+            port.tx_offloaded.fetch_add(checksums, core::sync::atomic::Ordering::Relaxed);
+        }
         if !self.broken && self.retired != self.pc {
             queue.request_reap();
         }
@@ -145,6 +153,9 @@ impl Tx {
 }
 
 pub struct Rx {
+    lane: usize,
+    made_cq: bool,
+    made_rq: bool,
     diag: Arc<crate::stats::RxStats>,
     dbr: DmaBuf,
     cq: Ring,
@@ -171,7 +182,7 @@ impl Rx {
         self.pc = RX_SLOTS as u16;
     }
 
-    pub fn receive(&mut self, queue: &mut RxQueue<'_>) {
+    pub fn receive(&mut self, queue: &mut RxQueue<'_>, port: &crate::Port) {
         use core::sync::atomic::Ordering::Relaxed;
         if self.broken {
             return;
@@ -179,6 +190,8 @@ impl Rx {
         let first = self.cq.cc;
         let start = usize::from(self.pc) % RX_SLOTS;
         let mut lengths = [0u16; RX_BUDGET];
+        let mut verified = [false; RX_BUDGET];
+        let check = port.rx_checksum.load(core::sync::atomic::Ordering::Relaxed);
         let mut count = 0;
         // Check the ownership bit and the full 16-bit sequence before
         // touching each packet. Overlap the first cache misses of a burst.
@@ -199,6 +212,10 @@ impl Rx {
             if (14..=MAX_FRAME as u32).contains(&len) {
                 self.frames[usize::from(counter) % RX_SLOTS].prefetch_rx();
                 *length = len as u16;
+                if check && len >= 14 + 20 + 20 + 256 {
+                    verified[count - 1] = cqe::tcp_verified(e.be32(cqe::HEADERS),
+                        e.u8(cqe::LRO_COUNT), e.u8(cqe::OP_OWN));
+                }
             }
         }
         if self.cq.cc == first {
@@ -206,6 +223,7 @@ impl Rx {
         }
         let mut batch = FrameQueue::new();
         let mut misses = 0;
+        let mut checked = 0;
         for (i, &length) in lengths[..count].iter().enumerate() {
             if length == 0 {
                 continue;
@@ -224,6 +242,10 @@ impl Rx {
                 w.set_be64(8, fresh.data_phys());
                 let mut packet = core::mem::replace(frame, fresh);
                 packet.set_len(len);
+                if verified[i] {
+                    packet.mark_tcp_verified();
+                    checked += 1;
+                }
                 batch.push(packet);
             } else {
                 misses += 1;
@@ -236,11 +258,15 @@ impl Rx {
         self.dbr.set_be32(DBR_RQ, u32::from(self.pc));
         let rejected = count - batch.len() - misses;
         let s = &self.diag;
-        s.frames.store(s.frames.load(Relaxed).wrapping_add(count as u64), Relaxed);
-        s.passes.store(s.passes.load(Relaxed).wrapping_add(1), Relaxed);
-        s.cpu.store(kcore::cpu::id() as usize, Relaxed);
+        let lane = &s.lanes[self.lane];
+        lane.frames.store(lane.frames.load(Relaxed).wrapping_add(count as u64), Relaxed);
+        lane.passes.store(lane.passes.load(Relaxed).wrapping_add(1), Relaxed);
+        lane.cpu.store(kcore::cpu::id() as usize, Relaxed);
         if count == RX_BUDGET {
-            s.full.store(s.full.load(Relaxed).wrapping_add(1), Relaxed);
+            lane.full.store(lane.full.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+        if checked > 0 {
+            port.rx_verified.fetch_add(checked, Relaxed);
         }
         if rejected != 0 {
             s.rejected.fetch_add(rejected as u64, Relaxed);
@@ -251,12 +277,13 @@ impl Rx {
         queue.deliver(&mut batch);
         // Resample after a burst. An empty pass falls back to the timer.
         if count >= 8 && !self.broken {
-            kcore::softirq::raise(net::device::RX_TYPES[0]);
+            kcore::softirq::raise(net::device::RX_TYPES[self.lane]);
         }
     }
 }
 
 pub struct Events {
+    pub rss: Option<Steering>,
     eq: Ring,
     pub link: bool,
     pub counter: Option<u8>,
@@ -308,10 +335,65 @@ impl Events {
     }
 }
 
+/// Created only after registration, under the firmware lock. These
+/// objects live with the HCA until quiesce. Keep each successful ID
+/// even if a later command is refused so a retry never leaks an object.
+pub struct Steering {
+    ft: u32,
+    queues: [u32; rss::LANES],
+    table: Option<u32>,
+    tir: Option<u32>,
+    group: Option<u32>,
+    pub enabled: bool,
+}
+
+impl Steering {
+    pub fn switch(&mut self, h: &mut Hca, pci: &mut PciIo, on: bool) -> Result<(), crate::cmd::Error> {
+        if self.enabled == on {
+            return Ok(());
+        }
+        let mut o = [0; 16];
+        if on {
+            let group = match self.group {
+                Some(g) => g,
+                None => {
+                    h.try_exec(pci, &rss::group(self.ft), &mut o)?;
+                    *self.group.insert(get(&o, 0x08, 23, 0))
+                }
+            };
+            let table = match self.table {
+                Some(t) => t,
+                None => {
+                    h.try_exec(pci, &rss::rqt(self.queues), &mut o)?;
+                    *self.table.insert(get(&o, 0x08, 23, 0))
+                }
+            };
+            let tir = match self.tir {
+                Some(t) => t,
+                None => {
+                    let mut key = [0; rss::KEY];
+                    // RSS hashes select a queue. Fall back to a fixed
+                    // distribution if the random pool is still starting.
+                    if !kcore::random::fill_random(&mut key) {
+                        key.fill(0x6d);
+                    }
+                    h.try_exec(pci, &rss::tir(h.td, table, &key), &mut o)?;
+                    *self.tir.insert(get(&o, 0x08, 23, 0))
+                }
+            };
+            h.try_exec(pci, &rss::enable(self.ft, group, tir), &mut o)?;
+        } else {
+            h.try_exec(pci, &rss::disable(self.ft), &mut o)?;
+        }
+        self.enabled = on;
+        Ok(())
+    }
+}
+
 pub struct Eth {
     pub mac: [u8; 6],
     pub tx: Tx,
-    pub rx: Rx,
+    pub rx: Vec<Rx>,
     pub events: Events,
     tis: u32,
     tir: u32,
@@ -320,7 +402,16 @@ pub struct Eth {
     made: Objects,
 }
 
-pub fn open(h: &mut Hca, pci: &mut PciIo) -> Result<Eth, Failed> {
+fn rx_frames() -> Result<Vec<Frame>, Failed> {
+    let mut frames = Vec::new();
+    frames.try_reserve_exact(RX_SLOTS).map_err(|_| Failed)?;
+    for _ in 0..RX_SLOTS {
+        frames.push(Frame::alloc_rx(RX_DATA).ok_or(Failed)?);
+    }
+    Ok(frames)
+}
+
+pub fn open(h: &mut Hca, pci: &mut PciIo, request_rss: bool) -> Result<Eth, Failed> {
     if !h.caps.nic_flow_table || !h.caps.ft_support || h.caps.log_max_eq_sz < LOG_EQ
         || h.caps.log_max_cq_sz < LOG_RX_CQ || h.caps.log_max_wq_sz < LOG_RQ
     {
@@ -335,36 +426,55 @@ pub fn open(h: &mut Hca, pci: &mut PciIo) -> Result<Eth, Failed> {
         Failed
     })?;
     posted.resize_with(TX_SLOTS, || None);
-    let mut frames = Vec::new();
-    frames.try_reserve_exact(RX_SLOTS).map_err(|_| {
-        alarm!("mlx5: cannot allocate RX ring shadow");
-        Failed
+    let frames = rx_frames().map_err(|e| {
+        alarm!("mlx5: cannot allocate primary receive frames");
+        e
     })?;
-    for slot in 0..RX_SLOTS {
-        frames.push(Frame::alloc_rx(RX_DATA).ok_or_else(|| {
-            alarm!("mlx5: no receive frame for slot {slot}");
-            Failed
-        })?);
-    }
     let diag = Arc::new(crate::stats::RxStats::new(&frames, rx_cq.dev, rq_buf.dev, sq_buf.dev));
+    let mut rx = Vec::new();
+    rx.try_reserve_exact(rss::LANES).map_err(|_| Failed)?;
+    rx.push(Rx {
+        dbr: rx_db, cq: Ring::new(rx_cq, LOG_RX_CQ), rq_buf, frames, tails, rqn: 0,
+        pc: 0, mac: [0; 6], broken: false, diag: diag.clone(),
+        lane: 0, made_cq: false, made_rq: false,
+    });
+    if request_rss && h.caps.rss {
+        // Allocate everything before publishing any DMA address. On memory
+        // pressure discard the optional queues, keeping a working port.
+        for lane in 1..rss::LANES {
+            let Ok([dbr, cq, rq_buf, tails]) = DmaBuf::all(pci,
+                [PAGE, 64 << LOG_RX_CQ, RQ_STRIDE << LOG_RQ, RX_SLOTS * RX_TAIL]) else { break };
+            let Ok(frames) = rx_frames() else { break };
+            rx.push(Rx {
+                dbr, cq: Ring::new(cq, LOG_RX_CQ), rq_buf, frames, tails, rqn: 0,
+                pc: 0, mac: [0; 6], broken: false, diag: diag.clone(),
+                lane, made_cq: false, made_rq: false,
+            });
+        }
+    }
+    if request_rss && rx.len() != rss::LANES {
+        alarm!("mlx5: cannot reserve RSS queues (capability {}), keeping one", h.caps.rss);
+        rx.truncate(1);
+    }
+    for r in &rx {
+        let local = r.frames.iter().filter(|f| kcore::numa::phys_node(f.data_phys()) == diag.cq_node).count();
+        diag.lanes[r.lane].initial_local.store(local, core::sync::atomic::Ordering::Relaxed);
+    }
     let mut e = Eth {
         mac: [0; 6],
         tx: Tx {
             dbr: tx_db, cq: Ring::new(tx_cq, LOG_TX_CQ), sq_buf, posted, uar,
             lkey: h.lkey, sqn: 0, pc: 0, retired: 0, bf: 0, broken: false,
         },
-        rx: Rx {
-            dbr: rx_db, cq: Ring::new(rx_cq, LOG_RX_CQ), rq_buf, frames, tails, rqn: 0,
-            pc: 0, mac: [0; 6], broken: false, diag: diag.clone(),
-        },
-        events: Events { eq: Ring::new(eq, LOG_EQ), link: false, counter: None, diag },
+        rx,
+        events: Events { eq: Ring::new(eq, LOG_EQ), link: false, counter: None, diag, rss: None },
         tis: 0, tir: 0, ft: 0, fg: 0, made: Objects::default(),
     };
     if bring_up(&mut e, h, pci).is_err() {
         close(e, h, pci);
         return Err(Failed);
     }
-    e.rx.mac = e.mac;
+    for rx in &mut e.rx { rx.mac = e.mac; }
     for _ in 0..50 {
         if e.events.refresh(h, pci).is_err() || e.events.link {
             break;
@@ -390,10 +500,8 @@ impl core::fmt::Display for Mac {
 struct Objects {
     eq: bool,
     tx_cq: bool,
-    rx_cq: bool,
     tis: bool,
     sq: bool,
-    rq: bool,
     tir: bool,
     ft: bool,
     fg: bool,
@@ -506,10 +614,11 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
     e.made.eq = true;
 
     // CQs (datapath.md 8.7): every CQE invalid and the hardware's.
-    for (cq, log, dbr, made) in [
-        (&mut e.tx.cq, LOG_TX_CQ, e.tx.dbr.dev + DBR_TX_CQ as u64, &mut e.made.tx_cq),
-        (&mut e.rx.cq, LOG_RX_CQ, e.rx.dbr.dev + DBR_RX_CQ as u64, &mut e.made.rx_cq),
-    ] {
+    let tx = (&mut e.tx.cq, LOG_TX_CQ, e.tx.dbr.dev + DBR_TX_CQ as u64, &mut e.made.tx_cq);
+    let receive = e.rx.iter_mut().map(|r| {
+        (&mut r.cq, LOG_RX_CQ, r.dbr.dev + DBR_RX_CQ as u64, &mut r.made_cq)
+    });
+    for (cq, log, dbr, made) in core::iter::once(tx).chain(receive) {
         for n in 0..1u32 << log {
             cq.entry(n).set_u8(cqe::OP_OWN, cqe::INIT);
         }
@@ -564,36 +673,38 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
             }
         }
     }
-    let mut i = input(op::CREATE_RQ, 0, 0x110 + 8 * e.rx.rq_buf.pages);
-    put(&mut i, 0x20, 31, 31, 1); // rlkey
-    put(&mut i, 0x20, 28, 28, 1); // vlan_strip_disable: keep tags
-    put(&mut i, 0x20, 18, 18, 1); // flush_in_error_en
-    put(&mut i, 0x28, 23, 0, e.rx.cq.num);
-    if let Some(id) = e.events.counter {
-        put(&mut i, 0x2c, 31, 24, u32::from(id));
+    for rx in &mut e.rx {
+        let mut i = input(op::CREATE_RQ, 0, 0x110 + 8 * rx.rq_buf.pages);
+        put(&mut i, 0x20, 31, 31, 1); // rlkey
+        put(&mut i, 0x20, 28, 28, 1); // vlan_strip_disable: keep tags
+        put(&mut i, 0x20, 18, 18, 1); // flush_in_error_en
+        put(&mut i, 0x28, 23, 0, rx.cq.num);
+        if let Some(id) = e.events.counter {
+            put(&mut i, 0x2c, 31, 24, u32::from(id));
+        }
+        put(&mut i, 0x50, 31, 28, 1);
+        put(&mut i, 0x58, 23, 0, h.pd);
+        put64(&mut i, 0x60, rx.dbr.dev + DBR_RQ as u64);
+        put(&mut i, 0x70, 19, 16, LOG_RQ_STRIDE);
+        put(&mut i, 0x70, 4, 0, LOG_RQ);
+        pas(&mut i, 0x110, &rx.rq_buf);
+        rx.rqn = create_id(h, pci, &i)?;
+        rx.made_rq = true;
+        // The WQEs are written now, but the doorbell record must read 0 until
+        // the RQ is RDY (datapath.md 6.5); then it hands them all over.
+        rx.prepare(h.lkey);
+        dma_wmb();
+        let mut i = input(op::MODIFY_RQ, 0, 0x118);
+        put(&mut i, 0x08, 23, 0, rx.rqn);
+        put(&mut i, 0x20, 23, 20, 1);
+        h.exec(pci, &i, &mut o)?;
+        dma_wmb();
+        rx.dbr.set_be32(DBR_RQ, u32::from(rx.pc));
     }
-    put(&mut i, 0x50, 31, 28, 1);
-    put(&mut i, 0x58, 23, 0, h.pd);
-    put64(&mut i, 0x60, e.rx.dbr.dev + DBR_RQ as u64);
-    put(&mut i, 0x70, 19, 16, LOG_RQ_STRIDE);
-    put(&mut i, 0x70, 4, 0, LOG_RQ);
-    pas(&mut i, 0x110, &e.rx.rq_buf);
-    e.rx.rqn = create_id(h, pci, &i)?;
-    e.made.rq = true;
-    // The WQEs are written now, but the doorbell record must read 0 until
-    // the RQ is RDY (datapath.md 6.5); then it hands them all over.
-    e.rx.prepare(h.lkey);
-    dma_wmb();
-    let mut i = input(op::MODIFY_RQ, 0, 0x118);
-    put(&mut i, 0x08, 23, 0, e.rx.rqn);
-    put(&mut i, 0x20, 23, 20, 1);
-    h.exec(pci, &i, &mut o)?;
-    dma_wmb();
-    e.rx.dbr.set_be32(DBR_RQ, u32::from(e.rx.pc));
 
     // Direct TIR, own frames not looped back (datapath.md 6.2, steering.md 7).
     let mut i = input(op::CREATE_TIR, 0, 0x110);
-    put(&mut i, 0x3c, 23, 0, e.rx.rqn);
+    put(&mut i, 0x3c, 23, 0, e.rx[0].rqn);
     put(&mut i, 0x44, 23, 0, h.td);
     e.tir = create_id(h, pci, &i)?;
     e.made.tir = true;
@@ -604,15 +715,27 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
     put(&mut i, 0x10, 31, 24, FT_NIC_RX);
     put(&mut i, 0x18, 7, 0, 2);
     e.ft = create_id(h, pci, &i)?;
+    // Reserve entry zero for the more specific IPv4 TCP rule. Install
+    // the direct catch-all first. Only the operator can enable RSS.
+    if e.rx.len() == rss::LANES {
+        e.events.rss = Some(Steering {
+            ft: e.ft, queues: core::array::from_fn(|i| e.rx[i].rqn),
+            table: None, tir: None, group: None, enabled: false,
+        });
+    }
     e.made.ft = true;
     let mut i = input(op::CREATE_FLOW_GROUP, 0, 0x400);
     put(&mut i, 0x10, 31, 24, FT_NIC_RX);
     put(&mut i, 0x14, 23, 0, e.ft);
+    let fallback = u32::from(e.events.rss.is_some());
+    put32(&mut i, 0x1c, fallback);
+    put32(&mut i, 0x24, fallback);
     e.fg = create_id(h, pci, &i)?;
     e.made.fg = true;
     let mut i = input(op::SET_FLOW_TABLE_ENTRY, 0, 0x348);
     put(&mut i, 0x10, 31, 24, FT_NIC_RX);
     put(&mut i, 0x14, 23, 0, e.ft);
+    put32(&mut i, 0x20, fallback);
     put32(&mut i, 0x44, e.fg);
     put(&mut i, 0x4c, 15, 0, ACTION_FWD_DEST);
     put(&mut i, 0x50, 23, 0, 1);
@@ -628,7 +751,7 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
     }
     trace!(
         "  data path: EQ {} CQs {}/{} TIS {} SQ {} RQ {} TIR {} flow table {} group {}, inline mode {min_inline}",
-        e.events.eq.num, e.tx.cq.num, e.rx.cq.num, e.tis, e.tx.sqn, e.rx.rqn, e.tir, e.ft, e.fg
+        e.events.eq.num, e.tx.cq.num, e.rx[0].cq.num, e.tis, e.tx.sqn, e.rx[0].rqn, e.tir, e.ft, e.fg
     );
 
 
@@ -651,6 +774,7 @@ pub fn close(e: Eth, h: &mut Hca, pci: &mut PciIo) {
         let mut i = input(op::DELETE_FLOW_TABLE_ENTRY, 0, 0x40);
         put(&mut i, 0x10, 31, 24, FT_NIC_RX);
         put(&mut i, 0x14, 23, 0, e.ft);
+        put32(&mut i, 0x20, u32::from(e.events.rss.is_some()));
         let mut o = [0u8; 16];
         ok &= h.exec(pci, &i, &mut o).is_ok();
     }
@@ -672,7 +796,12 @@ pub fn close(e: Eth, h: &mut Hca, pci: &mut PciIo) {
     if m.tir {
         ok &= destroy(h, pci, op::DESTROY_TIR, e.tir);
     }
-    let rq_gone = !m.rq || destroy(h, pci, op::DESTROY_RQ, e.rx.rqn);
+    let mut rq_gone = true;
+    for rx in &e.rx {
+        if rx.made_rq {
+            rq_gone &= destroy(h, pci, op::DESTROY_RQ, rx.rqn);
+        }
+    }
     ok &= rq_gone;
     if rq_gone {
         if let Some(id) = e.events.counter {
@@ -685,8 +814,10 @@ pub fn close(e: Eth, h: &mut Hca, pci: &mut PciIo) {
     if m.tis {
         ok &= destroy(h, pci, op::DESTROY_TIS, e.tis);
     }
-    if m.rx_cq {
-        ok &= destroy(h, pci, op::DESTROY_CQ, e.rx.cq.num);
+    for rx in &e.rx {
+        if rx.made_cq {
+            ok &= destroy(h, pci, op::DESTROY_CQ, rx.cq.num);
+        }
     }
     if m.tx_cq {
         ok &= destroy(h, pci, op::DESTROY_CQ, e.tx.cq.num);
