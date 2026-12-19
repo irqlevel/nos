@@ -467,6 +467,17 @@ public:
        usable region's overlap with the node's ranges, and node 0's what no
        range covers, as Numa::get_phys_node places it. */
     void spread_free_pages();
+    /* The BSP can prefer a node for a single boot step before starting
+       secondary CPUs. Explicit placement and the fallback order still
+       belong to the normal allocator. */
+    class BootNode final
+    {
+    public:
+        explicit BootNode(ulong node);
+        ~BootNode();
+        BootNode(const BootNode&) = delete;
+        BootNode& operator=(const BootNode&) = delete;
+    };
     Page* alloc_page_keeping_on(ulong node, ulong keep);
     ulong alloc_huge_frame_on(ulong node);
     void get_node_free(ulong node, ulong& free, ulong& zeroed);
@@ -548,6 +559,7 @@ private:
     /* The node of the CPU this runs on: 0 on a machine of one node, and
        before Numa::seal -- when the APIC id may not be readable yet */
     static ulong local_node();
+    static ulong boot_node_;
     void zero_page(Page* page);
     /* What an allocation does with the page it took: zeroes it, unless it is
        known zero -- and then reads it, under zero_check_ */

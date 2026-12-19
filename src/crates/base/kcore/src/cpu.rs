@@ -10,6 +10,19 @@ pub fn id() -> u32 {
     ffi::cpu::kernel_get_cpu_id()
 }
 
+/// Hint that the CPU will read this cache line soon. No load or DMA
+/// ordering is implied. Other architectures can ignore the hint.
+#[inline]
+pub fn prefetch_read<T>(_address: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // PREFETCHT0 only hints at a cache fill. It never dereferences a
+    // pointer in Rust, changes memory, or exposes the contents.
+    unsafe {
+        core::arch::asm!("prefetcht0 [{}]", in(reg) _address,
+            options(nostack, preserves_flags, readonly));
+    }
+}
+
 /// APIC ID for topology queries on x86. Tasks and IPIs take logical indices.
 pub fn hardware_id(cpu: u32) -> u32 {
     ffi::cpu::kernel_cpu_hardware_id(cpu)

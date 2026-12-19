@@ -72,6 +72,13 @@ pub trait BlockDriver: Sync + 'static {
     /// once the device has it; with `fua`, once it is on the medium.
     fn write(&'static self, sector: u64, data: &[u8], fua: bool) -> bool;
 
+    /// Final disk log only, with interrupts off and no scheduler. A driver
+    /// must poll with a bound, use its own pinned storage for outstanding
+    /// DMA and force the write to media. Never wait for an interrupt.
+    fn panic_write(&'static self, _sector: u64, _data: &[u8]) -> bool {
+        false
+    }
+
     /// Push the device's write cache out. A device without one has nothing
     /// to do, which is the default.
     fn flush(&'static self) -> bool {
@@ -351,6 +358,16 @@ pub(crate) fn read(handle: usize, sector: u64, buf: &mut [u8]) -> bool {
 }
 
 pub(crate) fn write(handle: usize, sector: u64, data: &[u8], fua: bool) -> bool {
+    write_mode(handle, sector, data, WriteMode::Normal { fua })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WriteMode {
+    Normal { fua: bool },
+    Panic,
+}
+
+pub(crate) fn write_mode(handle: usize, sector: u64, data: &[u8], mode: WriteMode) -> bool {
     let dev = match device(handle) {
         Some(dev) => dev,
         None => return false,
@@ -365,8 +382,11 @@ pub(crate) fn write(handle: usize, sector: u64, data: &[u8], fua: bool) -> bool 
         return false;
     }
     match dev.backend {
-        Backend::Driver(driver) => driver.write(sector, data, fua),
-        Backend::Partition { start } => write(dev.parent, start + sector, data, fua),
+        Backend::Driver(driver) => match mode {
+            WriteMode::Normal { fua } => driver.write(sector, data, fua),
+            WriteMode::Panic => driver.panic_write(sector, data),
+        },
+        Backend::Partition { start } => write_mode(dev.parent, start + sector, data, mode),
     }
 }
 

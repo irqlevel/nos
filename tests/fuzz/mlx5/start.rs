@@ -51,10 +51,11 @@ mod hca {
 
 mod eth {
     use crate::{hca::Hca, pci::PciIo};
-    pub struct Events { pub link: bool }
+    pub struct Diag { pub cq_node: usize }
+    pub struct Events { pub link: bool, pub diag: Diag }
     pub struct Eth { pub mac: u8, pub tx: u8, pub rx: u8, pub events: Events }
     pub fn open(_: &mut Hca, _: &mut PciIo) -> Result<Eth, ()> {
-        Ok(Eth { mac: 1, tx: 2, rx: 3, events: Events { link: true } })
+        Ok(Eth { mac: 1, tx: 2, rx: 3, events: Events { link: true, diag: Diag { cq_node: 1 } } })
     }
     pub fn close(_: Eth, _: &mut Hca, _: &mut PciIo) { crate::note("close rings"); }
     pub use core::convert::identity as Mac;
@@ -120,7 +121,7 @@ fn poll_slot(slot: usize) {
 }
 
 struct Control { hca: hca::Hca, pci: pci::PciIo, events: eth::Events }
-struct Port { control: sync::TryLock<Control>, dev: pci::PciDevice, stopped: AtomicBool }
+struct Port { control: sync::TryLock<Control>, dev: pci::PciDevice, stopped: AtomicBool, rx_node: usize }
 impl Port {
     fn quiesce(&self) {
         self.stopped.store(true, Ordering::Release);
@@ -130,6 +131,7 @@ impl Port {
 
 fn register(name: &str, mac: u8, port: &'static Port, tx: u8, rx: u8) -> Option<()> {
     assert_eq!((name, mac, tx, rx), ("eth0", 1, 2, 3));
+    assert_eq!(port.rx_node, 1);
     let state = port.control.lock().unwrap();
     let _ = (&state.hca, &state.pci, &port.dev);
     assert!(state.events.link && !port.stopped.load(Ordering::Acquire));

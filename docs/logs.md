@@ -229,9 +229,12 @@ the queue. On a machine with no root on disk `/` is a ramfs, and the logs are
 kept there -- in memory, to their limits. At the halt the writer is told to
 finish just before the filesystems are unmounted (`rust_logs_stop`), after
 the modules, whose last lines -- sshd's last sessions -- it writes first;
-from there on a line goes to the kernel log. A panic writes nothing: what is
-on the queue is lost with the machine (netconsole and the disk log carry
-the panic itself).
+from there on a line goes to the kernel log. A panic skips the file writer
+and loses its queue. Netconsole and the raw disk log can carry the panic
+itself. The final disk write is best effort. NVMe and virtio-blk poll for
+completion with a limit because interrupts are off. Other drivers skip this
+last write, as does a busy writer or an unavailable queue. Each NOS boot
+with disk logging enabled starts a new log, so save the previous one first.
 
 ## Reading them
 

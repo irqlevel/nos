@@ -112,6 +112,9 @@ const HANDLE_CHUNK: usize = 64;
 /// path's `RxContext`, so none of that is a promise: it is how the borrow
 /// checker sees it.
 pub trait NetDriver: Sync + 'static {
+    /// Node of the driver's receive DMA, if known at registration.
+    fn receive_node(&self) -> Option<usize> { None }
+
     /// What only `flush_tx` touches: the transmit ring and what is on it.
     type Tx: Send + 'static;
     /// What only `process_rx` touches: the receive ring and what is posted.
@@ -446,6 +449,7 @@ impl Counted {
 pub struct Device {
     used: AtomicBool,
     identity: Once<Identity>,
+    rx_node: Once<usize>,
 
     ip: AtomicU32,
     mask: AtomicU32,
@@ -493,6 +497,7 @@ impl Device {
         Device {
             used: AtomicBool::new(false),
             identity: Once::new(),
+            rx_node: Once::new(),
             ip: AtomicU32::new(0),
             mask: AtomicU32::new(0),
             gw: AtomicU32::new(0),
@@ -838,6 +843,15 @@ impl Device {
     fn enqueue_rx_lane(&self, lane: usize, frames: &mut FrameQueue) -> usize {
         let mut queue = self.rx[lane].lock();
 
+        // A lane usually drained the previous harvest completely. Move
+        // this list as a whole, leaving every frame's link intact.
+        if queue.is_empty() && frames.len() <= RX_CAPACITY {
+            let taken = frames.len();
+            *queue = frames.take();
+            self.rx_waiting[lane].store(taken, Ordering::Relaxed);
+            return taken;
+        }
+
         let mut taken = 0;
         while queue.len() < RX_CAPACITY {
             match frames.pop() {
@@ -921,9 +935,28 @@ impl Device {
 
         let mut seen = 0;
         let mut seen_bytes = 0;
+        let limit = crate::tcp::rx_limit();
         while let Some(frame) = batch.pop() {
             seen += 1;
             seen_bytes += frame.len();
+            // Only look ahead through consecutive local TCP packets. NAT
+            // can consume a packet or forward it, so it always goes through
+            // ordinary dispatch. Never hold a TCP lock across a callback.
+            if limit > 1 && !batch.is_empty() && self.local_tcp(frame.bytes()) {
+                let mut frames = [const { None }; crate::tcp::RX_GROUP];
+                frames[0] = Some(frame);
+                let mut count = 1;
+                while count < limit && batch.peek_bytes().is_some_and(|p| self.local_tcp(p)) {
+                    let next = batch.pop().expect("peeked RX packet");
+                    seen += 1;
+                    seen_bytes += next.len();
+                    frames[count] = Some(next);
+                    count += 1;
+                }
+                counters.tcp.add(count);
+                crate::tcp::TCP.process_group(&self.as_nic(), &frames[..count]);
+                continue;
+            }
             self.dispatch_one(counters, &frame, listeners, rx);
             /* The receive path's reference goes here. A listener that kept
              * the frame took one of its own. */
@@ -946,6 +979,12 @@ impl Device {
         if count != 0 {
             self.listener_in_flight.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+
+    fn local_tcp(&self, data: &[u8]) -> bool {
+        data.len() >= ETH_HDR_LEN + IP_HDR_LEN && eth::ether_type(data) == ETH_TYPE_IP
+            && ip::protocol(&data[ETH_HDR_LEN..]) == IP_PROTO_TCP
+            && !crate::nat::active() && self.for_this_machine(data)
     }
 
     fn dispatch_one(
@@ -1109,6 +1148,11 @@ impl Device {
 /* ---- listeners ---- */
 
 impl Device {
+    /// The receive queue's node as reported by its driver at boot.
+    pub(crate) fn rx_node(&self) -> Option<usize> {
+        self.rx_node.get().copied()
+    }
+
     /// This device as what this crate's services hold.
     pub(crate) fn as_nic(&'static self) -> crate::nic::Nic {
         crate::nic::Nic::of(self)
@@ -1487,6 +1531,10 @@ impl DeviceTable {
             dev.tx[lane].lock().driver = tx_halves[lane].take();
         }
         dev.tx_lane_count.store(lane_count, Ordering::Release);
+        if let Some(node) = driver.receive_node() {
+            assert!(dev.rx_node.set(node).is_ok());
+            crate::tcp::prepare_local(node);
+        }
         if dev.rx_driver.set(rx_half).is_err() {
             /* The slot was this registration's alone: see `claim`. */
             return None;

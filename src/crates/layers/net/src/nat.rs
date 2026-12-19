@@ -1050,6 +1050,11 @@ impl core::fmt::Display for Net {
     }
 }
 
+#[inline]
+pub(crate) fn active() -> bool {
+    INNER.load(Ordering::Acquire) != 0
+}
+
 /// What the receive path of `dev` asks of every IPv4 frame before the
 /// protocols see it: true when NAT has taken it -- sent it on, or dropped it
 /// for good -- and the stack is not to look at it.

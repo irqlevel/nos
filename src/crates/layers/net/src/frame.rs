@@ -239,6 +239,16 @@ impl Frame {
         Self::alloc_tx(len)
     }
 
+    /// Once the NIC has returned ownership, start fetching the metadata
+    /// and the packet header in parallel. RawFrame::build places the data
+    /// immediately after the header, so neither hint waits on a load.
+    #[inline]
+    pub fn prefetch_rx(&self) {
+        let header = self.0.as_ptr();
+        kcore::cpu::prefetch_read(header);
+        kcore::cpu::prefetch_read(header.wrapping_add(1));
+    }
+
     pub fn len(&self) -> usize {
         self.header().len()
     }

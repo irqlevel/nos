@@ -28,6 +28,7 @@ mod hca;
 mod layout;
 mod pci;
 mod start;
+mod stats;
 
 const MELLANOX: u16 = 0x15b3;
 const MT2894: u16 = 0x101f;
@@ -47,6 +48,7 @@ struct Control {
 
 struct Port {
     control: TryLock<Control>,
+    rx_node: usize,
     dev: PciDevice,
     stopped: AtomicBool,
 }
@@ -54,13 +56,31 @@ struct Port {
 // A slot per probed function. A refused registration never aliases the next
 // function's poller, even if it is given the same ethN name.
 static PORTS: Once<Vec<Option<&'static Port>>> = Once::new();
+static STATS: Once<kcore::cmd::Command> = Once::new();
 
 fn poll_slot(slot: usize) {
     // Boot publishes the complete table before it enables scheduling.
     while !task::stopping() {
         if let Some(ports) = PORTS.get() {
             if let Some(port) = ports[slot] {
-                port.poll();
+                // Only one task raises the lane shared by every port. At
+                // probe time only the BSP can run a worker. Now that the
+                // scheduler is running we can hand it to the queue's node.
+                let data = ports.iter().position(Option::is_some) == Some(slot);
+                if data && kcore::numa::node_count() > 1
+                    && ports.iter().flatten().all(|p| p.rx_node == port.rx_node)
+                {
+                    let mask = kcore::numa::node_cpus(port.rx_node) & kcore::cpu::online_mask();
+                    if !mask.is_empty() {
+                        if let Some(worker) = task::spawn_on_with("mlx5/local", mask, port, poll_local) {
+                            worker.detach();
+                            say!("mlx5: shared poll on node {} ({} CPUs)", port.rx_node, mask.count_ones());
+                            return;
+                        }
+                        alarm!("mlx5: no local worker, retaining original poller");
+                    }
+                }
+                port.poll(data);
             }
             return;
         }
@@ -68,15 +88,21 @@ fn poll_slot(slot: usize) {
     }
 }
 
+fn poll_local(port: &'static Port) {
+    port.poll(true);
+}
+
 impl Port {
-    fn poll(&'static self) {
+    fn poll(&'static self, data: bool) {
         while !task::stopping() && !self.stopped.load(Ordering::Acquire) {
-            softirq::raise_mask((1 << softirq::TYPE_NET_RX) | (1 << softirq::TYPE_NET_TX));
+            if data {
+                softirq::raise_mask((1 << softirq::TYPE_NET_RX) | (1 << softirq::TYPE_NET_TX));
+            }
             if let Some(mut control) = self.control.try_lock() {
                 let Control { hca, pci, events } = &mut *control;
                 events.poll(hca, pci);
             }
-            task::sleep(POLL);
+            task::sleep(if data { POLL } else { Duration::from_millis(1) });
         }
     }
 
@@ -95,6 +121,10 @@ impl Port {
 }
 
 impl net::NetDriver for Port {
+    fn receive_node(&self) -> Option<usize> {
+        Some(self.rx_node)
+    }
+
     type Tx = eth::Tx;
     type Rx = eth::Rx;
 
@@ -123,7 +153,14 @@ pub fn init() {
             alarm!("mlx5: initialization failed for {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
         }
     }
+    let active = ports.iter().any(Option::is_some);
     assert!(PORTS.set(ports).is_ok());
+    if active {
+        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> - RX, port counters and DMA nodes", stats::show) {
+            Ok(cmd) => assert!(STATS.set(cmd).is_ok()),
+            Err(_) => alarm!("mlx5: cannot register mlx5stat"),
+        }
+    }
 }
 
 pub fn shutdown() {

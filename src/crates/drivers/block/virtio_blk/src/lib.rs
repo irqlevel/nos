@@ -36,7 +36,7 @@ use kcore::msix::MsixInterrupt;
 use kcore::once::Once;
 #[cfg(target_arch = "x86_64")]
 use kcore::pci;
-use kcore::sync::{SpinLock, WaitGroup};
+use kcore::sync::{IrqSpinLock, WaitGroup};
 use kcore::klog;
 #[cfg(not(target_arch = "x86_64"))]
 use virtio::mmio::{MmioTransport, Slot};
@@ -111,7 +111,7 @@ struct Blk {
 
     /// The queue and what is on it. Taken with interrupts off: the
     /// completion path runs in interrupt context.
-    inner: SpinLock<Inner>,
+    inner: IrqSpinLock<Inner>,
 
     /// Kept: dropped, it would take the handler away
     irq: Once<Irq>,
@@ -127,6 +127,7 @@ struct AsyncTarget {
 
 struct Inner {
     queue: Queue,
+    panic_page: Option<DmaBuffer>,
     /// Which slot a descriptor head belongs to, NO_SLOT for none
     slot_of_head: [u8; virtio::MAX_DESCRIPTORS as usize],
     /// An asynchronous request's caller, by its slot: None for a slot whose
@@ -239,55 +240,11 @@ impl Blk {
     /// would not take it.
     fn queue(&self, slot: usize, kind: u32, sector: u64, data: Option<(u64, u32, bool)>,
              target: Option<AsyncTarget>) -> bool {
-        let header = Self::header_offset(slot);
-        let status = Self::status_offset(slot);
-
         self.complete[slot].store(false, Ordering::Release);
         self.done[slot].add(1);
 
-        let queued = {
-            /* The lock is held for the whole of this: a completion on
-             * another CPU may claim the head the moment it drops, so the
-             * mapping from head to slot is published here and not after. */
-            let mut guard = self.inner.lock();
-            let inner = &mut *guard;
-
-            /* The header the device will read, and the status it has not
-             * written yet. Before the chain goes on the ring, and the ring's
-             * own barrier is what orders both ahead of the doorbell. */
-            if let Some(bytes) = inner.dma.bytes_mut(header, HEADER_SIZE) {
-                bytes[0..4].copy_from_slice(&kind.to_le_bytes());
-                bytes[4..8].copy_from_slice(&0u32.to_le_bytes());
-                bytes[8..16].copy_from_slice(&sector.to_le_bytes());
-            }
-            if let Some(byte) = inner.dma.bytes_mut(status, 1) {
-                byte[0] = STATUS_UNSET;
-            }
-
-            let header_buf = Buf::read(inner.dma.phys() + header as u64, HEADER_SIZE as u32);
-            let status_buf = Buf::write(inner.dma.phys() + status as u64, 1);
-
-            let head = match data {
-                Some((phys, len, writable)) => {
-                    let data_buf = if writable {
-                        Buf::write(phys, len)
-                    } else {
-                        Buf::read(phys, len)
-                    };
-                    inner.queue.add(&[header_buf, data_buf, status_buf])
-                }
-                None => inner.queue.add(&[header_buf, status_buf]),
-            };
-
-            match head {
-                Some(head) if (head as usize) < inner.slot_of_head.len() => {
-                    inner.slot_of_head[head as usize] = slot as u8;
-                    inner.targets[slot] = target;
-                    true
-                }
-                _ => false,
-            }
-        };
+        // Publish the head-to-slot mapping under the same queue lock.
+        let queued = Self::post(&mut self.inner.lock(), slot, kind, sector, data, target);
 
         if !queued {
             klog!(0, "virtio-blk: the queue would not take a request");
@@ -297,6 +254,67 @@ impl Blk {
             return false;
         }
         true
+    }
+
+    fn post(inner: &mut Inner, slot: usize, kind: u32, sector: u64,
+            data: Option<(u64, u32, bool)>, target: Option<AsyncTarget>) -> bool {
+        let header = Self::header_offset(slot);
+        let status = Self::status_offset(slot);
+        /* The header the device will read, and the status it has not
+         * written yet. Before the chain goes on the ring, and the ring's
+         * own barrier is what orders both ahead of the doorbell. */
+        if let Some(bytes) = inner.dma.bytes_mut(header, HEADER_SIZE) {
+            bytes[0..4].copy_from_slice(&kind.to_le_bytes());
+            bytes[4..8].copy_from_slice(&0u32.to_le_bytes());
+            bytes[8..16].copy_from_slice(&sector.to_le_bytes());
+        }
+        if let Some(byte) = inner.dma.bytes_mut(status, 1) {
+            byte[0] = STATUS_UNSET;
+        }
+
+        let header_buf = Buf::read(inner.dma.phys() + header as u64, HEADER_SIZE as u32);
+        let status_buf = Buf::write(inner.dma.phys() + status as u64, 1);
+
+        let head = match data {
+            Some((phys, len, writable)) => {
+                let data_buf = if writable {
+                    Buf::write(phys, len)
+                } else {
+                    Buf::read(phys, len)
+                };
+                inner.queue.add(&[header_buf, data_buf, status_buf])
+            }
+            None => inner.queue.add(&[header_buf, status_buf]),
+        };
+
+        match head {
+            Some(head) if (head as usize) < inner.slot_of_head.len() => {
+                inner.slot_of_head[head as usize] = slot as u8;
+                inner.targets[slot] = target;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // No interrupt or task will run again to wake a waiter. Poll just
+    // this slot, without running callbacks or taking scheduler locks.
+    fn panic_request(&self, inner: &mut Inner, slot: usize, kind: u32, sector: u64,
+                     data: Option<(u64, u32, bool)>) -> bool {
+        if !Self::post(inner, slot, kind, sector, data, None) {
+            return false;
+        }
+        self.transport.notify(REQUEST_QUEUE);
+        for _ in 0..1_000_000 {
+            if let Some((head, _)) = inner.queue.take_used() {
+                let Some(owner) = inner.slot_of_head.get_mut(head as usize) else { return false };
+                if core::mem::replace(owner, NO_SLOT) as usize == slot {
+                    return inner.dma.bytes(Self::status_offset(slot), 1) == Some(&[0][..]);
+                }
+            }
+            core::hint::spin_loop();
+        }
+        false
     }
 
     /// The slot's request, done: whether the device says it went through,
@@ -530,6 +548,30 @@ impl BlockDriver for Blk {
         self.transfer(sector, data.as_ptr(), data.len(), TYPE_OUT) && (!fua || self.flush())
     }
 
+    fn panic_write(&'static self, sector: u64, data: &[u8]) -> bool {
+        if !klog::panic_active() || data.is_empty() || data.len() > PAGE_SIZE
+            || data.len() % SECTOR_SIZE as usize != 0
+        {
+            return false;
+        }
+        let Some(mut inner) = self.inner.try_lock() else { return false };
+        let Some(page) = inner.panic_page.as_mut() else { return false };
+        page.as_mut_slice()[..data.len()].copy_from_slice(data);
+        let buf = Some((page.phys(), data.len() as u32, false));
+        let Some(slot) = self.take_slot() else { return false };
+        if !self.panic_request(&mut inner, slot, TYPE_OUT, sector, buf)
+            || (self.has_flush && !self.panic_request(&mut inner, slot, TYPE_FLUSH, 0, None))
+        {
+            // A timeout leaves the device in possession of the slot and
+            // its page. Do not recycle either before reset.
+            core::mem::forget(inner.panic_page.take());
+            return false;
+        }
+        // No ticket was taken.
+        self.free.fetch_or(1 << slot, Ordering::Release);
+        true
+    }
+
     fn write_pieces(&'static self, base: u64, buf: &DmaBuffer, pieces: &[Piece]) -> bool {
         self.batch(TYPE_OUT, buf.phys(), base, pieces)
     }
@@ -656,18 +698,13 @@ fn start(transport: Box<dyn Transport>, source: IrqSource) -> bool {
         msix: None,
     };
 
-    let inner = match SpinLock::new(Inner {
+    let inner = IrqSpinLock::new(Inner {
         queue,
+        panic_page: DmaBuffer::new(1),
         slot_of_head: [NO_SLOT; virtio::MAX_DESCRIPTORS as usize],
         targets: [None; MAX_SLOTS],
         dma,
-    }) {
-        Some(inner) => inner,
-        None => {
-            virtio::failed(transport.as_ref());
-            return false;
-        }
-    };
+    });
 
     let capacity = transport.config_read64(0);
     let mut name = [0u8; 3];

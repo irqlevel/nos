@@ -153,7 +153,87 @@ pub fn stream(_: &mut Input) {
     }
     TCP.close(listener);
     w.run_for(SEC);
+    bulk_groups(&mut w, dev);
     super::audit();
+}
+
+fn bulk_groups(w: &mut World<Client>, dev: net::Nic) {
+    // Keep nine connections open. Eight fit in the node reserve, the
+    // ninth uses the ordinary heap. Deliver the group's packets in one
+    // harvest, including across sequence wrap and the end of the ring.
+    let listener = TCP.listen_with(&dev, PORT, 1, net::tcp::Buffers::Bulk).unwrap();
+    let mut connections = Vec::new();
+    for pass in 0..2 {
+        for i in 0..9 {
+            let port = 31000 + pass * 10 + i;
+            let mut seq = u32::MAX - 1279;
+            let ack = syn(w, port, seq);
+            receive(w, port, seq, ack, ACK, &[]);
+            let conn = TCP.accept(listener, 1).unwrap();
+            assert_eq!(TCP.snapshot(TCP.slot_index(conn).unwrap()).unwrap().recv_size, 512 * 1024);
+            connections.push(conn);
+            w.pump();
+            for run in 0..if i == 0 { 53 } else { 2 } {
+                let mut expected = Vec::new();
+                let sent = w.net.sent.len();
+                for j in 0..8 {
+                    let data = [u8::try_from((run + j + pass + i) % 256).unwrap(); 1301];
+                    let packet = frames::tcp(IP, ETH0_IP, port, PORT, seq, ack, ACK, u16::MAX,
+                        &[], &data, Sum::Right);
+                    w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &packet));
+                    expected.extend_from_slice(&data);
+                    seq = seq.wrapping_add(data.len() as u32);
+                }
+                w.pump();
+                let replies = &w.net.sent[sent..];
+                assert_eq!(replies.len(), 4, "one ACK per pair");
+                assert_eq!(seg::ack(ipv4_parts(replies.last().unwrap()).unwrap().l4), seq);
+                let mut got = vec![0; expected.len()];
+                let mut at = 0;
+                while at < got.len() {
+                    let n = TCP.recv(conn, &mut got[at..], 1);
+                    assert!(n > 0);
+                    at += n as usize;
+                }
+                assert_eq!(got, expected);
+            }
+            // Fill a gap, then two consecutive packets. Every one
+            // should be acknowledged while recovering from the hole.
+            let sent = w.net.sent.len();
+            for off in [1u32, 0, 2, 3] {
+                let packet = frames::tcp(IP, ETH0_IP, port, PORT, seq.wrapping_add(off), ack, ACK,
+                    u16::MAX, &[], &[off as u8], Sum::Right);
+                w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &packet));
+            }
+            w.pump();
+            assert_eq!(w.net.sent.len() - sent, 4);
+            let mut in_order = [0; 4];
+            assert_eq!(TCP.recv(conn, &mut in_order, 1), 4);
+            assert_eq!(in_order, [0, 1, 2, 3]);
+            seq = seq.wrapping_add(4);
+            // A bad checksum must not swallow the preceding ACK or leak
+            // corrupt bytes. The next valid FIN still closes the stream.
+            let sent = w.net.sent.len();
+            for (off, flags, data, sum) in [(0, ACK, b'a', Sum::Right),
+                (1, ACK, b'x', Sum::Wrong), (1, FIN, b'b', Sum::Right)] {
+                let packet = frames::tcp(IP, ETH0_IP, port, PORT, seq.wrapping_add(off), ack, flags,
+                    u16::MAX, &[], &[data], sum);
+                w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &packet));
+            }
+            w.pump();
+            assert_eq!(w.net.sent.len() - sent, 2);
+            let mut got = [0; 2];
+            assert_eq!(TCP.recv(conn, &mut got, 1), 2);
+            assert_eq!(&got, b"ab");
+            assert_eq!(TCP.recv(conn, &mut got, 1), 0);
+        }
+        for conn in connections.drain(..) {
+            TCP.abort(conn);
+        }
+        w.run_for(SEC);
+    }
+    TCP.close(listener);
+    w.run_for(SEC);
 }
 
 pub fn neighbors(_: &mut Input) {

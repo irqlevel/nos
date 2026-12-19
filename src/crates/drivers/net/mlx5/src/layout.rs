@@ -125,6 +125,9 @@ pub mod op {
     pub const CREATE_CQ: u16 = 0x400;
     pub const DESTROY_CQ: u16 = 0x401;
     pub const QUERY_VPORT_STATE: u16 = 0x750;
+    pub const ALLOC_Q_COUNTER: u16 = 0x771;
+    pub const DEALLOC_Q_COUNTER: u16 = 0x772;
+    pub const QUERY_Q_COUNTER: u16 = 0x773;
     pub const QUERY_NIC_VPORT_CONTEXT: u16 = 0x754;
     pub const MODIFY_NIC_VPORT_CONTEXT: u16 = 0x755;
     pub const ALLOC_PD: u16 = 0x800;
@@ -174,6 +177,9 @@ pub fn op_name(opcode: u16) -> &'static str {
         op::CREATE_CQ => "CREATE_CQ",
         op::DESTROY_CQ => "DESTROY_CQ",
         op::QUERY_VPORT_STATE => "QUERY_VPORT_STATE",
+        op::ALLOC_Q_COUNTER => "ALLOC_Q_COUNTER",
+        op::DEALLOC_Q_COUNTER => "DEALLOC_Q_COUNTER",
+        op::QUERY_Q_COUNTER => "QUERY_Q_COUNTER",
         op::QUERY_NIC_VPORT_CONTEXT => "QUERY_NIC_VPORT_CONTEXT",
         op::MODIFY_NIC_VPORT_CONTEXT => "MODIFY_NIC_VPORT_CONTEXT",
         op::ALLOC_PD => "ALLOC_PD",
@@ -308,6 +314,52 @@ pub mod wqe {
         put(w, 0x04, 5, 0, ds as u32);
         put(w, 0x08, 3, 2, CE_ALWAYS);
         ds.div_ceil(4)
+    }
+}
+
+/// Read-only snapshots. Offsets include the command header. PPCNT has a
+/// further eight-byte register header before the RFC 2863 counters.
+pub mod counters {
+    use super::{header, op, put};
+
+    pub fn port_request() -> [u8; 0x110] {
+        let mut i = [0; 0x110];
+        header(&mut i, op::ACCESS_REG, 1);
+        put(&mut i, 8, 15, 0, 0x5008);
+        put(&mut i, 0x10, 23, 16, 1); // PF's local port
+        put(&mut i, 0x10, 5, 0, 1); // RFC 2863
+        i
+    }
+
+    pub fn queue_request(id: u8) -> [u8; 32] {
+        let mut i = [0; 32];
+        header(&mut i, op::QUERY_Q_COUNTER, 0);
+        i[0x1f] = id;
+        i
+    }
+
+    pub fn out_of_buffer(o: &[u8; 256]) -> u32 {
+        u32::from_be_bytes(o[0x30..0x34].try_into().unwrap())
+    }
+
+    pub struct Port {
+        pub rx_unicast: u64,
+        pub rx_discards: u64,
+        pub rx_errors: u64,
+        pub tx_unicast: u64,
+        pub tx_discards: u64,
+        pub tx_errors: u64,
+    }
+
+    pub fn port(o: &[u8; 0x110]) -> Port {
+        let value = |n: usize| {
+            let at = 0x18 + 8 * n;
+            u64::from_be_bytes(o[at..at + 8].try_into().unwrap())
+        };
+        Port {
+            rx_unicast: value(1), rx_discards: value(2), rx_errors: value(3),
+            tx_unicast: value(6), tx_discards: value(7), tx_errors: value(8),
+        }
     }
 }
 

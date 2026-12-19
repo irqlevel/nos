@@ -58,6 +58,7 @@ pub struct Caps {
     pub eth_net_offloads: bool,
     pub nic_flow_table: bool,
     pub vport_group_manager: bool,
+    pub queue_counters: bool,
     pub pad_tx_eth_packet: bool,
     /// Ethernet offload caps, 0x00 13:12 (0 L2, 1 vport context, 2 none).
     pub wqe_inline_mode: u32,
@@ -257,6 +258,7 @@ impl Hca {
             eth_net_offloads: get(&g, 0x40, 3, 3) != 0,
             nic_flow_table: get(&g, 0x34, 25, 25) != 0,
             vport_group_manager: get(&g, 0x34, 31, 31) != 0,
+            queue_counters: get(&g, 0x30, 25, 16) != 0,
             pad_tx_eth_packet: get(&g, 0x4c, 29, 29) != 0,
             ..Caps::default()
         };

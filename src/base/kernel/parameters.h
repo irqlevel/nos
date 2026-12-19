@@ -145,6 +145,10 @@ public:
        to raise it on the machine in question and watch `netpool` for misses. */
     ulong get_net_frame_count();
 
+    /* netnode=N selects the preferred NUMA node for network allocations
+       at boot. The default keeps the boot processor's normal preference. */
+    ulong get_net_node() const { return net_node_; }
+
     /* hugepages=N% | NG | NM -- the huge pool (mm/page_table.h,
        reserve_huge_pool): that share of the machine's RAM, or that much of
        it, reserved at boot in 2MiB blocks for guests' memory, each block
@@ -295,6 +299,7 @@ private:
     ulong netconsole_tail_kb_;
     ulong deadman_secs_;
     ulong net_frame_count_;
+    ulong net_node_;
     /* hugepages=: a share of RAM in percent, or bytes -- one of the two. */
     ulong huge_pool_percent_;
     ulong huge_pool_bytes_;

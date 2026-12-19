@@ -212,7 +212,10 @@ pub fn icmpstat(_args: &str, out: &mut Output) {
         st.rx_other, st.rx_too_short, st.rx_bad_csum);
 }
 
-pub fn tcpstat(_args: &str, out: &mut Output) {
+pub fn tcpstat(args: &str, out: &mut Output) {
+    if !args.trim().is_empty() {
+        return crate::tcp::rx_stats(args.trim(), out);
+    }
     let st = TCP.stats();
     let _ = writeln!(out, "TCP stats: tx={} rx={} rxerr={} retx={} conns={} refused={} halfopen={} rstheld={} \
         recoveries={} timeouts={} spurious={} probes={} undos={} dsacks={} reneged={} outside={} badack={} \
@@ -464,7 +467,7 @@ pub fn register_all() {
         ("nat", "nat [allow|deny <a.b.c.d[/n]>] - NAT state, where guests are kept from, counters and mappings", crate::nat::shell),
         ("netconsole", "netconsole - kernel log over UDP state", netconsole),
         ("icmpstat", "icmpstat - ICMP counters", icmpstat),
-        ("tcpstat", "tcpstat - TCP connections and counters", tcpstat),
+        ("tcpstat", "tcpstat [rx|batch=on|batch=off|local=on|local=off] - TCP state and receive tuning", tcpstat),
         ("udpsend", "udpsend <ip> <port> <msg> - send UDP packet", udpsend),
         ("ping", "ping <ip|hostname> - ICMP echo", ping),
         ("nslookup", "nslookup <hostname> - resolve a name", nslookup),

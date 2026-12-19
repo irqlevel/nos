@@ -64,11 +64,11 @@ struct NvmeDevice {
 
     /* The submission side, and what each command in flight is waiting to
      * tell.  Taken with interrupts off: the ISR takes it too. */
-    submission: sync::SpinLock<Submission>,
+    submission: sync::IrqSpinLock<Submission>,
 
     /* The completion queue: the ISR's, but an interrupt can arrive on
      * another CPU while one is still being handled, so it is taken. */
-    completion: sync::SpinLock<CompletionQueue>,
+    completion: sync::IrqSpinLock<CompletionQueue>,
 
     /* The interrupt, and the table its vector is an entry of.  Kept:
      * dropped, they would take the handler away -- which is what shutdown
@@ -127,6 +127,9 @@ struct AsyncTarget {
 
 struct Submission {
     queue: SubmissionQueue,
+    // Kept by the controller on a timeout. No caller's buffer is then
+    // still visible to a device when the panic path gives up.
+    panic_page: Option<dma::DmaBuffer>,
 
     /* Bitmask of in-use CID slots (1 = in use).  Avoids CID reuse while a
      * previous command is still in flight: a bit an ID of IO_QUEUE_DEPTH.
@@ -469,8 +472,9 @@ fn init_device(dev: pci::PciDevice) {
         }
     }
 
-    let submission = sync::SpinLock::new(Submission {
+    let submission = sync::IrqSpinLock::new(Submission {
         queue: io_sq,
+        panic_page: dma::DmaBuffer::new(1),
         cid_map: {
             let mut m = BitMap::new();
             /* Permanently reserve slots the SQ cannot hold: at most
@@ -485,11 +489,10 @@ fn init_device(dev: pci::PciDevice) {
         targets: [None; IO_QUEUE_DEPTH],
         prp_lists,
     });
-    let (submission, completion, irq) = match (
-        submission, sync::SpinLock::new(io_cq), sync::SpinLock::new(None),
-    ) {
-        (Some(submission), Some(completion), Some(irq)) => (submission, completion, irq),
-        _ => {
+    let completion = sync::IrqSpinLock::new(io_cq);
+    let irq = match sync::SpinLock::new(None) {
+        Some(irq) => irq,
+        None => {
             klog!(0, "NVMe: spinlock alloc failed");
             disable_controller_on_error(&regs, to_ms);
             return;
@@ -883,7 +886,7 @@ impl NvmeDevice {
      * no reason to fail a synchronous read or write: one comes back with the
      * next completion, so wait for it. None only once CID_WAIT_TRIES have
      * gone by. */
-    fn lock_with_cid(&self) -> Option<(sync::SpinLockGuard<'_, Submission>, u16)> {
+    fn lock_with_cid(&self) -> Option<(sync::IrqSpinGuard<'_, Submission>, u16)> {
         for _ in 0..CID_WAIT_TRIES {
             let mut submission = self.submission.lock();
             if let Some(cid) = submission.alloc_cid() {
@@ -1175,6 +1178,47 @@ impl BlockDriver for NvmeDevice {
 
     fn write(&'static self, sector: u64, data: &[u8], fua: bool) -> bool {
         self.transfer(sector, data.as_ptr(), data.len(), true, fua)
+    }
+
+    fn panic_write(&'static self, sector: u64, data: &[u8]) -> bool {
+        // The normal execute() sleeps until an interrupt. With the other
+        // CPUs parked, take both queues without waiting and poll our CID
+        // ourselves. Earlier completions need no callbacks at final halt.
+        let size = self.sector_size as usize;
+        if !klog::panic_active() || data.is_empty() || size == 0 || data.len() > PAGE_SIZE
+            || data.len() % size != 0 || data.len() / size > self.max_transfer as usize
+        {
+            return false;
+        }
+        let Some(mut sq) = self.submission.try_lock() else { return false };
+        let Some(mut cq) = self.completion.try_lock() else { return false };
+        let Some(page) = sq.panic_page.as_mut() else { return false };
+        page.as_mut_slice()[..data.len()].copy_from_slice(data);
+        let phys = page.phys();
+        let Some(cid) = sq.alloc_cid() else { return false };
+        let mut cmd = SubmissionEntry::new(OPC_WRITE, cid);
+        cmd.nsid = 1;
+        cmd.prp1 = phys;
+        cmd.cdw10 = sector as u32;
+        cmd.cdw11 = (sector >> 32) as u32;
+        cmd.cdw12 = (1 << 30) | ((data.len() / size) as u32 - 1);
+        sq.queue.submit(&cmd);
+        sq.queue.ring_doorbell(&self.regs);
+        sq.doorbell_owed = false;
+        for _ in 0..1_000_000 {
+            if let Some(done) = cq.poll() {
+                cq.ring_doorbell(&self.regs);
+                if done.cid == cid {
+                    sq.free_cid(cid);
+                    return done.status_code() == 0;
+                }
+            }
+            core::hint::spin_loop();
+        }
+        // The controller could still be reading it. Retain the CID and
+        // the page until reset and refuse any further panic requests.
+        core::mem::forget(sq.panic_page.take());
+        false
     }
 
 

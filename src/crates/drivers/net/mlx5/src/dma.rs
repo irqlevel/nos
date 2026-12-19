@@ -77,11 +77,13 @@ impl Mem<'_> {
     }
 
     pub fn be16(&self, off: usize) -> u16 {
-        u16::from_be_bytes([self.u8(off), self.u8(off + 1)])
+        assert!(off.checked_add(2).is_some_and(|end| end <= self.len));
+        u16::from_be(self.buf.borrow().load(self.start + off).unwrap())
     }
 
     pub fn be32(&self, off: usize) -> u32 {
-        u32::from(self.be16(off)) << 16 | u32::from(self.be16(off + 2))
+        assert!(off.checked_add(4).is_some_and(|end| end <= self.len));
+        u32::from_be(self.buf.borrow().load(self.start + off).unwrap())
     }
 
     pub fn set_be32(&self, off: usize, v: u32) {

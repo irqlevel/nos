@@ -673,6 +673,16 @@ pub extern "C" fn kernel_numa_node_count() -> usize {
     1
 }
 
+#[no_mangle]
+pub extern "C" fn kernel_numa_phys_node(_phys: u64) -> usize {
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn kernel_numa_cpu_node(_cpu: usize) -> usize {
+    0
+}
+
 /// The one node's distance to itself; none to a node it has not.
 #[no_mangle]
 pub extern "C" fn kernel_numa_distance(from: usize, to: usize) -> u32 {

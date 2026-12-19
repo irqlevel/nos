@@ -62,6 +62,14 @@ pub extern "C" fn rust_init() {
     virtio_blk::init();
     virtio_net::init();
     virtio_scsi::init();
+    // On x86 the BSP selects the network allocation node around this
+    // step. Keep the existing single-node boot order on arm64.
+    #[cfg(target_arch = "aarch64")]
+    rust_pci_nics_init();
+}
+
+#[no_mangle]
+pub extern "C" fn rust_pci_nics_init() {
     r8168::init();
     r8125::init();
     igb::init();
@@ -71,14 +79,11 @@ pub extern "C" fn rust_init() {
     /* The 82574L and the PCI/PCI-X 8254x. As with virtio-net and igb,
        the first free ethN goes to the first card probed. */
     e1000e::init();
-    #[cfg(target_arch = "x86_64")]
-    {
-        tco_init();
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
-fn tco_init() {
+#[no_mangle]
+pub extern "C" fn rust_tco_init() {
     use kcore::once::Once;
     use kcore::tco_wdt::TcoWatchdog;
     use kcore::timer::Timer;

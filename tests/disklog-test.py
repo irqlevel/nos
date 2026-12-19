@@ -3,9 +3,9 @@
 
 The disk log writes the kernel log to a raw disk area as each line is
 produced, for the machine that has no serial port, no working NIC and so no
-netconsole, and stops somewhere in boot without saying anything. Nothing else
-in the suite touches it: a smoke boot never gives `disklog=on`, and without
-that parameter no disk is so much as read.
+netconsole, and stops somewhere in boot without saying anything. The x86
+panic test covers the final flush. A smoke boot never gives `disklog=on`,
+and without that parameter the disk logger never reads a disk.
 
 What is checked is both halves of the channel. The kernel's: it finds the
 area, claims the device -- so a mount and a format of that disk are refused

@@ -38,6 +38,7 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::disk::{self as block, Disk};
+use crate::table::{write_mode, WriteMode};
 use kcore::cmd::Output;
 use kcore::const_init::ConstInit;
 use kcore::cpu;
@@ -326,8 +327,11 @@ fn drain(w: &mut Writer) -> bool {
     drained
 }
 
-/// Everything queued, onto the disk.
-fn write_out(w: &mut Writer) {
+const NORMAL: WriteMode = WriteMode::Normal { fua: true };
+
+/// Only the panic CPU can choose the polled path. The ordinary writer
+/// may still be running while that CPU gathers the other CPUs' stacks.
+fn write_out(w: &mut Writer, mode: WriteMode) {
     let dev = match Disk::from_handle(DEV.load(Ordering::Relaxed)) {
         Some(dev) => dev,
         None => return,
@@ -381,7 +385,7 @@ fn write_out(w: &mut Writer) {
          * stops immediately afterwards, and a write sitting in a cache does
          * not. */
         let io = w.io.as_ref().unwrap();
-        if dev.write(first_sector, &io.as_slice()[..bytes], true).is_err() {
+        if !write_mode(dev.handle(), first_sector, &io.as_slice()[..bytes], mode) {
             w.write_failures += 1;
             break;
         }
@@ -407,11 +411,13 @@ fn write_out(w: &mut Writer) {
          * find the end without it -- the area is zeroed and the text is not --
          * but a header that agrees is the difference between a tool that has
          * to guess and one that knows. */
-        write_header(w, &dev);
+        if !write_header(w, &dev, mode) && matches!(mode, WriteMode::Panic) {
+            break;
+        }
     }
 }
 
-fn write_header(w: &mut Writer, dev: &Disk) -> bool {
+fn write_header(w: &mut Writer, dev: &Disk, mode: WriteMode) -> bool {
     let sector_size = SECTOR_SIZE.load(Ordering::Relaxed) as usize;
     if sector_size == 0 {
         return false;
@@ -432,7 +438,7 @@ fn write_header(w: &mut Writer, dev: &Disk) -> bool {
     buf.fill(0);
     header.write(buf);
 
-    if dev.write(AREA_START_SECTOR, &w.hdr.as_ref().unwrap().as_slice()[..sector_size], true).is_err()
+    if !write_mode(dev.handle(), AREA_START_SECTOR, &w.hdr.as_ref().unwrap().as_slice()[..sector_size], mode)
     {
         w.write_failures += 1;
         return false;
@@ -449,7 +455,7 @@ fn flush() {
     /* One writer at a time. Losing the race costs nothing: the winner drains
      * the ring, and a line queued behind its last look is the next wake's. */
     if let Some(mut writer) = WRITER.try_lock() {
-        write_out(&mut writer);
+        write_out(&mut writer, NORMAL);
     }
 }
 
@@ -463,16 +469,11 @@ pub fn panic_flush() {
         return;
     }
 
-    /* With the lock or without it: every other CPU has been sent the halting
-     * IPI by now, and a lock one of them died holding -- the task stopped
-     * mid-write, say -- must not keep the report off the disk. Interrupts are
-     * off here, so the device write may not complete -- best effort, and the
-     * console already has the report. A line whose producer was stopped
-     * between claiming its cell and publishing it holds up the ring behind
-     * it; what came before still goes. */
-    match WRITER.try_lock() {
-        Some(mut writer) => write_out(&mut writer),
-        None => write_out(unsafe { WRITER.steal() }),
+    // A CPU can have stopped halfway through a write, with the controller
+    // still using its buffer. Do not steal it or wait for it. Netconsole
+    // already has the report and the reset deadline must still be reached.
+    if let Some(mut writer) = WRITER.try_lock() {
+        write_out(&mut writer, WriteMode::Panic);
     }
 }
 
@@ -622,7 +623,7 @@ pub fn setup() -> bool {
         /* The header goes down before any text, so a machine that stops on
          * the very next line still leaves a readable area rather than the
          * previous boot's text under a stale length. */
-        if !write_header(w, &dev) {
+        if !write_header(w, &dev, NORMAL) {
             ENABLED.store(false, Ordering::Relaxed);
             switch_off();
             DEV.store(0, Ordering::Relaxed);
@@ -638,7 +639,7 @@ pub fn setup() -> bool {
         /* The boot so far -- the whole ring, the line above with it -- goes
          * down here, in this context and before setup returns: a machine that
          * stops right after still leaves all of it. */
-        write_out(w);
+        write_out(w, NORMAL);
         drop(writer);
 
         if !start_task() {

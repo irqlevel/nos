@@ -62,6 +62,9 @@ STAYS_FOR=8
 SHELL_PORT=9103
 NC_PORT=6670
 OFFSTACK_ARGS="panic=1 dhcp=auto udpshell=$SHELL_PORT netconsole=10.0.2.2:$NC_PORT"
+if [ "$ARCH" = "x86_64" ]; then
+    OFFSTACK_ARGS="$OFFSTACK_ARGS disklog=on"
+fi
 # The boot on trial, and what its panic says
 DEADMAN_ARGS="deadman=10 panic=1"
 DEADMAN_SAYS="past its deadline, and nothing called it off"
@@ -240,6 +243,17 @@ if arch == "x86_64":
             "-cdrom", iso, "-serial", "file:" + log,
             "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,disable-modern=off"]
     command, said = "panic df", "EXC: DoubleFault"
+    # A normal disk write waits for a completion interrupt which cannot
+    # arrive after the panic stopped the CPUs. Verify the last write and
+    # the reset with each polled driver on an expendable image.
+    area = log + ".raw"
+    with open(area, "xb") as f:
+        f.truncate(16 << 20)
+    disklog = [sys.executable, os.path.join("scripts", "disklog.py")]
+    subprocess.run(disklog + ["format", area], check=True)
+    device = ("nvme,drive=dl,serial=NOSPANIC" if kind == "offstack" else
+              "virtio-blk-pci,drive=dl,disable-legacy=on")
+    argv += ["-boot", "d", "-drive", "if=none,id=dl,format=raw,file=" + area, "-device", device]
 else:
     argv = ["qemu-system-aarch64", "-M", "virt,gic-version=3", "-smp", "2", "-m", "1024",
             "-no-reboot"] + accel + ["-kernel", "nos-arm64.img", "-append", args,
@@ -297,6 +311,11 @@ try:
         fail("it reset without saying so")
     if said not in sent or "Backtrace" not in sent:
         fail("its report never reached the netconsole's collector")
+    if arch == "x86_64":
+        saved = subprocess.check_output(disklog + ["read", area]).decode(errors="replace")
+        if said not in saved or "Backtrace" not in saved:
+            fail("the panic report did not reach the disk log on " + device)
+        print("panic-test: report on " + device)
     if kind == "overflow":
         if "panic_overflow" not in text or "panic_overflow" not in sent:
             fail("the frames that ran the stack out are not in the report")

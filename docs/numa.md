@@ -116,6 +116,51 @@ a block a task freed after it moved; the IO-APIC's and MSI-X's interrupts,
 which go where IRQ balancing puts them; the huge pool's zeroing; the page
 tables, each taken where its mapping was made.
 
+## TCP placement
+
+On x86-64, `netnode=N` selects the preferred node for the initial network
+frame pool and physical NIC probe. Use the node the PCI device is attached
+to. The default is the boot CPU's node. All physical NICs share this boot
+preference. A driver can report the actual node of its receive DMA at
+registration. For mlx5 this is the node of the receive completion ring
+shown by `mlx5stat`. This does not discover a PCI root bridge's proximity
+domain. A local completion ring still depends on selecting the right
+boot node.
+
+The TCP layer reserves up to sixteen 512 KiB windows per reported node,
+with a budget of one window per 64 MiB free there. It requests fresh
+16 KiB runs from the page allocator and checks each physical page
+against the node. Ports on the same node share this reserve.
+Bulk connections can use one window for each direction. Small connections
+keep their embedded rings. An unknown device node, an exhausted reserve
+or a failed allocation leaves the existing heap path available. The
+connection table, send bookkeeping and application buffers retain their
+usual placement.
+
+If all mlx5 receive completion rings share a node, the common poller
+tries to run on the online CPUs of that node once scheduling has started.
+If there is no suitable CPU or the worker cannot be started, the original
+poller continues. This affects the CPU requesting a soft IRQ. Other
+devices, the timer and callers can also request one. The application
+keeps its own CPU mask.
+
+`tcpstat rx` shows cumulative counters across all interfaces. Compare
+two snapshots with no other workload if possible. Each connection lock
+acquisition on input increments `locks`. `segments` counts packets passed
+to the TCP state machine. `paired_ack` counts first segments whose ACK was
+combined with the next. A gap or duplicate restores immediate ACKs
+through the next 128 in-order segments. `rx_notify` counts groups
+adding readable data.
+For every 64th acquisition the wait including clock overhead contributes
+to `wait_ns`. Divide its change by the change in `samples`. Of the samples
+on known interfaces, `near` and `far` count those on the DMA node and
+elsewhere. `read_samples`, `read_wait_ns` and `read_near` sample the
+reader's acquisitions. `split_reads` counts copies outside the connection
+lock. `hits` and `fallback` count acquisitions and misses of an enabled
+reserve. Both controls start enabled. `tcpstat batch=off` disables grouping
+and `tcpstat local=off` bypasses the reserve on subsequent allocations.
+Use `batch=on` and `local=on` separately to restore the defaults.
+
 ## The scheduler
 
 `Task::select_next_task_queue` (`kernel/task.cpp`, [Scheduler](scheduler.md)):

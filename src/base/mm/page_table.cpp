@@ -150,9 +150,25 @@ PageTable::PageTable()
 }
 
 
+ulong PageTable::boot_node_ = ~0UL;
+
+PageTable::BootNode::BootNode(ulong node)
+{
+    BUG_ON(hal::is_interrupt_enabled() || boot_node_ != ~0UL);
+    BUG_ON(CpuTable::get_instance().get_running_cpus_no_lock().count() > 1);
+    BUG_ON(node != ~0UL && node >= Numa::get_instance().get_node_count());
+    boot_node_ = node;
+}
+
+PageTable::BootNode::~BootNode()
+{
+    BUG_ON(hal::is_interrupt_enabled());
+    boot_node_ = ~0UL;
+}
+
 ulong PageTable::local_node()
 {
-    return Numa::get_instance().get_current_node();
+    return boot_node_ == ~0UL ? Numa::get_instance().get_current_node() : boot_node_;
 }
 
 PageTable::NodeFree& PageTable::node_lists(Page* page)

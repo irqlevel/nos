@@ -68,6 +68,10 @@ pub fn stall(index: usize, stalled: bool) {
 }
 
 impl net::NetDriver for FuzzNic {
+    // Exercise the same per-node bulk storage as hardware with a known
+    // receive queue locality. All frames in the model are on node zero.
+    fn receive_node(&self) -> Option<usize> { Some(0) }
+
     type Tx = ();
     type Rx = ();
 

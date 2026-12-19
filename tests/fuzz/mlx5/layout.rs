@@ -119,6 +119,31 @@ fn long_frame_inlines_the_headers_and_points_at_the_rest() {
 }
 
 #[test]
+fn read_counters_without_resetting_them() {
+    let p = counters::port_request();
+    assert_eq!(get(&p, 0, 31, 16), op::ACCESS_REG.into());
+    assert_eq!(get(&p, 4, 15, 0), 1);
+    assert_eq!(&p[10..12], &[0x50, 8]);
+    assert_eq!(&p[16..20], &[0, 1, 0, 1]);
+    assert!(p[20..].iter().all(|b| *b == 0));
+    let q = counters::queue_request(0xa5);
+    assert_eq!(&q[..2], &[7, 0x73]);
+    assert!(q[2..31].iter().all(|b| *b == 0));
+    assert_eq!(q[31], 0xa5);
+
+    let mut reply = [0; 0x110];
+    for (i, off) in [0x20, 0x28, 0x30, 0x48, 0x50, 0x58].into_iter().enumerate() {
+        reply[off..off+8].copy_from_slice(&(0x1_0000_0000u64 + i as u64).to_be_bytes());
+    }
+    let v = counters::port(&reply);
+    assert_eq!([v.rx_unicast, v.rx_discards, v.rx_errors, v.tx_unicast, v.tx_discards, v.tx_errors],
+        [0x1_0000_0000, 0x1_0000_0001, 0x1_0000_0002, 0x1_0000_0003, 0x1_0000_0004, 0x1_0000_0005]);
+    let mut queue = [0; 256];
+    queue[48..52].copy_from_slice(&0xff001234u32.to_be_bytes());
+    assert_eq!(counters::out_of_buffer(&queue), 0xff001234);
+}
+
+#[test]
 fn cqe_ownership_follows_the_wrap_bit() {
     // Before the device writes anything, nothing is ready.
     assert!(!cqe::ready(cqe::INIT, 0, 4));

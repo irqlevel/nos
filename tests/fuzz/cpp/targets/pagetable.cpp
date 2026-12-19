@@ -198,6 +198,12 @@ void host_pte_made_valid()
 namespace kernel
 {
 
+CpuSet CpuTable::get_running_cpus_no_lock()
+{
+    /* Boot allocation takes place before secondary processors start. */
+    return CpuSet{{1}};
+}
+
 Task* preempt_disable_task()
 {
     return nullptr;
@@ -1768,8 +1774,19 @@ void boot(fuzz::Input& in)
     make_topology(in);
     pt.spread_free_pages();
 
-    /* The root, as Setup allocates it */
-    Page* root = pt.alloc_page();
+    /* Exercise a scoped boot placement on the last domain, including
+       domains with no memory. The next allocation uses its CPU again. */
+    Page* root;
+    const ulong flags = hal::irq_save();
+    {
+        const ulong preferred = topo.nodes - 1;
+        PageTable::BootNode placement(preferred);
+        Page* want = expected_page_on(false, preferred);
+        root = pt.alloc_page();
+        INVARIANT(root == want, "boot allocation ignored its node");
+    }
+    hal::irq_restore(flags);
+    INVARIANT(pt.local_node() == current_node(), "boot preference leaked");
     INVARIANT(root != nullptr, "no page for the root");
     pt.root_ = root->get_phy_address();
     pages[index(pt.root_)].state = PageState::Table;

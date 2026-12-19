@@ -29,6 +29,7 @@ pub(super) fn open(dev: PciDevice, slot: usize) -> Option<&'static Port> {
     let eth::Eth { mac, tx, rx, events, .. } = data;
     let link = events.link;
     let port: &'static Port = Box::leak(Box::new(Port {
+        rx_node: events.diag.cq_node,
         control: TryLock::new(Control { hca, pci, events }),
         dev,
         stopped: AtomicBool::new(false),

@@ -461,6 +461,8 @@ void some_task_routine(void *ctx)
    All C++ objects with non-trivial destructors must go out of
    scope before those calls, so the body is wrapped in a block. */
 extern "C" void rust_init();
+extern "C" void rust_pci_nics_init();
+extern "C" void rust_tco_init();
 /* The network layer is Rust (src/crates/layers/net): the recycled frame pool, the
    log over UDP armed as soon as the command line is known, TCP, and the
    services boot starts once there is a device and a shell. */
@@ -593,12 +595,24 @@ void bp_startup(void* ctx)
            in the receive softirq until the ring had turned over: on the AX41
            two seconds at 256 frames a second, the NIC dropping the rest.
            arm64 has always had this order. */
-        /* 0 means the layer's own default. */
-        if (rust_netframe_pool_setup(Parameters::get_instance().get_net_frame_count()) != 0)
-            PANIC("cannot set up the network frame pool");
+        ulong net_node = Parameters::get_instance().get_net_node();
+        if (net_node != ~0UL && net_node >= Numa::get_instance().get_node_count())
+        {
+            klog(0, "netnode: no NUMA node %lu, using the boot CPU's node", net_node);
+            net_node = ~0UL;
+        }
+        {
+            mm::PageTable::BootNode placement(net_node);
+            if (rust_netframe_pool_setup(Parameters::get_instance().get_net_frame_count()) != 0)
+                PANIC("cannot set up the network frame pool");
+        }
 
         rust_init();
-
+        {
+            mm::PageTable::BootNode placement(net_node);
+            rust_pci_nics_init();
+        }
+        rust_tco_init();
         rust_virtio_net_init();
 
         /* Now that the devices are here, fold what they can give into the

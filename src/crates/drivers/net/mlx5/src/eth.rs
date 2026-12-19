@@ -1,6 +1,7 @@
 //! Single-queue Ethernet on an MT2894 physical function. The two data
 //! queues have separate consumer counters and doorbell records. Only the
-//! control task owns the EQ and issues commands after bring-up.
+//! control task owns the EQ. Diagnostics borrow the command queue under
+//! the same control lock, never the running data rings.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use kcore::barrier::{dma_rmb, dma_wmb};
@@ -144,6 +145,7 @@ impl Tx {
 }
 
 pub struct Rx {
+    diag: Arc<crate::stats::RxStats>,
     dbr: DmaBuf,
     cq: Ring,
     rq_buf: DmaBuf,
@@ -170,12 +172,17 @@ impl Rx {
     }
 
     pub fn receive(&mut self, queue: &mut RxQueue<'_>) {
+        use core::sync::atomic::Ordering::Relaxed;
         if self.broken {
             return;
         }
         let first = self.cq.cc;
-        let mut batch = FrameQueue::new();
-        for _ in 0..RX_BUDGET {
+        let start = usize::from(self.pc) % RX_SLOTS;
+        let mut lengths = [0u16; RX_BUDGET];
+        let mut count = 0;
+        // Check the ownership bit and the full 16-bit sequence before
+        // touching each packet. Overlap the first cache misses of a burst.
+        for length in &mut lengths {
             let Some(e) = self.cq.next() else { break };
             let counter = e.be16(cqe::WQE_COUNTER);
             let expected = self.pc.wrapping_sub(RX_SLOTS as u16);
@@ -186,12 +193,25 @@ impl Rx {
                 self.broken = true;
                 break;
             }
-            let len = e.be32(cqe::BYTE_CNT) as usize;
-            let slot = usize::from(counter) % RX_SLOTS;
+            let len = e.be32(cqe::BYTE_CNT);
             self.pc = self.pc.wrapping_add(1);
-            if !(14..=MAX_FRAME).contains(&len) {
+            count += 1;
+            if (14..=MAX_FRAME as u32).contains(&len) {
+                self.frames[usize::from(counter) % RX_SLOTS].prefetch_rx();
+                *length = len as u16;
+            }
+        }
+        if self.cq.cc == first {
+            return;
+        }
+        let mut batch = FrameQueue::new();
+        let mut misses = 0;
+        for (i, &length) in lengths[..count].iter().enumerate() {
+            if length == 0 {
                 continue;
             }
+            let len = usize::from(length);
+            let slot = (start + i) % RX_SLOTS;
             // next() has acquired the completion. Leave a rejected slot
             // intact, including on allocation failure, ready for repost.
             let frame = &mut self.frames[slot];
@@ -205,17 +225,32 @@ impl Rx {
                 let mut packet = core::mem::replace(frame, fresh);
                 packet.set_len(len);
                 batch.push(packet);
+            } else {
+                misses += 1;
             }
         }
-        if self.cq.cc != first {
-            dma_wmb();
-            self.dbr.set_be32(DBR_RX_CQ, self.cq.cc & 0x00ff_ffff);
-            // Publish all replacement addresses before reposting.
-            dma_wmb();
-            self.dbr.set_be32(DBR_RQ, u32::from(self.pc));
+        dma_wmb();
+        self.dbr.set_be32(DBR_RX_CQ, self.cq.cc & 0x00ff_ffff);
+        // Publish all replacement addresses before reposting.
+        dma_wmb();
+        self.dbr.set_be32(DBR_RQ, u32::from(self.pc));
+        let rejected = count - batch.len() - misses;
+        let s = &self.diag;
+        s.frames.store(s.frames.load(Relaxed).wrapping_add(count as u64), Relaxed);
+        s.passes.store(s.passes.load(Relaxed).wrapping_add(1), Relaxed);
+        s.cpu.store(kcore::cpu::id() as usize, Relaxed);
+        if count == RX_BUDGET {
+            s.full.store(s.full.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+        if rejected != 0 {
+            s.rejected.fetch_add(rejected as u64, Relaxed);
+        }
+        if misses != 0 {
+            s.no_frame.fetch_add(misses as u64, Relaxed);
         }
         queue.deliver(&mut batch);
-        if self.cq.cc.wrapping_sub(first) == RX_BUDGET as u32 {
+        // Resample after a burst. An empty pass falls back to the timer.
+        if count >= 8 && !self.broken {
             kcore::softirq::raise(net::device::RX_TYPES[0]);
         }
     }
@@ -224,6 +259,8 @@ impl Rx {
 pub struct Events {
     eq: Ring,
     pub link: bool,
+    pub counter: Option<u8>,
+    pub diag: Arc<crate::stats::RxStats>,
 }
 
 impl Events {
@@ -309,6 +346,7 @@ pub fn open(h: &mut Hca, pci: &mut PciIo) -> Result<Eth, Failed> {
             Failed
         })?);
     }
+    let diag = Arc::new(crate::stats::RxStats::new(&frames, rx_cq.dev, rq_buf.dev, sq_buf.dev));
     let mut e = Eth {
         mac: [0; 6],
         tx: Tx {
@@ -317,9 +355,9 @@ pub fn open(h: &mut Hca, pci: &mut PciIo) -> Result<Eth, Failed> {
         },
         rx: Rx {
             dbr: rx_db, cq: Ring::new(rx_cq, LOG_RX_CQ), rq_buf, frames, tails, rqn: 0,
-            pc: 0, mac: [0; 6], broken: false,
+            pc: 0, mac: [0; 6], broken: false, diag: diag.clone(),
         },
-        events: Events { eq: Ring::new(eq, LOG_EQ), link: false },
+        events: Events { eq: Ring::new(eq, LOG_EQ), link: false, counter: None, diag },
         tis: 0, tir: 0, ft: 0, fg: 0, made: Objects::default(),
     };
     if bring_up(&mut e, h, pci).is_err() {
@@ -515,11 +553,25 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
     h.exec(pci, &i, &mut o)?;
 
     // RQ (datapath.md 6.3), its buffers posted, then RST→RDY.
+    if h.caps.queue_counters {
+        let mut counter = [0; 16];
+        match h.try_exec(pci, &input(op::ALLOC_Q_COUNTER, 0, 16), &mut counter) {
+            Ok(()) => e.events.counter = Some(counter[11]),
+            Err(error) if error.refused() => say!("mlx5: RX counter unavailable: {error}"),
+            Err(error) => {
+                alarm!("mlx5: could not allocate RX counter: {error}");
+                return Err(Failed);
+            }
+        }
+    }
     let mut i = input(op::CREATE_RQ, 0, 0x110 + 8 * e.rx.rq_buf.pages);
     put(&mut i, 0x20, 31, 31, 1); // rlkey
     put(&mut i, 0x20, 28, 28, 1); // vlan_strip_disable: keep tags
     put(&mut i, 0x20, 18, 18, 1); // flush_in_error_en
     put(&mut i, 0x28, 23, 0, e.rx.cq.num);
+    if let Some(id) = e.events.counter {
+        put(&mut i, 0x2c, 31, 24, u32::from(id));
+    }
     put(&mut i, 0x50, 31, 28, 1);
     put(&mut i, 0x58, 23, 0, h.pd);
     put64(&mut i, 0x60, e.rx.dbr.dev + DBR_RQ as u64);
@@ -620,8 +672,12 @@ pub fn close(e: Eth, h: &mut Hca, pci: &mut PciIo) {
     if m.tir {
         ok &= destroy(h, pci, op::DESTROY_TIR, e.tir);
     }
-    if m.rq {
-        ok &= destroy(h, pci, op::DESTROY_RQ, e.rx.rqn);
+    let rq_gone = !m.rq || destroy(h, pci, op::DESTROY_RQ, e.rx.rqn);
+    ok &= rq_gone;
+    if rq_gone {
+        if let Some(id) = e.events.counter {
+            ok &= destroy(h, pci, op::DEALLOC_Q_COUNTER, u32::from(id));
+        }
     }
     if m.sq {
         ok &= destroy(h, pci, op::DESTROY_SQ, e.tx.sqn);
