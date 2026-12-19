@@ -58,6 +58,7 @@ Parameters::Parameters()
     , net_frame_count_(0)
     , net_node_(~0UL)
     , mlx5_rss_(~0UL)
+    , mlx5_tx_(~0UL)
     , huge_pool_percent_(0)
     , huge_pool_bytes_(0)
     , zero_free_md_(ZeroFreeOn)
@@ -780,6 +781,14 @@ bool Parameters::parse_parameter(const char *cmdline, size_t start, size_t end)
             mlx5_rss_ = slot;
         else
             klog(0, "Invalid mlx5rss %s", value);
+    }
+    else if (stdlib::str_cmp(key, "mlx5tx") == 0)
+    {
+        ulong slot = 0;
+        if (stdlib::parse_ulong(value, slot) && slot != ~0UL)
+            mlx5_tx_ = slot;
+        else
+            klog(0, "Invalid mlx5tx %s", value);
     }
     else if (stdlib::str_cmp(key, "netnode") == 0)
     {

@@ -115,6 +115,10 @@ pub trait NetDriver: Sync + 'static {
     /// Node of the driver's receive DMA, if known at registration.
     fn receive_node(&self) -> Option<usize> { None }
 
+    /// A driver that reserves extra SQs may leave them idle for comparison.
+    /// The caller switches only between traffic runs, with no pending sends.
+    fn tx_spread(&'static self) -> Option<&'static AtomicBool> { None }
+
     /// A driver that can complete IPv4 TCP frames marked on enqueue.
     fn tcp_tx_checksum(&'static self) -> Option<&'static AtomicBool> { None }
 
@@ -463,6 +467,7 @@ pub struct Device {
     /// one software queue and hardware ring per transmit lane.
     tx: [IrqSpinLock<Tx>; TX_LANES],
     tx_lane_count: AtomicUsize,
+    tx_spread: Once<&'static AtomicBool>,
 
     rx: [IrqSpinLock<FrameQueue>; RX_LANES],
     /// Each lane's queue length, left where the poll can see it without the
@@ -512,6 +517,7 @@ impl Device {
                 })
             }; TX_LANES],
             tx_lane_count: AtomicUsize::new(0),
+            tx_spread: Once::new(),
             rx: [const { IrqSpinLock::new(FrameQueue::new()) }; RX_LANES],
             rx_waiting: [const { AtomicUsize::new(0) }; RX_LANES],
             rx_driver: Once::new(),
@@ -621,12 +627,21 @@ impl Device {
         }
     }
 
-    fn submit_tx_impl(&self, mut frames: FrameQueue, keep: bool) -> (usize, usize, FrameQueue) {
+    fn active_tx_lanes(&self) -> usize {
+        if self.tx_spread.get().is_some_and(|on| !on.load(Ordering::Relaxed)) {
+            return 1;
+        }
+        self.tx_lane_count.load(Ordering::Relaxed).max(1)
+    }
+
+    fn submit_tx_impl(&self, mut frames: FrameQueue, keep: bool, tcp: bool) -> (usize, usize, FrameQueue) {
         if frames.is_empty() {
             return (0, 0, frames);
         }
 
-        let lane_count = self.tx_lane_count.load(Ordering::Relaxed).max(1);
+        let lane_count = self.active_tx_lanes();
+        let release = kcore::cpu::interrupts_enabled();
+        let mut pending = 0;
         let mut taken = 0;
         let mut queued = 0;
         while !frames.is_empty() {
@@ -635,13 +650,16 @@ impl Device {
              * may be held by a CPU that is never going to release it. Take it
              * if it is free and go on without it if it is not: the report is
              * worth more than the ring on a machine that is already dying. */
-            let mut guard = if kcore::klog::panic_active() {
+            let panic = kcore::klog::panic_active();
+            let time = if panic { None } else { crate::txdiag::QUEUE.begin() };
+            let mut guard = if panic {
                 self.tx[lane].try_lock()
             } else {
                 Some(self.tx[lane].lock())
             };
 
-            let full = {
+            let acquired = if time.is_some() { kcore::time::boot_time_ns() } else { 0 };
+            let (full, count) = {
                 let tx = match guard.as_mut() {
                     Some(guard) => &mut **guard,
                     None => unsafe { self.tx[lane].steal() },
@@ -670,39 +688,38 @@ impl Device {
                 if run_queued != 0 {
                     tx.flush(&self.tx_sent);
                 }
-                full
+                // TCP used to ask every lane for room, then split its
+                // batch before the lock. Continue here if this flush made
+                // room. A stalled driver must still terminate the loop.
+                (full && (!tcp || tx.queue.len() >= TX_CAPACITY), run_queued)
             };
-
-            if keep {
-                drop(guard);
-                if full && !frames.is_empty() {
-                    break;
-                }
-            } else if full && !frames.is_empty() {
-                self.tx_full.fetch_add(frames.len(), Ordering::Relaxed);
-                match guard {
-                    Some(mut guard) => {
-                        while let Some(frame) = frames.pop() {
-                            guard.done.push(frame);
-                        }
-                    }
-                    None => {
-                        while let Some(frame) = frames.pop() {
-                            drop(frame);
-                        }
-                    }
-                }
-                break;
+            let finished = if release {
+                guard.as_mut().map(|g| g.done.take())
             } else {
-                drop(guard);
+                pending |= 1 << TX_TYPES[lane];
+                None
+            };
+            if let Some(t) = time { t.finish(acquired, count); }
+
+            let stop = full && !frames.is_empty();
+            if stop && !keep {
+                self.tx_full.fetch_add(frames.len(), Ordering::Relaxed);
+                if !release {
+                    if let Some(g) = guard.as_mut() {
+                        while let Some(frame) = frames.pop() {
+                            g.done.push(frame);
+                        }
+                    }
+                }
             }
+            drop(guard);
+            // Dropping the last reference may free pages.
+            drop(finished);
+            if stop { break; }
         }
 
-        /* Off the lock, always -- and only with interrupts on. */
-        if kcore::cpu::interrupts_enabled() {
-            self.release_tx_done();
-        } else {
-            kcore::softirq::raise_mask(TX_MASK);
+        if pending != 0 {
+            kcore::softirq::raise_mask(pending);
         }
 
         (taken, queued, frames)
@@ -715,21 +732,25 @@ impl Device {
     /// bookkeeping, and the section below is the narrowest one on the
     /// transmit path.
     pub fn submit_tx(&self, frames: FrameQueue) -> usize {
-        let (_, queued, _) = self.submit_tx_impl(frames, false);
+        let (_, queued, _) = self.submit_tx_impl(frames, false, false);
         queued
+    }
+
+    pub(crate) fn submit_tcp(&self, frames: FrameQueue) {
+        self.submit_tx_impl(frames, false, true);
     }
 
     /// The same, but what finds no room is returned rather than released:
     /// how many frames were taken, how many of those queued, and the rest.
     /// Only the taken frames are counted by `count_tx`.
     pub fn submit_tx_some(&self, frames: FrameQueue) -> (usize, usize, FrameQueue) {
-        self.submit_tx_impl(frames, true)
+        self.submit_tx_impl(frames, true, false)
     }
 
     /// How many more frames the queue has room for right now: what a sender
     /// that would rather wait than lose asks before it builds a batch.
     pub fn tx_room(&self) -> usize {
-        let lanes = self.tx_lane_count.load(Ordering::Relaxed).max(1);
+        let lanes = self.active_tx_lanes();
         let mut room = 0;
         for lane in 0..lanes {
             room += TX_CAPACITY.saturating_sub(self.tx[lane].lock().queue.len());
@@ -739,14 +760,14 @@ impl Device {
 
     /// One lane's transmit softirq: what a driver with nothing else to do owes.
     pub fn drain_tx_lane(&self, lane: usize) {
-        {
+        let finished = {
             let mut guard = self.tx[lane].lock();
             if guard.reap || !guard.queue.is_empty() {
                 guard.flush(&self.tx_sent);
             }
-        }
-
-        self.release_tx_done();
+            guard.done.take()
+        };
+        drop(finished);
     }
 
     /// A frame the caller built whole, copied into one of the device's and
@@ -1540,6 +1561,9 @@ impl DeviceTable {
             dev.tx[lane].lock().driver = tx_halves[lane].take();
         }
         dev.tx_lane_count.store(lane_count, Ordering::Release);
+        if let Some(spread) = driver.tx_spread() {
+            assert!(dev.tx_spread.set(spread).is_ok());
+        }
         if let Some(enabled) = driver.tcp_tx_checksum() {
             assert!(dev.tcp_tx_checksum.set(enabled).is_ok());
         }

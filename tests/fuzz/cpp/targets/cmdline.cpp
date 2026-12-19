@@ -60,7 +60,7 @@ struct Expected
     int zero_free = 0; /* on, off, verify -- the last of the three said */
     bool mem_sites = false; /* memsites=: the last of on and off said */
     ulong max_cpus = 0, net_frames = 0, tail_kb = 0;
-    ulong net_node = ~0UL, mlx5_rss = ~0UL;
+    ulong net_node = ~0UL, mlx5_rss = ~0UL, mlx5_tx = ~0UL;
     u16 udp_shell = 0, nc_port = 0;
     u32 nc_ip = 0;
     bool rx_poll = false, ro = false, fs_test = false, disk_log = false;
@@ -285,6 +285,11 @@ void take(Expected& e, const std::string& token)
         if (number(value, n) && n != ~0UL)
             e.mlx5_rss = n;
     }
+    else if (key == "mlx5tx")
+    {
+        if (number(value, n) && n != ~0UL)
+            e.mlx5_tx = n;
+    }
     else if (key == "netnode")
     {
         if (number(value, n) && n != ~0UL)
@@ -429,7 +434,7 @@ Expected read(const std::string& line)
 /* ---- the line ---- */
 
 const char* const WORDS[] = {"trace", "panic", "its", "usb", "rc", "hwrng", "hwp", "ucode", "idle", "wxprobe", "smp",
-                             "maxcpus", "serial", "x2apic", "console", "dhcp", "udpshell", "netconsole", "rxpoll", "ubsan", "netframes", "netnode", "mlx5rss",
+                             "maxcpus", "serial", "x2apic", "console", "dhcp", "udpshell", "netconsole", "rxpoll", "ubsan", "netframes", "netnode", "mlx5rss", "mlx5tx",
                              "nctail", "loglevel", "root", "fstest", "disklog", "dns", "hugepages", "tracepoints",
                              "zerofree", "memsites", "guestpci", "splitlock", "ip", "gw"};
 
@@ -618,6 +623,7 @@ void run(fuzz::Input& in)
         e.nc_ip, e.nc_port);
     INVARIANT(p.get_netconsole_tail_kb() == e.tail_kb && p.get_net_frame_count() == e.net_frames, "nctail or netframes wrong");
     INVARIANT(p.get_net_node() == e.net_node, "netnode wrong");
+    INVARIANT(p.get_mlx5_tx() == e.mlx5_tx, "mlx5tx wrong");
     INVARIANT(p.get_mlx5_rss() == e.mlx5_rss, "mlx5rss wrong");
     INVARIANT(p.is_rx_poll_enabled() == e.rx_poll && p.is_root_read_only() == e.ro &&
         p.is_fs_test() == e.fs_test && p.is_disk_log_on() == e.disk_log, "rxpoll, ro, fstest or disklog wrong");

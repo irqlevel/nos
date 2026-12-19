@@ -1,4 +1,4 @@
-//! ConnectX-6 Lx Ethernet, polled transmit and one or four receive queues.
+//! ConnectX-6 Lx Ethernet, one or four polled queues per direction.
 //! Command layouts and device setup adapted from stormnic-mlx5 e532a3a.
 //! See LICENSE and NOTICE here for its MIT terms and PRM references.
 //! Section numbers and spec paths in this crate refer to that revision.
@@ -49,6 +49,9 @@ struct Control {
 struct Port {
     control: TryLock<Control>,
     lanes: usize,
+    tx_lanes: usize,
+    spread: AtomicBool,
+    sent: [stats::Send; net::device::TX_LANES],
     rx_node: usize,
     tx_checksum: AtomicBool,
     rx_checksum: AtomicBool,
@@ -99,22 +102,32 @@ fn poll_local(port: &'static Port) {
 
 fn poll_lane((port, lane): (&'static Port, usize)) {
     while !task::stopping() && !port.stopped.load(Ordering::Acquire) {
-        softirq::raise(net::device::RX_TYPES[lane]);
+        softirq::raise_mask(port.lane_mask(lane));
         task::sleep(POLL);
     }
 }
 
 impl Port {
+    // A final SQ completion still needs a poll when no sender returns,
+    // including after steering has switched back to the first queue.
+    fn lane_mask(&self, lane: usize) -> usize {
+        let mut mask = 0;
+        if lane < self.lanes { mask |= 1 << net::device::RX_TYPES[lane]; }
+        if lane < self.tx_lanes { mask |= 1 << net::device::TX_TYPES[lane]; }
+        mask
+    }
+
     // Prefer separate cache domains on the DMA node. Keep polling a
     // missing worker's lane here, so no queue can be left unserviced.
     fn start_lanes(&'static self) -> usize {
-        if self.lanes == 1 {
+        let lanes = self.lanes.max(self.tx_lanes);
+        if lanes == 1 {
             return 0;
         }
         let local = kcore::numa::node_cpus(self.rx_node) & kcore::cpu::online_mask();
         let mut unused = local;
         let mut fallback = 0;
-        for lane in 0..self.lanes {
+        for lane in 0..lanes {
             let group = unused.iter().next().map(|cpu| {
                 let peers = kcore::cpu::peers(cpu);
                 if peers.l3.is_empty() { peers.threads } else { peers.l3 }
@@ -127,8 +140,8 @@ impl Port {
             if let Some(worker) = task::spawn_on_with(name, group, (self, lane), poll_lane) {
                 worker.detach();
             } else {
-                alarm!("mlx5: shared poll for RX lane {lane}");
-                fallback |= 1 << net::device::RX_TYPES[lane];
+                alarm!("mlx5: shared poll for lane {lane}");
+                fallback |= self.lane_mask(lane);
             }
         }
         fallback
@@ -172,6 +185,10 @@ impl net::NetDriver for Port {
         Some(self.rx_node)
     }
 
+    fn tx_spread(&'static self) -> Option<&'static AtomicBool> {
+        (self.tx_lanes > 1).then_some(&self.spread)
+    }
+
     fn tcp_tx_checksum(&'static self) -> Option<&'static AtomicBool> {
         Some(&self.tx_checksum)
     }
@@ -192,13 +209,13 @@ impl net::NetDriver for Port {
     }
 }
 
-pub fn init(rss_slot: usize) {
+pub fn init(rss_slot: usize, tx_slot: usize) {
     let mut ports = Vec::new();
     let mut start = 0;
     while let Some((index, dev)) = kcore::pci::find_device_from(MELLANOX, MT2894, start) {
         start = index + 1;
         say!("mlx5: ConnectX-6 Lx at {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
-        let port = start::open(dev, ports.len(), ports.len() == rss_slot);
+        let port = start::open(dev, ports.len(), ports.len() == rss_slot, ports.len() == tx_slot);
         ports.push(port);
         if port.is_none() {
             alarm!("mlx5: initialization failed for {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
@@ -207,7 +224,7 @@ pub fn init(rss_slot: usize) {
     let active = ports.iter().any(Option::is_some);
     assert!(PORTS.set(ports).is_ok());
     if active {
-        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [rss=on|off|csum=off|tx|rx|both] - queues and counters", stats::show) {
+        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [rss=on|off|txq=on|off|csum=off|tx|rx|both] - queues and counters", stats::show) {
             Ok(cmd) => assert!(STATS.set(cmd).is_ok()),
             Err(_) => alarm!("mlx5: cannot register mlx5stat"),
         }

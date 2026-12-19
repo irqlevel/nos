@@ -1,6 +1,6 @@
 //! Several independent transmit lanes, and one-queue compatibility.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -15,9 +15,11 @@ struct LaneNic;
 
 static DRIVER: LaneNic = LaneNic;
 static OUT: Mutex<[VecDeque<Vec<u8>>; 4]> = Mutex::new([const { VecDeque::new() }; 4]);
+static SPREAD: AtomicBool = AtomicBool::new(true);
 static STALL: AtomicBool = AtomicBool::new(false);
 
 impl net::NetDriver for LaneNic {
+    fn tx_spread(&'static self) -> Option<&'static AtomicBool> { Some(&SPREAD) }
     type Tx = usize;
     type Rx = ();
 
@@ -122,23 +124,25 @@ pub fn multi_tx(_r: &mut Input) {
     )
     .expect("four TX lanes register");
 
-    let mut flow_lanes = BTreeMap::new();
-    for port in 1000..1032 {
-        let frame = udp_frame(port, 5000, port as u8);
-        assert_eq!(dev.submit_tx(one(frame)), 1);
-        let bytes = OUT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .flatten()
-            .last()
-            .cloned()
-            .unwrap();
-        let lane = (0..4)
-            .find(|&lane| OUT.lock().unwrap_or_else(|e| e.into_inner())[lane].contains(&bytes))
-            .unwrap();
-        if let Some(previous) = flow_lanes.insert(port & !1, lane) {
-            assert_eq!(previous, lane, "a flow moved between TX lanes");
+    // Send twice on the same tuple with different payloads. Find the
+    // specific queue that grew, even if a higher lane already has frames.
+    for port in 1000..1016 {
+        let mut previous = None;
+        for marker in [0xa1, 0xb2] {
+            let frame = udp_frame(port, 5000, marker);
+            let bytes = frame.bytes().to_vec();
+            let mut expected = out_counts();
+            assert_eq!(dev.submit_tx(one(frame)), 1);
+            let after = out_counts();
+            let lane = (0..4).find(|&i| after[i] > expected[i]).expect("no transmission");
+            expected[lane] += 1;
+            assert_eq!(after, expected);
+            let out = OUT.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(out[lane].back(), Some(&bytes));
+            if let Some(first) = previous {
+                assert_eq!(first, lane, "a flow moved between TX lanes");
+            }
+            previous = Some(lane);
         }
     }
     drain_all();
@@ -147,6 +151,17 @@ pub fn multi_tx(_r: &mut Input) {
         "independent flows were not spread over several TX lanes"
     );
     assert_eq!(out_counts().iter().sum::<usize>(), 32);
+
+    // Toggling steering keeps all four queues registered. New traffic
+    // uses lane zero until the control is restored.
+    SPREAD.store(false, Ordering::Relaxed);
+    let mut baseline = out_counts();
+    for port in 1024..1040 {
+        assert_eq!(dev.submit_tx(one(udp_frame(port, 5000, port as u8))), 1);
+    }
+    baseline[0] += 16;
+    assert_eq!(out_counts(), baseline);
+    SPREAD.store(true, Ordering::Relaxed);
 
     let arp = frames::arp(GW_MAC, ETH0_MAC, 1, ETH0_MAC, ETH0_IP, [0; 6], GW_IP);
     let mut frame = net::Frame::alloc_tx(arp.len()).unwrap();

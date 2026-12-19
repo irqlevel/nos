@@ -99,9 +99,9 @@ def network(args, accel):
         sock.listen(1)
         port = sock.getsockname()[1]
         run = f"tlsbench raw connect=10.0.2.2 nic=eth0 port={port} mb=1"
-        rc = ["insmod /tlsbench.ko", run + " cpu=invalid"]
+        rc = ["insmod /tlsbench.ko", run + " cpu=invalid", "tcpstat tx=on"]
         rc += [run if m == "auto" else f"{run} cpu={m}" for m in modes]
-        rc += ["rmmod tlsbench", "poweroff"]
+        rc += ["tcpstat tx=off", "rmmod tlsbench", "poweroff"]
         log = os.path.join(tmp, "serial.log")
         image = rootfs(tmp, args.arch, rc)
         build = argv_x86 if args.arch == "x86_64" else argv_arm64
@@ -124,6 +124,13 @@ def network(args, accel):
             p.wait(timeout=45)
             with open(log, errors="replace") as f:
                 text = f.read()
+            if "txdiag=1" not in text or "txdiag=0" not in text:
+                raise RuntimeError("TX timing controls missing")
+            for label in ("send", "build", "queue"):
+                counts = re.findall(rf"{label}_calls=(\d+) {label}_samples=(\d+)", text)
+                if not counts or not 0 < int(counts[-1][1]) <= int(counts[-1][0]):
+                    raise RuntimeError((label, counts))
+            print("PASS: TX samples for TCP sender, segment build and device queue")
             samples = re.findall(r"rx_cpu=(\d+) rx_end=(\d+) app_cpu=(\d+) app_end=(\d+)", text)
             if ("PANIC" in text or "cpu must be" not in text or "tlsbench unloaded" not in text
                     or text.count("tlsbench: client sent 1 MB") != len(modes) or len(samples) != len(modes)):

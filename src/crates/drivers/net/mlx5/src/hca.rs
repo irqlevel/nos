@@ -317,7 +317,7 @@ impl Hca {
         let _ = self.try_exec(pci, &i, &mut o);
     }
 
-    fn alloc_id(&mut self, pci: &mut PciIo, opcode: u16) -> Result<u32, Failed> {
+    pub(super) fn alloc_id(&mut self, pci: &mut PciIo, opcode: u16) -> Result<u32, Failed> {
         let o = self.simple(pci, opcode, 0, &[])?;
         Ok(get(&o, 0x08, 23, 0))
     }

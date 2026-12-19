@@ -1336,6 +1336,14 @@ The host tests cover the flow table match, queue table, hash input,
 checksum flags and completion status. `python3 tests/tlsbench.py --network`
 runs the network worker modes in QEMU against a host loopback peer.
 
+For the transmit comparison reserve four SQs with `mlx5tx=N` on the
+private function. Check `sqs=4`, `txq=0`, then enable `tcpstat tx=on`.
+Repeat the same traffic with `txq=off` and `txq=on` between transfers,
+holding RSS and checksum settings constant. A flow stays on one queue
+in either mode. Compare the TX and TCP lock wait samples and the frames
+per doorbell. After quiescence every SQ's posted and completed frame
+counts should agree. Restore `txq=off` and `tcpstat tx=off`.
+
 The [firmware layouts](https://github.com/torvalds/linux/blob/master/include/linux/mlx5/mlx5_ifc.h)
 and [counter group IDs](https://github.com/torvalds/linux/blob/master/include/linux/mlx5/device.h)
 give the field positions used for these queries.

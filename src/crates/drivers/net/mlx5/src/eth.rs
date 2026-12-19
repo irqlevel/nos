@@ -1,4 +1,4 @@
-//! Single-queue Ethernet on an MT2894 physical function. The two data
+//! Ethernet on an MT2894 physical function. Individual data
 //! queues have separate consumer counters and doorbell records. Only the
 //! control task owns the EQ. Diagnostics borrow the command queue under
 //! the same control lock, never the running data rings.
@@ -77,6 +77,10 @@ pub struct Tx {
     // At the first block of each posted WQE, until its CQE arrives.
     posted: Vec<Option<(Frame, u16)>>,
     uar: Arc<PhysMapping>,
+    extra_uar: Option<u32>,
+    made_cq: bool,
+    made_sq: bool,
+    lane: usize,
     lkey: u32,
     sqn: u32,
     pc: u16,
@@ -109,6 +113,7 @@ impl Tx {
         }
         let mut last = None;
         let mut checksums = 0;
+        let mut posted = 0u64;
         while !self.broken && usize::from(self.pc.wrapping_sub(self.retired)) + wqe::MAX / wqe::WQEBB <= TX_SLOTS {
             let Some(frame) = queue.dequeue() else { break };
             let bytes = frame.bytes();
@@ -127,6 +132,7 @@ impl Tx {
                 }
                 assert!(self.posted[slot].is_none());
                 self.posted[slot] = Some((frame, count as u16));
+                posted += 1;
                 self.pc = self.pc.wrapping_add(count as u16);
                 last = Some(u64::from_le_bytes(w[..8].try_into().unwrap()));
             } else {
@@ -142,6 +148,17 @@ impl Tx {
             dma_wmb();
             self.uar.region().write64(UAR_BF[self.bf], db);
             self.bf ^= 1;
+        }
+        // One TX lock serializes updates to these counters.
+        use core::sync::atomic::Ordering::Relaxed;
+        let lane = &port.sent[self.lane];
+        if posted > 0 {
+            lane.frames.store(lane.frames.load(Relaxed).wrapping_add(posted), Relaxed);
+            lane.bells.store(lane.bells.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+        let completed = self.cq.cc.wrapping_sub(first);
+        if completed != 0 {
+            lane.completions.store(lane.completions.load(Relaxed).wrapping_add(u64::from(completed)), Relaxed);
         }
         if checksums > 0 {
             port.tx_offloaded.fetch_add(checksums, core::sync::atomic::Ordering::Relaxed);
@@ -392,7 +409,7 @@ impl Steering {
 
 pub struct Eth {
     pub mac: [u8; 6],
-    pub tx: Tx,
+    pub tx: Vec<Tx>,
     pub rx: Vec<Rx>,
     pub events: Events,
     tis: u32,
@@ -411,7 +428,7 @@ fn rx_frames() -> Result<Vec<Frame>, Failed> {
     Ok(frames)
 }
 
-pub fn open(h: &mut Hca, pci: &mut PciIo, request_rss: bool) -> Result<Eth, Failed> {
+pub fn open(h: &mut Hca, pci: &mut PciIo, request_rss: bool, multi_tx: bool) -> Result<Eth, Failed> {
     if !h.caps.nic_flow_table || !h.caps.ft_support || h.caps.log_max_eq_sz < LOG_EQ
         || h.caps.log_max_cq_sz < LOG_RX_CQ || h.caps.log_max_wq_sz < LOG_RQ
     {
@@ -420,17 +437,37 @@ pub fn open(h: &mut Hca, pci: &mut PciIo, request_rss: bool) -> Result<Eth, Fail
     }
     let uar = pci.tx_uar().ok_or(Failed)?;
     let [tx_db, rx_db, eq, tx_cq, rx_cq, sq_buf, rq_buf, tails] = buffers(pci)?;
-    let mut posted = Vec::new();
-    posted.try_reserve_exact(TX_SLOTS).map_err(|_| {
-        alarm!("mlx5: cannot allocate TX ring shadow");
-        Failed
-    })?;
-    posted.resize_with(TX_SLOTS, || None);
+    let mut tx = Vec::new();
+    let lanes = if multi_tx { net::device::TX_LANES } else { 1 };
+    tx.try_reserve_exact(lanes).map_err(|_| Failed)?;
+    let sq_addr = sq_buf.dev;
+    let mut first = Some([tx_db, tx_cq, sq_buf]);
+    for lane in 0..lanes {
+        let [dbr, cq, sq_buf] = match first.take() {
+            Some(buffers) => buffers,
+            None => DmaBuf::all(pci, [PAGE, 64 << LOG_TX_CQ, TX_SLOTS * wqe::WQEBB])
+                .map_err(|(i, error)| {
+                    alarm!("mlx5: TX lane {lane} DMA buffer {i} failed: {error:?}");
+                    Failed
+                })?,
+        };
+        let mut posted = Vec::new();
+        posted.try_reserve_exact(TX_SLOTS).map_err(|_| {
+            alarm!("mlx5: cannot allocate TX ring shadow");
+            Failed
+        })?;
+        posted.resize_with(TX_SLOTS, || None);
+        tx.push(Tx {
+            dbr, cq: Ring::new(cq, LOG_TX_CQ), sq_buf, posted, uar: uar.clone(),
+            lane, made_cq: false, made_sq: false, extra_uar: None,
+            lkey: h.lkey, sqn: 0, pc: 0, retired: 0, bf: 0, broken: false,
+        });
+    }
     let frames = rx_frames().map_err(|e| {
         alarm!("mlx5: cannot allocate primary receive frames");
         e
     })?;
-    let diag = Arc::new(crate::stats::RxStats::new(&frames, rx_cq.dev, rq_buf.dev, sq_buf.dev));
+    let diag = Arc::new(crate::stats::RxStats::new(&frames, rx_cq.dev, rq_buf.dev, sq_addr));
     let mut rx = Vec::new();
     rx.try_reserve_exact(rss::LANES).map_err(|_| Failed)?;
     rx.push(Rx {
@@ -462,10 +499,7 @@ pub fn open(h: &mut Hca, pci: &mut PciIo, request_rss: bool) -> Result<Eth, Fail
     }
     let mut e = Eth {
         mac: [0; 6],
-        tx: Tx {
-            dbr: tx_db, cq: Ring::new(tx_cq, LOG_TX_CQ), sq_buf, posted, uar,
-            lkey: h.lkey, sqn: 0, pc: 0, retired: 0, bf: 0, broken: false,
-        },
+        tx,
         rx,
         events: Events { eq: Ring::new(eq, LOG_EQ), link: false, counter: None, diag, rss: None },
         tis: 0, tir: 0, ft: 0, fg: 0, made: Objects::default(),
@@ -499,9 +533,7 @@ impl core::fmt::Display for Mac {
 #[derive(Default)]
 struct Objects {
     eq: bool,
-    tx_cq: bool,
     tis: bool,
-    sq: bool,
     tir: bool,
     ft: bool,
     fg: bool,
@@ -614,17 +646,26 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
     e.made.eq = true;
 
     // CQs (datapath.md 8.7): every CQE invalid and the hardware's.
-    let tx = (&mut e.tx.cq, LOG_TX_CQ, e.tx.dbr.dev + DBR_TX_CQ as u64, &mut e.made.tx_cq);
-    let receive = e.rx.iter_mut().map(|r| {
-        (&mut r.cq, LOG_RX_CQ, r.dbr.dev + DBR_RX_CQ as u64, &mut r.made_cq)
+    // No two senders may ring the same BlueFlame register concurrently.
+    // Allocate and remember each page before the first fallible mapping.
+    for t in e.tx.iter_mut().skip(1) {
+        let id = h.alloc_id(pci, op::ALLOC_UAR)?;
+        t.extra_uar = Some(id);
+        t.uar = pci.uar_page(id, h.caps.log_uar_page_sz)?.1;
+    }
+    let transmit = e.tx.iter_mut().map(|t| {
+        (&mut t.cq, LOG_TX_CQ, t.dbr.dev + DBR_TX_CQ as u64, &mut t.made_cq, t.extra_uar)
     });
-    for (cq, log, dbr, made) in core::iter::once(tx).chain(receive) {
+    let receive = e.rx.iter_mut().map(|r| {
+        (&mut r.cq, LOG_RX_CQ, r.dbr.dev + DBR_RX_CQ as u64, &mut r.made_cq, None)
+    });
+    for (cq, log, dbr, made, page) in transmit.chain(receive) {
         for n in 0..1u32 << log {
             cq.entry(n).set_u8(cqe::OP_OWN, cqe::INIT);
         }
         let mut i = input(op::CREATE_CQ, 0, 0x110 + 8 * cq.buf.pages);
         put(&mut i, 0x1c, 28, 24, log);
-        put(&mut i, 0x1c, 23, 0, h.uar);
+        put(&mut i, 0x1c, 23, 0, page.unwrap_or(h.uar));
         put(&mut i, 0x24, 7, 0, e.events.eq.num);
         put64(&mut i, 0x48, dbr);
         pas(&mut i, 0x110, &cq.buf);
@@ -639,27 +680,29 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
     e.made.tis = true;
 
     // SQ (datapath.md 6.4, 7.1), then RST→RDY.
-    let mut i = input(op::CREATE_SQ, 0, 0x110 + 8 * e.tx.sq_buf.pages);
-    put(&mut i, 0x20, 31, 31, 1); // rlkey
-    put(&mut i, 0x20, 28, 28, 1); // flush_in_error_en
-    put(&mut i, 0x20, 26, 24, min_inline);
-    put(&mut i, 0x28, 23, 0, e.tx.cq.num);
-    put(&mut i, 0x40, 31, 16, 1);
-    put(&mut i, 0x4c, 23, 0, e.tis);
-    put(&mut i, 0x50, 31, 28, 1); // cyclic
-    put(&mut i, 0x58, 23, 0, h.pd);
-    put(&mut i, 0x5c, 23, 0, h.uar);
-    put64(&mut i, 0x60, e.tx.dbr.dev + DBR_SQ as u64);
-    put(&mut i, 0x70, 19, 16, 6);
-    put(&mut i, 0x70, 4, 0, LOG_SQ);
-    pas(&mut i, 0x110, &e.tx.sq_buf);
-    e.tx.sqn = create_id(h, pci, &i)?;
-    e.made.sq = true;
-    let mut i = input(op::MODIFY_SQ, 0, 0x118);
-    put(&mut i, 0x08, 23, 0, e.tx.sqn);
-    put(&mut i, 0x20, 23, 20, 1);
-    let mut o = [0u8; 16];
-    h.exec(pci, &i, &mut o)?;
+    for tx in &mut e.tx {
+        let mut i = input(op::CREATE_SQ, 0, 0x110 + 8 * tx.sq_buf.pages);
+        put(&mut i, 0x20, 31, 31, 1); // rlkey
+        put(&mut i, 0x20, 28, 28, 1); // flush_in_error_en
+        put(&mut i, 0x20, 26, 24, min_inline);
+        put(&mut i, 0x28, 23, 0, tx.cq.num);
+        put(&mut i, 0x40, 31, 16, 1);
+        put(&mut i, 0x4c, 23, 0, e.tis);
+        put(&mut i, 0x50, 31, 28, 1); // cyclic
+        put(&mut i, 0x58, 23, 0, h.pd);
+        put(&mut i, 0x5c, 23, 0, tx.extra_uar.unwrap_or(h.uar));
+        put64(&mut i, 0x60, tx.dbr.dev + DBR_SQ as u64);
+        put(&mut i, 0x70, 19, 16, 6);
+        put(&mut i, 0x70, 4, 0, LOG_SQ);
+        pas(&mut i, 0x110, &tx.sq_buf);
+        tx.sqn = create_id(h, pci, &i)?;
+        tx.made_sq = true;
+        let mut i = input(op::MODIFY_SQ, 0, 0x118);
+        put(&mut i, 0x08, 23, 0, tx.sqn);
+        put(&mut i, 0x20, 23, 20, 1);
+        let mut o = [0u8; 16];
+        h.exec(pci, &i, &mut o)?;
+    }
 
     // RQ (datapath.md 6.3), its buffers posted, then RST→RDY.
     if h.caps.queue_counters {
@@ -751,7 +794,7 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
     }
     trace!(
         "  data path: EQ {} CQs {}/{} TIS {} SQ {} RQ {} TIR {} flow table {} group {}, inline mode {min_inline}",
-        e.events.eq.num, e.tx.cq.num, e.rx[0].cq.num, e.tis, e.tx.sqn, e.rx[0].rqn, e.tir, e.ft, e.fg
+        e.events.eq.num, e.tx[0].cq.num, e.rx[0].cq.num, e.tis, e.tx[0].sqn, e.rx[0].rqn, e.tir, e.ft, e.fg
     );
 
 
@@ -808,8 +851,10 @@ pub fn close(e: Eth, h: &mut Hca, pci: &mut PciIo) {
             ok &= destroy(h, pci, op::DEALLOC_Q_COUNTER, u32::from(id));
         }
     }
-    if m.sq {
-        ok &= destroy(h, pci, op::DESTROY_SQ, e.tx.sqn);
+    for tx in &e.tx {
+        if tx.made_sq {
+            ok &= destroy(h, pci, op::DESTROY_SQ, tx.sqn);
+        }
     }
     if m.tis {
         ok &= destroy(h, pci, op::DESTROY_TIS, e.tis);
@@ -819,8 +864,13 @@ pub fn close(e: Eth, h: &mut Hca, pci: &mut PciIo) {
             ok &= destroy(h, pci, op::DESTROY_CQ, rx.cq.num);
         }
     }
-    if m.tx_cq {
-        ok &= destroy(h, pci, op::DESTROY_CQ, e.tx.cq.num);
+    for tx in &e.tx {
+        if tx.made_cq {
+            ok &= destroy(h, pci, op::DESTROY_CQ, tx.cq.num);
+        }
+        if let Some(id) = tx.extra_uar {
+            ok &= h.simple(pci, op::DEALLOC_UAR, 0, &[(0x08, id)]).is_ok();
+        }
     }
     if m.eq {
         ok &= destroy(h, pci, op::DESTROY_EQ, e.events.eq.num);

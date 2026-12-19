@@ -53,9 +53,9 @@ mod eth {
     use crate::{hca::Hca, pci::PciIo};
     pub struct Diag { pub cq_node: usize }
     pub struct Events { pub link: bool, pub diag: Diag }
-    pub struct Eth { pub mac: u8, pub tx: u8, pub rx: Vec<u8>, pub events: Events }
-    pub fn open(_: &mut Hca, _: &mut PciIo, _: bool) -> Result<Eth, ()> {
-        Ok(Eth { mac: 1, tx: 2, rx: vec![3], events: Events { link: true, diag: Diag { cq_node: 1 } } })
+    pub struct Eth { pub mac: u8, pub tx: Vec<u8>, pub rx: Vec<u8>, pub events: Events }
+    pub fn open(_: &mut Hca, _: &mut PciIo, _: bool, multi: bool) -> Result<Eth, ()> {
+        Ok(Eth { mac: 1, tx: if multi { vec![2,4,6,8] } else { vec![2] }, rx: vec![3], events: Events { link: true, diag: Diag { cq_node: 1 } } })
     }
     pub fn close(_: Eth, _: &mut Hca, _: &mut PciIo) { crate::note("close rings"); }
     pub use core::convert::identity as Mac;
@@ -130,6 +130,7 @@ fn poll_slot(slot: usize) {
 
 struct Control { hca: hca::Hca, pci: pci::PciIo, events: eth::Events }
 struct Port { control: sync::TryLock<Control>, dev: pci::PciDevice, stopped: AtomicBool, rx_node: usize, lanes: usize,
+    tx_lanes: usize, spread: AtomicBool, sent: [usize; 4],
     tx_checksum: AtomicBool, rx_checksum: AtomicBool,
     tx_offloaded: std::sync::atomic::AtomicUsize, rx_verified: std::sync::atomic::AtomicUsize }
 impl Port {
@@ -139,8 +140,12 @@ impl Port {
     }
 }
 
-fn register_lanes(name: &str, mac: u8, port: &'static Port, tx: u8, rx: Vec<u8>) -> Option<()> {
-    assert_eq!((name, mac, tx, rx), ("eth0", 1, 2, vec![3]));
+fn register_queues(name: &str, mac: u8, port: &'static Port, tx: Vec<u8>, rx: Vec<u8>) -> Option<()> {
+    assert_eq!((name, mac, rx), ("eth0", 1, vec![3]));
+    assert_eq!(port.tx_lanes, tx.len());
+    assert_eq!(tx, if port.tx_lanes == 4 { vec![2,4,6,8] } else { vec![2] });
+    assert!(!port.spread.load(Ordering::Relaxed));
+    assert_eq!(port.sent, [0; 4]);
     assert_eq!(port.lanes, 1);
     assert!(!port.tx_checksum.load(Ordering::Relaxed) && !port.rx_checksum.load(Ordering::Relaxed));
     assert_eq!(port.tx_offloaded.load(Ordering::Relaxed), 0);
@@ -153,9 +158,10 @@ fn register_lanes(name: &str, mac: u8, port: &'static Port, tx: u8, rx: Vec<u8>)
     BOOT.with_borrow(|b| (!b.no_slot).then_some(()))
 }
 
-fn probe(no_task: bool, no_slot: bool, expected: &[&str]) {
+fn probe(no_task: bool, no_slot: bool, multi: bool, expected: &[&str]) {
     BOOT.with_borrow_mut(|b| *b = Boot { no_task, no_slot, ..Boot::default() });
-    let port = start::open(pci::PciDevice, 3, false);
+    let port = start::open(pci::PciDevice, 3, false, multi);
+    if let Some(p) = port { assert_eq!(p.tx_lanes, if multi { 4 } else { 1 }); }
     assert_eq!(port.is_some(), !no_task && !no_slot);
     if let Some((entry, ctx)) = BOOT.with_borrow_mut(|b| b.pending.take()) {
         entry(ctx);
@@ -165,15 +171,20 @@ fn probe(no_task: bool, no_slot: bool, expected: &[&str]) {
 
 #[test]
 fn no_task_leaves_the_name_free() {
-    probe(true, false, &["spawn", "close rings", "close HCA"]);
+    probe(true, false, true, &["spawn", "close rings", "close HCA"]);
 }
 
 #[test]
 fn refused_registration_stops_dma() {
-    probe(false, true, &["spawn", "put", "register", "quiesce", "worker"]);
+    probe(false, true, true, &["spawn", "put", "register", "quiesce", "worker"]);
 }
 
 #[test]
 fn registration_is_last() {
-    probe(false, false, &["spawn", "put", "register", "worker"]);
+    probe(false, false, true, &["spawn", "put", "register", "worker"]);
+}
+
+#[test]
+fn one_tx_lane_by_default() {
+    probe(false, false, false, &["spawn", "put", "register", "worker"]);
 }

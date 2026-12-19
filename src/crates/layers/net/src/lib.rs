@@ -31,6 +31,7 @@ pub mod selftest;
 pub mod settings;
 pub mod shell;
 pub mod tcp;
+mod txdiag;
 pub mod udp;
 pub mod udp_shell;
 pub mod vnic;

@@ -27,6 +27,14 @@ pub struct Lane {
     pub cpu: AtomicUsize,
 }
 
+#[derive(Default)]
+#[repr(align(64))]
+pub struct Send {
+    pub frames: AtomicU64,
+    pub bells: AtomicU64,
+    pub completions: AtomicU64,
+}
+
 impl RxStats {
     pub fn new(frames: &[net::Frame], cq: u64, rq: u64, sq: u64) -> Self {
         let cq_node = numa::phys_node(cq);
@@ -41,18 +49,23 @@ impl RxStats {
 
 pub fn show(args: &str, out: &mut Output) {
     let mut args = args.split_whitespace();
-    let usage = "usage: mlx5stat <function index> [rss=on|off|csum=off|tx|rx|both]";
+    let usage = "usage: mlx5stat <function index> [rss=on|off|txq=on|off|csum=off|tx|rx|both]";
     let Some(slot) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
         let _ = writeln!(out, "{usage}");
         return;
     };
     let mut steering = None;
+    let mut spread = None;
     let mode = match (args.next(), args.next()) {
         (Some(arg @ ("rss=on" | "rss=off")), None) => {
             steering = Some(arg == "rss=on");
             None
         }
         (None, None) => None,
+        (Some(arg @ ("txq=on" | "txq=off")), None) => {
+            spread = Some(arg == "txq=on");
+            None
+        }
         (Some("csum=off"), None) => Some((false, false)),
         (Some("csum=tx"), None) => Some((true, false)),
         (Some("csum=rx"), None) => Some((false, true)),
@@ -75,6 +88,14 @@ pub fn show(args: &str, out: &mut Output) {
         return;
     }
     let Control { hca, pci, events } = &mut *control;
+    if let Some(on) = spread {
+        if on && port.tx_lanes == 1 {
+            drop(control);
+            let _ = writeln!(out, "mlx5stat: no extra SQs, boot with mlx5tx={slot}");
+            return;
+        }
+        port.spread.store(on, Relaxed);
+    }
     if let Some(on) = steering {
         let Some(rss) = &mut events.rss else {
             drop(control);
@@ -121,6 +142,11 @@ pub fn show(args: &str, out: &mut Output) {
     let _ = writeln!(out, "csum_cap={} tx_csum={} rx_csum={} tx_offloaded={} rx_verified={}",
         usize::from(capable), usize::from(port.tx_checksum.load(Relaxed)), usize::from(port.rx_checksum.load(Relaxed)),
         port.tx_offloaded.load(Relaxed), port.rx_verified.load(Relaxed));
+    let _ = writeln!(out, "txq={} sqs={}", usize::from(port.spread.load(Relaxed)), port.tx_lanes);
+    for (i, lane) in port.sent[..port.tx_lanes].iter().enumerate() {
+        let _ = writeln!(out, "sq{i}_frames={} sq{i}_bells={} sq{i}_done={}",
+            lane.frames.load(Relaxed), lane.bells.load(Relaxed), lane.completions.load(Relaxed));
+    }
     match physical {
         Ok(()) => {
             let v = counters::port(&p);

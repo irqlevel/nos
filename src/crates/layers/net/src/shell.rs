@@ -467,7 +467,7 @@ pub fn register_all() {
         ("nat", "nat [allow|deny <a.b.c.d[/n]>] - NAT state, where guests are kept from, counters and mappings", crate::nat::shell),
         ("netconsole", "netconsole - kernel log over UDP state", netconsole),
         ("icmpstat", "icmpstat - ICMP counters", icmpstat),
-        ("tcpstat", "tcpstat [rx|batch=on|batch=off|local=on|local=off] - TCP state and receive tuning", tcpstat),
+        ("tcpstat", "tcpstat [rx|tx|tx=on|tx=off|batch=on|batch=off|local=on|local=off] - TCP state and receive tuning", tcpstat),
         ("udpsend", "udpsend <ip> <port> <msg> - send UDP packet", udpsend),
         ("ping", "ping <ip|hostname> - ICMP echo", ping),
         ("nslookup", "nslookup <hostname> - resolve a name", nslookup),

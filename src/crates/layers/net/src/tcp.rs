@@ -2057,18 +2057,8 @@ impl Tcp {
 
     fn submit_segments(inner: &Inner, frames: &mut FrameQueue) {
         let Some(nic) = inner.nic else { return };
-        while !frames.is_empty() {
-            let room = nic.tx_room();
-            if room == 0 {
-                nic.submit_tx(frames.take());
-                break;
-            }
-            let mut part = FrameQueue::new();
-            for _ in 0..room {
-                let Some(frame) = frames.pop() else { break };
-                part.push(frame);
-            }
-            nic.submit_tx(part);
+        if !frames.is_empty() {
+            nic.submit_tcp(frames.take());
         }
     }
 
@@ -3932,12 +3922,15 @@ pub(crate) fn rx_stats(args: &str, out: &mut kcore::cmd::Output) {
     use core::fmt::Write;
     match args {
         "rx" => {}
+        "tx" => return crate::txdiag::show(None, out),
+        "tx=on" => return crate::txdiag::show(Some(true), out),
+        "tx=off" => return crate::txdiag::show(Some(false), out),
         "local=on" => local::enable(true),
         "local=off" => local::enable(false),
         "batch=on" => GROUP_LIMIT.store(RX_GROUP, Ordering::Relaxed),
         "batch=off" => GROUP_LIMIT.store(1, Ordering::Relaxed),
         _ => {
-            let _ = writeln!(out, "usage: tcpstat [rx|batch=on|batch=off|local=on|local=off]");
+            let _ = writeln!(out, "usage: tcpstat [rx|tx|tx=on|tx=off|batch=on|batch=off|local=on|local=off]");
             return;
         }
     }
@@ -4852,7 +4845,13 @@ impl Tcp {
 
         let mut poll = Poll::new();
         let mut batch = FrameQueue::new();
-        let mut inner = conn.inner.lock();
+        let lock = || {
+            let time = crate::txdiag::SEND.begin();
+            let inner = conn.inner.lock();
+            if let Some(t) = time { t.finish(kcore::time::boot_time_ns(), 1); }
+            inner
+        };
+        let mut inner = lock();
         while sent < data.len() {
             if !matches!(inner.state, State::Established | State::CloseWait) {
                 Self::submit_segments(&inner, &mut batch);
@@ -4868,7 +4867,7 @@ impl Tcp {
                     return sent as isize;
                 }
                 wait_for(conn, &mut poll, deadline, who, TcpWaitFor::Buffer);
-                inner = conn.inner.lock();
+                inner = lock();
                 continue;
             }
 
@@ -4925,7 +4924,7 @@ impl Tcp {
                     return sent as isize;
                 }
                 wait_for(conn, &mut poll, deadline, who, what);
-                inner = conn.inner.lock();
+                inner = lock();
                 continue;
             }
             let window_room = window_room as usize;
@@ -4935,13 +4934,14 @@ impl Tcp {
                 .min(inner.peer_mss as usize)
                 .min(window_room);
 
-            inner.send_buf.write(&data[sent..sent + chunk]);
-
-            let mut segment = [0u8; OUR_MSS as usize];
-            let at = inner.send_buf.used() - chunk;
-            let len = inner.send_buf.peek(&mut segment[..chunk], at);
-
-            self.queue_segment(&mut inner, seg::ACK_FLAG | seg::PSH, &segment[..len], Some(TcpWhy::New), &mut batch);
+            // Keep a copy for retransmission. The caller's bytes are
+            // still borrowed here, so the first frame can use them directly.
+            let time = crate::txdiag::BUILD.begin();
+            let payload = &data[sent..sent + chunk];
+            let len = inner.send_buf.write(payload);
+            debug_assert_eq!(len, chunk);
+            self.queue_segment(&mut inner, seg::ACK_FLAG | seg::PSH, &payload[..len], Some(TcpWhy::New), &mut batch);
+            if let Some(t) = time { t.finish(0, len); }
             inner.snd_nxt = inner.snd_nxt.wrapping_add(len as u32);
             let sent_ns = now_ns();
             let end = inner.snd_nxt;
@@ -4972,7 +4972,7 @@ impl Tcp {
             if batch.len() >= BATCH_FRAMES {
                 Self::submit_segments(&inner, &mut batch);
                 drop(inner);
-                inner = conn.inner.lock();
+                inner = lock();
             }
         }
 

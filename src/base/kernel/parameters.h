@@ -150,6 +150,8 @@ public:
     ulong get_net_node() const { return net_node_; }
     /* Optional mlx5 function index on which to prepare four RX lanes. */
     ulong get_mlx5_rss() const { return mlx5_rss_; }
+    /* Optional mlx5 function index on which to prepare four TX lanes. */
+    ulong get_mlx5_tx() const { return mlx5_tx_; }
 
     /* hugepages=N% | NG | NM -- the huge pool (mm/page_table.h,
        reserve_huge_pool): that share of the machine's RAM, or that much of
@@ -303,6 +305,7 @@ private:
     ulong net_frame_count_;
     ulong net_node_;
     ulong mlx5_rss_;
+    ulong mlx5_tx_;
     /* hugepages=: a share of RAM in percent, or bytes -- one of the two. */
     ulong huge_pool_percent_;
     ulong huge_pool_bytes_;

@@ -1,5 +1,5 @@
-//! BAR0's initialization segment and one firmware-allocated UAR.
-//! Only the doorbell page is shared with the transmit queue.
+//! BAR0's initialization segment and firmware-allocated UARs.
+//! The control path shares only the first queue's doorbell page.
 use alloc::sync::Arc;
 use kcore::{dma::PhysMapping, pci::PciDevice};
 use crate::hca::Failed;
@@ -52,15 +52,20 @@ impl PciIo {
     }
 
     pub fn map_uar(&mut self, uar: u32, log_size: u32) -> core::result::Result<u64, Failed> {
+        let (off, page) = self.uar_page(uar, log_size)?;
+        self.uar = Some(page);
+        self.offset = off;
+        Ok(off)
+    }
+
+    pub fn uar_page(&self, uar: u32, log_size: u32) -> core::result::Result<(u64, Arc<PhysMapping>), Failed> {
         // The MT2894 PF on this board has a 32 MiB aperture. Reject a
         // firmware result outside it or in the initialization segment.
         const LIMIT: u64 = 32 << 20;
         let off = PAGE.checked_shl(log_size).and_then(|n| n.checked_mul(uar.into()))
             .filter(|&off| (0x5000..LIMIT).contains(&off)).ok_or(Failed)?;
         let addr = self.base.checked_add(off).ok_or(Failed)?;
-        self.uar = Some(Arc::new(PhysMapping::map(addr, 1).ok_or(Failed)?));
-        self.offset = off;
-        Ok(off)
+        Ok((off, Arc::new(PhysMapping::map(addr, 1).ok_or(Failed)?)))
     }
 
     pub fn tx_uar(&self) -> Option<Arc<PhysMapping>> {

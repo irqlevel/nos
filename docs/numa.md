@@ -193,7 +193,27 @@ ends, use `tlsbench` in network mode with `cpu=auto`, then repeat with
 
 With `mlx5rss=N`, the three extra receive workers prefer separate L3
 groups on the completion ring's node. The common poller covers lanes
-whose worker could not start. All queues on a port share its send queue.
+whose worker could not start. By default all receive queues on a port share one send queue. With
+`mlx5tx=N` the extra pollers also reap the corresponding send rings,
+including the last completion after senders stop.
+
+### Transmit timings
+
+`tcpstat tx=on` enables per-CPU counters and times one call in 64 for
+each probe. `tcpstat tx` reads them and `tcpstat tx=off` stops sampling.
+Take differences between snapshots with as little other traffic as
+possible. Divide the change in each time by the change in samples
+for that probe. Times include reading the clock and any preemption.
+
+- `send_wait_ns` measures acquiring the connection lock in TCP send.
+  Compare this to `tcpstat rx` for input and reader wait times.
+- `build_work_ns` covers saving new data for retransmission and building
+  its initial frame. `build_items` counts bytes in sampled calls.
+- `queue_wait_ns` measures acquiring a transmit lane's lock.
+  `queue_work_ns` includes queueing and flushing to the driver.
+  `queue_items` counts frames enqueued in sampled runs. This probe
+  covers device submissions for all protocols, including TCP ACKs.
+  Completions serviced asynchronously by pollers are outside this time.
 
 ## The scheduler
 
