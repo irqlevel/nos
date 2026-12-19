@@ -159,7 +159,7 @@ EXT4_FEATURES_OK=" has_journal ext_attr resize_inode dir_index filetype extent 6
 # holds the notices of the code the kernel, its modules and the firmware
 # carry, and goes with them
 SYSTEM="boot/kernel64.elf lib/modules lib/hvboot lib/CLOUDHV.fd lib/panel lib/licenses VERSION"
-LAYOUT=" $SYSTEM lib/panel/bundle lib/licenses/CRYPTOGAMS lib/licenses/CLOUDHV lib/licenses/MLX4 lib/licenses/MLX4-NOTICE boot/grub/nos.cfg etc/rc nos-install nos-setup boot boot/grub etc lib "
+LAYOUT=" $SYSTEM lib/panel/bundle lib/licenses/CRYPTOGAMS lib/licenses/CLOUDHV lib/licenses/MLX4 lib/licenses/MLX4-NOTICE lib/licenses/MLX5 lib/licenses/MLX5-NOTICE boot/grub/nos.cfg etc/rc nos-install nos-setup boot boot/grub etc lib "
 # The management panel's lines of /etc/rc (--panel): hv and the host API,
 # then the panel's VM -- made at the first boot, started at every one after
 PANEL_RC=(
@@ -367,7 +367,7 @@ disk_controller_problem() {
 }
 
 # The PCI addresses of the network cards nos drives, in the order its drivers
-# probe them: r8168/r8125, igb, ixgbe, e1000e, virtio-net. The first is eth0,
+# probe them: r8168/r8125, igb, ixgbe, mlx5, e1000e, virtio-net. The first is eth0,
 # which ip= is for; a PCI sort alone would put an X552 before an I210.
 nos_nics() {
     local d id rank
@@ -381,6 +381,7 @@ nos_nics() {
             0x8086:0x1533|0x8086:0x1536|0x8086:0x1537|0x8086:0x1538|\
             0x8086:0x1539|0x8086:0x157b|0x8086:0x157c|0x8086:0x1521) rank=20 ;;
             0x8086:0x15ac) rank=30 ;;
+            0x15b3:0x101f) rank=35 ;;
             0x8086:0x10d3) rank=40 ;;
             0x1af4:0x1000|0x1af4:0x1041) rank=50 ;;
         esac
@@ -408,7 +409,7 @@ check_hardware() {
     # The network is a server's only console
     found=$(nos_nics)
     [ -n "$found" ] ||
-        warn "no network card here that nos has a driver for (RTL8168, RTL8125, Intel 82576/I210/I211/I350, Intel X552, Intel 82574L, virtio-net): booted, nos cannot be reached"
+        warn "no network card here that nos has a driver for (RTL8168, RTL8125, Intel 82576/I210/I211/I350, Intel X552, Intel 82574L, ConnectX-6 Lx, virtio-net): booted, nos cannot be reached"
 
     if [ -d /sys/firmware/efi ]; then
         local sb

@@ -1271,6 +1271,16 @@ Intel's published layout. The X552 has no emulator: the RX/TX path, both ports,
 static IPv4, ARP, SSH, `net lanes`, TCP/UDP throughput, reboot and link-loss
 recovery are the manual hardware checklist on the `15ac` server.
 
+### `mlx5-test.py` -- ConnectX-6 Lx command and queue formats
+
+The host gate checks the MT2894 command headers, mailbox and entry
+signatures, inline and DMA send segments, completion ownership across
+wrap, and the difference between a refused and a timed-out command.
+The hardware gate uses the two physical functions on a ConnectX-6 Lx
+(`15b3:101f`). Check each permanent MAC and link, ARP to the gateway,
+a remote SSH command over static IPv4 and a reboot to the original OS.
+This driver polls one receive and one send queue per port.
+
 ### `mlx4-test.py` -- ConnectX-3's formats and steering tables
 
 Compiles the driver's hardware-independent modules as they are and holds them

@@ -148,6 +148,12 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           python3 tests/ixgbe-test.py
 
+      - name: ConnectX-6 Lx command and queue layouts (host)
+        if: matrix.arch == 'x86_64'
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          python3 tests/mlx5-test.py
+
       - name: MMIO decoder test (host)
         if: matrix.arch == 'x86_64'
         run: |

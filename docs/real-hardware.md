@@ -1,9 +1,7 @@
 # Real hardware
 
-`nos` boots on bare metal. Eight machines so far, and they pull in opposite
-directions: a laptop whose only console is its own screen, and seven
-servers — six Intel, one AMD — whose only console is the network, one of
-them fifteen years old and two of them of two sockets.
+The machines below range from a laptop with a local screen and keyboard
+to remote servers with a network or serial console.
 
 ## Dell Latitude 5480
 
@@ -629,3 +627,35 @@ byte checked. The X552 packs four IVAR entries per register: the queue pairs
 are `0x81818080` and `0x83838282`, held to those values by the host test.
 Writing one register per queue instead had left RX3 without a valid vector:
 its descriptors filled, but no interrupt came.
+
+## Yandex Y4N with two EPYC 7713 processors
+
+The Y4MB-GA1-MZB2-EX0 board has 512 GiB of RAM, two NUMA nodes, two
+Intel NVMe disks, an ASPEED BMC and a two-port ConnectX-6 Lx. Ubuntu's
+GRUB boots nos once from the second disk, keeping both EFI partitions.
+Use `serial=com2` for the same UART that GRUB and Linux use (115200 8N1)
+and `trace=vga` to see the log over the BMC's video console.
+
+The firmware leaves x2APIC enabled. All 256 threads are type 9 entries
+in the MADT, including the boot processor. Reading only type 0 left the
+CPU table empty even with `smp=off`. The current 64-bit CPU masks keep
+APIC IDs 0–63 on node 0. Both memory nodes remain usable. The first
+successful boot used `maxcpus=4`.
+
+The first attempt stopped with `Can't setup page allocator`. The eight
+heap classes and five large DMA classes shared a size computed for eight
+classes, so their combined virtual ranges crossed the first 512 GiB root
+slot. The allocator now budgets all thirteen and the large-map window
+before mapping its bitmaps. [Paging](paging.md) describes the layout
+for up to 2 TiB of host RAM.
+
+Both MT2894 functions (15b3:101f, firmware 26.33.1048) reported link up.
+Each allocated UAR 128 and its own EQ, CQs, SQ, RQ and receive flow
+table. The first port held the static /31. ARP resolved the gateway,
+ICMP got five replies from five both there and at a remote collector,
+and netconsole reached the collector. SSH served the shell and SFTP
+copied 4 MiB and 96 MiB test files to the NVMe root and back byte for
+byte. Both packet counts crossed 65535 during the larger transfer.
+The receive and transmit queues reported no overflows.
+The second port had no IP address. This was a connectivity test with
+one polled queue pair per port. Throughput at 25 Gbit/s is unmeasured.
