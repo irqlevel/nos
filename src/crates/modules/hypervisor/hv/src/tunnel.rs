@@ -268,7 +268,9 @@ pub struct Tunnel {
     /// The device the tunnel goes out of, and is listened on.
     nic: IrqSpinLock<Option<Nic>>,
     /// Frames sealed on each CPU, including what a full NIC has not taken.
-    out: CpuLocal<Option<Box<SendBatch>>>,
+    // The aligned table alone is 16 KiB with 256 CPUs. Moving it as
+    // part of Tunnel through Arc::new exhausted a VM launcher's stack.
+    out: Box<CpuLocal<Option<Box<SendBatch>>>>,
     /// The table's generation: a batch made before it changed is discarded,
     /// never sent to the address a host or port had then.
     generation: AtomicU64,
@@ -531,7 +533,7 @@ impl Tunnel {
         packets.try_reserve_exact(INBOUND).ok()?;
         packets.resize(INBOUND, [0u8; PACKET_MAX]);
         let instance = kcore::random::random_u64()?;
-        let mut out = CpuLocal::new();
+        let mut out = Box::new(CpuLocal::new());
         let online = kcore::cpu::online_mask();
         for cpu in 0..kcore::consts::MAX_CPUS as u32 {
             if online.contains(cpu as usize) {
