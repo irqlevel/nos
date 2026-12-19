@@ -1290,6 +1290,9 @@ recovery are the manual hardware checklist on the `15ac` server.
 The host gate checks the MT2894 command headers, mailbox and entry
 signatures, inline and DMA send segments, completion ownership across
 wrap, and the difference between a refused and a timed-out command.
+A simulated port also checks that a failed poller start tears down the
+data path before the HCA and never publishes a NIC, and that a refused
+registration quiesces the port.
 The hardware gate uses the two physical functions on a ConnectX-6 Lx
 (`15b3:101f`). Check each permanent MAC and link, ARP to the gateway,
 a remote SSH command over static IPv4 and a reboot to the original OS.

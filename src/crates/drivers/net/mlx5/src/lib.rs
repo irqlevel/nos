@@ -6,7 +6,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use kcore::{once::Once, pci::PciDevice, softirq, sync::TryLock, task, time::Duration};
@@ -28,6 +27,7 @@ mod eth;
 mod hca;
 mod layout;
 mod pci;
+mod start;
 
 const MELLANOX: u16 = 0x15b3;
 const MT2894: u16 = 0x101f;
@@ -51,7 +51,22 @@ struct Port {
     stopped: AtomicBool,
 }
 
-static PORTS: Once<Vec<&'static Port>> = Once::new();
+// A slot per probed function. A refused registration never aliases the next
+// function's poller, even if it is given the same ethN name.
+static PORTS: Once<Vec<Option<&'static Port>>> = Once::new();
+
+fn poll_slot(slot: usize) {
+    // Boot publishes the complete table before it enables scheduling.
+    while !task::stopping() {
+        if let Some(ports) = PORTS.get() {
+            if let Some(port) = ports[slot] {
+                port.poll();
+            }
+            return;
+        }
+        task::sleep(Duration::from_millis(POLL_MS));
+    }
+}
 
 impl Port {
     fn poll(&'static self) {
@@ -96,47 +111,15 @@ impl net::NetDriver for Port {
     }
 }
 
-fn open(dev: PciDevice) -> Option<&'static Port> {
-    let mut name = [0; net::device::ETH_NAME_MAX];
-    let name = net::free_eth_name(&mut name)?;
-    let mut pci = pci::PciIo::new(dev).ok()?;
-    let mut hca = hca::open(&mut pci).ok()?;
-    let Ok(data) = eth::open(&mut hca, &mut pci) else {
-        hca::close(hca, &mut pci);
-        return None;
-    };
-    let eth::Eth { mac, tx, rx, events, .. } = data;
-    let link = events.link;
-    let port: &'static Port = Box::leak(Box::new(Port {
-        control: TryLock::new(Control { hca, pci, events }),
-        dev,
-        stopped: AtomicBool::new(false),
-    }));
-    if net::register(name, mac, port, tx, rx).is_none() {
-        port.quiesce();
-        return None;
-    }
-    if let Some(task) = task::spawn_for("mlx5/poll", port, Port::poll) {
-        // The driver is permanent. The task ends with the kernel.
-        core::mem::forget(task);
-    } else {
-        alarm!("mlx5: {name}: cannot start polling task");
-        port.quiesce();
-        return None;
-    }
-    say!("mlx5: {name} {} link {} (polling)", eth::Mac(mac), if link { "up" } else { "down" });
-    Some(port)
-}
-
 pub fn init() {
     let mut ports = Vec::new();
     let mut start = 0;
     while let Some((index, dev)) = kcore::pci::find_device_from(MELLANOX, MT2894, start) {
         start = index + 1;
         say!("mlx5: ConnectX-6 Lx at {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
-        if let Some(port) = open(dev) {
-            ports.push(port);
-        } else {
+        let port = start::open(dev, ports.len());
+        ports.push(port);
+        if port.is_none() {
             alarm!("mlx5: initialization failed for {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
         }
     }
@@ -145,7 +128,7 @@ pub fn init() {
 
 pub fn shutdown() {
     if let Some(ports) = PORTS.get() {
-        for port in ports {
+        for port in ports.iter().flatten() {
             port.quiesce();
         }
     }

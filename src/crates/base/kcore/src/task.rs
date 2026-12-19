@@ -46,6 +46,16 @@ pub struct TaskHandle {
 }
 
 impl TaskHandle {
+    /// Give up the caller's reference without waiting. For permanent
+    /// kernel workers started before the scheduler can run them.
+    pub fn detach(mut self) {
+        let handle = core::mem::take(&mut self.handle);
+        // SAFETY: this is the reference returned by a successful spawn.
+        // TaskQueue::insert takes its own reference until reap_exited.
+        // Clearing the handle also prevents Drop from releasing it again.
+        unsafe { task::kernel_task_put(handle) };
+    }
+
     pub fn wait(&self) {
         unsafe {
             task::kernel_task_wait(self.handle);

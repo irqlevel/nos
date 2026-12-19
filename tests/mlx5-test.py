@@ -11,11 +11,12 @@ OUT = ROOT / "out" / "mlx5-test"
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    source = ROOT / "tests" / "fuzz" / "mlx5" / "layout.rs"
-    binary = OUT / "layout-test"
-    subprocess.run(["rustc", "--edition=2021", "--test", source, "-C", "overflow-checks=on",
-                    "-C", "debug-assertions=on", "-o", binary], check=True)
-    subprocess.run([binary], check=True)
+    for name in ("layout", "start"):
+        source = ROOT / "tests" / "fuzz" / "mlx5" / (name + ".rs")
+        binary = OUT / (name + "-test")
+        subprocess.run(["rustc", "--edition=2021", "--test", source, "-C", "overflow-checks=on",
+                        "-C", "debug-assertions=on", "-o", binary], check=True)
+        subprocess.run([binary], check=True)
 
 
 if __name__ == "__main__":
