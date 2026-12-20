@@ -10,7 +10,7 @@ use net::{Frame, FrameQueue, RxQueue, TxQueue};
 use crate::cmd::BAR;
 use crate::dma::{DmaBuf, Mem, PAGE};
 use crate::hca::{self, input, Failed, Hca};
-use crate::layout::{cqe, get, op, put, put32, put64, rss, wqe};
+use crate::layout::{cqe, get, op, put, put32, put64, refill, rss, wqe};
 use crate::pci::PciIo;
 
 const MAX_FRAME: usize = 1518;
@@ -22,14 +22,9 @@ const _: () = assert!(RX_DATA >= MAX_FRAME);
 const LOG_EQ: u32 = 6;
 const LOG_SQ: u32 = 9;
 const LOG_TX_CQ: u32 = LOG_SQ;
-// Four 125 us polls of full frames at 25 Gb/s. Two ports together use
-// half the default frame pool while idle.
-const LOG_RQ: u32 = 10;
-const LOG_RX_CQ: u32 = LOG_RQ;
 const LOG_RQ_STRIDE: u32 = 5;
 const RQ_STRIDE: usize = 1 << LOG_RQ_STRIDE;
 const TX_SLOTS: usize = 1 << LOG_SQ;
-const RX_SLOTS: usize = 1 << LOG_RQ;
 const LOCAL_PORT: u32 = 1;
 const REG_PAOS: u32 = 0x5006;
 const EV_CQ_ERROR: u32 = 0x04;
@@ -41,7 +36,7 @@ const DBR_TX_CQ: usize = 64;
 const DBR_RX_CQ: usize = 64;
 const UAR_EQ_UPDATE: u64 = 0x48;
 const UAR_BF: [usize; 2] = [0x800, 0x900];
-const RX_BUDGET: usize = 64;
+const RX_BUDGET: usize = refill::BATCH;
 
 struct Ring {
     buf: DmaBuf,
@@ -178,7 +173,7 @@ pub struct Rx {
     cq: Ring,
     rq_buf: DmaBuf,
     frames: Vec<Frame>,
-    tails: DmaBuf,
+    tails: Vec<DmaBuf>,
     rqn: u32,
     pc: u16,
     mac: [u8; 6],
@@ -187,16 +182,22 @@ pub struct Rx {
 
 impl Rx {
     fn prepare(&mut self, lkey: u32) {
-        for slot in 0..RX_SLOTS {
+        for slot in 0..self.frames.len() {
             let w = self.rq_buf.slice(slot * RQ_STRIDE, RQ_STRIDE);
             w.set_be32(0, RX_DATA as u32);
             w.set_be32(4, lkey);
             w.set_be64(8, self.frames[slot].data_phys());
             w.set_be32(16, RX_TAIL as u32);
             w.set_be32(20, lkey);
-            w.set_be64(24, self.tails.dev + (slot * RX_TAIL) as u64);
+            let tail = &self.tails[slot / refill::NORMAL];
+            w.set_be64(24, tail.dev + (slot % refill::NORMAL * RX_TAIL) as u64);
         }
-        self.pc = RX_SLOTS as u16;
+        self.pc = refill::NORMAL as u16;
+    }
+
+    fn ready(&self, distance: usize) -> bool {
+        let cc = self.cq.cc.wrapping_add(distance as u32);
+        cqe::ready(self.cq.entry(cc).u8(cqe::OP_OWN), cc, self.cq.log)
     }
 
     pub fn receive(&mut self, queue: &mut RxQueue<'_>, port: &crate::Port) {
@@ -204,8 +205,31 @@ impl Rx {
         if self.broken {
             return;
         }
+        let target = self.diag.depth.load(Relaxed);
+        let mut batch = FrameQueue::new();
+        let mut total = 0;
+        for pass in 0..refill::MAX_BATCHES {
+            if pass != 0 && (!self.diag.burst.load(Relaxed)
+                || batch.len() + RX_BUDGET > queue.room() || !self.ready(RX_BUDGET - 1))
+            {
+                break;
+            }
+            let taken = self.harvest(port, &mut batch, target, pass != 0);
+            total += taken;
+            if self.broken || taken < RX_BUDGET { break; }
+        }
+        queue.deliver(&mut batch);
+        // Resample after a burst. An empty pass falls back to the timer.
+        if total >= 8 && !self.broken {
+            kcore::softirq::raise(net::device::RX_TYPES[self.lane]);
+        }
+    }
+
+    fn harvest(&mut self, port: &crate::Port, batch: &mut FrameQueue, target: usize, extra: bool) -> usize {
+        use core::sync::atomic::Ordering::Relaxed;
         let first = self.cq.cc;
-        let start = usize::from(self.pc) % RX_SLOTS;
+        let capacity = self.frames.len();
+        let previous = batch.len();
         let mut lengths = [0u16; RX_BUDGET];
         let mut verified = [false; RX_BUDGET];
         let check = port.rx_checksum.load(core::sync::atomic::Ordering::Relaxed);
@@ -215,7 +239,7 @@ impl Rx {
         for length in &mut lengths {
             let Some(e) = self.cq.next() else { break };
             let counter = e.be16(cqe::WQE_COUNTER);
-            let expected = self.pc.wrapping_sub(RX_SLOTS as u16);
+            let expected = (first as u16).wrapping_add(count as u16);
             let op = e.u8(cqe::OP_OWN) >> 4;
             if op != cqe::OP_RESP_SEND || counter != expected {
                 alarm!("mlx5: RX CQ opcode {op:#x}, counter {counter}, expected {expected}, syndrome {:#x}/{:#x}",
@@ -224,10 +248,9 @@ impl Rx {
                 break;
             }
             let len = e.be32(cqe::BYTE_CNT);
-            self.pc = self.pc.wrapping_add(1);
             count += 1;
             if (14..=MAX_FRAME as u32).contains(&len) {
-                self.frames[usize::from(counter) % RX_SLOTS].prefetch_rx();
+                self.frames[refill::slot(u32::from(counter), capacity)].prefetch_rx();
                 *length = len as u16;
                 if check && len >= 14 + 20 + 20 + 256 {
                     verified[count - 1] = cqe::tcp_verified(e.be32(cqe::HEADERS),
@@ -235,10 +258,10 @@ impl Rx {
                 }
             }
         }
-        if self.cq.cc == first {
-            return;
-        }
-        let mut batch = FrameQueue::new();
+        // The RQ producer is independent of the next slot to recycle.
+        // On an increase, even an empty poll can publish initialized slots.
+        let post = refill::producer(self.pc, self.cq.cc, target);
+        if self.cq.cc == first && self.pc == post { return 0; }
         let mut misses = 0;
         let mut checked = 0;
         for (i, &length) in lengths[..count].iter().enumerate() {
@@ -246,7 +269,7 @@ impl Rx {
                 continue;
             }
             let len = usize::from(length);
-            let slot = (start + i) % RX_SLOTS;
+            let slot = refill::slot(first.wrapping_add(i as u32), capacity);
             // next() has acquired the completion. Leave a rejected slot
             // intact, including on allocation failure, ready for repost.
             let frame = &mut self.frames[slot];
@@ -268,14 +291,25 @@ impl Rx {
                 misses += 1;
             }
         }
-        dma_wmb();
-        self.dbr.set_be32(DBR_RX_CQ, self.cq.cc & 0x00ff_ffff);
-        // Publish all replacement addresses before reposting.
-        dma_wmb();
-        self.dbr.set_be32(DBR_RQ, u32::from(self.pc));
-        let rejected = count - batch.len() - misses;
         let s = &self.diag;
         let lane = &s.lanes[self.lane];
+        if self.cq.cc != first {
+            dma_wmb();
+            self.dbr.set_be32(DBR_RX_CQ, self.cq.cc & 0x00ff_ffff);
+        }
+        if self.pc != post && !self.broken {
+            // Publish all replacement addresses before the NIC can
+            // consume more credits. Never move a doorbell backwards.
+            dma_wmb();
+            self.pc = post;
+            self.dbr.set_be32(DBR_RQ, u32::from(post));
+        }
+        lane.posted.store(usize::from(self.pc.wrapping_sub(self.cq.cc as u16)), Relaxed);
+        if count == 0 { return 0; }
+        let rejected = count - (batch.len() - previous) - misses;
+        if extra {
+            lane.extra.store(lane.extra.load(Relaxed).wrapping_add(1), Relaxed);
+        }
         lane.frames.store(lane.frames.load(Relaxed).wrapping_add(count as u64), Relaxed);
         lane.passes.store(lane.passes.load(Relaxed).wrapping_add(1), Relaxed);
         lane.cpu.store(kcore::cpu::id() as usize, Relaxed);
@@ -291,11 +325,7 @@ impl Rx {
         if misses != 0 {
             s.no_frame.fetch_add(misses as u64, Relaxed);
         }
-        queue.deliver(&mut batch);
-        // Resample after a burst. An empty pass falls back to the timer.
-        if count >= 8 && !self.broken {
-            kcore::softirq::raise(net::device::RX_TYPES[self.lane]);
-        }
+        count
     }
 }
 
@@ -419,24 +449,45 @@ pub struct Eth {
     made: Objects,
 }
 
-fn rx_frames() -> Result<Vec<Frame>, Failed> {
-    let mut frames = Vec::new();
-    frames.try_reserve_exact(RX_SLOTS).map_err(|_| Failed)?;
-    for _ in 0..RX_SLOTS {
-        frames.push(Frame::alloc_rx(RX_DATA).ok_or(Failed)?);
-    }
-    Ok(frames)
+/// Reserve the whole set before publishing a DMA address. Each jumbo
+/// tail is private to one WQE. Split the allocation into 8 MiB runs.
+struct ReceiveMemory {
+    dbr: DmaBuf,
+    cq: DmaBuf,
+    rq_buf: DmaBuf,
+    frames: Vec<Frame>,
+    tails: Vec<DmaBuf>,
 }
 
-pub fn open(h: &mut Hca, pci: &mut PciIo, request_rss: bool, multi_tx: bool) -> Result<Eth, Failed> {
-    if !h.caps.nic_flow_table || !h.caps.ft_support || h.caps.log_max_eq_sz < LOG_EQ
-        || h.caps.log_max_cq_sz < LOG_RX_CQ || h.caps.log_max_wq_sz < LOG_RQ
-    {
+fn reserve(pci: &mut PciIo, log: u32, lanes: usize) -> Result<Vec<ReceiveMemory>, Failed> {
+    let slots = 1usize << log;
+    let mut queues = Vec::new();
+    queues.try_reserve_exact(lanes).map_err(|_| Failed)?;
+    for _ in 0..lanes {
+        let [dbr, cq, rq_buf] = DmaBuf::all(pci, [PAGE, 64 << log, RQ_STRIDE << log]).map_err(|_| Failed)?;
+        let mut tails = Vec::new();
+        tails.try_reserve_exact(slots / refill::NORMAL).map_err(|_| Failed)?;
+        for _ in 0..slots / refill::NORMAL {
+            tails.push(DmaBuf::new(pci, refill::NORMAL * RX_TAIL).map_err(|_| Failed)?);
+        }
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(slots).map_err(|_| Failed)?;
+        for _ in 0..slots {
+            frames.push(Frame::alloc_rx(RX_DATA).ok_or(Failed)?);
+        }
+        queues.push(ReceiveMemory { dbr, cq, rq_buf, frames, tails });
+    }
+    Ok(queues)
+}
+
+pub fn open(h: &mut Hca, pci: &mut PciIo, request_rss: bool, multi_tx: bool, deep: bool) -> Result<Eth, Failed> {
+    let max_log = h.caps.log_max_cq_sz.min(h.caps.log_max_wq_sz);
+    if !h.caps.nic_flow_table || !h.caps.ft_support || h.caps.log_max_eq_sz < LOG_EQ || max_log < refill::NORMAL_LOG {
         alarm!("mlx5: insufficient queue or steering capabilities");
         return Err(Failed);
     }
     let uar = pci.tx_uar().ok_or(Failed)?;
-    let [tx_db, rx_db, eq, tx_cq, rx_cq, sq_buf, rq_buf, tails] = buffers(pci)?;
+    let [tx_db, eq, tx_cq, sq_buf] = buffers(pci)?;
     let mut tx = Vec::new();
     let lanes = if multi_tx { net::device::TX_LANES } else { 1 };
     tx.try_reserve_exact(lanes).map_err(|_| Failed)?;
@@ -463,37 +514,38 @@ pub fn open(h: &mut Hca, pci: &mut PciIo, request_rss: bool, multi_tx: bool) -> 
             lkey: h.lkey, sqn: 0, pc: 0, retired: 0, bf: 0, broken: false,
         });
     }
-    let frames = rx_frames().map_err(|e| {
-        alarm!("mlx5: cannot allocate primary receive frames");
-        e
-    })?;
-    let diag = Arc::new(crate::stats::RxStats::new(&frames, rx_cq.dev, rq_buf.dev, sq_addr));
-    let mut rx = Vec::new();
-    rx.try_reserve_exact(rss::LANES).map_err(|_| Failed)?;
-    rx.push(Rx {
-        dbr: rx_db, cq: Ring::new(rx_cq, LOG_RX_CQ), rq_buf, frames, tails, rqn: 0,
-        pc: 0, mac: [0; 6], broken: false, diag: diag.clone(),
-        lane: 0, made_cq: false, made_rq: false,
-    });
-    if request_rss && h.caps.rss {
-        // Allocate everything before publishing any DMA address. On memory
-        // pressure discard the optional queues, keeping a working port.
-        for lane in 1..rss::LANES {
-            let Ok([dbr, cq, rq_buf, tails]) = DmaBuf::all(pci,
-                [PAGE, 64 << LOG_RX_CQ, RQ_STRIDE << LOG_RQ, RX_SLOTS * RX_TAIL]) else { break };
-            let Ok(frames) = rx_frames() else { break };
-            rx.push(Rx {
-                dbr, cq: Ring::new(cq, LOG_RX_CQ), rq_buf, frames, tails, rqn: 0,
-                pc: 0, mac: [0; 6], broken: false, diag: diag.clone(),
-                lane, made_cq: false, made_rq: false,
-            });
+    let lanes = if request_rss && h.caps.rss { rss::LANES } else { 1 };
+    let mut log = if deep && max_log >= refill::DEEP_LOG { refill::DEEP_LOG } else { refill::NORMAL_LOG };
+    let buffers = loop {
+        if let Ok(queues) = reserve(pci, log, lanes) { break queues; }
+        if log > refill::NORMAL_LOG {
+            log = refill::NORMAL_LOG;
+        } else if lanes > 1 {
+            break reserve(pci, log, 1)?;
+        } else {
+            alarm!("mlx5: cannot allocate primary receive ring");
+            return Err(Failed);
         }
+    };
+    if deep && log != refill::DEEP_LOG {
+        alarm!("mlx5: deep rings unavailable, keeping normal RX depth");
     }
-    if request_rss && rx.len() != rss::LANES {
+    if request_rss && buffers.len() != rss::LANES {
         alarm!("mlx5: cannot reserve RSS queues (capability {}), keeping one", h.caps.rss);
-        rx.truncate(1);
+    }
+    let first = &buffers[0];
+    let diag = Arc::new(crate::stats::RxStats::new(&first.frames, first.cq.dev, first.rq_buf.dev, sq_addr));
+    let mut rx = Vec::new();
+    rx.try_reserve_exact(buffers.len()).map_err(|_| Failed)?;
+    for (lane, b) in buffers.into_iter().enumerate() {
+        rx.push(Rx {
+            dbr: b.dbr, cq: Ring::new(b.cq, log), rq_buf: b.rq_buf, frames: b.frames, tails: b.tails,
+            rqn: 0, pc: 0, mac: [0; 6], broken: false, diag: diag.clone(),
+            lane, made_cq: false, made_rq: false,
+        });
     }
     for r in &rx {
+        diag.lanes[r.lane].posted.store(refill::NORMAL, core::sync::atomic::Ordering::Relaxed);
         let local = r.frames.iter().filter(|f| kcore::numa::phys_node(f.data_phys()) == diag.cq_node).count();
         diag.lanes[r.lane].initial_local.store(local, core::sync::atomic::Ordering::Relaxed);
     }
@@ -547,19 +599,15 @@ fn pas(i: &mut [u8], at: usize, b: &DmaBuf) {
     }
 }
 
-/// The data path's DMA memory, all or none (#22): what each is, and its size.
-const BUFFERS: [(&str, usize); 8] = [
+/// The shared and first send queue DMA buffers.
+const BUFFERS: [(&str, usize); 4] = [
     ("TX doorbell records", PAGE),
-    ("RX doorbell records", PAGE),
     ("EQ", 64 << LOG_EQ),
     ("send CQ", 64 << LOG_TX_CQ),
-    ("receive CQ", 64 << LOG_RX_CQ),
     ("SQ", wqe::WQEBB << LOG_SQ),
-    ("RQ", RQ_STRIDE << LOG_RQ),
-    ("receive tails", RX_SLOTS * RX_TAIL),
 ];
 
-fn buffers(pci: &mut PciIo) -> Result<[DmaBuf; 8], Failed> {
+fn buffers(pci: &mut PciIo) -> Result<[DmaBuf; 4], Failed> {
     DmaBuf::all(pci, BUFFERS.map(|(_, n)| n)).map_err(|(i, e)| {
         let (what, bytes) = BUFFERS[i];
         alarm!("mlx5: {bytes} bytes for the {what}: {:?}; the {i} before it freed", e);
@@ -657,7 +705,8 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
         (&mut t.cq, LOG_TX_CQ, t.dbr.dev + DBR_TX_CQ as u64, &mut t.made_cq, t.extra_uar)
     });
     let receive = e.rx.iter_mut().map(|r| {
-        (&mut r.cq, LOG_RX_CQ, r.dbr.dev + DBR_RX_CQ as u64, &mut r.made_cq, None)
+        let log = r.cq.log;
+        (&mut r.cq, log, r.dbr.dev + DBR_RX_CQ as u64, &mut r.made_cq, None)
     });
     for (cq, log, dbr, made, page) in transmit.chain(receive) {
         for n in 0..1u32 << log {
@@ -729,7 +778,7 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
         put(&mut i, 0x58, 23, 0, h.pd);
         put64(&mut i, 0x60, rx.dbr.dev + DBR_RQ as u64);
         put(&mut i, 0x70, 19, 16, LOG_RQ_STRIDE);
-        put(&mut i, 0x70, 4, 0, LOG_RQ);
+        put(&mut i, 0x70, 4, 0, rx.cq.log);
         pas(&mut i, 0x110, &rx.rq_buf);
         rx.rqn = create_id(h, pci, &i)?;
         rx.made_rq = true;

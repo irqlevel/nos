@@ -209,13 +209,13 @@ impl net::NetDriver for Port {
     }
 }
 
-pub fn init(rss_slot: usize, tx_slot: usize) {
+pub fn init(rss_slot: usize, tx_slot: usize, rx_slot: usize) {
     let mut ports = Vec::new();
     let mut start = 0;
     while let Some((index, dev)) = kcore::pci::find_device_from(MELLANOX, MT2894, start) {
         start = index + 1;
         say!("mlx5: ConnectX-6 Lx at {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
-        let port = start::open(dev, ports.len(), ports.len() == rss_slot, ports.len() == tx_slot);
+        let port = start::open(dev, ports.len(), ports.len() == rss_slot, ports.len() == tx_slot, ports.len() == rx_slot);
         ports.push(port);
         if port.is_none() {
             alarm!("mlx5: initialization failed for {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
@@ -224,7 +224,7 @@ pub fn init(rss_slot: usize, tx_slot: usize) {
     let active = ports.iter().any(Option::is_some);
     assert!(PORTS.set(ports).is_ok());
     if active {
-        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [rss=on|off|txq=on|off|csum=off|tx|rx|both] - queues and counters", stats::show) {
+        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [depth=N|burst=on/off|rss=on/off|txq=on/off|csum=off/tx/rx/both]", stats::show) {
             Ok(cmd) => assert!(STATS.set(cmd).is_ok()),
             Err(_) => alarm!("mlx5: cannot register mlx5stat"),
         }

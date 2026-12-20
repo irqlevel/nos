@@ -54,7 +54,7 @@ mod eth {
     pub struct Diag { pub cq_node: usize }
     pub struct Events { pub link: bool, pub diag: Diag }
     pub struct Eth { pub mac: u8, pub tx: Vec<u8>, pub rx: Vec<u8>, pub events: Events }
-    pub fn open(_: &mut Hca, _: &mut PciIo, _: bool, multi: bool) -> Result<Eth, ()> {
+    pub fn open(_: &mut Hca, _: &mut PciIo, _: bool, multi: bool, _: bool) -> Result<Eth, ()> {
         Ok(Eth { mac: 1, tx: if multi { vec![2,4,6,8] } else { vec![2] }, rx: vec![3], events: Events { link: true, diag: Diag { cq_node: 1 } } })
     }
     pub fn close(_: Eth, _: &mut Hca, _: &mut PciIo) { crate::note("close rings"); }
@@ -160,7 +160,7 @@ fn register_queues(name: &str, mac: u8, port: &'static Port, tx: Vec<u8>, rx: Ve
 
 fn probe(no_task: bool, no_slot: bool, multi: bool, expected: &[&str]) {
     BOOT.with_borrow_mut(|b| *b = Boot { no_task, no_slot, ..Boot::default() });
-    let port = start::open(pci::PciDevice, 3, false, multi);
+    let port = start::open(pci::PciDevice, 3, false, multi, false);
     if let Some(p) = port { assert_eq!(p.tx_lanes, if multi { 4 } else { 1 }); }
     assert_eq!(port.is_some(), !no_task && !no_slot);
     if let Some((entry, ctx)) = BOOT.with_borrow_mut(|b| b.pending.take()) {

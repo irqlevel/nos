@@ -1314,7 +1314,7 @@ a remote SSH command over static IPv4 and a reboot to the original OS.
 By default the driver polls one receive and one send queue per port. For a sustained
 test, run `netload` in sink mode between two private ports. Compare the
 receiver's packet count to the sender's, and check `netpool` after traffic
-stops. Each receive queue holds 1024 posted frames. Transmit frames should
+stops. Each receive queue starts with 1024 posted frames. Transmit frames should
 return to the pool even when the last send empties the software queue.
 Read `mlx5stat <index>` on both hosts before and after each run. Match the
 PCI address to the private port. The CQ, RQ and SQ node numbers describe
@@ -1343,6 +1343,17 @@ holding RSS and checksum settings constant. A flow stays on one queue
 in either mode. Compare the TX and TCP lock wait samples and the frames
 per doorbell. After quiescence every SQ's posted and completed frame
 counts should agree. Restore `txq=off` and `tcpstat tx=off`.
+
+The host tests model live receive depth changes across the producer,
+consumer and ring wraps. For the hardware comparison reserve the deep
+rings with `mlx5rx=N` and check `capacity=4096`. Use the same checksum,
+TX and RSS modes between runs. Vary `depth=1024` and `depth=4096`
+independently of `burst=on` and `burst=off`. Check that every busy
+lane reaches the target and that the frame pool recovers between runs.
+Compare changes in `out_of_buffer`, retransmissions and `rqN_extra`.
+The raw `oneway` mode of tlsbench times concurrent transfers using the
+sender's clock through receiver confirmation. The network test checks
+an invalid confirmation and the IPC test exercises two NOS endpoints.
 
 The [firmware layouts](https://github.com/torvalds/linux/blob/master/include/linux/mlx5/mlx5_ifc.h)
 and [counter group IDs](https://github.com/torvalds/linux/blob/master/include/linux/mlx5/device.h)

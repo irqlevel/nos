@@ -275,3 +275,59 @@ fn tcp_rss_steers_only_ipv4_tcp_to_four_independent_queues() {
         assert_eq!(get(cmd, 0x20, 31, 0), 0);
     }
 }
+
+#[test]
+fn receive_credits_require_a_prepared_ring() {
+    for cap in [refill::NORMAL, refill::DEEP] {
+        assert_eq!(refill::target("1024", cap), Some(1024));
+        for bad in ["0", "1023", "-1", "1025", "8192", "1024x", ""] {
+            assert_eq!(refill::target(bad, cap), None);
+        }
+    }
+    assert_eq!(refill::target("2048", 1024), None);
+    assert_eq!(refill::target("4096", 1024), None);
+    assert_eq!(refill::target("2048", 4096), Some(2048));
+    assert_eq!(refill::target("4096", 4096), Some(4096));
+}
+
+#[test]
+fn live_depth_changes_never_repost_a_live_descriptor() {
+    for capacity in [refill::NORMAL, refill::DEEP] {
+        // Keep absolute ordinals in the model. The real counters wrap
+        // independently at 32 and 16 bits, the ring itself much sooner.
+        let mut consumer = u64::from(u32::MAX) - 25_000;
+        let mut producer = consumer + refill::NORMAL as u64;
+        let mut live = vec![None; capacity];
+        for i in consumer..producer {
+            live[i as usize % capacity] = Some(i);
+        }
+        for step in 0..15_000 {
+            let n = [0, 1, 63, 64, 32, 7, 64][step % 7];
+            let depth = [4096, 1024, 2048, 4096, 1024][(step / 125) % 5].min(capacity);
+            for _ in 0..n {
+                let slot = refill::slot(consumer as u32, capacity);
+                assert_eq!(slot, refill::slot(consumer as u16 as u32, capacity));
+                assert_eq!(live[slot].take(), Some(consumer));
+                consumer += 1;
+            }
+            let pc = refill::producer(producer as u16, consumer as u32, depth);
+            let fresh = pc.wrapping_sub(producer as u16);
+            let goal = producer.max(consumer + depth as u64);
+            assert_eq!(producer + u64::from(fresh), goal);
+            while producer < goal {
+                let slot = producer as usize % capacity;
+                assert_eq!(live[slot].replace(producer), None);
+                producer += 1;
+            }
+            assert!(producer - consumer <= capacity as u64);
+        }
+    }
+}
+
+#[test]
+fn receive_credits_can_grow_idle_but_shrink_only_as_frames_arrive() {
+    assert_eq!(refill::producer(1024, 0, 4096), 4096);
+    assert_eq!(refill::producer(4096, 0, 1024), 4096);
+    assert_eq!(refill::producer(4096, 3072, 1024), 4096);
+    assert_eq!(refill::producer(4096, 3073, 1024), 4097);
+}

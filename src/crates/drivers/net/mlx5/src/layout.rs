@@ -477,3 +477,40 @@ pub mod rss {
         i
     }
 }
+
+/// RQ producer and CQ consumer both count individual packets. A CQE's
+/// WQE counter is the low 16 bits of its ordinal, even when less than
+/// a whole ring is posted. Never withdraw credits from a live device.
+pub mod refill {
+    pub const NORMAL_LOG: u32 = 10;
+    pub const DEEP_LOG: u32 = 12;
+    pub const NORMAL: usize = 1 << NORMAL_LOG;
+    pub const DEEP: usize = 1 << DEEP_LOG;
+    pub const BATCH: usize = 64;
+    pub const MAX_BATCHES: usize = 4;
+
+    pub fn target(value: &str, capacity: usize) -> Option<usize> {
+        let n = match value {
+            "1024" => NORMAL,
+            "2048" => 2048,
+            "4096" => DEEP,
+            _ => return None,
+        };
+        (n <= capacity).then_some(n)
+    }
+
+    /// The difference fits in 16 bits. On a decrease leave the doorbell
+    /// alone until enough completions have retired the excess credits.
+    pub fn producer(pc: u16, cc: u32, target: usize) -> u16 {
+        let outstanding = pc.wrapping_sub(cc as u16);
+        if outstanding < target as u16 {
+            (cc as u16).wrapping_add(target as u16)
+        } else {
+            pc
+        }
+    }
+
+    pub fn slot(counter: u32, capacity: usize) -> usize {
+        (counter as usize) & (capacity - 1)
+    }
+}

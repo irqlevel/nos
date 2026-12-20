@@ -101,6 +101,7 @@ def network(args, accel):
         run = f"tlsbench raw connect=10.0.2.2 nic=eth0 port={port} mb=1"
         rc = ["insmod /tlsbench.ko", run + " cpu=invalid", "tcpstat tx=on"]
         rc += [run if m == "auto" else f"{run} cpu={m}" for m in modes]
+        rc += [run + " oneway start_ms=18446744073709551615", run + " oneway start_ms=1", run + " oneway"]
         rc += ["tcpstat tx=off", "rmmod tlsbench", "poweroff"]
         log = os.path.join(tmp, "serial.log")
         image = rootfs(tmp, args.arch, rc)
@@ -110,7 +111,7 @@ def network(args, accel):
         p = subprocess.Popen(argv, cwd=ROOT, stdout=subprocess.DEVNULL)
         try:
             sock.settimeout(min(args.timeout, 120))
-            for mode in modes:
+            for mode in modes + ["oneway", "bad-ack"]:
                 peer, _ = sock.accept()
                 with peer:
                     peer.settimeout(30)
@@ -120,10 +121,17 @@ def network(args, accel):
                         if not data or data != b"Z" * len(data):
                             raise RuntimeError(f"bad transfer in {mode}")
                         left -= len(data)
-                    peer.sendall(b"Z" * (1 << 20))
+                    if mode in ("oneway", "bad-ack"):
+                        peer.sendall(b"K" if mode == "oneway" else b"?")
+                    else:
+                        peer.sendall(b"Z" * (1 << 20))
             p.wait(timeout=45)
             with open(log, errors="replace") as f:
                 text = f.read()
+            if ("client confirmed 1 MB one way" not in text or "missing transfer confirmation" not in text
+                    or "start_ms exceeds" not in text):
+                raise RuntimeError("one-way confirmation or start time checks failed")
+            print("PASS: one-way transfer, start time limit and invalid confirmation")
             if "txdiag=1" not in text or "txdiag=0" not in text:
                 raise RuntimeError("TX timing controls missing")
             for label in ("send", "build", "queue"):
@@ -133,7 +141,7 @@ def network(args, accel):
             print("PASS: TX samples for TCP sender, segment build and device queue")
             samples = re.findall(r"rx_cpu=(\d+) rx_end=(\d+) app_cpu=(\d+) app_end=(\d+)", text)
             if ("PANIC" in text or "cpu must be" not in text or "tlsbench unloaded" not in text
-                    or text.count("tlsbench: client sent 1 MB") != len(modes) or len(samples) != len(modes)):
+                    or text.count("tlsbench: client sent 1 MB") != len(modes) or len(samples) != len(modes) + 1):
                 raise RuntimeError("missing rate, CPU, validation or unload")
             for mode, sample in zip(modes, samples):
                 if any(int(i) >= args.cpus for i in sample) or (mode.isdigit() and sample[2:] != (mode, mode)):

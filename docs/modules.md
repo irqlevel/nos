@@ -841,6 +841,17 @@ are TCP samples, with -1 for no sample. `app_cpu` and `app_end` are the
 task's CPUs. The clocks belong to each host. Compare intervals on the
 same host. See [TCP placement](numa.md#tcp-placement).
 
+For one-way measurements use `tlsbench raw oneway listen` and
+`tlsbench raw oneway connect=IP` with the same port, interface selection
+and size as a raw two-way run. The server verifies the whole payload
+and returns one confirmation byte. A missing or wrong confirmation
+fails the run. On the clients, `start_ms=N` names a common sender
+uptime in milliseconds, at most five seconds ahead. Late clients start
+immediately. Compare actual `tx_start_ns` values to check the skew. For
+concurrent connections on one sender divide the sum of confirmed payload
+bits by the interval from the first `tx_start_ns` to the last `rx_done_ns`
+on that sender. This interval includes the return of the confirmation.
+
 ## ipcnet
 
 `ipcnet` (`src/crates/modules/cluster/ipcnet`) is the message channel between hosts

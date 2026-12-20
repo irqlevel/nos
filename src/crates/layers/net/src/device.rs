@@ -223,6 +223,12 @@ pub struct RxQueue<'a> {
 }
 
 impl RxQueue<'_> {
+    /// An upper bound for gathering another burst before dispatch. A
+    /// concurrent producer can still take space before delivery.
+    pub fn room(&self) -> usize {
+        RX_CAPACITY.saturating_sub(self.dev.rx_pending_lane(self.lane))
+    }
+
     /// One received frame, to the stack. What the queue has no room for is
     /// released.
     pub fn enqueue(&mut self, frame: Frame) {

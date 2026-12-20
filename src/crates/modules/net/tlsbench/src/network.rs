@@ -11,7 +11,7 @@ use kcore::time::boot_time_ns;
 use tls::pinned::{Client, ClientStream, Fingerprint, Flush, Read, Recv, Server, ServerStream, Socket, HANDSHAKE_MS};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "tlsbench [mb=16] [raw] listen|connect=IP [id=/etc/ipc/tls/identity.pem] \
+const USAGE: &str = "tlsbench [mb=16] [raw [oneway [start_ms=N]]] listen|connect=IP [id=/etc/ipc/tls/identity.pem] \
                      [peer=64hex] [nic=eth3] [port=39241] [rto=20] [cpu=auto|any|caller|N]";
 const DEFAULT_IDENTITY: &str = "/etc/ipc/tls/identity.pem";
 const DEFAULT_PORT: u16 = 39241;
@@ -214,6 +214,8 @@ struct Transfer {
     side: Side,
     tcp: TcpStream,
     total: u64,
+    oneway: bool,
+    start_ms: Option<u64>,
     tls: Option<(web::x509::Identity, Fingerprint)>,
 }
 
@@ -228,7 +230,13 @@ struct Sample {
 }
 
 fn transfer(job: Transfer) -> Result<Sample, String> {
-    let Transfer { side, tcp, total, tls } = job;
+    let Transfer { side, tcp, total, oneway, start_ms, tls } = job;
+    // Independent clients can name the same local uptime. Always
+    // report actual timestamps so the caller can check start skew.
+    if let Some(target) = start_ms {
+        let delay = target.saturating_sub(boot_time_ns() / 1_000_000);
+        if delay != 0 { task::sleep_ms(delay); }
+    }
     let app_cpu = cpu::id();
     let mut stream = match (side, tls) {
         (_, None) => NetStream::raw(tcp),
@@ -241,7 +249,13 @@ fn transfer(job: Transfer) -> Result<Sample, String> {
         receive_all(&mut stream, total)?;
         rx_done = boot_time_ns();
         tx_start = boot_time_ns();
-        if !send_all(&mut stream, total) {
+        if oneway {
+            // Confirm only after the last byte was checked. This lets
+            // the initiator time all connections against a single clock.
+            if !stream.write_chunk(b"K", 1) {
+                return Err(String::from("cannot confirm the transfer"));
+            }
+        } else if !send_all(&mut stream, total) {
             return Err(String::from("the server's sending failed"));
         }
         tx_done = boot_time_ns();
@@ -252,7 +266,14 @@ fn transfer(job: Transfer) -> Result<Sample, String> {
         }
         tx_done = boot_time_ns();
         rx_start = boot_time_ns();
-        receive_all(&mut stream, total)?;
+        if oneway {
+            let mut ack = [0];
+            if !matches!(stream.read(&mut ack), Read::Data(1)) || ack != *b"K" {
+                return Err(String::from("missing transfer confirmation"));
+            }
+        } else {
+            receive_all(&mut stream, total)?;
+        }
         rx_done = boot_time_ns();
     }
     let app_end = cpu::id();
@@ -292,6 +313,8 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
     let mut side = None;
     let mut placement = None;
     let mut raw = false;
+    let mut oneway = false;
+    let mut start_ms = None;
     let mut mb = DEFAULT_MB;
     let mut identity_path = None;
     let mut peer = None;
@@ -319,6 +342,11 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
                 _ => Placement::On(text.parse().ok().filter(|&i| cpu::online_mask().contains(i))
                     .ok_or("cpu must be auto, caller, any or an online logical CPU")?),
             });
+        } else if word == "oneway" && !oneway {
+            oneway = true;
+        } else if let Some(value) = word.strip_prefix("start_ms=") {
+            if start_ms.is_some() { return Err(String::from(USAGE)); }
+            start_ms = Some(value.parse::<u64>().map_err(|_| USAGE)?);
         } else if word == "raw" {
             raw = true;
         } else if let Some(text) = word.strip_prefix("mb=") {
@@ -341,6 +369,15 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
         }
     }
     let side = side.ok_or(USAGE)?;
+    if oneway && !raw { return Err(String::from("oneway requires raw TCP")); }
+    if let Some(target) = start_ms {
+        if !oneway || !matches!(side, Side::Connect(_)) {
+            return Err(String::from("start_ms requires a one-way client"));
+        }
+        if target.saturating_sub(boot_time_ns() / 1_000_000) > WAIT_MS / 2 {
+            return Err(String::from("start_ms exceeds five seconds from now"));
+        }
+    }
     if raw && (identity_path.is_some() || peer.is_some()) {
         return Err(String::from("id and peer belong to a TLS run, not raw TCP"));
     }
@@ -356,19 +393,25 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
     let tcp = match side {
         Side::Listen => {
             let listener = TcpListener::bind_bulk(&nic, port, 1).map_err(|e| alloc::format!("listen: {:?}", e))?;
-            let _ = writeln!(out, "tlsbench: {} listening on {}:{}, {} MB each way",
-                             if raw { "raw TCP" } else { "TLS" }, nic_name, port, mb);
+            let _ = writeln!(out, "tlsbench: {} listening on {}:{}, {} MB {}",
+                             if raw { "raw TCP" } else { "TLS" }, nic_name, port, mb,
+                             if oneway { "one way" } else { "each way" });
             listener.accept(WAIT_MS).ok_or("accept timed out")?
         }
         Side::Connect(ip) => TcpStream::connect_bulk(&nic, ip, port).ok_or("connect failed")?,
     };
     let tcp = prepare(tcp, rto_ms)?;
     let source = tcp.rx_cpu();
-    let job = Transfer { side, tcp, total, tls };
+    let job = Transfer { side, tcp, total, oneway, start_ms, tls };
     let s = measure(job, placement.unwrap_or(Placement::Auto), source)?;
     let rx = rate(total, s.rx_done - s.rx_start);
     let tx = rate(total, s.tx_done - s.tx_start);
     let _ = match side {
+        Side::Listen if oneway => writeln!(out, "tlsbench: server verified {} MB one way", mb),
+        Side::Connect(_) if oneway => {
+            let done = rate(total, s.rx_done - s.tx_start);
+            writeln!(out, "tlsbench: client confirmed {} MB one way at {}.{} MB/s", mb, done.0, done.1)
+        }
         Side::Listen => writeln!(out, "tlsbench: server received {} MB at {}.{} MB/s, sent at {}.{} MB/s",
             mb, rx.0, rx.1, tx.0, tx.1),
         Side::Connect(_) => writeln!(out, "tlsbench: client sent {} MB at {}.{} MB/s, received at {}.{} MB/s",

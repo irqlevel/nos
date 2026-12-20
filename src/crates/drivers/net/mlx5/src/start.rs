@@ -6,12 +6,12 @@ use kcore::{pci::PciDevice, sync::TryLock, task};
 
 use crate::{eth, hca, pci, poll_slot, Control, Port};
 
-pub(super) fn open(dev: PciDevice, slot: usize, rss: bool, multi_tx: bool) -> Option<&'static Port> {
+pub(super) fn open(dev: PciDevice, slot: usize, rss: bool, multi_tx: bool, deep: bool) -> Option<&'static Port> {
     let mut name = [0; net::device::ETH_NAME_MAX];
     let name = net::free_eth_name(&mut name)?;
     let mut pci = pci::PciIo::new(dev).ok()?;
     let mut hca = hca::open(&mut pci).ok()?;
-    let Ok(data) = eth::open(&mut hca, &mut pci, rss, multi_tx) else {
+    let Ok(data) = eth::open(&mut hca, &mut pci, rss, multi_tx, deep) else {
         hca::close(hca, &mut pci);
         return None;
     };

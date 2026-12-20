@@ -1,7 +1,7 @@
 //! Control-plane snapshots. No firmware command or printing under a data
 //! path lock. The receive lane alone publishes its cumulative counts.
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use kcore::{cmd::Output, numa};
 use crate::{layout::counters, Control, PORTS};
 
@@ -12,6 +12,8 @@ pub struct RxStats {
     sq_node: usize,
     initial_local: usize,
     total: usize,
+    pub depth: AtomicUsize,
+    pub burst: AtomicBool,
     pub lanes: [Lane; crate::layout::rss::LANES],
     pub no_frame: AtomicU64,
     pub rejected: AtomicU64,
@@ -21,6 +23,8 @@ pub struct RxStats {
 #[repr(align(64))]
 pub struct Lane {
     pub initial_local: AtomicUsize,
+    pub posted: AtomicUsize,
+    pub extra: AtomicU64,
     pub frames: AtomicU64,
     pub passes: AtomicU64,
     pub full: AtomicU64,
@@ -42,6 +46,7 @@ impl RxStats {
             cq_node, rq_node: numa::phys_node(rq), sq_node: numa::phys_node(sq),
             initial_local: frames.iter().filter(|f| numa::phys_node(f.data_phys()) == cq_node).count(),
             total: frames.len(),
+            depth: AtomicUsize::new(crate::layout::refill::NORMAL),
             ..Self::default()
         }
     }
@@ -49,11 +54,13 @@ impl RxStats {
 
 pub fn show(args: &str, out: &mut Output) {
     let mut args = args.split_whitespace();
-    let usage = "usage: mlx5stat <function index> [rss=on|off|txq=on|off|csum=off|tx|rx|both]";
+    let usage = "usage: mlx5stat <function index> [depth=1024|2048|4096|burst=on|off|rss=on|off|txq=on|off|csum=off|tx|rx|both]";
     let Some(slot) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
         let _ = writeln!(out, "{usage}");
         return;
     };
+    let mut depth = None;
+    let mut burst = None;
     let mut steering = None;
     let mut spread = None;
     let mode = match (args.next(), args.next()) {
@@ -62,6 +69,14 @@ pub fn show(args: &str, out: &mut Output) {
             None
         }
         (None, None) => None,
+        (Some(arg @ ("burst=on" | "burst=off")), None) => {
+            burst = Some(arg == "burst=on");
+            None
+        }
+        (Some(arg), None) if arg.starts_with("depth=") => {
+            depth = arg.strip_prefix("depth=");
+            None
+        }
         (Some(arg @ ("txq=on" | "txq=off")), None) => {
             spread = Some(arg == "txq=on");
             None
@@ -88,6 +103,18 @@ pub fn show(args: &str, out: &mut Output) {
         return;
     }
     let Control { hca, pci, events } = &mut *control;
+    if let Some(value) = depth {
+        let Some(n) = crate::layout::refill::target(value, events.diag.total) else {
+            let capacity = events.diag.total;
+            drop(control);
+            let _ = writeln!(out, "mlx5stat: depth must be 1024, 2048 or 4096 up to {capacity}, boot with mlx5rx={slot} for more");
+            return;
+        };
+        events.diag.depth.store(n, Relaxed);
+    }
+    if let Some(on) = burst {
+        events.diag.burst.store(on, Relaxed);
+    }
     if let Some(on) = spread {
         if on && port.tx_lanes == 1 {
             drop(control);
@@ -135,9 +162,11 @@ pub fn show(args: &str, out: &mut Output) {
         s.lanes.iter().map(|l| l.full.load(Relaxed)).sum::<u64>(),
         s.no_frame.load(Relaxed), s.rejected.load(Relaxed), s.lanes[0].cpu.load(Relaxed));
     let _ = writeln!(out, "rss={} queues={}", usize::from(rss), port.lanes);
+    let _ = writeln!(out, "capacity={} depth={} burst={}", s.total, s.depth.load(Relaxed), usize::from(s.burst.load(Relaxed)));
     for (i, lane) in s.lanes[..port.lanes].iter().enumerate() {
         let _ = writeln!(out, "rq{i}_frames={} rq{i}_cpu={} rq{i}_full={} rq{i}_local={}",
             lane.frames.load(Relaxed), lane.cpu.load(Relaxed), lane.full.load(Relaxed), lane.initial_local.load(Relaxed));
+        let _ = writeln!(out, "rq{i}_posted={} rq{i}_extra={}", lane.posted.load(Relaxed), lane.extra.load(Relaxed));
     }
     let _ = writeln!(out, "csum_cap={} tx_csum={} rx_csum={} tx_offloaded={} rx_verified={}",
         usize::from(capable), usize::from(port.tx_checksum.load(Relaxed)), usize::from(port.rx_checksum.load(Relaxed)),
