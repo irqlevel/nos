@@ -132,6 +132,7 @@ struct Control { hca: hca::Hca, pci: pci::PciIo, events: eth::Events }
 struct Port { control: sync::TryLock<Control>, dev: pci::PciDevice, stopped: AtomicBool, rx_node: usize, lanes: usize,
     tx_lanes: usize, spread: AtomicBool, sent: [usize; 4],
     tso: std::sync::atomic::AtomicUsize,
+    bulk: std::sync::atomic::AtomicUsize,
     tx_checksum: AtomicBool, rx_checksum: AtomicBool,
     tx_offloaded: std::sync::atomic::AtomicUsize, rx_verified: std::sync::atomic::AtomicUsize }
 impl Port {

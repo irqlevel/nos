@@ -428,3 +428,30 @@ fn lso_layout_holds_the_headers_once_and_every_payload_exactly_once() {
     first[47] |= 1; // FIN
     assert!(lso::Run::new(&first, 8, 12000, 4).is_none());
 }
+
+#[test]
+fn port_steering_spreads_four_adjacent_listeners() {
+    let b = rss::ports(11, 12);
+    assert_eq!(get(&b, 0x70, 31, 0), 8);
+    let key = &b[0x48..0x70];
+    // For each selected input bit, XOR the corresponding 32-bit
+    // window of the network-order Toeplitz key.
+    let lane = |port: u16| {
+        let mut hash = 0u32;
+        for i in 0..16 {
+            if port & (0x8000 >> i) != 0 {
+                let mut word = 0;
+                for bit in i..i+32 {
+                    word = (word << 1) | u32::from((key[bit/8] >> (7-bit%8)) & 1);
+                }
+                hash ^= word;
+            }
+        }
+        hash & 3
+    };
+    for base in [0, 39244, 39264, 65532] {
+        let mut lanes = [0, 1, 2, 3].map(|i| lane(base + i));
+        lanes.sort();
+        assert_eq!(lanes, [0,1,2,3]);
+    }
+}

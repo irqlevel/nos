@@ -82,6 +82,13 @@ const RX_VERIFIED: u8 = 1;
 const TX_REQUEST: u8 = 2;
 // Only locally generated first transmissions may be coalesced.
 const TX_SEGMENT: u8 = 3;
+// For n >= 2 the queue holds a complete first packet followed by n-1
+// payload buffers. Only a driver advertising tcp_bulk receives this form.
+const TX_BULK: u8 = 4;
+pub(crate) const MAX_BULK: usize = 8;
+fn group_len(tag: u8) -> usize {
+    if tag < TX_BULK { 1 } else { usize::from(tag - TX_BULK) + 2 }
+}
 
 impl RawFrame {
     fn layout(capacity: usize) -> Option<Layout> {
@@ -321,9 +328,19 @@ impl Frame {
         self.header().tcp_checksum.load(Ordering::Relaxed) == TX_SEGMENT
     }
 
+    pub(crate) fn set_tcp_group(&mut self, n: usize) {
+        assert!(self.tcp_segment() && (2..=MAX_BULK).contains(&n));
+        self.header().tcp_checksum.store(TX_BULK + (n - 2) as u8, Ordering::Relaxed);
+    }
+
+    /// One for an ordinary packet. A larger value includes the head.
+    pub fn tcp_group(&self) -> usize {
+        group_len(self.header().tcp_checksum.load(Ordering::Relaxed))
+    }
+
     /// The driver must honor this even after the setting is switched off.
     pub fn needs_tcp_checksum(&self) -> bool {
-        matches!(self.header().tcp_checksum.load(Ordering::Relaxed), TX_REQUEST | TX_SEGMENT)
+        self.header().tcp_checksum.load(Ordering::Relaxed) >= TX_REQUEST
     }
 
     /// Where a device is pointed to read or write the buffer.
@@ -493,6 +510,10 @@ impl FrameQueue {
     pub(crate) fn peek_segment(&self) -> Option<&[u8]> {
         self.first().filter(|f| f.tcp_checksum.load(Ordering::Relaxed) == TX_SEGMENT)
             .map(RawFrame::bytes)
+    }
+
+    pub(crate) fn front_count(&self) -> usize {
+        self.first().map_or(0, |f| group_len(f.tcp_checksum.load(Ordering::Relaxed)))
     }
 
     /// Everything, in one move, leaving this one empty.

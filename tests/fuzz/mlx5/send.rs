@@ -18,7 +18,7 @@ const DBR_SQ: usize = 0;
 const UAR_BF: [usize; 2] = [0x800, 0x900];
 fn dma_wmb() {}
 
-struct Frame { id: usize, bytes: Vec<u8>, segment: bool }
+struct Frame { id: usize, bytes: Vec<u8>, segment: bool, group: usize }
 impl Frame {
     fn bytes(&self) -> &[u8] { &self.bytes }
     fn len(&self) -> usize { self.bytes.len() }
@@ -42,6 +42,7 @@ struct TxQueue<'a> {
     reap: bool,
 }
 impl TxQueue<'_> {
+    fn front_count(&self) -> usize { self.pending.0.front().map_or(0, |f| f.group) }
     fn pending(&self) -> bool { !self.pending.is_empty() }
     fn dequeue(&mut self) -> Option<Frame> { self.pending.pop() }
     fn peek_segment(&self) -> Option<&[u8]> {
@@ -54,7 +55,7 @@ impl TxQueue<'_> {
 #[derive(Default)]
 struct Lane {
     frames: AtomicU64, requests: AtomicU64, stalls: AtomicU64,
-    lso: AtomicU64, segments: AtomicU64, bells: AtomicU64, completions: AtomicU64,
+    bulk: AtomicU64, lso: AtomicU64, segments: AtomicU64, bells: AtomicU64, completions: AtomicU64,
 }
 #[derive(Default)]
 struct Port { sent: [Lane; 1], tx_offloaded: AtomicUsize, tso: AtomicUsize }
@@ -107,7 +108,7 @@ fn setup(done: &mut Vec<usize>, pc: u16, count: usize) -> (Tx, Port, TxQueue<'_>
         bytes[23] = 6;
         bytes[38..42].copy_from_slice(&(1460 * id as u32).to_be_bytes());
         bytes[46..48].copy_from_slice(&[0x50, 0x18]);
-        pending.push(Frame { id, bytes, segment: true });
+        pending.push(Frame { id, bytes, segment: true, group: 1 });
     }
     (tx, port, TxQueue { pending, done, reap: false })
 }
@@ -187,4 +188,35 @@ fn bad_completion_cannot_free_the_wrong_buffers() {
         assert_eq!((tx.pc, tx.retired), (8, 0));
         assert!(tx.posted[0].is_some() && tx.posted[4].is_some());
     }
+}
+
+#[test]
+fn tcp_group_waits_for_space_and_uses_payload_addresses_after_disable() {
+    let mut done = Vec::new();
+    let (mut tx, port, mut q) = setup(&mut done, 0, 11);
+    port.tso.store(0, Relaxed);
+    q.pending.0[3].group = 8;
+    q.pending.0[3].segment = false;
+    for frame in q.pending.0.iter_mut().skip(4) {
+        frame.bytes.truncate(if frame.id == 10 { 501 } else { 1460 });
+        frame.segment = false;
+    }
+    tx.flush(&mut q, &port);
+    assert_eq!((tx.pc, q.pending.len(), q.front_count()), (6, 8, 8));
+    tx.cq.complete(0);
+    tx.flush(&mut q, &port);
+    assert_eq!((tx.pc, q.pending.len()), (10, 0));
+    let blocks: Vec<_> = (6..10).flat_map(|i| tx.sq_buf.0[i % TX_SLOTS]).collect();
+    assert_eq!(blocks[3], 0x0e);
+    for n in 0..8 {
+        let start = (6 + n) * 16;
+        let addr = u64::from_be_bytes(blocks[start+8..start+16].try_into().unwrap());
+        let offset = if n == 0 { 54 } else { 0 };
+        assert_eq!(addr, 0x1_0000_0000 + (3 + n as u64) * 4096 + offset);
+        assert_eq!(layout::get(&blocks, start, 31, 0), if n == 7 { 501 } else { 1460 });
+    }
+    for i in [2, 4, 6] { tx.cq.complete(i); }
+    tx.flush(&mut q, &port);
+    assert_eq!(port.sent[0].bulk.load(Relaxed), 1);
+    assert_eq!(*q.done, (0..11).collect::<Vec<_>>());
 }

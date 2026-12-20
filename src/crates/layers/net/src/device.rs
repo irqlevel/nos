@@ -122,6 +122,11 @@ pub trait NetDriver: Sync + 'static {
     /// A driver that can complete IPv4 TCP frames marked on enqueue.
     fn tcp_tx_checksum(&'static self) -> Option<&'static AtomicBool> { None }
 
+    /// Maximum number of plain TCP segments per hardware request.
+    /// Once published, a group must be sent intact even after disabling
+    /// the setting. Drivers without this hook receive only full frames.
+    fn tcp_bulk(&'static self) -> Option<&'static AtomicUsize> { None }
+
     /// What only `flush_tx` touches: the transmit ring and what is on it.
     type Tx: Send + 'static;
     /// What only `process_rx` touches: the receive ring and what is posted.
@@ -196,6 +201,9 @@ impl TxQueue<'_> {
         self.queue.peek_segment()
     }
 
+    /// Reserve descriptor space for the whole group before dequeue.
+    pub fn front_count(&self) -> usize { self.queue.front_count() }
+
     /// The next frame to send, or None when the queue is empty.
     ///
     /// The frame's buffer is what the hardware is about to read: keep it --
@@ -205,7 +213,8 @@ impl TxQueue<'_> {
     pub fn dequeue(&mut self) -> Option<Frame> {
         let frame = self.queue.pop()?;
         self.frames += 1;
-        self.bytes += frame.len();
+        // The NIC repeats the first header on each continuation.
+        self.bytes += frame.len() + (frame.tcp_group() - 1) * (ETH_HDR_LEN + IP_HDR_LEN + crate::wire::tcp::HDR_LEN);
         Some(frame)
     }
 
@@ -506,6 +515,7 @@ pub struct Device {
     identity: Once<Identity>,
     rx_node: Once<usize>,
     tcp_tx_checksum: Once<&'static AtomicBool>,
+    tcp_bulk: Once<&'static AtomicUsize>,
 
     ip: AtomicU32,
     mask: AtomicU32,
@@ -558,6 +568,7 @@ impl Device {
             identity: Once::new(),
             rx_node: Once::new(),
             tcp_tx_checksum: Once::new(),
+            tcp_bulk: Once::new(),
             ip: AtomicU32::new(0),
             mask: AtomicU32::new(0),
             gw: AtomicU32::new(0),
@@ -731,21 +742,26 @@ impl Device {
                     if flow_lane(bytes, lane_count) != lane {
                         break;
                     }
-                    let Some(frame) = frames.pop() else { break };
-                    taken += 1;
-                    if keep {
-                        self.count_tx(&frame);
+                    // Classify and admit a group as one unit. Continuations
+                    // contain only payload and must never be hashed as IP.
+                    let n = frames.front_count();
+                    if n > TX_CAPACITY - tx.queue.len() { break; }
+                    let accepted = goes_anywhere(bytes);
+                    for _ in 0..n {
+                        let frame = frames.pop().expect("complete TX group");
+                        if keep { self.count_tx(&frame); }
+                        if accepted { tx.queue.push(frame); } else { tx.done.push(frame); }
                     }
-                    if !goes_anywhere(frame.bytes()) {
-                        tx.done.push(frame);
-                        self.tx_refused.fetch_add(1, Ordering::Relaxed);
+                    taken += n;
+                    if accepted {
+                        queued += n;
+                        run_queued += n;
                     } else {
-                        tx.queue.push(frame);
-                        queued += 1;
-                        run_queued += 1;
+                        self.tx_refused.fetch_add(n, Ordering::Relaxed);
                     }
                 }
-                let full = tx.queue.len() >= TX_CAPACITY;
+                let needed = frames.front_count();
+                let full = needed > TX_CAPACITY - tx.queue.len();
                 if run_queued != 0 {
                     tx.flush(&self.tx_sent);
                 }
@@ -753,7 +769,7 @@ impl Device {
                 // TCP used to ask every lane for room, then split its
                 // batch before the lock. Continue here if this flush made
                 // room. A stalled driver must still terminate the loop.
-                (full && (!tcp || tx.queue.len() >= TX_CAPACITY), run_queued)
+                (full && (!tcp || needed > TX_CAPACITY - tx.queue.len()), run_queued)
             };
             let finished = if release {
                 guard.as_mut().map(|g| g.done.take())
@@ -910,7 +926,7 @@ impl Device {
             ETH_TYPE_IP if data.len() >= ETH_HDR_LEN + IP_HDR_LEN => {
                 match ip::protocol(&data[ETH_HDR_LEN..]) {
                     IP_PROTO_ICMP => counters.icmp.add(1),
-                    IP_PROTO_TCP => counters.tcp.add(1),
+                    IP_PROTO_TCP => counters.tcp.add(frame.tcp_group()),
                     IP_PROTO_UDP => counters.udp.add(1),
                     _ => counters.other.add(1),
                 }
@@ -1280,6 +1296,10 @@ impl Device {
 /* ---- listeners ---- */
 
 impl Device {
+    pub(crate) fn tcp_bulk(&self) -> usize {
+        self.tcp_bulk.get().map_or(0, |limit| limit.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn tcp_tx_checksum(&self) -> bool {
         self.tcp_tx_checksum.get().is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
@@ -1669,6 +1689,9 @@ impl DeviceTable {
         dev.tx_lane_count.store(lane_count, Ordering::Release);
         if let Some(spread) = driver.tx_spread() {
             assert!(dev.tx_spread.set(spread).is_ok());
+        }
+        if let Some(limit) = driver.tcp_bulk() {
+            assert!(dev.tcp_bulk.set(limit).is_ok());
         }
         if let Some(enabled) = driver.tcp_tx_checksum() {
             assert!(dev.tcp_tx_checksum.set(enabled).is_ok());

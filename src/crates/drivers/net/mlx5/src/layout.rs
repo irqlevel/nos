@@ -446,6 +446,18 @@ pub mod rss {
         i
     }
 
+    /// Test mode for parallel listeners on a private link. Select only
+    /// the TCP destination port. Repeating the same 16 bits keeps the
+    /// low two hash bits independent of the source and of port alignment
+    /// within a 32-bit tuple word. A block of four ports uses all lanes.
+    pub fn ports(td: u32, table: u32) -> [u8; 0x110] {
+        let mut key = [0; KEY];
+        for pair in key.chunks_exact_mut(2) { pair[1] = 4; }
+        let mut i = tir(td, table, &key);
+        put32(&mut i, 0x70, 1 << 3); // L4_DPORT
+        i
+    }
+
     pub fn group(ft: u32) -> [u8; 0x400] {
         let mut i = [0; 0x400];
         header(&mut i, op::CREATE_FLOW_GROUP, 0);
@@ -527,6 +539,8 @@ pub mod lso {
     pub const LIMIT: usize = 8;
     const BASE: usize = (0x1e + HEADER).div_ceil(16);
     const OPCODE: u32 = 0x0e;
+
+    pub fn blocks(n: usize) -> usize { (BASE + n).div_ceil(4) }
     const _: () = assert!((BASE + LIMIT) * 16 <= MAX);
 
     /// General and Ethernet entries after the QUERY_HCA_CAP header.
@@ -583,12 +597,18 @@ pub mod lso {
             let at = (BASE + n) * 16;
             put(w, at, 31, 0, len as u32);
             put(w, at + 4, 31, 0, lkey);
-            put64(w, at + 8, addr + HEADER as u64);
+            put64(w, at + 8, addr);
         }
 
         /// Called for exactly the frame just checked by accepts().
         pub fn add(&mut self, w: &mut [u8; MAX], len: usize, lkey: u32, addr: u64) {
-            let size = len - HEADER;
+            self.add_payload(w, len - HEADER, lkey, addr + HEADER as u64);
+        }
+
+        // TCP already chose the MSS and bounded the whole request.
+        pub fn add_payload(&mut self, w: &mut [u8; MAX], size: usize, lkey: u32, addr: u64) {
+            assert!(self.n < self.limit && self.total == self.n * self.mss);
+            assert!((1..=self.mss).contains(&size) && self.total + size <= self.payload_limit);
             Self::pointer(w, self.n, size, lkey, addr);
             self.total += size;
             self.next = self.next.wrapping_add(size as u32);
@@ -612,7 +632,7 @@ pub mod lso {
             header.copy_from_slice(&self.first[..HEADER]);
             header[16..18].copy_from_slice(&((self.total + 40) as u16).to_be_bytes());
             header[24..26].fill(0);
-            Self::pointer(w, 0, self.mss, lkey, addr);
+            Self::pointer(w, 0, self.mss, lkey, addr + HEADER as u64);
             ds.div_ceil(4)
         }
     }

@@ -1376,6 +1376,25 @@ driver passes that left work queued. Require grouped requests on a bulk
 transfer before timing it. Change one setting at a time and restore
 `tso=off` before disabling TX checksums.
 
+For TCP-built groups repeat the same tests with `tso=bulk`. Compare
+`sqN_bulk` (requests prepared by TCP) with `sqN_tso` (all segmentation
+requests). Only the first buffer includes a header. All payload buffers
+remain owned by the SQ until the group's CQE. A queued group retains this
+format through a change of mode. The `tcp_stream` gate checks a partial
+ACK and retransmission inside a group, a change of mode before dequeue,
+and a group that cannot fit in the software queue. Per-packet send tracing
+disables TCP grouping. With `tcpstat tx=on`, compare build work per sampled
+byte, since a build sample can cover several wire segments.
+
+For comparisons on an isolated port, disable RSS between transfers,
+then enable `rss=ports` on both hosts. Check `ports=1`. Four listeners
+on a block of four consecutive ports starting at a multiple of four should
+use all four receive queues. Check each `rqN_frames` delta. This diagnostic
+uses the [destination-port selector](https://github.com/torvalds/linux/blob/master/include/linux/mlx5/device.h#L1101)
+and a fixed Toeplitz key. Traffic to one listener stays on one queue
+regardless of the number of clients. Restore `rss=off` on both hosts after
+testing. Use the ordinary four-tuple hash for shared services.
+
 The host tests model live receive depth changes across the producer,
 consumer and ring wraps. For the hardware comparison reserve the deep
 rings with `mlx5rx=N` and check `capacity=4096`. Use the same checksum,

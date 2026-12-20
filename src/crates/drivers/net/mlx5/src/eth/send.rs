@@ -32,10 +32,16 @@ impl Tx {
         let mut posted = 0u64;
         let mut requests = 0u64;
         let mut groups = 0u64;
+        let mut bulk = 0u64;
         let mut segments = 0u64;
         use core::sync::atomic::Ordering::Relaxed;
         let tso = port.tso.load(Relaxed);
         while !self.broken && usize::from(self.pc.wrapping_sub(self.retired)) + wqe::MAX / wqe::WQEBB <= TX_SLOTS {
+            // A TCP-built request cannot be split at the end of a ring
+            // or reinterpreted as ordinary SENDs after a mode change.
+            let n = queue.front_count();
+            let free = TX_SLOTS - usize::from(self.pc.wrapping_sub(self.retired));
+            if n > 1 && lso::blocks(n) > free { break; }
             let Some(frame) = queue.dequeue() else { break };
             let bytes = frame.bytes();
             if (14..=MAX_FRAME).contains(&bytes.len()) {
@@ -43,8 +49,18 @@ impl Tx {
                 let mut w = [0u8; lso::MAX];
                 let mut rest = FrameQueue::new();
                 let mut blocks = None;
-                if tso != 0 && frame.tcp_segment() {
-                    let free = TX_SLOTS - usize::from(self.pc.wrapping_sub(self.retired));
+                if n > 1 {
+                    let mut run = lso::Run::new(bytes, n, self.lso_bytes, free).expect("prepared TCP header");
+                    for _ in 1..n {
+                        let f = queue.dequeue().expect("TCP payload");
+                        run.add_payload(&mut w, f.len(), self.lkey, f.data_phys());
+                        rest.push(f);
+                    }
+                    blocks = Some(run.finish(&mut w, self.pc, self.sqn, self.lkey, frame.data_phys()));
+                    groups += 1;
+                    bulk += 1;
+                    segments += n as u64;
+                } else if tso != 0 && frame.tcp_segment() {
                     if let Some(mut run) = lso::Run::new(bytes, tso, self.lso_bytes, free) {
                         while queue.peek_segment().is_some_and(|b| run.accepts(b)) {
                             let next = queue.dequeue().expect("peeked segment");
@@ -94,6 +110,9 @@ impl Tx {
         let lane = &port.sent[self.lane];
         if !self.broken && queue.pending() {
             lane.stalls.store(lane.stalls.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+        if bulk > 0 {
+            lane.bulk.store(lane.bulk.load(Relaxed).wrapping_add(bulk), Relaxed);
         }
         if groups > 0 {
             lane.lso.store(lane.lso.load(Relaxed).wrapping_add(groups), Relaxed);

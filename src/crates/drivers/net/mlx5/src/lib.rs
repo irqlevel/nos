@@ -54,6 +54,7 @@ struct Port {
     sent: [stats::Send; net::device::TX_LANES],
     rx_node: usize,
     tso: core::sync::atomic::AtomicUsize,
+    bulk: core::sync::atomic::AtomicUsize,
     tx_checksum: AtomicBool,
     rx_checksum: AtomicBool,
     tx_offloaded: core::sync::atomic::AtomicUsize,
@@ -194,6 +195,10 @@ impl net::NetDriver for Port {
         Some(&self.tx_checksum)
     }
 
+    fn tcp_bulk(&'static self) -> Option<&'static core::sync::atomic::AtomicUsize> {
+        Some(&self.bulk)
+    }
+
     type Tx = eth::Tx;
     type Rx = eth::Rx;
 
@@ -225,7 +230,7 @@ pub fn init(rss_slot: usize, tx_slot: usize, rx_slot: usize) {
     let active = ports.iter().any(Option::is_some);
     assert!(PORTS.set(ports).is_ok());
     if active {
-        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [depth=N|burst=on/off|rss=on/off|txq=on/off|csum=off/tx/rx/both|tso=on/off/2]", stats::show) {
+        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [depth=N|burst=on/off|rss=on/off/ports|txq=on/off|csum=off/tx/rx/both|tso=on/off/2/bulk]", stats::show) {
             Ok(cmd) => assert!(STATS.set(cmd).is_ok()),
             Err(_) => alarm!("mlx5: cannot register mlx5stat"),
         }

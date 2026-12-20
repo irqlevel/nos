@@ -12,6 +12,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub static TCP_OFFLOAD: AtomicBool = AtomicBool::new(false);
 pub static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+pub static TCP_BULK: AtomicUsize = AtomicUsize::new(0);
+pub static GROUPS: AtomicUsize = AtomicUsize::new(0);
 pub static ADJACENT: AtomicUsize = AtomicUsize::new(0);
 
 // Exercise the driver's actual header and sequence checks against frames
@@ -86,6 +88,10 @@ impl net::NetDriver for FuzzNic {
         (self.index == 0).then_some(&TCP_OFFLOAD)
     }
 
+    fn tcp_bulk(&'static self) -> Option<&'static AtomicUsize> {
+        (self.index == 0).then_some(&TCP_BULK)
+    }
+
     type Tx = ();
     type Rx = ();
 
@@ -117,6 +123,32 @@ impl net::NetDriver for FuzzNic {
                     COMPLETED.fetch_add(1, Ordering::Relaxed);
                 }
                 w.out[self.index].push_back(bytes);
+                // Emulate hardware division at MSS independently of the
+                // driver's WQE encoder, including an odd-sized short tail.
+                let count = frame.tcp_group();
+                if count > 1 {
+                    assert!(mlx5::lso::Run::new(frame.bytes(), count, 8 * 1460, 4).is_some());
+                    GROUPS.fetch_add(1, Ordering::Relaxed);
+                    let seq = netwire::be32(frame.bytes(), 38);
+                    let mss = frame.len() - 54;
+                    for index in 1..count {
+                        let part = queue.dequeue().expect("group split on admission");
+                        assert!(part.len() <= mss && (part.len() == mss || index + 1 == count));
+                        let mut b = frame.bytes()[..54].to_vec();
+                        b.extend_from_slice(part.bytes());
+                        netwire::set_be32(&mut b, 38, seq.wrapping_add((index * mss) as u32));
+                        netwire::set_be16(&mut b, 16, (40 + part.len()) as u16);
+                        netwire::set_be16(&mut b, 24, 0);
+                        let sum = netwire::checksum(&b[14..34]);
+                        netwire::set_be16(&mut b, 24, sum);
+                        let ip = &b[14..];
+                        let sum = netwire::tcp::checksum(netwire::ip::src(ip), netwire::ip::dst(ip), &ip[20..]);
+                        netwire::set_be16(&mut b, 50, sum);
+                        w.out[self.index].push_back(b);
+                        COMPLETED.fetch_add(1, Ordering::Relaxed);
+                        queue.done(part);
+                    }
+                }
                 /* Sent: the frame back to the stack, to release off the
                  * lock -- never dropped here. */
                 queue.done(frame);

@@ -319,12 +319,14 @@ pub struct Steering {
     queues: [u32; rss::LANES],
     table: Option<u32>,
     tir: Option<u32>,
+    port_tir: Option<u32>,
+    pub ports: bool,
     group: Option<u32>,
     pub enabled: bool,
 }
 
 impl Steering {
-    pub fn switch(&mut self, h: &mut Hca, pci: &mut PciIo, on: bool) -> Result<(), crate::cmd::Error> {
+    pub fn switch(&mut self, h: &mut Hca, pci: &mut PciIo, on: bool, ports: bool) -> Result<(), crate::cmd::Error> {
         if self.enabled == on {
             return Ok(());
         }
@@ -344,17 +346,19 @@ impl Steering {
                     *self.table.insert(get(&o, 0x08, 23, 0))
                 }
             };
-            let tir = match self.tir {
+            let selected = if ports { &mut self.port_tir } else { &mut self.tir };
+            let tir = match *selected {
                 Some(t) => t,
                 None => {
-                    let mut key = [0; rss::KEY];
-                    // RSS hashes select a queue. Fall back to a fixed
-                    // distribution if the random pool is still starting.
-                    if !kcore::random::fill_random(&mut key) {
-                        key.fill(0x6d);
-                    }
-                    h.try_exec(pci, &rss::tir(h.td, table, &key), &mut o)?;
-                    *self.tir.insert(get(&o, 0x08, 23, 0))
+                    let request = if ports {
+                        rss::ports(h.td, table)
+                    } else {
+                        let mut key = [0; rss::KEY];
+                        if !kcore::random::fill_random(&mut key) { key.fill(0x6d); }
+                        rss::tir(h.td, table, &key)
+                    };
+                    h.try_exec(pci, &request, &mut o)?;
+                    *selected.insert(get(&o, 0x08, 23, 0))
                 }
             };
             h.try_exec(pci, &rss::enable(self.ft, group, tir), &mut o)?;
@@ -362,6 +366,7 @@ impl Steering {
             h.try_exec(pci, &rss::disable(self.ft), &mut o)?;
         }
         self.enabled = on;
+        self.ports = on && ports;
         Ok(())
     }
 }
@@ -741,7 +746,7 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
     if e.rx.len() == rss::LANES {
         e.events.rss = Some(Steering {
             ft: e.ft, queues: core::array::from_fn(|i| e.rx[i].rqn),
-            table: None, tir: None, group: None, enabled: false,
+            table: None, tir: None, port_tir: None, group: None, enabled: false, ports: false,
         });
     }
     e.made.ft = true;

@@ -39,6 +39,7 @@ pub struct Send {
     pub completions: AtomicU64,
     pub requests: AtomicU64,
     pub lso: AtomicU64,
+    pub bulk: AtomicU64,
     pub segments: AtomicU64,
     pub stalls: AtomicU64,
 }
@@ -58,7 +59,7 @@ impl RxStats {
 
 pub fn show(args: &str, out: &mut Output) {
     let mut args = args.split_whitespace();
-    let usage = "usage: mlx5stat <function index> [depth=1024|2048|4096|burst=on|off|rss=on|off|txq=on|off|csum=off|tx|rx|both|tso=off|on|2]";
+    let usage = "usage: mlx5stat <function index> [depth=1024|2048|4096|burst=on|off|rss=on|off|ports|txq=on|off|csum=off|tx|rx|both|tso=off|on|2|bulk]";
     let Some(slot) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
         let _ = writeln!(out, "{usage}");
         return;
@@ -69,8 +70,8 @@ pub fn show(args: &str, out: &mut Output) {
     let mut steering = None;
     let mut spread = None;
     let mode = match (args.next(), args.next()) {
-        (Some(arg @ ("rss=on" | "rss=off")), None) => {
-            steering = Some(arg == "rss=on");
+        (Some(arg @ ("rss=on" | "rss=off" | "rss=ports")), None) => {
+            steering = Some((arg != "rss=off", arg == "rss=ports"));
             None
         }
         (None, None) => None,
@@ -86,7 +87,7 @@ pub fn show(args: &str, out: &mut Output) {
             spread = Some(arg == "txq=on");
             None
         }
-        (Some(arg @ ("tso=on" | "tso=off" | "tso=2")), None) => {
+        (Some(arg @ ("tso=on" | "tso=off" | "tso=2" | "tso=bulk")), None) => {
             tso = Some(arg);
             None
         }
@@ -132,19 +133,25 @@ pub fn show(args: &str, out: &mut Output) {
         }
         port.spread.store(on, Relaxed);
     }
-    if let Some(on) = steering {
+    if let Some((on, ports)) = steering {
         let Some(rss) = &mut events.rss else {
             drop(control);
             let _ = writeln!(out, "mlx5stat: no RSS queues, boot with mlx5rss={slot}");
             return;
         };
-        if let Err(e) = rss.switch(hca, pci, on) {
+        if on && rss.enabled && ports != rss.ports {
+            drop(control);
+            let _ = writeln!(out, "mlx5stat: set rss=off before changing the hash");
+            return;
+        }
+        if let Err(e) = rss.switch(hca, pci, on, ports) {
             drop(control);
             let _ = writeln!(out, "mlx5stat: cannot switch RSS: {e}");
             return;
         }
     }
     let rss = events.rss.as_ref().is_some_and(|r| r.enabled);
+    let ports = events.rss.as_ref().is_some_and(|r| r.ports);
     let capable = hca.caps.checksum;
     let bytes = hca.caps.lso_bytes;
     let segments = hca.caps.lso_segments;
@@ -159,6 +166,15 @@ pub fn show(args: &str, out: &mut Output) {
             "tso=2" => 2,
             _ => segments,
         };
+        // Publish a conservative limit even for a peer using the full MSS.
+        // Queued requests retain their own size across mode changes.
+        let bulk = if value == "tso=bulk" { n.min(bytes / 1460) } else { 0 };
+        if value == "tso=bulk" && bulk < 2 {
+            drop(control);
+            let _ = writeln!(out, "mlx5stat: insufficient LSO payload capacity");
+            return;
+        }
+        port.bulk.store(bulk, Relaxed);
         port.tso.store(n, Relaxed);
     }
     if let Some((tx, rx)) = mode {
@@ -167,7 +183,7 @@ pub fn show(args: &str, out: &mut Output) {
             let _ = writeln!(out, "mlx5stat: checksum offload unavailable");
             return;
         }
-        if !tx { port.tso.store(0, Relaxed); }
+        if !tx { port.bulk.store(0, Relaxed); port.tso.store(0, Relaxed); }
         port.tx_checksum.store(tx, Relaxed);
         port.rx_checksum.store(rx, Relaxed);
     }
@@ -186,7 +202,7 @@ pub fn show(args: &str, out: &mut Output) {
         s.lanes.iter().map(|l| l.passes.load(Relaxed)).sum::<u64>(),
         s.lanes.iter().map(|l| l.full.load(Relaxed)).sum::<u64>(),
         s.no_frame.load(Relaxed), s.rejected.load(Relaxed), s.lanes[0].cpu.load(Relaxed));
-    let _ = writeln!(out, "rss={} queues={}", usize::from(rss), port.lanes);
+    let _ = writeln!(out, "rss={} queues={} ports={}", usize::from(rss), port.lanes, usize::from(ports));
     let _ = writeln!(out, "capacity={} depth={} burst={}", s.total, s.depth.load(Relaxed), usize::from(s.burst.load(Relaxed)));
     for (i, lane) in s.lanes[..port.lanes].iter().enumerate() {
         let _ = writeln!(out, "rq{i}_frames={} rq{i}_cpu={} rq{i}_full={} rq{i}_local={}",
@@ -196,13 +212,13 @@ pub fn show(args: &str, out: &mut Output) {
     let _ = writeln!(out, "csum_cap={} tx_csum={} rx_csum={} tx_offloaded={} rx_verified={}",
         usize::from(capable), usize::from(port.tx_checksum.load(Relaxed)), usize::from(port.rx_checksum.load(Relaxed)),
         port.tx_offloaded.load(Relaxed), port.rx_verified.load(Relaxed));
-    let _ = writeln!(out, "tso={} tso_max={} tso_bytes={}", port.tso.load(Relaxed), segments, bytes);
+    let _ = writeln!(out, "tso={} tso_max={} tso_bytes={} bulk={}", port.tso.load(Relaxed), segments, bytes, port.bulk.load(Relaxed));
     let _ = writeln!(out, "txq={} sqs={}", usize::from(port.spread.load(Relaxed)), port.tx_lanes);
     for (i, lane) in port.sent[..port.tx_lanes].iter().enumerate() {
         let _ = writeln!(out, "sq{i}_frames={} sq{i}_bells={} sq{i}_done={}",
             lane.frames.load(Relaxed), lane.bells.load(Relaxed), lane.completions.load(Relaxed));
-        let _ = writeln!(out, "sq{i}_wqes={} sq{i}_tso={} sq{i}_segments={} sq{i}_stalls={}",
-            lane.requests.load(Relaxed), lane.lso.load(Relaxed), lane.segments.load(Relaxed), lane.stalls.load(Relaxed));
+        let _ = writeln!(out, "sq{i}_wqes={} sq{i}_tso={} sq{i}_segments={} sq{i}_stalls={} sq{i}_bulk={}",
+            lane.requests.load(Relaxed), lane.lso.load(Relaxed), lane.segments.load(Relaxed), lane.stalls.load(Relaxed), lane.bulk.load(Relaxed));
     }
     match physical {
         Ok(()) => {

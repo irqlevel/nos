@@ -2051,7 +2051,7 @@ impl Tcp {
     /// instead.
     fn send_segment(&'static self, inner: &mut Inner, flags: u8, data: &[u8], why: Option<TcpWhy>) {
         let mut frames = FrameQueue::new();
-        self.queue_segment(inner, flags, data, why, &mut frames);
+        self.queue_segment(inner, flags, data, &[], why, &mut frames);
         Self::submit_segments(inner, &mut frames);
     }
 
@@ -2062,10 +2062,13 @@ impl Tcp {
         }
     }
 
-    fn queue_segment(&'static self, inner: &mut Inner, flags: u8, data: &[u8], why: Option<TcpWhy>, frames: &mut FrameQueue) {
+    /// Return the number of bytes accepted beyond the first segment.
+    /// Only a new application send offers more than one segment here.
+    fn queue_segment(&'static self, inner: &mut Inner, flags: u8, data: &[u8], tail: &[u8],
+                     why: Option<TcpWhy>, frames: &mut FrameQueue) -> usize {
         let nic = match inner.nic {
             Some(nic) => nic,
-            None => return,
+            None => return 0,
         };
 
         let syn = flags & seg::SYN != 0;
@@ -2105,7 +2108,7 @@ impl Tcp {
         let tcp_len = hdr_len + data.len();
         let frame_len = ETH_HDR_LEN + IP_HDR_LEN + tcp_len;
         if frame_len > MAX_FRAME {
-            return;
+            return 0;
         }
 
         /* A SYN's window is never scaled (RFC 7323 2.2): it says what fits
@@ -2128,7 +2131,7 @@ impl Tcp {
 
         let mut frame = match Frame::alloc_tx(frame_len) {
             Some(frame) => frame,
-            None => return,
+            None => return 0,
         };
         let bytes = frame.data_raw_mut(frame_len);
         /* An ARP update also applies to connections already open. Read
@@ -2197,9 +2200,25 @@ impl Tcp {
             wire::set_be16(&mut bytes[at..], seg::CHECKSUM, sum);
             frame.set_len(frame_len);
         }
+        // Each continuation owns one physically contiguous payload.
+        // On pool pressure publish only the prefix actually built. No
+        // buffer outlives its owner or has to be freed under this lock.
+        let mut more = FrameQueue::new();
+        let mut extra = 0;
+        if !tail.is_empty() && frame.tcp_segment() {
+            for part in tail.chunks(data.len()) {
+                let Some(mut f) = Frame::alloc_tx(part.len()) else { break };
+                f.data_raw_mut(part.len()).copy_from_slice(part);
+                f.set_len(part.len());
+                more.push(f);
+                extra += part.len();
+            }
+            if !more.is_empty() { frame.set_tcp_group(1 + more.len()); }
+        }
         nic.count_tx(&frame);
+        self.tx_segments.fetch_add(1 + more.len(), Ordering::Relaxed);
         frames.push(frame);
-        self.tx_segments.fetch_add(1, Ordering::Relaxed);
+        while let Some(f) = more.pop() { frames.push(f); }
 
         match why {
             Some(why) if trace::on::<TcpSend>() => trace::emit(&TcpSend {
@@ -2232,6 +2251,7 @@ impl Tcp {
             }),
             _ => {}
         }
+        extra
     }
 
     /// An acknowledgement of what has arrived, which consumes no sequence
@@ -4957,25 +4977,62 @@ impl Tcp {
                 .min(inner.peer_mss as usize)
                 .min(window_room);
 
-            // Keep a copy for retransmission. The caller's bytes are
-            // still borrowed here, so the first frame can use them directly.
+            // The first segment passed all ordinary window checks. A
+            // group never consumes a partial window or a recovery credit.
+            // Keep per-packet tracing on the original path.
+            let mss = inner.peer_mss as usize;
+            let mut end = sent + chunk;
+            if chunk == mss && mss >= 256 && inner.recovery == Recovery::None
+                && inner.ooo_len == 0 && inner.dsack.is_none() && !trace::on::<TcpSend>()
+            {
+                if let Some(nic) = inner.nic {
+                    let limit = nic.tcp_bulk().min(crate::frame::MAX_BULK)
+                        .min(BATCH_FRAMES - batch.len()).min(inner.sent.cap() - inner.sent.len);
+                    if limit > 1 {
+                        let space = room.min(window_room).min(limit * mss);
+                        let remaining = data.len() - sent;
+                        // A short final segment is legal only at the end
+                        // of this write. Otherwise reconsider it next turn.
+                        end = sent + if remaining <= space && remaining % mss >= 256 {
+                            remaining
+                        } else {
+                            remaining.min(space) / mss * mss
+                        };
+                    }
+                }
+            }
+
+            // Keep the retransmission copy for every byte, including
+            // continuations, independently of the driver's DMA buffers.
             let time = crate::txdiag::BUILD.begin();
             let payload = &data[sent..sent + chunk];
             let len = inner.send_buf.write(payload);
             debug_assert_eq!(len, chunk);
-            self.queue_segment(&mut inner, seg::ACK_FLAG | seg::PSH, &payload[..len], Some(TcpWhy::New), &mut batch);
+            let extra = self.queue_segment(&mut inner, seg::ACK_FLAG | seg::PSH, &payload[..len],
+                &data[sent + chunk..end], Some(TcpWhy::New), &mut batch);
+            if extra != 0 {
+                let copied = inner.send_buf.write(&data[sent + chunk..sent + chunk + extra]);
+                assert_eq!(copied, extra);
+            }
+            let len = len + extra;
             if let Some(t) = time { t.finish(0, len); }
-            inner.snd_nxt = inner.snd_nxt.wrapping_add(len as u32);
+            // RACK, SACK and partial ACKs still see one end per wire
+            // segment. The first end is the one timed for an RTT.
             let sent_ns = now_ns();
-            let end = inner.snd_nxt;
-            inner.sent.push(end, sent_ns);
+            let mut left = len;
+            while left != 0 {
+                let part = left.min(mss);
+                inner.snd_nxt = inner.snd_nxt.wrapping_add(part as u32);
+                let end = inner.snd_nxt;
+                inner.sent.push(end, sent_ns);
+                if inner.rtt_sent_ns == 0 {
+                    inner.rtt_seq = end;
+                    inner.rtt_sent_ns = sent_ns;
+                }
+                left -= part;
+            }
             if inner.recovery == Recovery::Fast {
                 inner.prr_out = inner.prr_out.saturating_add(len as u32);
-            }
-            /* One segment timed a round trip, from its first sending */
-            if inner.rtt_sent_ns == 0 {
-                inner.rtt_seq = inner.snd_nxt;
-                inner.rtt_sent_ns = sent_ns;
             }
 
             let now = now_ms();
@@ -4989,7 +5046,7 @@ impl Tcp {
                     inner.arm_early(Early::Probe, at, &self.timer);
                 }
             }
-            sent += chunk;
+            sent += len;
             /* Moving again: the next stall is waited for from the start */
             poll = Poll::new();
             if batch.len() >= BATCH_FRAMES {

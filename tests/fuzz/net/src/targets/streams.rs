@@ -186,6 +186,8 @@ pub fn stream(_: &mut Input) {
 }
 
 fn bulk_groups(w: &mut World<Client>, dev: net::Nic) {
+    // With packet tracing, preserve one ordinary frame per trace event.
+    crate::machine::ffi::tp_set_all(true);
     // A stalled lane at half capacity triggers bounded waiting. Keep the
     // new data queued across a change to the checksum setting.
     // The WQE still needs the checksum that the stack promised.
@@ -196,6 +198,7 @@ fn bulk_groups(w: &mut World<Client>, dev: net::Nic) {
         receive(w, 31888, 123, ack, ACK, &[]);
         let conn = TCP.accept(listener, 1).unwrap();
         let before = nic::COMPLETED.load(Ordering::Relaxed);
+        nic::TCP_BULK.store(8, Ordering::Relaxed);
         let pairs = nic::ADJACENT.load(Ordering::Relaxed);
         let status = crate::machine::cmd::run("net tx eth0 wait=on");
         assert!(status.contains("wait=1 capacity=256"), "{status}");
@@ -219,6 +222,76 @@ fn bulk_groups(w: &mut World<Client>, dev: net::Nic) {
         w.pump();
         assert_eq!(nic::COMPLETED.load(Ordering::Relaxed), before + 4);
         assert_eq!(nic::ADJACENT.load(Ordering::Relaxed), pairs + 3);
+        TCP.abort(conn);
+        TCP.close(listener);
+        w.run_for(SEC);
+    }
+    crate::machine::ffi::tp_set_all(false);
+    // Queue four segments with one header. Disable both switches before
+    // draining, ACK into the middle of segment three, then require a
+    // plain retransmission from that exact byte of the retained copy.
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let listener = TCP.listen(&dev, PORT).unwrap();
+        let ack = syn(w, 31889, 123);
+        receive(w, 31889, 123, ack, ACK, &[]);
+        let conn = TCP.accept(listener, 1).unwrap();
+        let data: Vec<_> = (0..4981u32).map(|i| (i ^ (i >> 8)) as u8).collect();
+        let before = w.net.sent.len();
+        nic::stall(0, true);
+        nic::TCP_BULK.store(8, Relaxed);
+        nic::TCP_OFFLOAD.store(true, Relaxed);
+        assert_eq!(TCP.send(conn, &data, 100), data.len() as isize);
+        nic::TCP_OFFLOAD.store(false, Relaxed);
+        nic::TCP_BULK.store(0, Relaxed);
+        nic::stall(0, false);
+        w.pump();
+        assert_eq!(nic::GROUPS.load(Relaxed), 1);
+        for (i, part) in data.chunks(1460).enumerate() {
+            let frame = &w.net.sent[before + i];
+            assert_eq!(netwire::be32(frame, 38), ack.wrapping_add((i * 1460) as u32));
+            assert_eq!(&frame[54..], part);
+        }
+        let offset = 3071;
+        let missing = ack.wrapping_add(offset as u32);
+        receive(w, 31889, 123, missing, ACK, &[]);
+        let next = w.net.sent.len();
+        w.run_for(3 * SEC);
+        let retry = w.net.sent.iter().skip(next).find(|b| b.len() > 54 && netwire::be32(b, 38) == missing)
+            .expect("partial ACK did not retransmit the first missing byte");
+        assert_eq!(&retry[54..], &data[offset..offset + retry.len() - 54]);
+        assert_eq!(nic::GROUPS.load(Relaxed), 1);
+        TCP.abort(conn);
+        TCP.close(listener);
+        w.run_for(SEC);
+    }
+    // With just two free slots, a four-packet request is rejected
+    // intact. A payload must never escape as a separate Ethernet frame.
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let listener = TCP.listen(&dev, PORT).unwrap();
+        let ack = syn(w, 31890, 123);
+        receive(w, 31890, 123, ack, ACK, &[]);
+        let conn = TCP.accept(listener, 1).unwrap();
+        nic::stall(0, true);
+        let mut queued = net::FrameQueue::new();
+        let reply = w.net.sent.last().unwrap();
+        for _ in 0..254 {
+            let mut frame = net::Frame::alloc_tx(reply.len()).unwrap();
+            assert!(frame.fill(reply));
+            queued.push(frame);
+        }
+        assert_eq!(dev.submit_tx(queued), 254);
+        nic::TCP_BULK.store(8, Relaxed);
+        nic::TCP_OFFLOAD.store(true, Relaxed);
+        assert_eq!(TCP.send(conn, &[7; 4981], 100), 4981);
+        let status = crate::machine::cmd::run("net tx eth0");
+        assert!(status.contains("q0_depth=254 ") && status.contains("q0_drop=4 "), "{status}");
+        nic::TCP_OFFLOAD.store(false, Relaxed);
+        nic::TCP_BULK.store(0, Relaxed);
+        nic::stall(0, false);
+        w.pump();
+        assert_eq!(nic::GROUPS.load(Relaxed), 1);
         TCP.abort(conn);
         TCP.close(listener);
         w.run_for(SEC);
