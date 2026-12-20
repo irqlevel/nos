@@ -1019,6 +1019,15 @@ pub fn tcp(r: &mut Input) {
     let mut lan = Lan::new();
     lan.add(NEAR_IP, NEAR_MAC);
     let choices = r.u64() | 1;
+    // Keep the same input sequence for the simulated links. Some
+    // machines coalesce and others retain the original receive path.
+    if choices & (1 << 60) != 0 { crate::machine::cmd::run("net gro eth0 flows=on"); }
+    match (choices >> 56) & 3 {
+        1 => { crate::machine::cmd::run("net gro eth0 pair"); }
+        2 => { crate::machine::cmd::run("net gro eth0 8"); }
+        3 => { crate::machine::cmd::run("net gro eth0 64"); }
+        _ => {}
+    }
     let mut w = World::new(link, Wire { lan, tcp: Tcp::new(peer_ip, peer_mac), seen: Vec::new(), machine_loss,
                                         choices, allow: None, admitted: Vec::new() });
     w.net.expect.ips = vec![ETH0_IP];

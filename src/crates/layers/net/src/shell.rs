@@ -35,7 +35,16 @@ fn parse_ip(text: &str) -> Option<u32> {
 
 pub fn net(args: &str, out: &mut Output) {
     let mut words = args.split_whitespace();
-    if words.next() == Some("tx") {
+    let op = words.next();
+    if op == Some("gro") {
+        let dev = words.next().and_then(|name| DEVICES.find(name.as_bytes()));
+        match (dev, words.next(), words.next()) {
+            (Some(d), mode, None) => d.gro.status(mode, out),
+            _ => { let _ = writeln!(out, "usage: net gro <nic> [off|pair|8|16|32|64|flows=on|flows=off]"); }
+        }
+        return;
+    }
+    if op == Some("tx") {
         let dev = words.next().and_then(|name| DEVICES.find(name.as_bytes()));
         match (dev, words.next(), words.next()) {
             (Some(d), None, None) => d.tx_status(None, out),
@@ -471,7 +480,7 @@ pub fn dhcp(args: &str, out: &mut Output) {
 
 pub fn register_all() {
     let commands: &[(&str, &str, fn(&str, &mut Output))] = &[
-        ("net", "net [lanes|tx <nic> [wait=on|wait=off]] - network devices and queues", net),
+        ("net", "net [lanes|tx <nic> [wait=on|wait=off]|gro <nic> [off|pair|8|16|32|64|flows=on|flows=off]] - network devices and queues", net),
         ("netpool", "netpool [bench] - recycled net frame pool state, or what taking a frame costs", netpool),
         ("arp", "arp - show ARP table", arp),
         ("nat", "nat [allow|deny <a.b.c.d[/n]>] - NAT state, where guests are kept from, counters and mappings", crate::nat::shell),

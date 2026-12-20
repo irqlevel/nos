@@ -527,6 +527,7 @@ pub struct Device {
     tx_lane_count: AtomicUsize,
     tx_load: [TxLoad; TX_LANES],
     tx_wait: AtomicBool,
+    pub(crate) gro: crate::tcp::gro::Gro,
     tx_spread: Once<&'static AtomicBool>,
 
     rx: [IrqSpinLock<FrameQueue>; RX_LANES],
@@ -580,6 +581,7 @@ impl Device {
             tx_lane_count: AtomicUsize::new(0),
             tx_load: [const { TxLoad::new() }; TX_LANES],
             tx_wait: AtomicBool::new(false),
+            gro: crate::tcp::gro::Gro::new(),
             tx_spread: Once::new(),
             rx: [const { IrqSpinLock::new(FrameQueue::new()) }; RX_LANES],
             rx_waiting: [const { AtomicUsize::new(0) }; RX_LANES],
@@ -1083,6 +1085,7 @@ impl Device {
 
         let mut seen = 0;
         let mut seen_bytes = 0;
+        let interval = self.gro.interval();
         let limit = crate::tcp::rx_limit();
         while let Some(frame) = batch.pop() {
             seen += 1;
@@ -1091,18 +1094,14 @@ impl Device {
             // can consume a packet or forward it, so it always goes through
             // ordinary dispatch. Never hold a TCP lock across a callback.
             if limit > 1 && !batch.is_empty() && self.local_tcp(frame.bytes()) {
-                let mut frames = [const { None }; crate::tcp::RX_GROUP];
-                frames[0] = Some(frame);
-                let mut count = 1;
-                while count < limit && batch.peek_bytes().is_some_and(|p| self.local_tcp(p)) {
-                    let next = batch.pop().expect("peeked RX packet");
-                    seen += 1;
-                    seen_bytes += next.len();
-                    frames[count] = Some(next);
-                    count += 1;
-                }
+                let (count, extra) = if interval == 0 {
+                    self.tcp_batch::<{ crate::tcp::RX_GROUP }>(frame, &mut batch, 0)
+                } else {
+                    self.tcp_batch::<{ crate::tcp::gro::MAX_FRAMES }>(frame, &mut batch, interval)
+                };
+                seen += count - 1;
+                seen_bytes += extra;
                 counters.tcp.add(count);
-                crate::tcp::TCP.process_group(&self.as_nic(), &frames[..count]);
                 continue;
             }
             self.dispatch_one(counters, &frame, listeners, rx);
@@ -1127,6 +1126,21 @@ impl Device {
         if count != 0 {
             self.listener_in_flight.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+
+    fn tcp_batch<const N: usize>(&'static self, first: Frame, batch: &mut FrameQueue, interval: usize) -> (usize, usize) {
+        let mut frames = [const { None }; N];
+        frames[0] = Some(first);
+        let mut count = 1;
+        let mut extra = 0;
+        while count < N && batch.peek_bytes().is_some_and(|p| self.local_tcp(p)) {
+            let next = batch.pop().expect("peeked RX packet");
+            extra += next.len();
+            frames[count] = Some(next);
+            count += 1;
+        }
+        crate::tcp::TCP.process_group::<N>(&self.as_nic(), &frames[..count], interval);
+        (count, extra)
     }
 
     fn local_tcp(&self, data: &[u8]) -> bool {

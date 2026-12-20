@@ -86,6 +86,9 @@ def main():
     ap.add_argument("--window", type=int, default=4, help="megabyte messages in flight at once")
     ap.add_argument("--runs", type=int, default=2, help="runs a scenario")
     ap.add_argument("--only", help="the one scenario to run")
+    ap.add_argument("--flows", action="store_true", help="enable grouping of two TCP flows with --gro")
+    ap.add_argument("--gro", choices=["off", "pair", "8", "16", "32", "64"],
+                    help="set the TCP coalescing mode on eth0 in both guests")
     ap.add_argument("--iso", default=os.path.join(ROOT, "nos-test.iso"))
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--path", action="store_true", help="where frames went missing: NICs and hub, both ways")
@@ -97,6 +100,8 @@ def main():
     ap.add_argument("--top", metavar="MS", type=int, help="b's `top MS` while the ping runs, from 100 ms into it: "
                     "what the echoing host's CPUs were busy with")
     args = ap.parse_args()
+    if args.flows and args.gro in (None, "off"):
+        ap.error("--flows requires an enabled --gro mode")
     accel = it.accel_of(args.arch)
     tmp = tempfile.mkdtemp(prefix="nos-tcploss-")
     print("tcp-loss-bench: %s, %s, %d MB a run, %d runs a scenario" % (args.arch, accel, args.mb, args.runs),
@@ -120,6 +125,13 @@ def main():
         it.wait_for(lambda: 0 in hub.acked and 1 in hub.acked, 60)
         time.sleep(1)
         a, b = it.Shell(hub.shell(0), timeout=600), it.Shell(hub.shell(1), timeout=600)
+        if args.gro:
+            interval = {"off": "0", "pair": "2"}.get(args.gro, args.gro)
+            for sh in (a, b):
+                if args.flows and "gro_flows=1" not in sh.run("net gro eth0 flows=on"):
+                    sys.exit("tcp-loss-bench: cannot enable flow grouping")
+                if f"gro={interval} " not in sh.run("net gro eth0 " + args.gro):
+                    sys.exit("tcp-loss-bench: cannot set GRO")
         results = []
         for name, loss, delay, jitter in SCENARIOS:
             if args.only and name != args.only:
@@ -193,6 +205,9 @@ def main():
                             " ".join("%s=%d" % (k, v - mix[src][k]) for k, v in hub.ports[src].segments.items())),
                             flush=True)
             hub.impair(0, 1)
+        if args.gro:
+            for host, sh in (("a", a), ("b", b)):
+                print(f"{host} {sh.run('net gro eth0').strip()}")
         print("tcp-loss-bench: summary (median of runs)")
         for name, *_ in SCENARIOS:
             got = sorted(x[1] for x in results if x[0] == name)

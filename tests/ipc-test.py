@@ -342,6 +342,8 @@ def main():
 
         # One-way raw TCP finishes only after the receiving kernel
         # validates the last byte and sends a confirmation.
+        check("GRO flow grouping enabled", "gro_flows=1" in b.run("net gro eth0 flows=on"))
+        check("GRO enabled on receiving NIC", "gro=16 " in b.run("net gro eth0 16"))
         t, box = in_thread(lambda: b.run("tlsbench raw oneway pattern listen mb=1 nic=eth0 port=39242"))
         time.sleep(1)
         client = a.run("tlsbench raw oneway pattern connect=%s mb=1 nic=eth0 port=39242 start_ms=1" % ip(1))
@@ -349,6 +351,9 @@ def main():
         check("one-way raw TCP confirmed by the receiver",
               "client confirmed 1 MB one way" in client and "server verified 1 MB one way" in box["r"],
               client + "\n" + box["r"])
+
+        check("GRO flow grouping disabled", "gro_flows=0" in b.run("net gro eth0 flows=off"))
+        check("GRO disabled on receiving NIC", "gro=0 " in b.run("net gro eth0 off"))
 
         # -- bounces --
         r = ping(a, "nobody@b", "count=3")

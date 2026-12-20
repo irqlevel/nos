@@ -182,6 +182,8 @@ pub fn stream(_: &mut Input) {
     TCP.close(listener);
     w.run_for(SEC);
     bulk_groups(&mut w, dev);
+    gro_groups(&mut w, dev);
+    mixed_groups(&mut w, dev);
     super::audit();
 }
 
@@ -370,6 +372,212 @@ fn bulk_groups(w: &mut World<Client>, dev: net::Nic) {
         }
         w.run_for(SEC);
     }
+    TCP.close(listener);
+    w.run_for(SEC);
+}
+
+
+/// Validate stream contents and the ACK sequence independently of GRO
+/// statistics. None of these receives can wait for a future harvest.
+fn gro_groups(w: &mut World<Client>, dev: net::Nic) {
+    use crate::machine::cmd;
+    let port = 31971;
+    let mut seq = u32::MAX - 513;
+    let listener = TCP.listen_with(&dev, PORT, 1, net::tcp::Buffers::Bulk).unwrap();
+    let ack = syn(w, port, seq);
+    receive(w, port, seq, ack, ACK, &[]);
+    let conn = TCP.accept(listener, 1).unwrap();
+    w.pump();
+
+    let inject = |w: &mut World<Client>, at, data: &[u8], window, sum| {
+        let bytes = frames::tcp(IP, ETH0_IP, port, PORT, at, ack, ACK | seg::PSH, window, &[], data, sum);
+        w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &bytes));
+    };
+    let read = |expected: &[u8]| {
+        let mut got = vec![0; expected.len()];
+        let mut at = 0;
+        while at < got.len() {
+            let n = TCP.recv(conn, &mut got[at..], 1);
+            assert!(n > 0);
+            at += n as usize;
+        }
+        assert_eq!(got, expected);
+    };
+    assert!(cmd::run("net gro eth0").contains("gro=0 "));
+    assert!(cmd::run("net gro eth0 65").contains("usage:"));
+    for (mode, count, size, interval) in [
+        ("pair", 17, 1301, 2), ("8", 19, 1460, 8), ("16", 33, 1000, 16),
+        ("32", 64, 1000, 32), ("64", 64, 1000, 64),
+    ] {
+        let status = cmd::run(&format!("net gro eth0 {mode}"));
+        assert!(status.contains(&format!("gro={interval} ")), "{status}");
+        let mut wanted = Vec::new();
+        let mut acks = Vec::new();
+        let before = w.net.sent.len();
+        for i in 0..count {
+            let data = vec![i as u8; size];
+            inject(w, seq, &data, 65535, Sum::Right);
+            wanted.extend_from_slice(&data);
+            seq = seq.wrapping_add(size as u32);
+            if (i + 1) % interval == 0 || i + 1 == count { acks.push(seq); }
+        }
+        w.pump();
+        let sent: Vec<_> = w.net.sent[before..].iter().map(|b| seg::ack(ipv4_parts(b).unwrap().l4)).collect();
+        assert_eq!(sent, acks, "mode {mode}");
+        read(&wanted);
+    }
+
+    // A 64-frame harvest of full segments crosses the IPv4 size
+    // limit, and later the receive ring wraps. Each needs two ACKs.
+    for _ in 0..6 {
+        let before = w.net.sent.len();
+        let mut wanted = Vec::new();
+        for i in 0..64 {
+            let data = [i; 1460];
+            inject(w, seq, &data, 65535, Sum::Right);
+            wanted.extend_from_slice(&data);
+            seq = seq.wrapping_add(1460);
+        }
+        w.pump();
+        assert_eq!(w.net.sent.len() - before, 2);
+        assert_eq!(seg::ack(ipv4_parts(w.net.sent.last().unwrap()).unwrap().l4), seq);
+        read(&wanted);
+    }
+    let status = cmd::run("net gro eth0");
+    assert!(status.contains("gro_max=64240"), "{status}");
+
+    // A changed window and a checksum failure each end a run. Reuse
+    // the missing sequence number with the right byte.
+    let before = w.net.sent.len();
+    for (i, data, window, sum) in [(0, b'a', 50, Sum::Right), (1, b'b', 50, Sum::Right),
+        (2, b'c', 51, Sum::Right), (3, b'd', 51, Sum::Right), (4, b'x', 51, Sum::Wrong),
+        (4, b'e', 51, Sum::Right), (5, b'f', 51, Sum::Right)]
+    {
+        inject(w, seq.wrapping_add(i), &[data], window, sum);
+    }
+    w.pump();
+    let ends: Vec<_> = w.net.sent[before..].iter()
+        .map(|b| seg::ack(ipv4_parts(b).unwrap().l4).wrapping_sub(seq)).collect();
+    assert_eq!(ends, [2, 4, 6]);
+    read(b"abcdef");
+    seq = seq.wrapping_add(6);
+
+    // Do not merge over a gap, duplicate or pending FIN.
+    let before = w.net.sent.len();
+    for i in [0, 1, 3, 3, 2, 4, 5] {
+        inject(w, seq.wrapping_add(i), &[i as u8], 51, Sum::Right);
+    }
+    w.pump();
+    let ends: Vec<_> = w.net.sent[before..].iter()
+        .map(|b| seg::ack(ipv4_parts(b).unwrap().l4).wrapping_sub(seq)).collect();
+    assert_eq!(ends, [2, 2, 2, 4, 5, 6]);
+    read(&[0, 1, 2, 3, 4, 5]);
+    seq = seq.wrapping_add(6);
+    receive(w, port, seq.wrapping_add(2), ack, FIN, &[]);
+    inject(w, seq, b"a", 51, Sum::Right);
+    inject(w, seq.wrapping_add(1), b"b", 51, Sum::Right);
+    w.pump();
+    read(b"ab");
+    assert_eq!(state(conn), State::CloseWait);
+    TCP.abort(conn);
+    TCP.close(listener);
+    w.run_for(SEC);
+    // Fill an ordinary unscaled window exactly and send beyond it.
+    // The byte at the right edge cannot enter the stream until the
+    // application reads, advertises new credit and the peer retries.
+    let listener = TCP.listen(&dev, PORT).unwrap();
+    let start = 1234;
+    let ack = syn(w, port, start);
+    receive(w, port, start, ack, ACK, &[]);
+    let conn = TCP.accept(listener, 1).unwrap();
+    w.pump();
+    let before = w.net.sent.len();
+    let credit = TCP.snapshot(TCP.slot_index(conn).unwrap()).unwrap().recv_size;
+    assert_eq!(credit, 8192);
+    for i in 0..9 {
+        let bytes = frames::tcp(IP, ETH0_IP, port, PORT, start + i * 1024, ack, ACK, 65535,
+            &[], &[7; 1024], Sum::Right);
+        w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &bytes));
+    }
+    w.pump();
+    let edge = start + credit as u32;
+    let first = ipv4_parts(&w.net.sent[before]).unwrap().l4;
+    assert_eq!((seg::ack(first), seg::window(first)), (edge, 0));
+    let mut buffer = vec![0; credit+1];
+    assert_eq!(TCP.recv(conn, &mut buffer, 1), credit as isize);
+    assert!(buffer[..credit].iter().all(|&b| b == 7));
+    receive(w, port, edge, ack, ACK, b"z");
+    assert_eq!(TCP.recv(conn, &mut buffer, 1), 1);
+    assert_eq!(buffer[0], b'z');
+    TCP.abort(conn);
+    TCP.close(listener);
+    w.run_for(SEC);
+    assert!(cmd::run("net gro eth0 off").contains("gro=0 "));
+}
+
+fn mixed_groups(w: &mut World<Client>, dev: net::Nic) {
+    use crate::machine::cmd;
+    let listener = TCP.listen_with(&dev, PORT, 1, net::tcp::Buffers::Bulk).unwrap();
+    let mut flows = Vec::new();
+    for port in 31972..31975 {
+        let start = u32::MAX - u32::from(port) + 31000;
+        let ack = syn(w, port, start);
+        receive(w, port, start, ack, ACK, &[]);
+        flows.push((TCP.accept(listener, 1).unwrap(), port, start, ack));
+    }
+    assert!(cmd::run("net gro eth0 64").contains("gro_flows=0"));
+    assert!(cmd::run("net gro eth0 flows=on").contains("gro_flows=1"));
+    w.pump();
+
+    // Exercise every possible boundary and both stream orders in a
+    // harvest. The expected bytes identify both the flow and offset.
+    let mut merged = 0;
+    for n in 3..=64usize {
+        let before = w.net.sent.len();
+        let mut want = [Vec::new(), Vec::new(), Vec::new()];
+        for i in 0..n {
+            let which = (i + n) % 2;
+            let (_, port, seq, ack) = &mut flows[which];
+            let data = [which as u8, i as u8, n as u8, (*seq >> 8) as u8];
+            let b = frames::tcp(IP, ETH0_IP, *port, PORT, *seq, *ack, ACK, 65535, &[], &data, Sum::Right);
+            w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &b));
+            want[which].extend_from_slice(&data);
+            *seq = seq.wrapping_add(data.len() as u32);
+        }
+        w.pump();
+        merged += 1;
+        assert_eq!(w.net.sent.len() - before, 2, "harvest {n}");
+        for (i, &(c, port, end, _)) in flows.iter().take(2).enumerate() {
+            let mut buf = vec![0; want[i].len()];
+            assert_eq!(TCP.recv(c, &mut buf, 1), buf.len() as isize);
+            assert_eq!(buf, want[i]);
+            assert!(w.net.sent[before..].iter().any(|frame| {
+                let b = ipv4_parts(frame).unwrap().l4;
+                seg::dst_port(b) == port && seg::ack(b) == end
+            }));
+        }
+    }
+
+    // Reject a third stream, a changed advertisement and an invalid
+    // packet without moving any packet from the original schedule.
+    for case in 0..3 {
+        let before = w.net.sent.len();
+        for (i, which) in [0, 1, 0, if case == 0 { 2 } else { 1 }].into_iter().enumerate() {
+            let (_, port, seq, ack) = &mut flows[which];
+            let corrupt = case == 2 && i == 3;
+            let sum = if corrupt { Sum::Wrong } else { Sum::Right };
+            let wnd = if case == 1 && i == 2 { 99 } else { 65535 };
+            let b = frames::tcp(IP, ETH0_IP, *port, PORT, *seq, *ack, ACK, wnd, &[], &[1], sum);
+            w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &b));
+            if !corrupt { *seq = seq.wrapping_add(1); }
+        }
+        w.pump();
+        assert_eq!(w.net.sent.len() - before, if case == 2 { 3 } else { 4 });
+    }
+    assert!(cmd::run("net gro eth0").contains(&format!("gro_mixed={merged}")));
+    assert!(cmd::run("net gro eth0 flows=off").contains("gro_flows=0"));
+    assert!(cmd::run("net gro eth0 off").contains("gro=0 "));
+    for (c, ..) in flows { TCP.abort(c); }
     TCP.close(listener);
     w.run_for(SEC);
 }

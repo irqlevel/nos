@@ -828,6 +828,24 @@ after all of it the connection table has to be back where it started,
 because a leak of one slot per connection is invisible until the
 sixty-fourth.
 
+The `tcp_stream` host test also checks the cumulative ACK sequence,
+receive-window exhaustion and reopening, stream and ring wraps,
+changed peer windows, checksum rejection, reordering and FIN during
+receive coalescing. The same test validates interleaved streams over harvests of 3 through
+64 frames, including a third flow and invalid packets as barriers.
+The TCP model exercises different ACK intervals and flow grouping.
+`ipc-test.py` enables GRO during a one-way patterned transfer.
+Use `python3 tests/tcp-loss-bench.py --gro 64 --flows` to exercise the longest
+interval with loss and reordering in two guests and print both GRO counters.
+
+On a private mlx5 link, compare `net gro eth1 off`, `pair` and the
+numeric intervals with one then two connections. Keep RSS and TX
+spreading disabled for a single queue. Check both receivers' patterned
+payloads before measuring speed with the ordinary payload. Compare
+per-SQ frame and doorbell counts at the receiver, both sides' TCP
+retransmissions, and RQ shortages. Check for idle queues and restore
+`net gro eth1 off` on both hosts before changing any other settings.
+
 ### `api-test.py` -- the host API, end to end
 
 The host API is the one module everything managing the machine goes through,

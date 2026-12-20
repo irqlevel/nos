@@ -161,6 +161,44 @@ reserve. Both controls start enabled. `tcpstat batch=off` disables grouping
 and `tcpstat local=off` bypasses the reserve on subsequent allocations.
 Use `batch=on` and `local=on` separately to restore the defaults.
 
+### TCP receive coalescing
+
+`net gro <nic>` shows one interface's cumulative GRO counters. The
+default is `off`. With `tcpstat batch=on`, the device can hand up to
+64 adjacent frames to TCP. The maximum combined payload of each run
+is 65,495 bytes, allowing for IPv4 and TCP headers. The stack verifies
+each segment before combining in-order payloads on an established
+connection with no outstanding sends. It checks the advertised receive
+edge, space, sequence, flags, ACK and peer window before writing into the
+receive ring. Gaps, duplicates, pending FINs, options, quick ACKs,
+recovery, invalid packets and per-packet tracing interrupt aggregation.
+No unacknowledged run is kept between harvests.
+
+Use `net gro eth1 pair` to preserve an ACK every two segments while
+submitting replies in one batch. The numeric modes are experiments for
+isolated links. Their larger intervals can delay congestion feedback and
+depart from the ACK frequency recommended in
+[RFC 5681 section 4.2](https://www.rfc-editor.org/rfc/rfc5681#section-4.2).
+A short run is acknowledged at its end. Offload on the peer is optional.
+`tcpstat batch=off` bypasses grouping on every interface and retains
+the configured GRO modes. Use `net gro eth1 off` to disable a mode.
+
+With `net gro eth1 flows=on`, a harvest containing exactly two interleaved
+streams of plain contiguous data can be partitioned before coalescing.
+The partition preserves the order of bytes within each stream. A third
+tuple, a bad packet, an option or control packet, a sequence gap or a
+different advertised window in either stream leaves the whole harvest
+in arrival order. Only the current harvest is considered. `gro_mixed`
+counts partitions and `gro_flows` reports the switch. It starts disabled,
+and is effective only with a nonzero interval. Use `net gro eth1 flows=off`
+to reset the switch separately from the ACK interval.
+
+Compare deltas of `gro_runs`, `gro_segments`, `gro_bytes` and `gro_acks`
+(replies built inside these runs). `gro_max` is the largest payload
+seen since boot. `paired_ack` in `tcpstat rx` counts only the original
+eight-frame path. Compare actual reverse packet and doorbell counts
+at the interface, including ordinary ACKs outside coalesced runs.
+
 ### Following a TCP receiver
 
 Each connection records the logical CPU that handled its handshake and

@@ -115,6 +115,7 @@
 //!   a guess in as one of 8 KiB.
 
 mod local;
+pub(crate) mod gro;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -3966,6 +3967,7 @@ pub(crate) fn rx_stats(args: &str, out: &mut kcore::cmd::Output) {
 
 #[derive(Clone, Copy)]
 struct Input<'a> {
+    gro_header: bool,
     local_ip: u32,
     remote_ip: u32,
     local_port: u16,
@@ -4008,27 +4010,30 @@ impl Tcp {
     /// A frame the receive path says carries TCP.
     pub fn process(&'static self, nic: &Nic, frame: &[u8]) {
         if let Some(first) = self.decode(frame, false) {
-            self.input(nic, first, &[]);
+            self.input(nic, first, &[], 0);
         }
     }
 
     pub(crate) fn process_frame(&'static self, nic: &Nic, frame: &Frame) {
         if let Some(first) = self.decode(frame.bytes(), frame.tcp_verified()) {
-            self.input(nic, first, &[]);
+            self.input(nic, first, &[], 0);
         }
     }
 
     // A group belongs to one device and one lane. Verify every checksum
     // before acquiring a connection lock. A rejected packet ends a run.
-    pub(crate) fn process_group(&'static self, nic: &Nic, group: &[Option<Frame>]) {
-        let mut packets = [None; RX_GROUP];
+    pub(crate) fn process_group<const N: usize>(&'static self, nic: &Nic, group: &[Option<Frame>], interval: usize) {
+        let mut packets = [None; N];
         for (packet, frame) in packets.iter_mut().zip(group) {
             let frame = frame.as_ref().expect("TCP group member");
             *packet = self.decode(frame.bytes(), frame.tcp_verified());
         }
+        if interval != 0 {
+            nic.gro.group_flows(&mut packets[..group.len()]);
+        }
         let mut remaining = &packets[..group.len()];
         while let Some((&head, tail)) = remaining.split_first() {
-            let n = head.map_or(1, |first| self.input(nic, first, tail));
+            let n = head.map_or(1, |first| self.input(nic, first, tail, interval));
             remaining = &remaining[n..];
         }
     }
@@ -4094,11 +4099,13 @@ impl Tcp {
             return None;
         }
 
-        Some(Input { local_ip, local_port, remote_ip, remote_port, peer_mac, segment, payload })
+        // Keep IP options, ECN and reserved TCP bits on the per-packet path.
+        let gro_header = ip_len == IP_HDR_LEN && packet[1] == 0 && segment[12] == 0x50;
+        Some(Input { local_ip, local_port, remote_ip, remote_port, peer_mac, segment, payload, gro_header })
     }
 
-    fn input(&'static self, nic: &Nic, first: Input<'_>, tail: &[Option<Input<'_>>]) -> usize {
-        let Input { local_ip, local_port, remote_ip, remote_port, peer_mac, segment, payload } = first;
+    fn input(&'static self, nic: &Nic, first: Input<'_>, tail: &[Option<Input<'_>>], interval: usize) -> usize {
+        let Input { local_ip, local_port, remote_ip, remote_port, peer_mac, segment, payload, .. } = first;
         let flags = seg::flags(segment);
         let pool = self.pool.lock();
         if let Some(index) = pool.lookup(local_ip, local_port, remote_ip, remote_port, nic) {
@@ -4124,57 +4131,64 @@ impl Tcp {
                 return 1;
             }
 
-            let more = if inner.state == State::Established && first.plain()
-                && inner.quick_ack == 0 && inner.recovery == Recovery::None
-            {
-                tail.iter().take_while(|item| item.is_some_and(|p| p.follows(&first))).count()
-            } else {
-                0
-            };
             let old_used = inner.recv_buf.used();
-            let mut paired = 0u64;
-            let mut owed = false;
+            let merged = self.receive_gro(&mut inner, first, tail, &nic.gro, interval);
             let mut report = Event::None;
-            let mut accepted = false;
-            let mut packet = first;
-            for i in 0..=more {
-                let next = if i < more { tail[i] } else { None };
-                let defer = !owed && next.is_some_and(|p| packet.pair(&p, &inner));
-                paired += u64::from(defer);
-                owed = defer;
-                let Input { segment, payload, .. } = packet;
-                /* The receiver as the segment finds it, for its record */
-                let before = trace::on::<TcpRecv>().then(|| {
-                    let owed = inner.rcv_adv.wrapping_sub(inner.rcv_nxt);
-                    (inner.rcv_nxt, inner.recv_buf.free() as u32, if (owed as i32) > 0 { owed } else { 0 })
-                });
-                let (event, verdict) = self.handle(conn, &mut inner, segment, payload, defer);
-                accepted |= matches!(verdict, TcpVerdict::Taken);
-                if let Some((rcv_nxt, free, owed)) = before {
-                    let mut blocks = [(0u32, 0u32); seg::MAX_SACK_BLOCKS];
-                    trace::emit(&TcpRecv {
-                        seq: seg::seq(segment),
-                        ack: seg::ack(segment),
-                        rcv_nxt,
-                        free,
-                        owed,
-                        lport: local_port,
-                        rport: remote_port,
-                        len: payload.len() as u16,
-                        wnd: seg::window(segment),
-                        slot: inner.slot,
-                        flags: seg::flags(segment),
-                        verdict: verdict as u8,
-                        sacks: seg::sack_blocks(segment, &mut blocks) as u8,
+            let mut accepted = merged != 0;
+            let mut paired = 0u64;
+            let count = if merged != 0 {
+                merged
+            } else {
+                // Cap ordinary processing even in a large GRO harvest.
+                let more = if inner.state == State::Established && first.plain()
+                    && inner.quick_ack == 0 && inner.recovery == Recovery::None
+                {
+                    tail.iter().take(RX_GROUP - 1).take_while(|item| item.is_some_and(|p| p.follows(&first))).count()
+                } else {
+                    0
+                };
+                let mut owed = false;
+                let mut packet = first;
+                for i in 0..=more {
+                    let next = if i < more { tail[i] } else { None };
+                    let defer = !owed && next.is_some_and(|p| packet.pair(&p, &inner));
+                    paired += u64::from(defer);
+                    owed = defer;
+                    let Input { segment, payload, .. } = packet;
+                    /* The receiver as the segment finds it, for its record */
+                    let before = trace::on::<TcpRecv>().then(|| {
+                        let owed = inner.rcv_adv.wrapping_sub(inner.rcv_nxt);
+                        (inner.rcv_nxt, inner.recv_buf.free() as u32, if (owed as i32) > 0 { owed } else { 0 })
                     });
+                    let (event, verdict) = self.handle(conn, &mut inner, segment, payload, defer);
+                    accepted |= matches!(verdict, TcpVerdict::Taken);
+                    if let Some((rcv_nxt, free, owed)) = before {
+                        let mut blocks = [(0u32, 0u32); seg::MAX_SACK_BLOCKS];
+                        trace::emit(&TcpRecv {
+                            seq: seg::seq(segment),
+                            ack: seg::ack(segment),
+                            rcv_nxt,
+                            free,
+                            owed,
+                            lport: local_port,
+                            rport: remote_port,
+                            len: payload.len() as u16,
+                            wnd: seg::window(segment),
+                            slot: inner.slot,
+                            flags: seg::flags(segment),
+                            verdict: verdict as u8,
+                            sacks: seg::sack_blocks(segment, &mut blocks) as u8,
+                        });
+                    }
+                    if i == 0 {
+                        report = event;
+                    }
+                    if let Some(p) = next {
+                        packet = p;
+                    }
                 }
-                if i == 0 {
-                    report = event;
-                }
-                if let Some(p) = next {
-                    packet = p;
-                }
-            }
+                more + 1
+            };
             // The input lane can run elsewhere than the device poller.
             // Sample here under Inner, once at open and every 64 groups.
             if accepted && matches!(inner.state, State::Established | State::CloseWait) {
@@ -4199,12 +4213,12 @@ impl Tcp {
                 RX_NOTIFIED.fetch_add(1, Ordering::Relaxed);
             }
             conn.room();
-            RX_TAKEN.fetch_add((more + 1) as u64, Ordering::Relaxed);
+            RX_TAKEN.fetch_add(count as u64, Ordering::Relaxed);
             if paired != 0 {
                 RX_DEFERRED.fetch_add(paired, Ordering::Relaxed);
             }
             self.trace_event(report, local_port, remote_port, peer_mss, receive);
-            return more + 1;
+            return count;
         }
 
         /* For a port listened on by a listener that does not answer this
