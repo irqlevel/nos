@@ -2190,7 +2190,7 @@ impl Tcp {
         if data.len() >= 256 && hdr_len == seg::HDR_LEN && nic.tcp_tx_checksum() {
             wire::set_be16(&mut bytes[at..], seg::CHECKSUM, 0);
             frame.set_len(frame_len);
-            frame.request_tcp_checksum();
+            frame.request_tcp_checksum(matches!(why, Some(TcpWhy::New)));
         } else {
             let sum = seg::checksum(inner.local_ip, inner.remote_ip,
                 &bytes[at..at + tcp_len]);
@@ -4852,10 +4852,33 @@ impl Tcp {
             inner
         };
         let mut inner = lock();
+        let mut retries = 0;
         while sent < data.len() {
             if !matches!(inner.state, State::Established | State::CloseWait) {
                 Self::submit_segments(&inner, &mut batch);
                 return if sent > 0 { sent as isize } else { -1 };
+            }
+
+            // Check before advancing sequence state for a new batch.
+            // A finite retry budget keeps a stalled driver from making
+            // this wait unbounded. Recheck connection state after each
+            // pause and fall back to ordinary TCP loss recovery.
+            if batch.is_empty() {
+                if let Some(nic) = inner.nic {
+                    if let Some(lane) = nic.busy_tcp_lane(inner.local_ip, inner.remote_ip,
+                                                           inner.local_port, inner.remote_port) {
+                        if retries < 3 {
+                            drop(inner);
+                            nic.ease_tx(lane, retries);
+                            if deadline != 0 && now_ms() >= deadline { return sent as isize; }
+                            retries += 1;
+                            inner = lock();
+                            continue;
+                        }
+                        nic.tx_exhausted(lane);
+                    }
+                }
+                retries = 0;
             }
 
             let room = inner.send_buf.free();

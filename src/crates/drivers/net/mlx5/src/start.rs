@@ -34,6 +34,7 @@ pub(super) fn open(dev: PciDevice, slot: usize, rss: bool, multi_tx: bool, deep:
         spread: AtomicBool::new(false),
         sent: Default::default(),
         rx_node: events.diag.cq_node,
+        tso: Default::default(),
         tx_checksum: AtomicBool::new(false),
         rx_checksum: AtomicBool::new(false),
         tx_offloaded: Default::default(),

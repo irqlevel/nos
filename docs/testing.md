@@ -1344,6 +1344,38 @@ in either mode. Compare the TX and TCP lock wait samples and the frames
 per doorbell. After quiescence every SQ's posted and completed frame
 counts should agree. Restore `txq=off` and `tcpstat tx=off`.
 
+For TX saturation, compare `net tx eth1 wait=off` and `wait=on` on
+the private interface. A submission that would overflow a software queue
+first asks the driver to make room. Per lane, `qN_retry` counts those
+attempts, `qN_recovered` counts those that freed at least one slot and
+`qN_drop` counts tail frames discarded when that lane blocked submission.
+Depth and peak sample the backlog after a driver pass. With waiting enabled,
+a TCP application facing at least 128 queued frames on its own lane polls
+the driver outside the connection lock. It can yield twice and request
+one 125 microsecond sleep before continuing. Compare `qN_wait` (attempts)
+and `qN_exhausted` (batches still blocked) with retries and throughput.
+Return to `wait=off` after the comparison.
+
+The `tcp_stream` network model stalls the NIC with 128 frames queued.
+It checks that the application resumes after three attempts and that
+the mlx5 header checks accept all adjacent pairs in a four-segment
+write, including its short tail, across a change to the checksum setting.
+The host gate also runs the driver's send and completion loop with a
+memory-backed SQ and simulated CQEs. It checks WQE and counter wraps,
+a queue with room for just two blocks, a retransmission between runs,
+and retention of outstanding buffers on an unexpected CQE. On hardware,
+start with `csum=tx` and software receive checksums. Compare `tso=off`,
+`tso=2`, then `tso=on` on the private port. First verify a `tlsbench raw
+oneway pattern` transfer at each setting. Only contiguous new TCP data
+with matching headers can share one request. The stack still constructs
+and tracks individual segments. Check for checksum errors and CQ errors.
+At idle each SQ should have `sqN_frames = sqN_done` and
+`sqN_frames = sqN_wqes + sqN_segments - sqN_tso`. Here `sqN_tso`
+counts grouped requests, `sqN_segments` their input frames and `sqN_stalls`
+driver passes that left work queued. Require grouped requests on a bulk
+transfer before timing it. Change one setting at a time and restore
+`tso=off` before disabling TX checksums.
+
 The host tests model live receive depth changes across the producer,
 consumer and ring wraps. For the hardware comparison reserve the deep
 rings with `mlx5rx=N` and check `capacity=4096`. Use the same checksum,
@@ -1357,7 +1389,11 @@ an invalid confirmation and the IPC test exercises two NOS endpoints.
 
 The [firmware layouts](https://github.com/torvalds/linux/blob/master/include/linux/mlx5/mlx5_ifc.h)
 and [counter group IDs](https://github.com/torvalds/linux/blob/master/include/linux/mlx5/device.h)
-give the field positions used for these queries.
+give the field positions used for these queries. Compare the
+[LSO opcode](https://github.com/torvalds/linux/blob/master/include/linux/mlx5/device.h#L399),
+[inline TCP header and MSS](https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/mellanox/mlx5/core/en_tx.c#L257-L264)
+and [SQ WQE byte limit](https://github.com/torvalds/linux/blob/master/drivers/infiniband/hw/mlx5/qp.c#L577)
+when changing segmentation support.
 
 ### `mlx4-test.py` -- ConnectX-3's formats and steering tables
 

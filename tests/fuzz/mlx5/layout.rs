@@ -331,3 +331,100 @@ fn receive_credits_can_grow_idle_but_shrink_only_as_frames_arrive() {
     assert_eq!(refill::producer(4096, 3072, 1024), 4096);
     assert_eq!(refill::producer(4096, 3073, 1024), 4097);
 }
+
+fn tcp_payload(seq: u32, n: usize) -> Vec<u8> {
+    let mut b = vec![0; lso::HEADER + n];
+    b[12..15].copy_from_slice(&[0x08, 0, 0x45]);
+    b[16..18].copy_from_slice(&((n + 40) as u16).to_be_bytes());
+    b[22] = 64;
+    b[23] = 6;
+    b[24..26].copy_from_slice(&[1, 2]);
+    b[26..34].copy_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+    b[34..38].copy_from_slice(&[12, 34, 56, 78]);
+    b[38..42].copy_from_slice(&seq.to_be_bytes());
+    b[46..50].copy_from_slice(&[0x50, 0x18, 0x12, 0x34]);
+    b
+}
+
+#[test]
+fn lso_caps_bound_the_gather_list() {
+    let mut g = [0; 0x54];
+    let mut e = [0; 4];
+    put(&mut g, 0x50, 15, 0, 256);
+    put(&mut e, 0, 20, 16, 16);
+    assert_eq!(lso::limits(&g, &e), (0, 0));
+    e[0] |= 0x80;
+    assert_eq!(lso::limits(&g, &e), (8 * 1460, 8));
+    put(&mut g, 0x50, 15, 0, 128);
+    put(&mut e, 0, 20, 16, 11);
+    assert_eq!(lso::limits(&g, &e), (2048, 2));
+    put(&mut e, 0, 20, 16, 0);
+    assert_eq!(lso::limits(&g, &e), (0, 0));
+}
+
+#[test]
+fn lso_checks_the_entire_tuple_window_flags_and_sequence() {
+    let first = tcp_payload(0xffff_fc00, 1460);
+    let next = tcp_payload(436, 1460);
+    let mut run = lso::Run::new(&first, 8, 12000, 4).unwrap();
+    assert!(run.accepts(&next));
+    for i in 0..lso::HEADER {
+        if i == 24 || i == 25 { continue; }
+        let mut bad = next.clone();
+        bad[i] ^= 1;
+        assert!(!run.accepts(&bad), "header byte {i}");
+    }
+    assert!(!run.accepts(&first));
+    assert!(!run.accepts(&next[..53]));
+    assert!(!run.accepts(&tcp_payload(436, 255)));
+    assert!(lso::Run::new(&first, 8, 12000, 1).is_none());
+    assert!(lso::Run::new(&first, 1, 12000, 4).is_none());
+    assert!(lso::Run::new(&first, 8, 1600, 4).is_none());
+    assert!(!lso::Run::new(&first, 8, 2048, 4).unwrap().accepts(&next));
+    let tail = tcp_payload(436, 1000);
+    assert!(run.accepts(&tail));
+    let mut w = [0; lso::MAX];
+    run.add(&mut w, tail.len(), 99, 0x2000);
+    assert!(!run.accepts(&tcp_payload(1436, 1460)));
+    assert_eq!(run.finish(&mut w, 65535, 7, 99, 0x1000), 2);
+    assert_eq!(get(&w, 0x70, 31, 0), 1000);
+    assert_eq!(&w[46..48], &2500u16.to_be_bytes());
+}
+
+#[test]
+fn lso_layout_holds_the_headers_once_and_every_payload_exactly_once() {
+    let mut first = tcp_payload(100, 1460);
+    for room in 2..=6 {
+        let mut run = lso::Run::new(&first, 8, 16_384, room).unwrap();
+        let mut w = [0; lso::MAX];
+        let mut n = 1;
+        let base = 0x7f_1234_0000u64;
+        while n < 10 {
+            let b = tcp_payload(100 + n * 1460, 1460);
+            if !run.accepts(&b) { break; }
+            run.add(&mut w, b.len(), 0x88aa, base + 4096 * u64::from(n));
+            n += 1;
+        }
+        let blocks = run.finish(&mut w, 0xfffe, 0x123456, 0x88aa, base);
+        assert!(blocks <= room);
+        assert_eq!(n as usize, (4 * room - 6).min(8));
+        assert_eq!(&w[0..4], &[0, 0xff, 0xfe, 0x0e]);
+        assert_eq!(&w[4..8], &[0x12, 0x34, 0x56, (6 + n) as u8]);
+        assert_eq!(w[11], 8);
+        assert_eq!(&w[20..24], &[0xc0, 0, 0x05, 0xb4]);
+        assert_eq!(&w[28..30], &[0, 54]);
+        let mut h = first[..54].to_vec();
+        h[16..18].copy_from_slice(&((40 + 1460 * n) as u16).to_be_bytes());
+        h[24..26].fill(0);
+        assert_eq!(&w[30..84], &h[..]);
+        assert!(w[84..96].iter().all(|&b| b == 0));
+        for i in 0..n as usize {
+            let offset = 96 + 16 * i;
+            assert_eq!(get(&w, offset, 31, 0), 1460);
+            assert_eq!(get(&w, offset + 4, 31, 0), 0x88aa);
+            assert_eq!(&w[offset + 8..offset + 16], &(base + 4096 * i as u64 + 54).to_be_bytes());
+        }
+    }
+    first[47] |= 1; // FIN
+    assert!(lso::Run::new(&first, 8, 12000, 4).is_none());
+}

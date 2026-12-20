@@ -11,7 +11,7 @@ OUT = ROOT / "out" / "mlx5-test"
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    for name in ("layout", "start"):
+    for name in ("layout", "start", "send"):
         source = ROOT / "tests" / "fuzz" / "mlx5" / (name + ".rs")
         binary = OUT / (name + "-test")
         subprocess.run(["rustc", "--edition=2021", "--test", source, "-C", "overflow-checks=on",

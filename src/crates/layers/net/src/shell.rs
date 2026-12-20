@@ -34,6 +34,16 @@ fn parse_ip(text: &str) -> Option<u32> {
 /* ---- what the counters say ---- */
 
 pub fn net(args: &str, out: &mut Output) {
+    let mut words = args.split_whitespace();
+    if words.next() == Some("tx") {
+        let dev = words.next().and_then(|name| DEVICES.find(name.as_bytes()));
+        match (dev, words.next(), words.next()) {
+            (Some(d), None, None) => d.tx_status(None, out),
+            (Some(d), Some(arg @ ("wait=on" | "wait=off")), None) => d.tx_status(Some(arg == "wait=on"), out),
+            _ => { let _ = writeln!(out, "usage: net tx <nic> [wait=on|wait=off]"); }
+        }
+        return;
+    }
     if args.trim() == "lanes" {
         net_lanes(out);
         return;
@@ -461,7 +471,7 @@ pub fn dhcp(args: &str, out: &mut Output) {
 
 pub fn register_all() {
     let commands: &[(&str, &str, fn(&str, &mut Output))] = &[
-        ("net", "net - show network devices", net),
+        ("net", "net [lanes|tx <nic> [wait=on|wait=off]] - network devices and queues", net),
         ("netpool", "netpool [bench] - recycled net frame pool state, or what taking a frame costs", netpool),
         ("arp", "arp - show ARP table", arp),
         ("nat", "nat [allow|deny <a.b.c.d[/n]>] - NAT state, where guests are kept from, counters and mappings", crate::nat::shell),

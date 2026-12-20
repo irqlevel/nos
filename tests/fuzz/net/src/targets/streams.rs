@@ -186,7 +186,8 @@ pub fn stream(_: &mut Input) {
 }
 
 fn bulk_groups(w: &mut World<Client>, dev: net::Nic) {
-    // Hold the frame on the TX queue across a change to the setting.
+    // A stalled lane at half capacity triggers bounded waiting. Keep the
+    // new data queued across a change to the checksum setting.
     // The WQE still needs the checksum that the stack promised.
     {
         use std::sync::atomic::Ordering;
@@ -195,13 +196,29 @@ fn bulk_groups(w: &mut World<Client>, dev: net::Nic) {
         receive(w, 31888, 123, ack, ACK, &[]);
         let conn = TCP.accept(listener, 1).unwrap();
         let before = nic::COMPLETED.load(Ordering::Relaxed);
+        let pairs = nic::ADJACENT.load(Ordering::Relaxed);
+        let status = crate::machine::cmd::run("net tx eth0 wait=on");
+        assert!(status.contains("wait=1 capacity=256"), "{status}");
         nic::stall(0, true);
+        let mut queued = net::FrameQueue::new();
+        let reply = w.net.sent.last().unwrap();
+        for _ in 0..128 {
+            let mut f = net::Frame::alloc_tx(reply.len()).unwrap();
+            assert!(f.fill(reply));
+            queued.push(f);
+        }
+        assert_eq!(dev.submit_tx(queued), 128);
         nic::TCP_OFFLOAD.store(true, Ordering::Relaxed);
-        assert_eq!(TCP.send(conn, &[7; 1200], 100), 1200);
+        let app = crate::world::App::spawn("tcp/blocked", 1, move || TCP.send(conn, &[7; 4980], 100));
+        w.run_for(SEC / 100);
+        assert_eq!(app.take(), Some(4980));
+        let status = crate::machine::cmd::run("net tx eth0 wait=off");
+        assert!(status.contains("q0_depth=132 ") && status.contains("q0_wait=3 q0_exhausted=1"), "{status}");
         nic::TCP_OFFLOAD.store(false, Ordering::Relaxed);
         nic::stall(0, false);
         w.pump();
-        assert_eq!(nic::COMPLETED.load(Ordering::Relaxed), before + 1);
+        assert_eq!(nic::COMPLETED.load(Ordering::Relaxed), before + 4);
+        assert_eq!(nic::ADJACENT.load(Ordering::Relaxed), pairs + 3);
         TCP.abort(conn);
         TCP.close(listener);
         w.run_for(SEC);

@@ -852,6 +852,12 @@ concurrent connections on one sender divide the sum of confirmed payload
 bits by the interval from the first `tx_start_ns` to the last `rx_done_ns`
 on that sender. This interval includes the return of the confirmation.
 
+Add `pattern` at both ends of a `raw oneway` transfer to check offsets
+as well as length. Each byte is 0xa5 XOR the four bytes of its zero-based
+32-bit stream offset. The receiver checks the stream across read boundaries
+before confirming it. Use this for correctness checks. Generating and
+checking every byte changes the cost of a throughput run.
+
 ## ipcnet
 
 `ipcnet` (`src/crates/modules/cluster/ipcnet`) is the message channel between hosts

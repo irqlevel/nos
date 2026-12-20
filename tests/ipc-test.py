@@ -342,9 +342,9 @@ def main():
 
         # One-way raw TCP finishes only after the receiving kernel
         # validates the last byte and sends a confirmation.
-        t, box = in_thread(lambda: b.run("tlsbench raw oneway listen mb=1 nic=eth0 port=39242"))
+        t, box = in_thread(lambda: b.run("tlsbench raw oneway pattern listen mb=1 nic=eth0 port=39242"))
         time.sleep(1)
-        client = a.run("tlsbench raw oneway connect=%s mb=1 nic=eth0 port=39242 start_ms=1" % ip(1))
+        client = a.run("tlsbench raw oneway pattern connect=%s mb=1 nic=eth0 port=39242 start_ms=1" % ip(1))
         t.join()
         check("one-way raw TCP confirmed by the receiver",
               "client confirmed 1 MB one way" in client and "server verified 1 MB one way" in box["r"],

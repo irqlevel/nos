@@ -131,6 +131,7 @@ fn poll_slot(slot: usize) {
 struct Control { hca: hca::Hca, pci: pci::PciIo, events: eth::Events }
 struct Port { control: sync::TryLock<Control>, dev: pci::PciDevice, stopped: AtomicBool, rx_node: usize, lanes: usize,
     tx_lanes: usize, spread: AtomicBool, sent: [usize; 4],
+    tso: std::sync::atomic::AtomicUsize,
     tx_checksum: AtomicBool, rx_checksum: AtomicBool,
     tx_offloaded: std::sync::atomic::AtomicUsize, rx_verified: std::sync::atomic::AtomicUsize }
 impl Port {
@@ -149,6 +150,7 @@ fn register_queues(name: &str, mac: u8, port: &'static Port, tx: Vec<u8>, rx: Ve
     assert_eq!(port.lanes, 1);
     assert!(!port.tx_checksum.load(Ordering::Relaxed) && !port.rx_checksum.load(Ordering::Relaxed));
     assert_eq!(port.tx_offloaded.load(Ordering::Relaxed), 0);
+    assert_eq!(port.tso.load(Ordering::Relaxed), 0);
     assert_eq!(port.rx_verified.load(Ordering::Relaxed), 0);
     assert_eq!(port.rx_node, 1);
     let state = port.control.lock().unwrap();

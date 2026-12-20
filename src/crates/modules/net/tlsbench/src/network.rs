@@ -11,7 +11,7 @@ use kcore::time::boot_time_ns;
 use tls::pinned::{Client, ClientStream, Fingerprint, Flush, Read, Recv, Server, ServerStream, Socket, HANDSHAKE_MS};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "tlsbench [mb=16] [raw [oneway [start_ms=N]]] listen|connect=IP [id=/etc/ipc/tls/identity.pem] \
+const USAGE: &str = "tlsbench [mb=16] [raw [oneway [pattern] [start_ms=N]]] listen|connect=IP [id=/etc/ipc/tls/identity.pem] \
                      [peer=64hex] [nic=eth3] [port=39241] [rto=20] [cpu=auto|any|caller|N]";
 const DEFAULT_IDENTITY: &str = "/etc/ipc/tls/identity.pem";
 const DEFAULT_PORT: u16 = 39241;
@@ -181,12 +181,44 @@ fn client_session(id: &web::x509::Identity, peer: Fingerprint, tcp: TcpStream, i
     }
 }
 
-fn receive_all(stream: &mut NetStream, total: u64) -> Result<(), String> {
+// An offset-dependent payload catches swapped DMA ranges even if the
+// device recalculates a valid checksum for the wrong bytes.
+fn pattern_byte(offset: u64) -> u8 {
+    let n = offset as u32;
+    (n ^ (n >> 8) ^ (n >> 16) ^ (n >> 24) ^ 0xa5) as u8
+}
+
+fn send_pattern(stream: &mut NetStream, total: u64) -> bool {
+    let mut buf = vec![0u8; CHUNK];
+    let mut sent = 0;
+    while sent < total {
+        let n = CHUNK.min((total - sent) as usize);
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+            *b = pattern_byte(sent + i as u64);
+        }
+        if !stream.write_chunk(&buf[..n], 1) { return false; }
+        sent += n as u64;
+    }
+    true
+}
+
+fn receive_all(stream: &mut NetStream, total: u64, pattern: bool) -> Result<(), String> {
     let mut buf = vec![0u8; CHUNK];
     let mut got = 0u64;
     while got < total {
         match stream.read(&mut buf) {
             Read::Data(n) => {
+                if n as u64 > total - got { return Err(String::from("extra bytes")); }
+                if pattern {
+                    for (i, &b) in buf[..n].iter().enumerate() {
+                        let offset = got + i as u64;
+                        if b != pattern_byte(offset) {
+                            return Err(alloc::format!("wrong byte at offset {offset}"));
+                        }
+                    }
+                    got += n as u64;
+                    continue;
+                }
                 const WORD: u64 = 0x5A5A_5A5A_5A5A_5A5A;
                 let mut words = buf[..n].chunks_exact(8);
                 let bad = words.by_ref().any(|word| u64::from_ne_bytes(word.try_into().unwrap()) != WORD)
@@ -215,6 +247,7 @@ struct Transfer {
     tcp: TcpStream,
     total: u64,
     oneway: bool,
+    pattern: bool,
     start_ms: Option<u64>,
     tls: Option<(web::x509::Identity, Fingerprint)>,
 }
@@ -230,7 +263,7 @@ struct Sample {
 }
 
 fn transfer(job: Transfer) -> Result<Sample, String> {
-    let Transfer { side, tcp, total, oneway, start_ms, tls } = job;
+    let Transfer { side, tcp, total, oneway, pattern, start_ms, tls } = job;
     // Independent clients can name the same local uptime. Always
     // report actual timestamps so the caller can check start skew.
     if let Some(target) = start_ms {
@@ -246,7 +279,7 @@ fn transfer(job: Transfer) -> Result<Sample, String> {
     let (rx_start, rx_done, tx_start, tx_done);
     if matches!(side, Side::Listen) {
         rx_start = boot_time_ns();
-        receive_all(&mut stream, total)?;
+        receive_all(&mut stream, total, pattern)?;
         rx_done = boot_time_ns();
         tx_start = boot_time_ns();
         if oneway {
@@ -261,7 +294,8 @@ fn transfer(job: Transfer) -> Result<Sample, String> {
         tx_done = boot_time_ns();
     } else {
         tx_start = boot_time_ns();
-        if !send_all(&mut stream, total) {
+        let sent = if pattern { send_pattern(&mut stream, total) } else { send_all(&mut stream, total) };
+        if !sent {
             return Err(String::from("the client's sending failed"));
         }
         tx_done = boot_time_ns();
@@ -272,7 +306,7 @@ fn transfer(job: Transfer) -> Result<Sample, String> {
                 return Err(String::from("missing transfer confirmation"));
             }
         } else {
-            receive_all(&mut stream, total)?;
+            receive_all(&mut stream, total, pattern)?;
         }
         rx_done = boot_time_ns();
     }
@@ -314,6 +348,7 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
     let mut placement = None;
     let mut raw = false;
     let mut oneway = false;
+    let mut pattern = false;
     let mut start_ms = None;
     let mut mb = DEFAULT_MB;
     let mut identity_path = None;
@@ -342,6 +377,8 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
                 _ => Placement::On(text.parse().ok().filter(|&i| cpu::online_mask().contains(i))
                     .ok_or("cpu must be auto, caller, any or an online logical CPU")?),
             });
+        } else if word == "pattern" && !pattern {
+            pattern = true;
         } else if word == "oneway" && !oneway {
             oneway = true;
         } else if let Some(value) = word.strip_prefix("start_ms=") {
@@ -369,6 +406,7 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
         }
     }
     let side = side.ok_or(USAGE)?;
+    if pattern && !oneway { return Err(String::from("pattern requires raw oneway")); }
     if oneway && !raw { return Err(String::from("oneway requires raw TCP")); }
     if let Some(target) = start_ms {
         if !oneway || !matches!(side, Side::Connect(_)) {
@@ -402,7 +440,7 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
     };
     let tcp = prepare(tcp, rto_ms)?;
     let source = tcp.rx_cpu();
-    let job = Transfer { side, tcp, total, oneway, start_ms, tls };
+    let job = Transfer { side, tcp, total, oneway, pattern, start_ms, tls };
     let s = measure(job, placement.unwrap_or(Placement::Auto), source)?;
     let rx = rate(total, s.rx_done - s.rx_start);
     let tx = rate(total, s.tx_done - s.tx_start);

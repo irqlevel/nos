@@ -37,6 +37,10 @@ pub struct Send {
     pub frames: AtomicU64,
     pub bells: AtomicU64,
     pub completions: AtomicU64,
+    pub requests: AtomicU64,
+    pub lso: AtomicU64,
+    pub segments: AtomicU64,
+    pub stalls: AtomicU64,
 }
 
 impl RxStats {
@@ -54,13 +58,14 @@ impl RxStats {
 
 pub fn show(args: &str, out: &mut Output) {
     let mut args = args.split_whitespace();
-    let usage = "usage: mlx5stat <function index> [depth=1024|2048|4096|burst=on|off|rss=on|off|txq=on|off|csum=off|tx|rx|both]";
+    let usage = "usage: mlx5stat <function index> [depth=1024|2048|4096|burst=on|off|rss=on|off|txq=on|off|csum=off|tx|rx|both|tso=off|on|2]";
     let Some(slot) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
         let _ = writeln!(out, "{usage}");
         return;
     };
     let mut depth = None;
     let mut burst = None;
+    let mut tso = None;
     let mut steering = None;
     let mut spread = None;
     let mode = match (args.next(), args.next()) {
@@ -79,6 +84,10 @@ pub fn show(args: &str, out: &mut Output) {
         }
         (Some(arg @ ("txq=on" | "txq=off")), None) => {
             spread = Some(arg == "txq=on");
+            None
+        }
+        (Some(arg @ ("tso=on" | "tso=off" | "tso=2")), None) => {
+            tso = Some(arg);
             None
         }
         (Some("csum=off"), None) => Some((false, false)),
@@ -137,12 +146,28 @@ pub fn show(args: &str, out: &mut Output) {
     }
     let rss = events.rss.as_ref().is_some_and(|r| r.enabled);
     let capable = hca.caps.checksum;
+    let bytes = hca.caps.lso_bytes;
+    let segments = hca.caps.lso_segments;
+    if let Some(value) = tso {
+        let n = match value {
+            "tso=off" => 0,
+            _ if !port.tx_checksum.load(Relaxed) || bytes < 512 || segments < 2 => {
+                drop(control);
+                let _ = writeln!(out, "mlx5stat: TSO requires TX checksums and hardware LSO support");
+                return;
+            }
+            "tso=2" => 2,
+            _ => segments,
+        };
+        port.tso.store(n, Relaxed);
+    }
     if let Some((tx, rx)) = mode {
         if (tx || rx) && !capable {
             drop(control);
             let _ = writeln!(out, "mlx5stat: checksum offload unavailable");
             return;
         }
+        if !tx { port.tso.store(0, Relaxed); }
         port.tx_checksum.store(tx, Relaxed);
         port.rx_checksum.store(rx, Relaxed);
     }
@@ -171,10 +196,13 @@ pub fn show(args: &str, out: &mut Output) {
     let _ = writeln!(out, "csum_cap={} tx_csum={} rx_csum={} tx_offloaded={} rx_verified={}",
         usize::from(capable), usize::from(port.tx_checksum.load(Relaxed)), usize::from(port.rx_checksum.load(Relaxed)),
         port.tx_offloaded.load(Relaxed), port.rx_verified.load(Relaxed));
+    let _ = writeln!(out, "tso={} tso_max={} tso_bytes={}", port.tso.load(Relaxed), segments, bytes);
     let _ = writeln!(out, "txq={} sqs={}", usize::from(port.spread.load(Relaxed)), port.tx_lanes);
     for (i, lane) in port.sent[..port.tx_lanes].iter().enumerate() {
         let _ = writeln!(out, "sq{i}_frames={} sq{i}_bells={} sq{i}_done={}",
             lane.frames.load(Relaxed), lane.bells.load(Relaxed), lane.completions.load(Relaxed));
+        let _ = writeln!(out, "sq{i}_wqes={} sq{i}_tso={} sq{i}_segments={} sq{i}_stalls={}",
+            lane.requests.load(Relaxed), lane.lso.load(Relaxed), lane.segments.load(Relaxed), lane.stalls.load(Relaxed));
     }
     match physical {
         Ok(()) => {

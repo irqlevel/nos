@@ -10,7 +10,7 @@ use net::{Frame, FrameQueue, RxQueue, TxQueue};
 use crate::cmd::BAR;
 use crate::dma::{DmaBuf, Mem, PAGE};
 use crate::hca::{self, input, Failed, Hca};
-use crate::layout::{cqe, get, op, put, put32, put64, refill, rss, wqe};
+use crate::layout::{cqe, get, op, put, put32, put64, lso, refill, rss, wqe};
 use crate::pci::PciIo;
 
 const MAX_FRAME: usize = 1518;
@@ -65,12 +65,19 @@ impl Ring {
     }
 }
 
+struct Posted {
+    first: Frame,
+    rest: FrameQueue,
+    blocks: u16,
+}
+
 pub struct Tx {
     dbr: DmaBuf,
     cq: Ring,
     sq_buf: DmaBuf,
     // At the first block of each posted WQE, until its CQE arrives.
-    posted: Vec<Option<(Frame, u16)>>,
+    posted: Vec<Option<Posted>>,
+    lso_bytes: usize,
     uar: Arc<PhysMapping>,
     extra_uar: Option<u32>,
     made_cq: bool,
@@ -84,85 +91,7 @@ pub struct Tx {
     broken: bool,
 }
 
-impl Tx {
-    pub fn flush(&mut self, queue: &mut TxQueue<'_>, port: &crate::Port) {
-        let first = self.cq.cc;
-        while self.retired != self.pc && !self.broken {
-            let Some(e) = self.cq.next() else { break };
-            let counter = e.be16(cqe::WQE_COUNTER);
-            let op = e.u8(cqe::OP_OWN) >> 4;
-            if op != cqe::OP_REQ || self.retired != counter {
-                alarm!("mlx5: TX CQ opcode {op:#x}, counter {counter}, expected {}, syndrome {:#x}/{:#x}",
-                    self.retired, e.u8(cqe::ERR_SYNDROME), e.u8(cqe::ERR_VENDOR));
-                self.broken = true;
-                break;
-            }
-            let (frame, blocks) = self.posted[usize::from(counter) % TX_SLOTS]
-                .take().expect("mlx5: completion without a frame");
-            self.retired = self.retired.wrapping_add(blocks);
-            queue.done(frame);
-        }
-        if first != self.cq.cc {
-            dma_wmb();
-            self.dbr.set_be32(DBR_TX_CQ, self.cq.cc & 0x00ff_ffff);
-        }
-        let mut last = None;
-        let mut checksums = 0;
-        let mut posted = 0u64;
-        while !self.broken && usize::from(self.pc.wrapping_sub(self.retired)) + wqe::MAX / wqe::WQEBB <= TX_SLOTS {
-            let Some(frame) = queue.dequeue() else { break };
-            let bytes = frame.bytes();
-            if (14..=MAX_FRAME).contains(&bytes.len()) {
-                let slot = usize::from(self.pc) % TX_SLOTS;
-                let mut w = [0u8; wqe::MAX];
-                let count = wqe::send(&mut w, self.pc, self.sqn, bytes, self.lkey, frame.data_phys());
-                if frame.needs_tcp_checksum() {
-                    wqe::tcp_checksum(&mut w);
-                    checksums += 1;
-                }
-                for block in 0..count {
-                    let at = (slot + block) % TX_SLOTS;
-                    let start = block * wqe::WQEBB;
-                    self.sq_buf.put_block(at, w[start..start + wqe::WQEBB].try_into().unwrap());
-                }
-                assert!(self.posted[slot].is_none());
-                self.posted[slot] = Some((frame, count as u16));
-                posted += 1;
-                self.pc = self.pc.wrapping_add(count as u16);
-                last = Some(u64::from_le_bytes(w[..8].try_into().unwrap()));
-            } else {
-                queue.done(frame);
-            }
-        }
-        // PRM 7.4.3.1: publish the next free block once, then ring with
-        // the first eight bytes of the last WQE, even across a wrap.
-        if let Some(db) = last {
-            dma_wmb();
-            self.dbr.set_be32(DBR_SQ, u32::from(self.pc));
-            self.dbr.set_be32(DBR_SQ + 4, u32::from(self.pc));
-            dma_wmb();
-            self.uar.region().write64(UAR_BF[self.bf], db);
-            self.bf ^= 1;
-        }
-        // One TX lock serializes updates to these counters.
-        use core::sync::atomic::Ordering::Relaxed;
-        let lane = &port.sent[self.lane];
-        if posted > 0 {
-            lane.frames.store(lane.frames.load(Relaxed).wrapping_add(posted), Relaxed);
-            lane.bells.store(lane.bells.load(Relaxed).wrapping_add(1), Relaxed);
-        }
-        let completed = self.cq.cc.wrapping_sub(first);
-        if completed != 0 {
-            lane.completions.store(lane.completions.load(Relaxed).wrapping_add(u64::from(completed)), Relaxed);
-        }
-        if checksums > 0 {
-            port.tx_offloaded.fetch_add(checksums, core::sync::atomic::Ordering::Relaxed);
-        }
-        if !self.broken && self.retired != self.pc {
-            queue.request_reap();
-        }
-    }
-}
+mod send;
 
 pub struct Rx {
     lane: usize,
@@ -511,7 +440,7 @@ pub fn open(h: &mut Hca, pci: &mut PciIo, request_rss: bool, multi_tx: bool, dee
         tx.push(Tx {
             dbr, cq: Ring::new(cq, LOG_TX_CQ), sq_buf, posted, uar: uar.clone(),
             lane, made_cq: false, made_sq: false, extra_uar: None,
-            lkey: h.lkey, sqn: 0, pc: 0, retired: 0, bf: 0, broken: false,
+            lso_bytes: h.caps.lso_bytes, lkey: h.lkey, sqn: 0, pc: 0, retired: 0, bf: 0, broken: false,
         });
     }
     let lanes = if request_rss && h.caps.rss { rss::LANES } else { 1 };

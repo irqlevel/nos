@@ -80,6 +80,8 @@ struct RawFrame {
 const SOFTWARE: u8 = 0;
 const RX_VERIFIED: u8 = 1;
 const TX_REQUEST: u8 = 2;
+// Only locally generated first transmissions may be coalesced.
+const TX_SEGMENT: u8 = 3;
 
 impl RawFrame {
     fn layout(capacity: usize) -> Option<Layout> {
@@ -310,13 +312,18 @@ impl Frame {
         self.header().tcp_checksum.load(Ordering::Relaxed) == RX_VERIFIED
     }
 
-    pub(crate) fn request_tcp_checksum(&mut self) {
-        self.header().tcp_checksum.store(TX_REQUEST, Ordering::Relaxed);
+    pub(crate) fn request_tcp_checksum(&mut self, fresh: bool) {
+        self.header().tcp_checksum.store(if fresh { TX_SEGMENT } else { TX_REQUEST }, Ordering::Relaxed);
+    }
+
+    /// The driver can still send this as an ordinary checksummed frame.
+    pub fn tcp_segment(&self) -> bool {
+        self.header().tcp_checksum.load(Ordering::Relaxed) == TX_SEGMENT
     }
 
     /// The driver must honor this even after the setting is switched off.
     pub fn needs_tcp_checksum(&self) -> bool {
-        self.header().tcp_checksum.load(Ordering::Relaxed) == TX_REQUEST
+        matches!(self.header().tcp_checksum.load(Ordering::Relaxed), TX_REQUEST | TX_SEGMENT)
     }
 
     /// Where a device is pointed to read or write the buffer.
@@ -475,7 +482,17 @@ impl FrameQueue {
     /// The first frame's bytes, left on the queue for a classifier that
     /// decides which of several transmit lanes should take the run with it.
     pub fn peek_bytes(&self) -> Option<&[u8]> {
-        self.head.map(|frame| unsafe { frame.as_ref() }.bytes())
+        self.first().map(RawFrame::bytes)
+    }
+
+    fn first(&self) -> Option<&RawFrame> {
+        // The queue holds the reference until a mutable borrow pops it.
+        self.head.map(|frame| unsafe { frame.as_ref() })
+    }
+
+    pub(crate) fn peek_segment(&self) -> Option<&[u8]> {
+        self.first().filter(|f| f.tcp_checksum.load(Ordering::Relaxed) == TX_SEGMENT)
+            .map(RawFrame::bytes)
     }
 
     /// Everything, in one move, leaving this one empty.
@@ -937,7 +954,13 @@ fn module_frame_selftest() {
     old.mark_tcp_verified();
     old.set_len(capacity);
     assert!(!old.tcp_verified());
-    old.request_tcp_checksum();
+    old.request_tcp_checksum(false);
+    assert!(old.needs_tcp_checksum() && !old.tcp_segment());
+    old.request_tcp_checksum(true);
+    assert!(old.tcp_segment() && old.needs_tcp_checksum());
+    old.data_mut()[0] = STALE;
+    assert!(!old.tcp_segment() && !old.needs_tcp_checksum());
+    old.request_tcp_checksum(true);
     assert!(old.needs_tcp_checksum() && !old.tcp_verified());
     let was = old.as_lent();
     drop(old);

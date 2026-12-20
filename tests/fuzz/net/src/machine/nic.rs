@@ -12,6 +12,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub static TCP_OFFLOAD: AtomicBool = AtomicBool::new(false);
 pub static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+pub static ADJACENT: AtomicUsize = AtomicUsize::new(0);
+
+// Exercise the driver's actual header and sequence checks against frames
+// built by the TCP stack. Keep the model wire at individual packet granularity.
+#[allow(dead_code)]
+#[path = "../../../../../src/crates/drivers/net/mlx5/src/layout.rs"]
+mod mlx5;
 
 use super::sched;
 
@@ -91,6 +98,14 @@ impl net::NetDriver for FuzzNic {
                 return;
             }
             while let Some(frame) = queue.dequeue() {
+                if frame.tcp_segment() {
+                    assert!(frame.needs_tcp_checksum());
+                    if let Some(run) = mlx5::lso::Run::new(frame.bytes(), 8, 8 * 1460, 4) {
+                        if queue.peek_segment().is_some_and(|b| run.accepts(b)) {
+                            ADJACENT.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
                 let mut bytes = frame.bytes().to_vec();
                 if frame.needs_tcp_checksum() {
                     let ip = &bytes[14..];

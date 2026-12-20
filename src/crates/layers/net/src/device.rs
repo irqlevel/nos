@@ -187,6 +187,15 @@ pub struct TxQueue<'a> {
 }
 
 impl TxQueue<'_> {
+    /// Any frames left on this lane for another driver pass.
+    pub fn pending(&self) -> bool { !self.queue.is_empty() }
+
+    /// Inspect a new, checksum-offloaded TCP segment without taking it.
+    /// The lane lock keeps this the head until the next dequeue.
+    pub fn peek_segment(&self) -> Option<&[u8]> {
+        self.queue.peek_segment()
+    }
+
     /// The next frame to send, or None when the queue is empty.
     ///
     /// The frame's buffer is what the hardware is about to read: keep it --
@@ -459,6 +468,39 @@ impl Counted {
     }
 }
 
+/// One writer under the lane lock except for waits by application
+/// senders. Readers sample the length as a hint without taking a lock.
+#[repr(align(64))]
+struct TxLoad {
+    depth: AtomicUsize,
+    peak: AtomicUsize,
+    retries: AtomicUsize,
+    recovered: AtomicUsize,
+    dropped: AtomicUsize,
+    waits: AtomicUsize,
+    exhausted: AtomicUsize,
+}
+
+impl TxLoad {
+    const fn new() -> Self {
+        Self {
+            depth: AtomicUsize::new(0), peak: AtomicUsize::new(0),
+            retries: AtomicUsize::new(0), recovered: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0), waits: AtomicUsize::new(0),
+            exhausted: AtomicUsize::new(0),
+        }
+    }
+
+    fn observe(&self, n: usize) {
+        if self.depth.load(Ordering::Relaxed) != n {
+            self.depth.store(n, Ordering::Relaxed);
+            if n > self.peak.load(Ordering::Relaxed) {
+                self.peak.store(n, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub struct Device {
     used: AtomicBool,
     identity: Once<Identity>,
@@ -473,6 +515,8 @@ pub struct Device {
     /// one software queue and hardware ring per transmit lane.
     tx: [IrqSpinLock<Tx>; TX_LANES],
     tx_lane_count: AtomicUsize,
+    tx_load: [TxLoad; TX_LANES],
+    tx_wait: AtomicBool,
     tx_spread: Once<&'static AtomicBool>,
 
     rx: [IrqSpinLock<FrameQueue>; RX_LANES],
@@ -523,6 +567,8 @@ impl Device {
                 })
             }; TX_LANES],
             tx_lane_count: AtomicUsize::new(0),
+            tx_load: [const { TxLoad::new() }; TX_LANES],
+            tx_wait: AtomicBool::new(false),
             tx_spread: Once::new(),
             rx: [const { IrqSpinLock::new(FrameQueue::new()) }; RX_LANES],
             rx_waiting: [const { AtomicUsize::new(0) }; RX_LANES],
@@ -670,6 +716,15 @@ impl Device {
                     Some(guard) => &mut **guard,
                     None => unsafe { self.tx[lane].steal() },
                 };
+                let load = &self.tx_load[lane];
+                // A full queue used to bypass flush altogether until the
+                // next interrupt or timer tick, even with completions ready.
+                if !panic && !tx.queue.is_empty() && frames.len() > TX_CAPACITY - tx.queue.len() {
+                    load.retries.fetch_add(1, Ordering::Relaxed);
+                    let old = tx.queue.len();
+                    tx.flush(&self.tx_sent);
+                    if tx.queue.len() < old { load.recovered.fetch_add(1, Ordering::Relaxed); }
+                }
                 let mut run_queued = 0;
                 while tx.queue.len() < TX_CAPACITY {
                     let Some(bytes) = frames.peek_bytes() else { break };
@@ -694,6 +749,7 @@ impl Device {
                 if run_queued != 0 {
                     tx.flush(&self.tx_sent);
                 }
+                load.observe(tx.queue.len());
                 // TCP used to ask every lane for room, then split its
                 // batch before the lock. Continue here if this flush made
                 // room. A stalled driver must still terminate the loop.
@@ -709,6 +765,7 @@ impl Device {
 
             let stop = full && !frames.is_empty();
             if stop && !keep {
+                self.tx_load[lane].dropped.fetch_add(frames.len(), Ordering::Relaxed);
                 self.tx_full.fetch_add(frames.len(), Ordering::Relaxed);
                 if !release {
                     if let Some(g) = guard.as_mut() {
@@ -764,12 +821,51 @@ impl Device {
         room
     }
 
+    pub(crate) fn tx_status(&self, enabled: Option<bool>, out: &mut kcore::cmd::Output) {
+        use core::fmt::Write;
+        if let Some(on) = enabled { self.tx_wait.store(on, Ordering::Relaxed); }
+        let _ = writeln!(out, "wait={} capacity={}", usize::from(self.tx_wait.load(Ordering::Relaxed)), TX_CAPACITY);
+        for (i, q) in self.tx_load[..self.tx_lane_count.load(Ordering::Relaxed)].iter().enumerate() {
+            let _ = writeln!(out, "q{i}_depth={} q{i}_peak={} q{i}_retry={} q{i}_recovered={} q{i}_drop={} q{i}_wait={} q{i}_exhausted={}",
+                q.depth.load(Ordering::Relaxed), q.peak.load(Ordering::Relaxed), q.retries.load(Ordering::Relaxed),
+                q.recovered.load(Ordering::Relaxed), q.dropped.load(Ordering::Relaxed), q.waits.load(Ordering::Relaxed),
+                q.exhausted.load(Ordering::Relaxed));
+        }
+    }
+
+    pub(crate) fn busy_tcp_lane(&self, src: u32, dst: u32, sport: u16, dport: u16) -> Option<usize> {
+        if !self.tx_wait.load(Ordering::Relaxed) { return None; }
+        let ports = u32::from(sport) | (u32::from(dport) << 16);
+        let lane = hashed_lane(src, dst, ports, self.active_tx_lanes());
+        (self.tx_load[lane].depth.load(Ordering::Relaxed) >= TX_CAPACITY / 2).then_some(lane)
+    }
+
+    /// Called only from an application send, with the TCP lock down.
+    /// Never wait for a completion on an ACK, a timer, or the panic path.
+    pub(crate) fn ease_tx(&self, lane: usize, attempt: usize) {
+        let q = &self.tx_load[lane];
+        q.waits.fetch_add(1, Ordering::Relaxed);
+        self.drain_tx_lane(lane);
+        if q.depth.load(Ordering::Relaxed) >= TX_CAPACITY / 2 {
+            if attempt < 2 {
+                kcore::task::yield_to_runnable();
+            } else {
+                kcore::task::sleep(kcore::time::Duration::from_nanos(125_000));
+            }
+        }
+    }
+
+    pub(crate) fn tx_exhausted(&self, lane: usize) {
+        self.tx_load[lane].exhausted.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// One lane's transmit softirq: what a driver with nothing else to do owes.
     pub fn drain_tx_lane(&self, lane: usize) {
         let finished = {
             let mut guard = self.tx[lane].lock();
             if guard.reap || !guard.queue.is_empty() {
                 guard.flush(&self.tx_sent);
+                self.tx_load[lane].observe(guard.queue.len());
             }
             guard.done.take()
         };
@@ -847,15 +943,19 @@ fn flow_lane(data: &[u8], lanes: usize) -> usize {
         return 0;
     }
 
-    let mut hash = ip::src(packet) ^ ip::dst(packet).rotate_left(16);
     let protocol = ip::protocol(packet);
-    if !ip::is_fragment(packet) && packet.len() >= header_len + 4
+    let ports = if !ip::is_fragment(packet) && packet.len() >= header_len + 4
         && matches!(protocol, IP_PROTO_TCP | IP_PROTO_UDP)
     {
-        let ports = crate::wire::be16(packet, header_len) as u32
-            | (crate::wire::be16(packet, header_len + 2) as u32) << 16;
-        hash ^= ports.rotate_left(11);
-    }
+        crate::wire::be16(packet, header_len) as u32
+            | (crate::wire::be16(packet, header_len + 2) as u32) << 16
+    } else { 0 };
+    hashed_lane(ip::src(packet), ip::dst(packet), ports, lanes)
+}
+
+fn hashed_lane(src: u32, dst: u32, ports: u32, lanes: usize) -> usize {
+    if lanes <= 1 { return 0; }
+    let mut hash = src ^ dst.rotate_left(16) ^ ports.rotate_left(11);
     hash ^= hash >> 16;
     hash = hash.wrapping_mul(0x045d_9f3b);
     hash ^= hash >> 16;

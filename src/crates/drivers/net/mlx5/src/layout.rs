@@ -514,3 +514,106 @@ pub mod refill {
         (counter as usize) & (capacity - 1)
     }
 }
+
+/// A gather list for one hardware TCP segmentation request. The input
+/// segments already own their bytes and have TCP sequence state. The NIC
+/// only repeats the inline header and divides the gathered bytes at MSS.
+/// The first two segments fit in two blocks, eight fit in four.
+pub mod lso {
+    use super::{get, put, put64, wqe};
+
+    pub const MAX: usize = 4 * wqe::WQEBB;
+    pub const HEADER: usize = 14 + 20 + 20;
+    pub const LIMIT: usize = 8;
+    const BASE: usize = (0x1e + HEADER).div_ceil(16);
+    const OPCODE: u32 = 0x0e;
+    const _: () = assert!((BASE + LIMIT) * 16 <= MAX);
+
+    /// General and Ethernet entries after the QUERY_HCA_CAP header.
+    /// Cap at the local descriptor size and require both checksum engines.
+    pub fn limits(general: &[u8], ethernet: &[u8]) -> (usize, usize) {
+        let log = get(ethernet, 0, 20, 16);
+        let wqe_bytes = get(general, 0x50, 15, 0) as usize;
+        if log == 0 || get(ethernet, 0, 31, 31) == 0 || wqe_bytes < wqe::MAX {
+            return (0, 0);
+        }
+        let blocks = wqe_bytes.min(MAX) / wqe::WQEBB;
+        ((1usize << log).min(LIMIT * 1460), (blocks * 4 - BASE).min(LIMIT))
+    }
+
+    fn eligible(b: &[u8]) -> bool {
+        (HEADER + 256..=HEADER + 1460).contains(&b.len())
+            && b[12..15] == [8, 0, 0x45] && b[23] == 6
+            && usize::from(u16::from_be_bytes([b[16], b[17]])) == b.len() - 14
+            && b[20..22] == [0, 0] && b[46..48] == [0x50, 0x18]
+            && b[50..54] == [0; 4]
+    }
+
+    pub struct Run<'a> {
+        first: &'a [u8],
+        mss: usize,
+        next: u32,
+        total: usize,
+        limit: usize,
+        payload_limit: usize,
+        n: usize,
+    }
+
+    impl<'a> Run<'a> {
+        pub fn new(first: &'a [u8], limit: usize, payload_limit: usize, room: usize) -> Option<Self> {
+            let limit = limit.min(LIMIT).min(room.saturating_mul(4).saturating_sub(BASE));
+            if limit < 2 || !eligible(first) { return None; }
+            let mss = first.len() - HEADER;
+            if mss + 256 > payload_limit { return None; }
+            let next = u32::from_be_bytes(first[38..42].try_into().unwrap()).wrapping_add(mss as u32);
+            Some(Self { first, mss, next, total: mss, limit, payload_limit, n: 1 })
+        }
+
+        /// Only IP length and checksum and the TCP sequence may differ.
+        /// A short tail closes the run. Never cross an ACK/window change.
+        pub fn accepts(&self, b: &[u8]) -> bool {
+            self.n < self.limit && self.total == self.n * self.mss && eligible(b)
+                && b.len() <= self.first.len() && self.total + b.len() - HEADER <= self.payload_limit
+                && b[..16] == self.first[..16] && b[18..24] == self.first[18..24]
+                && b[26..38] == self.first[26..38] && b[42..54] == self.first[42..54]
+                && b[38..42] == self.next.to_be_bytes()
+        }
+
+        fn pointer(w: &mut [u8; MAX], n: usize, len: usize, lkey: u32, addr: u64) {
+            let at = (BASE + n) * 16;
+            put(w, at, 31, 0, len as u32);
+            put(w, at + 4, 31, 0, lkey);
+            put64(w, at + 8, addr + HEADER as u64);
+        }
+
+        /// Called for exactly the frame just checked by accepts().
+        pub fn add(&mut self, w: &mut [u8; MAX], len: usize, lkey: u32, addr: u64) {
+            let size = len - HEADER;
+            Self::pointer(w, self.n, size, lkey, addr);
+            self.total += size;
+            self.next = self.next.wrapping_add(size as u32);
+            self.n += 1;
+        }
+
+        /// 'w' starts zeroed. The gathered segments remain owned by the
+        /// SQ until its single CQE carrying this WQE's first block index.
+        pub fn finish(self, w: &mut [u8; MAX], index: u16, sqn: u32, lkey: u32, addr: u64) -> usize {
+            assert!(self.n >= 2 && self.n <= self.limit);
+            let ds = BASE + self.n;
+            put(w, 0, 23, 8, u32::from(index));
+            put(w, 0, 7, 0, OPCODE);
+            put(w, 4, 31, 8, sqn);
+            put(w, 4, 5, 0, ds as u32);
+            put(w, 8, 3, 2, 2);
+            put(w, 0x14, 31, 30, 3);
+            put(w, 0x14, 13, 0, self.mss as u32);
+            put(w, 0x1c, 25, 16, HEADER as u32);
+            let header = &mut w[0x1e..0x1e + HEADER];
+            header.copy_from_slice(&self.first[..HEADER]);
+            header[16..18].copy_from_slice(&((self.total + 40) as u16).to_be_bytes());
+            header[24..26].fill(0);
+            Self::pointer(w, 0, self.mss, lkey, addr);
+            ds.div_ceil(4)
+        }
+    }
+}

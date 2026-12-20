@@ -211,8 +211,10 @@ pub fn multi_tx(_r: &mut Input) {
     let (taken, queued, left_again) = dev.submit_tx_some(left);
     assert_eq!((taken, queued, left_again.len()), (0, 0, 44));
     STALL.store(false, Ordering::Relaxed);
-    drain_all();
+    // No poll in between. A full lane must offer its old frames to
+    // the driver again before rejecting the next run of the same flow.
     assert_eq!(dev.submit_tx(left_again), 44);
+    drain_all();
     dev.release_tx_done();
     assert_eq!(
         out_counts().iter().sum::<usize>(),

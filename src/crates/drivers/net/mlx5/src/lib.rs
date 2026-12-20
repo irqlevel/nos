@@ -53,6 +53,7 @@ struct Port {
     spread: AtomicBool,
     sent: [stats::Send; net::device::TX_LANES],
     rx_node: usize,
+    tso: core::sync::atomic::AtomicUsize,
     tx_checksum: AtomicBool,
     rx_checksum: AtomicBool,
     tx_offloaded: core::sync::atomic::AtomicUsize,
@@ -224,7 +225,7 @@ pub fn init(rss_slot: usize, tx_slot: usize, rx_slot: usize) {
     let active = ports.iter().any(Option::is_some);
     assert!(PORTS.set(ports).is_ok());
     if active {
-        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [depth=N|burst=on/off|rss=on/off|txq=on/off|csum=off/tx/rx/both]", stats::show) {
+        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [depth=N|burst=on/off|rss=on/off|txq=on/off|csum=off/tx/rx/both|tso=on/off/2]", stats::show) {
             Ok(cmd) => assert!(STATS.set(cmd).is_ok()),
             Err(_) => alarm!("mlx5: cannot register mlx5stat"),
         }
