@@ -1,8 +1,9 @@
 ---
 title: "How nos grew to 256 CPUs, 2 TiB of RAM and 25 Gbit/s Ethernet"
-description: "Why CPU 128 has address 1, why page records can take 16 GiB, and how two servers with ConnectX-6 Lx adapters moved 512 GiB over TCP in 186 seconds."
+description: "How we moved 512 GiB over TCP in 186 seconds and ran 96 Linux VMs on each of two EPYC servers. And why we initially ran out of room at sixteen."
 date: 2026-12-21
-tags: [hardware, memory, networking, drivers, performance, x86-64]
+updated: 2026-12-22
+tags: [hardware, memory, networking, drivers, performance, hypervisor, x86-64]
 ---
 
 The first time we booted nos on a server with two AMD EPYC 7713 processors, this line appeared on the console.
@@ -14,6 +15,8 @@ Can't setup page allocator
 We wanted to find out how much of the 25 Gbit/s on the spec sheet for the Mellanox ConnectX-6 Lx we could get over TCP. The kernel hadn't even reached the network card yet.
 
 We eventually moved **512 GiB in 186 seconds** between two of these machines. The receiver checked the contents and the sender waited for confirmation. That works out to 23.65 Gbit/s of application data. Along the way we changed how the kernel numbers CPUs and learnt how saving a copy could make TCP send the same data twice.
+
+Then we ran **96 Linux VMs on each of those servers**.
 
 ## How a machine with 512 GiB ran out of room
 
@@ -98,3 +101,33 @@ In just one of the 477 cases the driver had seen the relevant ACK before TCP dec
 So we turned `view` on at just one end and switched the direction of the transfer. With the receiver holding frames we counted 339 probes over 384 GiB. With the setting enabled only at the sender we counted 14.
 
 That tells us where to look next. On the receiver we'll time how long it takes to build an ACK once the data arrives, then how long the reply waits to go to the card. The [plan and results of all 29 transfers](https://github.com/irqlevel/nos/blob/master/plans/mlx5.md) are in the repository. For now, `view` stays off by default.
+
+## How we got 96 VMs running on one server
+
+Once we'd finished the network tests, we wondered how many copies of Linux we could fit on one of these servers. The first sixteen booted. When we tried to start the seventeenth, the [hypervisor](/docs/hypervisor) asked us to make room.
+
+```
+hv: 16 vms already -- hv stop one first
+```
+
+Room for what? We'd given each VM 4 GiB. Of the 400 GiB we'd set aside for huge pages at boot, 336 GiB were still free.
+
+The VM table had exactly 16 slots. The virtual switch also had exactly 16 ports. We tried starting the seventeenth VM without a network card and got the same message. Then we asked the switch for a port without a VM attached. It told us every port was taken.
+
+We [raised both limits to 128](https://github.com/irqlevel/nos/commit/b05a67b845c4ed92f31894b0862d0ffcaa4feddf). For the next run we picked smaller guests, each with two vCPUs and 2 GiB of RAM. With 128 physical cores and two hardware threads per core, we reckoned we could fit 128 of these guests on the machine. We'd forgotten about the disk.
+
+Each VM had a task in nos that handled its disk I/O. Once the guest had both threads of a core, the hypervisor looked for another free core for that task. Even while the task waited for the disk, no other guest could use that core. At that rate we'd have run out of cores at 64 guests.
+
+Here's what `hv cores` shows for the first VM now.
+
+```
+vm 0: cpu 63,191, disks on cpu 63
+```
+
+Remember how the firmware listed all the even processor addresses before the odd ones? That's why the two threads of a single core have numbers as far apart as 63 and 191. Now, if a guest fits on one core, its disk worker stays there too. On CPU 63 the worker and the guest take turns. Under a heavy write load they'll compete for CPU time. We haven't measured how much that costs yet.
+
+We stopped at **96 VMs running at once on each server**. We started 48 per socket to leave 16 physical cores on each socket free for the host. On each server nos took all 192 GiB of guest RAM from the huge page pool. Every guest got all its memory on the same NUMA node as its CPUs.
+
+How could we tell whether 192 lines saying `running` meant we actually had 192 responsive Linux systems? We gave all the guests a job to start at the same time. In each VM two processes computed checksums while we read back 8 MiB tagged with that guest's port number from its disk and pinged the host. All 384 checksums matched. Every guest read back its own data and got a ping reply. In every guest, `/proc/interrupts` showed both the disk and the network card had delivered interrupts during the test.
+
+We finished where this story began, with the memory allocator. We shut down every VM and checked the huge page pool one last time. On both servers all 400 GiB were free again.
