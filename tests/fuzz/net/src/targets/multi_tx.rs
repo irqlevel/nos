@@ -242,5 +242,53 @@ pub fn multi_tx(_r: &mut Input) {
     drain(0);
     drain(0);
     assert_eq!(POLLED.0.load(Ordering::Relaxed), 3);
+    // Bind passive opens across four queues. A live connection
+    // must keep its SYN-ACK queue after balance has been disabled.
+    use crate::machine::cmd;
+    use crate::world::check::ipv4_parts;
+    use net::tcp::TCP;
+    use netwire::{tcp as seg, IP_PROTO_TCP};
+    let dev = net::Nic::find("multi0").unwrap();
+    dev.set_ip(ETH0_IP);
+    dev.set_mask(crate::world::MASK);
+    let listener = TCP.listen(&dev, 8000).unwrap();
+    assert!(cmd::run("net tx multi0").contains("balance=0"));
+    assert!(cmd::run("net tx multi0 balance=on").contains("balance=1"));
+    let send = |port, seq, ack, flags, payload: &[u8]| {
+        let s = frames::tcp(GW_IP, ETH0_IP, port, 8000, seq, ack, flags, u16::MAX, &[], payload, Sum::Right);
+        TCP.process(&dev, &frames::ipv4(mac, GW_MAC, &Ip::new(GW_IP, ETH0_IP, IP_PROTO_TCP), &s));
+    };
+    let mut connections = Vec::new();
+    for i in 0..4 {
+        let port = 30100 + i as u16;
+        let mut expected = out_counts();
+        send(port, 41, 0, seg::SYN, &[]);
+        expected[i] += 1;
+        assert_eq!(out_counts(), expected);
+        let ack = {
+            let out = OUT.lock().unwrap_or_else(|e| e.into_inner());
+            let reply = ipv4_parts(out[i].back().unwrap()).unwrap().l4;
+            assert_eq!(seg::flags(reply), seg::SYN | seg::ACK_FLAG);
+            seg::seq(reply).wrapping_add(1)
+        };
+        send(port, 42, ack, seg::ACK_FLAG, &[]);
+        connections.push((port, ack, TCP.accept(listener, 1).unwrap()));
+    }
+    assert!(cmd::run("net tx multi0 balance=off").contains("balance=0 bindings=4"));
+    for (i, (port, ack, conn)) in connections.into_iter().enumerate() {
+        let mut expected = out_counts();
+        cmd::run(if i % 2 == 0 { "net tx multi0 unlock=early" } else { "net tx multi0 unlock=move" });
+        assert_eq!(TCP.send(conn, &[i as u8; 500], 100), 500);
+        expected[i] += 1;
+        assert_eq!(out_counts(), expected);
+        send(port, 42, ack.wrapping_add(500), seg::ACK_FLAG, b"still here");
+        expected[i] += 1;
+        assert_eq!(out_counts(), expected);
+        TCP.abort(conn);
+    }
+    TCP.close(listener);
+    let until = sched::now() + 1_000_000_000;
+    while sched::now() < until { sched::world_wait(until); }
+    dev.release_tx_done();
     super::audit();
 }

@@ -36,20 +36,35 @@ fn parse_ip(text: &str) -> Option<u32> {
 pub fn net(args: &str, out: &mut Output) {
     let mut words = args.split_whitespace();
     let op = words.next();
+    if op == Some("tcp") {
+        let dev = words.next().and_then(|name| DEVICES.find(name.as_bytes()));
+        match (dev, words.next(), words.next()) {
+            (Some(d), Some(m @ ("window=512" | "window=1024" | "window=2048")), None) => d.sizing.status(Some(m), out),
+            (Some(d), Some(m @ ("save=copy" | "save=group" | "save=share" | "save=reuse")), None) => d.save.status(Some(m), out),
+            (Some(d), mode, None) => {
+                d.ack.status(mode, out);
+                if mode.is_none() {
+                    d.save.status(None, out);
+                    d.sizing.status(None, out);
+                }
+            }
+            _ => { let _ = writeln!(out, "{}", crate::tcp::ack::USAGE); }
+        }
+        return;
+    }
     if op == Some("gro") {
         let dev = words.next().and_then(|name| DEVICES.find(name.as_bytes()));
         match (dev, words.next(), words.next()) {
             (Some(d), mode, None) => d.gro.status(mode, out),
-            _ => { let _ = writeln!(out, "usage: net gro <nic> [off|pair|8|16|32|64|flows=on|flows=off]"); }
+            _ => { let _ = writeln!(out, "usage: net gro <nic> [off|pair|8|16|32|64|flows=on|flows=off|view=on|view=off|recycle=on|recycle=off|gather=on|gather=off]"); }
         }
         return;
     }
     if op == Some("tx") {
         let dev = words.next().and_then(|name| DEVICES.find(name.as_bytes()));
         match (dev, words.next(), words.next()) {
-            (Some(d), None, None) => d.tx_status(None, out),
-            (Some(d), Some(arg @ ("wait=on" | "wait=off")), None) => d.tx_status(Some(arg == "wait=on"), out),
-            _ => { let _ = writeln!(out, "usage: net tx <nic> [wait=on|wait=off]"); }
+            (Some(d), mode, None) => d.tx_status(mode, out),
+            _ => { let _ = writeln!(out, "usage: net tx <nic> [wait=on|wait=off|balance=on|balance=off|unlock=off|unlock=move|unlock=early|limit=8|limit=16|limit=32]"); }
         }
         return;
     }
@@ -480,7 +495,7 @@ pub fn dhcp(args: &str, out: &mut Output) {
 
 pub fn register_all() {
     let commands: &[(&str, &str, fn(&str, &mut Output))] = &[
-        ("net", "net [lanes|tx <nic> [wait=on|wait=off]|gro <nic> [off|pair|8|16|32|64|flows=on|flows=off]] - network devices and queues", net),
+        ("net", "net [lanes|tcp <nic> [fast=on|fast=off|batch=on|batch=off|verify=on|verify=off|save=copy|save=group|save=share|save=reuse|window=512|window=1024|window=2048]|tx <nic> [wait=on|wait=off|balance=on|balance=off|unlock=off|unlock=move|unlock=early|limit=8|limit=16|limit=32]|gro <nic> [off|pair|8|16|32|64|flows=on|flows=off|view=on|view=off|recycle=on|recycle=off|gather=on|gather=off]] - network devices and queues", net),
         ("netpool", "netpool [bench] - recycled net frame pool state, or what taking a frame costs", netpool),
         ("arp", "arp - show ARP table", arp),
         ("nat", "nat [allow|deny <a.b.c.d[/n]>] - NAT state, where guests are kept from, counters and mappings", crate::nat::shell),

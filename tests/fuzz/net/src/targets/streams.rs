@@ -184,7 +184,274 @@ pub fn stream(_: &mut Input) {
     bulk_groups(&mut w, dev);
     gro_groups(&mut w, dev);
     mixed_groups(&mut w, dev);
+    for kib in [512, 1024, 2048] { gathered_windows(&mut w, dev, kib); }
+    wide_fallback(&mut w, dev);
+    cumulative_acks(&mut w, dev);
+    saved_groups(&mut w, dev);
+    send_lanes(&mut w, dev);
     super::audit();
+}
+
+// Exercise the two sender controls independently of payload coalescing.
+// Compare state after each ACK pattern and wrap the bulk segment ring.
+fn cumulative_acks(w: &mut World<Client>, dev: net::Nic) {
+    use crate::machine::cmd;
+    use std::sync::atomic::Ordering::Relaxed;
+    let counter = |text: &str, name: &str| -> usize {
+        text.split_whitespace().find_map(|p| p.strip_prefix(name)).unwrap().parse().unwrap()
+    };
+    cmd::run("net gro eth0 pair");
+    let mut baseline = None;
+    for case in 0..4 {
+        let fast = case & 1 != 0;
+        let batch = case & 2 != 0;
+        cmd::run(if fast { "net tcp eth0 fast=on" } else { "net tcp eth0 fast=off" });
+        cmd::run(if batch { "net tcp eth0 batch=on" } else { "net tcp eth0 batch=off" });
+        let start = cmd::run("net tcp eth0 verify=on");
+        let port = 32500 + case;
+        let seq = 177;
+        let listener = TCP.listen_with(&dev, PORT, 1, net::tcp::Buffers::Bulk).unwrap();
+        let packet = |ack, flags, options: &[u8], data: &[u8], sum| {
+            let from = if flags == seg::SYN { seq - 1 } else { seq };
+            let s = frames::tcp(IP, ETH0_IP, port, PORT, from, ack, flags, 65535, options, data, sum);
+            frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &s)
+        };
+        let mut opts = frames::mss(1460);
+        opts.extend(frames::sack_perm());
+        w.net.inject(packet(0, seg::SYN, &opts, &[], Sum::Right));
+        w.pump();
+        let mut una = seg::seq(ipv4_parts(w.net.sent.last().unwrap()).unwrap().l4).wrapping_add(1);
+        receive(w, port, seq, una, ACK, &[]);
+        let conn = TCP.accept(listener, 1).unwrap();
+        let info = || TCP.snapshot(TCP.slot_index(conn).unwrap()).unwrap();
+        assert!(info().sack);
+        let mut states = Vec::new();
+        let bytes = vec![45; 4 * 1460];
+        for round in 0..270 {
+            assert_eq!(TCP.send(conn, &bytes, 100), bytes.len() as isize, "case {case} round {round}");
+            // Keep the RTT well above the clock resolution so that a
+            // single SACK does not race the RACK reordering threshold.
+            w.run_for(1_000_000);
+            let end = una.wrapping_add(bytes.len() as u32);
+            match round {
+                0 => {
+                    // A false hardware indication must not exempt a short
+                    // ACK or control packet. Audit catches the data error.
+                    nic::RX_VERIFIED.store(true, Relaxed);
+                    w.net.inject(packet(end, ACK, &[], &[], Sum::Wrong));
+                    w.net.inject(packet(end, FIN, &[], &[], Sum::Wrong));
+                    w.net.inject(packet(end, ACK, &[], &[2; 300], Sum::Wrong));
+                    w.pump();
+                    nic::RX_VERIFIED.store(false, Relaxed);
+                    assert_eq!(info().send_used, bytes.len());
+                    assert_eq!(info().recv_used, 0);
+                    assert_eq!(info().state, State::Established);
+                }
+                1 => {
+                    let middle = una.wrapping_add(3071);
+                    receive(w, port, seq, middle, ACK, &[]);
+                    receive(w, port, seq, middle, ACK, &[]);
+                    assert_eq!(info().send_used, bytes.len() - 3071);
+                    assert_eq!(counter(&cmd::run("net tcp eth0"), "ack_runs=")
+                        - counter(&start, "ack_runs="), usize::from(fast));
+                }
+                2 => {
+                    for i in 1..=16 {
+                        w.net.inject(packet(una.wrapping_add(365 * i), ACK, &[], &[], Sum::Right));
+                    }
+                    w.pump();
+                }
+                269 => {
+                    let block = frames::sack(&[(una.wrapping_add(1460), una.wrapping_add(2920))]);
+                    w.net.inject(packet(una, ACK, &block, &[], Sum::Right));
+                    w.pump();
+                    assert_eq!(info().sacked, 1460);
+                }
+                _ => {}
+            }
+            if round != 2 { receive(w, port, seq, end, ACK, &[]); }
+            let s = info();
+            assert_eq!((s.send_used, s.in_flight, s.sacked, s.lost), (0, 0, 0, 0));
+            states.push((s.cwnd, s.recovery, s.retransmit_at, s.rto_ms));
+            una = end;
+        }
+        let status = cmd::run("net tcp eth0");
+        let delta = |name| counter(&status, name) - counter(&start, name);
+        assert_eq!(delta("ack_grouped="), if batch { 16 } else { 0 });
+        if fast { assert!(delta("ack_records=") >= 1024); }
+        else { assert_eq!(delta("ack_records="), 0); }
+        for key in ["bad_ack=", "bad_data=", "bad_control=", "hw_checked=", "hw_mismatch="] {
+            assert_eq!(delta(key), 1, "{key}");
+        }
+        assert_eq!(delta("tcp_bad_sum="), 3);
+        if let Some(expected) = &baseline {
+            for (i, (a, b)) in states.iter().zip(expected).enumerate() {
+                assert_eq!(a, b, "case {case} round {i}");
+            }
+        }
+        else { baseline = Some(states); }
+        TCP.abort(conn);
+        TCP.close(listener);
+        w.run_for(SEC);
+    }
+    for option in ["fast", "batch", "verify"] {
+        cmd::run(&format!("net tcp eth0 {option}=off"));
+    }
+    cmd::run("net gro eth0 off");
+}
+
+// Vary ownership order, ring wrap, the first unacknowledged byte
+// and the mode at replay. Only a new bulk window can reserve frames.
+fn saved_groups(w: &mut World<Client>, dev: net::Nic) {
+    use crate::machine::cmd;
+    use std::sync::atomic::Ordering::Relaxed;
+    let counter = |text: &str, name: &str| -> usize {
+        text.split_whitespace().find_map(|p| p.strip_prefix(name)).unwrap().parse().unwrap()
+    };
+    nic::TCP_OFFLOAD.store(true, Relaxed);
+    nic::TCP_BULK.store(8, Relaxed);
+    let listener = TCP.listen_with(&dev, PORT, 1, net::tcp::Buffers::Bulk).unwrap();
+    let mut cases = 0;
+    for (mode, offset) in [
+        ("share", 0), ("share", 3071), ("share", 4871), ("group", 3071), ("copy", 3071),
+        ("reuse", 0), ("reuse", 3071), ("reuse", 4871),
+    ] {
+        let start = cmd::run(&format!("net tcp eth0 save={mode}"));
+        assert_eq!(counter(&start, "save_reserved_global="), 0);
+        let share = matches!(mode, "share" | "reuse");
+        let port = 32600 + cases;
+        cases += 1;
+        let mut una = syn(w, port, 72);
+        receive(w, port, 72, una, ACK, &[]);
+        let conn = TCP.accept(listener, 1).unwrap();
+        let data: Vec<_> = (0..4981u32).map(|i| (i ^ (i >> 8)) as u8).collect();
+        w.pump(); // Drain the window update sent by accept.
+        // Keep the entire first request pending until TCP has retired
+        // its references, then let the driver read the same bytes.
+        nic::stall(0, true);
+        assert_eq!(TCP.send(conn, &data, 100), data.len() as isize);
+        let before = w.net.sent.len();
+        una = una.wrapping_add(data.len() as u32);
+        receive(w, port, 72, una, ACK, &[]);
+        assert_eq!(TCP.snapshot(TCP.slot_index(conn).unwrap()).unwrap().send_used, 0);
+        nic::stall(0, false);
+        w.pump();
+        for (i, part) in data.chunks(1460).enumerate() {
+            assert_eq!(&w.net.sent[before + i][54..], part);
+        }
+        // Put the next request across the 512 KiB ring boundary.
+        for _ in 1..105 {
+            assert_eq!(TCP.send(conn, &data, 100), data.len() as isize);
+            w.pump();
+            una = una.wrapping_add(data.len() as u32);
+            receive(w, port, 72, una, ACK, &[]);
+        }
+        assert_eq!(TCP.send(conn, &data, 100), data.len() as isize);
+        w.pump();
+        let switched = cmd::run("net tcp eth0 save=copy");
+        let delta = |name| counter(&switched, name) - counter(&start, name);
+        assert_eq!(delta("save_shared_bytes="), if share { 106 * data.len() } else { 0 });
+        assert_eq!(delta("save_group_bytes="), if mode == "group" { 106 * data.len() } else { 0 });
+        assert_eq!(delta("save_reused="), if mode == "reuse" { 105 * 4 } else { 0 });
+        // With sharing disabled the next bytes come from the ring.
+        let tail = [0xA7; 1460];
+        assert_eq!(TCP.send(conn, &tail, 100), tail.len() as isize);
+        w.pump();
+        let missing = una.wrapping_add(offset as u32);
+        if offset != 0 { receive(w, port, 72, missing, ACK, &[]); }
+        let next = w.net.sent.len();
+        w.run_for(3 * SEC);
+        let retry = w.net.sent.iter().skip(next).find(|b| b.len() > 54 && netwire::be32(b, 38) == missing)
+            .expect("no retransmission after SQ completion");
+        let expected = [&data[..], &tail[..]].concat();
+        assert_eq!(&retry[54..], &expected[offset..offset + retry.len() - 54]);
+        let replay = cmd::run("net tcp eth0");
+        assert_eq!(counter(&replay, "save_replay_bytes=") > counter(&start, "save_replay_bytes="), share);
+        TCP.abort(conn);
+        w.run_for(SEC);
+    }
+    // A second connection falls back while the first holds the entire
+    // simulated pool budget. Closing both must return the reservation.
+    cmd::run("net tcp eth0 save=share");
+    let mut conns = Vec::new();
+    for port in 32700..32702 {
+        let ack = syn(w, port, 123);
+        receive(w, port, 123, ack, ACK, &[]);
+        let conn = TCP.accept(listener, 1).unwrap();
+        conns.push(conn);
+        let before = cmd::run("net tcp eth0");
+        assert_eq!(counter(&before, "save_reserved_global="), crate::machine::POOL_FRAMES / 8);
+        assert_eq!(TCP.send(conn, &[7; 4981], 100), 4981);
+        w.pump();
+        let key = if port == 32700 { "save_shared_bytes=" } else { "save_fallback_bytes=" };
+        assert_eq!(counter(&cmd::run("net tcp eth0"), key) - counter(&before, key), 4981);
+    }
+    for conn in conns { TCP.abort(conn); }
+    TCP.close(listener);
+    w.run_for(SEC);
+    assert_eq!(counter(&cmd::run("net tcp eth0 save=copy"), "save_reserved_global="), 0);
+    nic::TCP_BULK.store(0, Relaxed);
+    nic::TCP_OFFLOAD.store(false, Relaxed);
+}
+
+// One application write crosses the eight-frame cut. While the
+// driver is stalled the second batch must stay behind the first one.
+fn send_lanes(w: &mut World<Client>, dev: net::Nic) {
+    use crate::machine::cmd;
+    use std::sync::atomic::Ordering::Relaxed;
+    let counter = |text: &str, name: &str| -> usize {
+        text.split_whitespace().find_map(|p| p.strip_prefix(name)).unwrap().parse().unwrap()
+    };
+    cmd::run("tcpstat tx=on");
+    cmd::run("net tcp eth0 save=reuse");
+    nic::TCP_BULK.store(8, Relaxed);
+    nic::TCP_OFFLOAD.store(true, Relaxed);
+    let listener = TCP.listen_with(&dev, PORT, 1, net::tcp::Buffers::Bulk).unwrap();
+    let data: Vec<_> = (0..16384u32).map(|p| (p ^ (p >> 9)) as u8).collect();
+    for (index, (mode, limit)) in [("move", 16), ("early", 8), ("early", 32)].into_iter().enumerate() {
+        let port = 32800 + index as u16;
+        let mut una = syn(w, port, 452);
+        receive(w, port, 452, una, ACK, &[]);
+        let conn = TCP.accept(listener, 1).unwrap();
+        w.pump();
+        // Open cwnd beyond the test write.
+        for _ in 0..4 {
+            assert_eq!(TCP.send(conn, &data[..1460], 100), 1460);
+            w.pump();
+            una = una.wrapping_add(1460);
+            receive(w, port, 452, una, ACK, &[]);
+        }
+        let status = cmd::run(&format!("net tx eth0 limit={limit}"));
+        assert!(status.contains(&format!("limit={limit} ")));
+        let start = cmd::run(&format!("net tx eth0 unlock={mode}"));
+        let before = w.net.sent.len();
+        nic::stall(0, true);
+        assert_eq!(TCP.send(conn, &data, 100), data.len() as isize);
+        let full = cmd::run("net tx eth0 unlock=off");
+        assert!(full.contains("q0_depth=12 "), "{full}");
+        let delta = |k| counter(&full, k) - counter(&start, k);
+        assert_eq!(delta("fallback="), usize::from(limit == 8));
+        assert_eq!(delta("early="), usize::from(mode == "early"));
+        assert_eq!(delta("moved="), usize::from(mode == "move"));
+        nic::stall(0, false);
+        w.pump();
+        for (i, part) in data.chunks(1460).enumerate() {
+            let frame = &w.net.sent[before + i];
+            assert_eq!(netwire::be32(frame, 38), una.wrapping_add((1460 * i) as u32));
+            assert_eq!(&frame[54..], part);
+        }
+        receive(w, port, 452, una.wrapping_add(data.len() as u32), ACK, &[]);
+        assert_eq!(TCP.snapshot(TCP.slot_index(conn).unwrap()).unwrap().send_used, 0);
+        TCP.abort(conn);
+        w.run_for(SEC);
+    }
+    TCP.close(listener);
+    w.run_for(SEC);
+    cmd::run("net tcp eth0 save=copy");
+    nic::TCP_BULK.store(0, Relaxed);
+    nic::TCP_OFFLOAD.store(false, Relaxed);
+    let status = cmd::run("tcpstat tx=off");
+    assert!(status.contains("acklock_work_ns=") && status.contains("window_calls="));
 }
 
 fn bulk_groups(w: &mut World<Client>, dev: net::Nic) {
@@ -284,11 +551,14 @@ fn bulk_groups(w: &mut World<Client>, dev: net::Nic) {
             queued.push(frame);
         }
         assert_eq!(dev.submit_tx(queued), 254);
+        crate::machine::cmd::run("net tx eth0 unlock=early");
         nic::TCP_BULK.store(8, Relaxed);
         nic::TCP_OFFLOAD.store(true, Relaxed);
         assert_eq!(TCP.send(conn, &[7; 4981], 100), 4981);
         let status = crate::machine::cmd::run("net tx eth0");
         assert!(status.contains("q0_depth=254 ") && status.contains("q0_drop=4 "), "{status}");
+        assert!(status.contains("fallback=1"), "{status}");
+        crate::machine::cmd::run("net tx eth0 unlock=off");
         nic::TCP_OFFLOAD.store(false, Relaxed);
         nic::TCP_BULK.store(0, Relaxed);
         nic::stall(0, false);
@@ -381,6 +651,11 @@ fn bulk_groups(w: &mut World<Client>, dev: net::Nic) {
 /// statistics. None of these receives can wait for a future harvest.
 fn gro_groups(w: &mut World<Client>, dev: net::Nic) {
     use crate::machine::cmd;
+    assert!(cmd::run("net gro eth0").contains("gro_view=0"));
+    assert!(cmd::run("net gro eth0 view=on").contains("gro_view=1"));
+    assert!(cmd::run("net gro eth0").contains("gro_recycle=0 rx_saved=0"));
+    assert!(cmd::run("net gro eth0 recycle=on").contains("gro_recycle=1"));
+    assert!(cmd::run("net gro eth0 recycle=maybe").contains("usage:"));
     let port = 31971;
     let mut seq = u32::MAX - 513;
     let listener = TCP.listen_with(&dev, PORT, 1, net::tcp::Buffers::Bulk).unwrap();
@@ -446,6 +721,54 @@ fn gro_groups(w: &mut World<Client>, dev: net::Nic) {
     let status = cmd::run("net gro eth0");
     assert!(status.contains("gro_max=64240"), "{status}");
 
+    assert!(!status.contains("view_bytes=0 "), "{status}");
+    assert!(status.contains("rx_saved=64 "), "{status}");
+    assert!(!status.contains("rx_reused=0 "), "{status}");
+    assert!(status.contains("view_live_global=0"), "{status}");
+
+    // Pin the allowed eighth of the machine's 512 frames. The copied
+    // suffix and new views must stay ordered across short application reads.
+    let mut expected = Vec::new();
+    for i in 0..72u8 {
+        let data = [i; 83];
+        inject(w, seq, &data, 65535, Sum::Right);
+        seq = seq.wrapping_add(83);
+        expected.extend_from_slice(&data);
+        if i == 63 || i == 71 { w.pump(); }
+        if i == 63 {
+            // All 64 frames are loaned. No buffer is available for DMA.
+            let status = cmd::run("net gro eth0");
+            assert!(status.contains("view_live_global=64") && status.contains("rx_saved=0 "), "{status}");
+        }
+    }
+    let status = cmd::run("net gro eth0");
+    assert!(status.contains("view_live_global=64"), "{status}");
+    let mut head = [0; 93];
+    assert_eq!(TCP.recv(conn, &mut head, 1), 93);
+    assert_eq!(head, &expected[..93]);
+    assert!(cmd::run("net gro eth0 view=off").contains("view_live_global=63"));
+    // Dropping spare capacity must leave a partly consumed frame and
+    // all subsequent views intact. Toggle the cache with readers live.
+    let status = cmd::run("net gro eth0 recycle=off");
+    assert!(status.contains("gro_recycle=0 rx_saved=0 ") && status.contains("view_live_global=63"));
+    assert!(cmd::run("net gro eth0 recycle=on").contains("gro_recycle=1"));
+    // A gathered suffix between two frame-backed ranges must not
+    // disturb the unread tail of the first frame.
+    assert!(cmd::run("net gro eth0 gather=on").contains("gro_gather=1"));
+    for enabled in [false, true] {
+        if enabled { cmd::run("net gro eth0 view=on"); }
+        for data in [b"left", b"tail"] {
+            inject(w, seq, data, 65535, Sum::Right);
+            expected.extend_from_slice(data);
+            seq = seq.wrapping_add(4);
+        }
+        w.pump();
+    }
+    let saved = cmd::run("net gro eth0 gather=off");
+    assert!(saved.contains("gather_bytes=8 "), "{saved}");
+    for bytes in expected[93..].chunks(313) { read(bytes); }
+    assert!(cmd::run("net gro eth0").contains("view_live_global=0"));
+
     // A changed window and a checksum failure each end a run. Reuse
     // the missing sequence number with the right byte.
     let before = w.net.sent.len();
@@ -482,6 +805,8 @@ fn gro_groups(w: &mut World<Client>, dev: net::Nic) {
     TCP.abort(conn);
     TCP.close(listener);
     w.run_for(SEC);
+    cmd::run("net gro eth0 view=off");
+    cmd::run("net gro eth0 gather=on");
     // Fill an ordinary unscaled window exactly and send beyond it.
     // The byte at the right edge cannot enter the stream until the
     // application reads, advertises new credit and the peer retries.
@@ -513,11 +838,146 @@ fn gro_groups(w: &mut World<Client>, dev: net::Nic) {
     TCP.close(listener);
     w.run_for(SEC);
     assert!(cmd::run("net gro eth0 off").contains("gro=0 "));
+    assert!(cmd::run("net gro eth0 view=off").contains("gro_view=0"));
+    assert!(cmd::run("net gro eth0 gather=off").contains("gather_bytes=8 "));
+    assert!(cmd::run("net gro eth0 recycle=off").contains("rx_saved=0 "));
+}
+
+/// Identical data and ACK/window tuples for per-segment, gathered
+/// and heap copies. Count actual part acquisitions independently.
+fn gathered_windows(w: &mut World<Client>, dev: net::Nic, kib: usize) {
+    use crate::machine::cmd;
+    let counter = |text: &str, name: &str| -> usize {
+        text.split_whitespace().find_map(|p| p.strip_prefix(name)).unwrap().parse().unwrap()
+    };
+    let mut baseline = None;
+    for (case, local, gather) in [(0, true, false), (1, true, true), (2, false, true)] {
+        if kib > 512 && !local { continue; }
+        let status = cmd::run(&format!("net tcp eth0 window={kib}"));
+        assert_eq!(counter(&status, "window_kib="), kib);
+        cmd::run(if local { "tcpstat local=on" } else { "tcpstat local=off" });
+        let status = cmd::run(if gather { "net gro eth0 gather=on" } else { "net gro eth0 gather=off" });
+        let port = 31980 + case;
+        let mut seq = u32::MAX - 55;
+        let listener = TCP.listen_with(&dev, PORT, 1, net::tcp::Buffers::Bulk).unwrap();
+        // Scale the window so each ACK can advertise the space left
+        // after its own prefix, including with a 2 MiB receive ring.
+        let mut opts = frames::mss(1460);
+        opts.extend(frames::ws(0));
+        let request = frames::tcp(IP, ETH0_IP, port, PORT, seq - 1, 0, seg::SYN, 65535, &opts, &[], Sum::Right);
+        w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &request));
+        w.pump();
+        let reply = ipv4_parts(w.net.sent.last().unwrap()).unwrap().l4;
+        assert_eq!(seg::flags(reply), seg::SYN | ACK);
+        let ack = seg::seq(reply).wrapping_add(1);
+        receive(w, port, seq, ack, ACK, &[]);
+        let conn = TCP.accept(listener, 1).unwrap();
+        w.pump();
+
+        let shift = (kib / 512).trailing_zeros() as u8 + 4;
+        let info = TCP.snapshot(TCP.slot_index(conn).unwrap()).unwrap();
+        assert_eq!(info.recv_size, kib * 1024);
+        assert_eq!(info.scales, Some((shift, 0)));
+        // A live ring and its negotiated scale must stay fixed.
+        cmd::run("net tcp eth0 window=512");
+        let mut replies = Vec::new();
+        let mut total = 0usize;
+        let mut locks = 0usize;
+        let part = 16 * 1024;
+        for round in 0..18 * (kib / 512) {
+            // The first group ends exactly on a part boundary. Later
+            // ones split segments across parts, leases and ring wrap.
+            let (mode, interval) = [("pair", 2), ("16", 16), ("64", 64)][round % 3];
+            cmd::run(&format!("net gro eth0 {mode}"));
+            let count = if round == 0 { 16 } else { 41 };
+            let before = w.net.sent.len();
+            let mut wanted = Vec::new();
+            let mut ends = Vec::new();
+            for i in 0..count {
+                let size = if round == 0 { 1024 } else { 1177 + (59*i + round) % 270 };
+                let bytes: Vec<u8> = (0..size).map(|j| ((total + wanted.len() + j) ^ i) as u8).collect();
+                let seg = frames::tcp(IP, ETH0_IP, port, PORT, seq, ack, ACK, 65535, &[], &bytes, Sum::Right);
+                w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &seg));
+                if local && !gather { locks += ((total + wanted.len()) % part + size).div_ceil(part); }
+                wanted.extend_from_slice(&bytes);
+                seq = seq.wrapping_add(size as u32);
+                if (i + 1) % interval == 0 || i + 1 == count { ends.push(seq); }
+            }
+            if local && gather { locks += (total % part + wanted.len()).div_ceil(part); }
+            total += wanted.len();
+            w.pump();
+            let sent = &w.net.sent[before..];
+            assert_eq!(sent.len(), ends.len());
+            for (frame, end) in sent.iter().zip(ends) {
+                let segment = ipv4_parts(frame).unwrap().l4;
+                assert_eq!(seg::ack(segment), end);
+                replies.push((end, seg::window(segment)));
+            }
+            let mut got = vec![0; wanted.len()];
+            let mut offset = 0;
+            while offset < got.len() {
+                let n = TCP.recv(conn, &mut got[offset..], 1);
+                assert!(n > 0);
+                offset += n as usize;
+            }
+            assert_eq!(got, wanted);
+        }
+        let after = cmd::run("net gro eth0");
+        assert_eq!(counter(&after, "gro_write_locks=") - counter(&status, "gro_write_locks="), locks);
+        assert_eq!(counter(&after, "gather_bytes=") - counter(&status, "gather_bytes="),
+                   if local && gather { total } else { 0 });
+        assert!(replies[0].1 > replies[1].1);
+        assert!(total > kib * 1024);
+        if let Some(expected) = &baseline { assert_eq!(expected, &replies); }
+        else { baseline = Some(replies); }
+        TCP.abort(conn);
+        TCP.close(listener);
+        w.run_for(SEC);
+    }
+    cmd::run("tcpstat local=on");
+    cmd::run("net gro eth0 off");
+    cmd::run("net gro eth0 gather=off");
+}
+
+fn wide_fallback(w: &mut World<Client>, dev: net::Nic) {
+    use crate::machine::cmd;
+    let listener = TCP.listen_with(&dev, PORT, 1, net::tcp::Buffers::Bulk).unwrap();
+    // A duplex 2 MiB connection occupies eight 512 KiB entries.
+    // The simulated node has a smaller reserve than the EPYC host.
+    let stats = cmd::run("tcpstat rx");
+    let slots: usize = stats.split_whitespace().find_map(|s| s.strip_prefix("verified="))
+        .unwrap().parse().unwrap();
+    assert!(slots >= 8 && slots % 8 == 0);
+    let mut connections = Vec::new();
+    for pass in 0..2 {
+        cmd::run("net tcp eth0 window=2048");
+        for i in 0..=slots / 8 {
+            let port = 32900 + pass * 4 + i as u16;
+            let ack = syn(w, port, 23);
+            receive(w, port, 23, ack, ACK, &[]);
+            let conn = TCP.accept(listener, 1).unwrap();
+            let info = TCP.snapshot(TCP.slot_index(conn).unwrap()).unwrap();
+            assert_eq!(info.recv_size, if i < slots / 8 { 2048 * 1024 } else { 512 * 1024 });
+            assert_eq!(info.scales, None);
+            connections.push(conn);
+            w.pump();
+        }
+        let status = cmd::run("tcpstat rx");
+        assert!(status.contains(&format!("in_use={slots} ")), "{status}");
+        for conn in connections.drain(..) { TCP.abort(conn); }
+        w.run_for(SEC);
+        assert!(cmd::run("tcpstat rx").contains("in_use=0 "));
+    }
+    cmd::run("net tcp eth0 window=512");
+    TCP.close(listener);
+    w.run_for(SEC);
 }
 
 fn mixed_groups(w: &mut World<Client>, dev: net::Nic) {
     use crate::machine::cmd;
     let listener = TCP.listen_with(&dev, PORT, 1, net::tcp::Buffers::Bulk).unwrap();
+    cmd::run("net gro eth0 view=on");
+    cmd::run("net gro eth0 recycle=on");
     let mut flows = Vec::new();
     for port in 31972..31975 {
         let start = u32::MAX - u32::from(port) + 31000;
@@ -549,7 +1009,12 @@ fn mixed_groups(w: &mut World<Client>, dev: net::Nic) {
         assert_eq!(w.net.sent.len() - before, 2, "harvest {n}");
         for (i, &(c, port, end, _)) in flows.iter().take(2).enumerate() {
             let mut buf = vec![0; want[i].len()];
-            assert_eq!(TCP.recv(c, &mut buf, 1), buf.len() as isize);
+            let mut off = 0;
+            while off < buf.len() {
+                let n = TCP.recv(c, &mut buf[off..], 1);
+                assert!(n > 0);
+                off += n as usize;
+            }
             assert_eq!(buf, want[i]);
             assert!(w.net.sent[before..].iter().any(|frame| {
                 let b = ipv4_parts(frame).unwrap().l4;
@@ -557,6 +1022,15 @@ fn mixed_groups(w: &mut World<Client>, dev: net::Nic) {
             }));
         }
     }
+
+    // Leave two frames unread by the first connection through abort.
+    let (_, port, seq, ack) = &mut flows[0];
+    for _ in 0..2 {
+        let b = frames::tcp(IP, ETH0_IP, *port, PORT, *seq, *ack, ACK, 65535, &[], b"queued", Sum::Right);
+        w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &b));
+        *seq = seq.wrapping_add(6);
+    }
+    w.pump();
 
     // Reject a third stream, a changed advertisement and an invalid
     // packet without moving any packet from the original schedule.
@@ -577,9 +1051,12 @@ fn mixed_groups(w: &mut World<Client>, dev: net::Nic) {
     assert!(cmd::run("net gro eth0").contains(&format!("gro_mixed={merged}")));
     assert!(cmd::run("net gro eth0 flows=off").contains("gro_flows=0"));
     assert!(cmd::run("net gro eth0 off").contains("gro=0 "));
+    assert!(!cmd::run("net gro eth0 view=off").contains("view_live_global=0"));
+    assert!(cmd::run("net gro eth0 recycle=off").contains("rx_saved=0 "));
     for (c, ..) in flows { TCP.abort(c); }
     TCP.close(listener);
     w.run_for(SEC);
+    assert!(cmd::run("net gro eth0").contains("view_live_global=0"));
 }
 
 pub fn neighbors(_: &mut Input) {

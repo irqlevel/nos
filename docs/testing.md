@@ -838,6 +838,66 @@ The TCP model exercises different ACK intervals and flow grouping.
 Use `python3 tests/tcp-loss-bench.py --gro 64 --flows` to exercise the longest
 interval with loss and reordering in two guests and print both GRO counters.
 
+Add `--view` to enable receive frame retention before opening the
+connections. `python3 tests/net-fuzz.py --target tcp_stream --target multi_tx`
+checks partial reads, ring wrap, copy fallback under frame pressure,
+release on abort, and the same queue for SYN-ACK and data ACK after
+disabling balancing. On a private four-queue link use ordinary consecutive
+ports and compare `net tx eth1 balance=on` and `balance=off` with
+`mlx5stat 1 txq=on`. Compare the change in `bindings` to the number
+of connections, and check the per-SQ counters on both hosts.
+After draining, check `view_live_global=0` and disable `view` and `balance`.
+
+For a bulk TCP stream on a local window, compare `net gro eth1 gather=off`
+and `gather=on` at a fixed GRO interval with `view=off`. Check the change
+in `gather_bytes` against `gro_bytes` and compare `gro_write_locks` per GiB.
+The `tcp_stream` target checks exact lock counts, every ACK and scaled
+window, partial reads, and payload bytes across 16 KiB part boundaries
+and a wrap of the whole receive ring. It also checks the heap fallback.
+Use `tests/tcp-loss-bench.py --gro 32 --gather --flows --path` for recovery
+tests. A virtual NIC without a NUMA node exercises the fallback, so the
+switch can be on with zero gathered bytes.
+
+Compare `net tcp eth1 save=copy`, `save=group`, `save=share` or `save=reuse` with
+`mlx5stat 1 csum=both` and `mlx5stat 1 tso=bulk`. Set each mode before
+opening new bulk senders. Use `tlsbench raw oneway` with `pattern` in
+both directions before testing throughput. Check `save_shared_bytes`
+and `save_fallback_bytes` against the transfer size, and confirm
+`save_reserved_global=0` after closing connections. Collect `tcpstat tx`
+timings separately. Return to `save=copy` when done.
+
+The `tcp_stream` target exercises ACK before driver completion and
+completion before ACK, a partial ACK, retransmission across shared
+and copied bytes, wrap of the send ring, switching modes in flight and
+a second connection with no descriptor budget. The randomized `tcp`
+target also enables hardware groups under loss and reordering.
+
+For the sender, compare `net tcp eth1 fast=on` and `fast=off` in
+both directions with a fixed GRO interval. Repeat with `batch=on` and
+`batch=off` at `gro pair`. Record `ack_records`, `ack_runs`, `ack_groups`
+and `ack_grouped`. Check `net tcp` on both interfaces before and after
+each transfer to attribute any change in the global `tcpstat` error
+count. In a separate integrity run, set `net tcp eth1 verify=on`,
+enable RX checksum offload and require `hw_checked` to advance with zero
+`hw_mismatch` and zero `tcp_bad_sum` on the private link. Repeat with
+software RX checksums. Disable all three controls when done.
+
+`tcp_stream` compares all four ACK configurations across a ring wrap,
+partial, duplicate and selective ACKs. It also injects corrupt data,
+ACK and FIN packets with false hardware indications. Use
+`tests/tcp-loss-bench.py --gro 32 --gather --flows --fast-ack --path`
+to exercise both sender switches under loss and reordering.
+
+For a single RX queue on mlx5, keep `rss=off` and `txq=off`. Compare
+`net gro eth1 recycle=off` and `recycle=on` with `view=off` and then
+`view=on`. Use the same ACK interval, sender settings and data size in
+each pair and reverse the direction. Check the deltas of `rx_reused`,
+`rx_fallback` and `netpool` ring refills and flushes. Check that the pooled
+frame count returns to baseline after disabling recycling and draining.
+The `tcp_stream` host target exercises a full batch retained by a reader,
+short reads, toggling with outstanding views, abort and spare reuse. The
+model NIC checks length, writable room and checksum state of replacements.
+
 On a private mlx5 link, compare `net gro eth1 off`, `pair` and the
 numeric intervals with one then two connections. Keep RSS and TX
 spreading disabled for a single queue. Check both receivers' patterned
@@ -1362,6 +1422,29 @@ in either mode. Compare the TX and TCP lock wait samples and the frames
 per doorbell. After quiescence every SQ's posted and completed frame
 counts should agree. Restore `txq=off` and `tcpstat tx=off`.
 
+For a window comparison, set `net tcp eth1 window=512`, `window=1024`
+or `window=2048` before opening a bulk connection on each machine.
+Check `wide_rx`, `wide_tx` and `wide_short` and verify the node's
+`in_use` returns to zero after teardown. Keep the sender batch limit,
+GRO and placement fixed. Sample `window_calls` and `buffer_calls` with
+`tcpstat tx=on` separately from timing the transfer. Restore `window=512`.
+The `tcp_stream` test verifies window scaling, wrap across multiple
+512 KiB entries and fallback after exhausting the node reserve.
+
+For sender lock timing, compare `net tx eth1 unlock=off`, `unlock=move`
+and `unlock=early` at fixed `limit=32`. Repeat with `limit=8`. Capture
+`tcpstat tx` with diagnostics enabled in separate runs. Use deltas in
+`send_work_ns` and `acklock_work_ns` per sample and check the window,
+buffer and credit wait counters. Check that the selected mode advances
+its batch counter and the lane queues drain. Restore `unlock=off`,
+`limit=32` and `tcpstat tx=off`.
+
+`tcp_stream` stalls the driver across an eight-frame boundary, checks
+the exact payload and sequence on drain, and exercises fallback for
+a queue with room for only part of a group. `multi_tx` checks the lane
+of each connection. `tcp-loss-bench.py --early` selects early release
+on both peers. `tlsbench.py --network` checks the handoff on virtio.
+
 For TX saturation, compare `net tx eth1 wait=off` and `wait=on` on
 the private interface. A submission that would overflow a software queue
 first asks the driver to make room. Per lane, `qN_retry` counts those
@@ -1412,6 +1495,37 @@ uses the [destination-port selector](https://github.com/torvalds/linux/blob/mast
 and a fixed Toeplitz key. Traffic to one listener stays on one queue
 regardless of the number of clients. Restore `rss=off` on both hosts after
 testing. Use the ordinary four-tuple hash for shared services.
+
+For a single service on an isolated link, enable `rss=service` on both
+hosts after switching the idle interfaces to `rss=off`. Check `service=1`.
+This mode keeps the IPv4 four-tuple. The two bits that select one of
+the four receive queues combine an address-dependent offset and the
+two low bits of each port. For fixed endpoints and one listener, four
+consecutive source ports cover all four queues, including in the reverse
+direction. Either endpoint can use a different key. Two ports advancing
+together can cancel, and nonconsecutive client ports can still collide.
+Avoid this predictable mapping on shared or untrusted links.
+
+With `tlsbench.ko` loaded, run the first command on the receiver and
+the second on the sender within ten seconds. Replace the NIC and address
+with those of the private link.
+
+```text
+tlsbench raw oneway pattern streams=4 listen nic=eth1 port=39244 mb=64
+tlsbench raw oneway pattern streams=4 connect=10.253.25.2 nic=eth1 port=39244 mb=64
+```
+
+`streams` accepts 1 through 8. Multiple streams require raw one-way
+mode and a worker placement other than `cpu=caller`. Each worker
+checks its own data. Check `peer_port` on the listener for distinct
+client ports, and on the client for a common service port. For a speed
+run omit `pattern` on both sides. A client `start_ms` in the next five
+seconds of its own uptime lets workers connect before sending. Use the
+printed timestamps to check overlap. The aggregate `mbps` uses the first
+send and the last confirmation on the client clock, including start skew.
+Compare `rqN_frames` deltas at both ends with ordinary `rss=on` and with
+`rss=source` at the listener and `rss=ports` at the client. The latter
+select the client port explicitly. Restore `rss=off` after the test.
 
 The host tests model live receive depth changes across the producer,
 consumer and ring wraps. For the hardware comparison reserve the deep

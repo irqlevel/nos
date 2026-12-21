@@ -49,7 +49,7 @@ use tls::pinned::{Client, Fingerprint, Flush, Read, Recv, Server, Socket, Suite,
 
 mod network;
 
-const HELP: &str = "tlsbench [mb=N] [suite=...] | [raw [oneway]] listen|connect=IP [peer=FP] [nic=...] [cpu=...]";
+const HELP: &str = "tlsbench [mb=N] [suite=S] | [raw [oneway [streams=N]]] listen|connect=IP [peer=FP] [nic=X]";
 const _: () = assert!(HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it short");
 
 const MB: u64 = 1 << 20;

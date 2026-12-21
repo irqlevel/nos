@@ -24,7 +24,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use kcore::once::Once;
 use kcore::percpu::{ConstInit, LocalCounter, PerCpu};
@@ -115,6 +115,9 @@ pub trait NetDriver: Sync + 'static {
     /// Node of the driver's receive DMA, if known at registration.
     fn receive_node(&self) -> Option<usize> { None }
 
+    /// The RX path can repost full-size pooled frames from this device.
+    fn recycles_rx(&self) -> bool { false }
+
     /// A driver that reserves extra SQs may leave them idle for comparison.
     /// The caller switches only between traffic runs, with no pending sends.
     fn tx_spread(&'static self) -> Option<&'static AtomicBool> { None }
@@ -125,6 +128,8 @@ pub trait NetDriver: Sync + 'static {
     /// Maximum number of plain TCP segments per hardware request.
     /// Once published, a group must be sent intact even after disabling
     /// the setting. Drivers without this hook receive only full frames.
+    /// Group buffers are read-only, including payload continuations.
+    /// TCP may still own the bytes after the SQ completes.
     fn tcp_bulk(&'static self) -> Option<&'static AtomicUsize> { None }
 
     /// What only `flush_tx` touches: the transmit ring and what is on it.
@@ -241,6 +246,12 @@ pub struct RxQueue<'a> {
 }
 
 impl RxQueue<'_> {
+    /// Fill a prefix of empty slots with reset pool frames from the
+    /// same receive lane. Use ordinary allocation for any remainder.
+    pub fn recycled(&self, dest: &mut [Option<Frame>]) -> usize {
+        self.dev.gro.recycle.take(self.lane, dest)
+    }
+
     /// An upper bound for gathering another burst before dispatch. A
     /// concurrent producer can still take space before delivery.
     pub fn room(&self) -> usize {
@@ -527,6 +538,16 @@ pub struct Device {
     tx_lane_count: AtomicUsize,
     tx_load: [TxLoad; TX_LANES],
     tx_wait: AtomicBool,
+    tx_balance: AtomicBool,
+    tx_unlock: AtomicUsize,
+    tx_limit: AtomicUsize,
+    tx_moved: AtomicU64,
+    tx_early: AtomicU64,
+    tx_fallback: AtomicU64,
+    tx_next: AtomicUsize,
+    pub(crate) sizing: crate::tcp::local::Sizing,
+    pub(crate) save: crate::tcp::save::Control,
+    pub(crate) ack: crate::tcp::ack::Control,
     pub(crate) gro: crate::tcp::gro::Gro,
     tx_spread: Once<&'static AtomicBool>,
 
@@ -581,6 +602,16 @@ impl Device {
             tx_lane_count: AtomicUsize::new(0),
             tx_load: [const { TxLoad::new() }; TX_LANES],
             tx_wait: AtomicBool::new(false),
+            tx_balance: AtomicBool::new(false),
+            tx_unlock: AtomicUsize::new(0),
+            tx_limit: AtomicUsize::new(32),
+            tx_moved: AtomicU64::new(0),
+            tx_early: AtomicU64::new(0),
+            tx_fallback: AtomicU64::new(0),
+            tx_next: AtomicUsize::new(0),
+            sizing: crate::tcp::local::Sizing::new(),
+            save: crate::tcp::save::Control::new(),
+            ack: crate::tcp::ack::Control::new(),
             gro: crate::tcp::gro::Gro::new(),
             tx_spread: Once::new(),
             rx: [const { IrqSpinLock::new(FrameQueue::new()) }; RX_LANES],
@@ -699,18 +730,29 @@ impl Device {
         self.tx_lane_count.load(Ordering::Relaxed).max(1)
     }
 
-    fn submit_tx_impl(&self, mut frames: FrameQueue, keep: bool, tcp: bool) -> (usize, usize, FrameQueue) {
+    /// Assign once, before the first SYN or SYN-ACK. Adjacent client
+    /// and server ports can cancel each other in the ordinary flow hash.
+    /// A change to balance affects only new connections.
+    pub(crate) fn new_tcp_lane(&self) -> Option<usize> {
+        if !self.tx_balance.load(Ordering::Relaxed) { return None; }
+        let lanes = self.active_tx_lanes();
+        (lanes > 1).then(|| self.tx_next.fetch_add(1, Ordering::Relaxed) % lanes)
+    }
+
+    fn submit_tx_impl(&self, mut frames: FrameQueue, keep: bool, tcp: bool, binding: Option<usize>) -> (usize, usize, FrameQueue) {
         if frames.is_empty() {
             return (0, 0, frames);
         }
 
         let lane_count = self.active_tx_lanes();
+        let classify = |data: &[u8]| binding.filter(|&lane| lane < lane_count)
+            .unwrap_or_else(|| flow_lane(data, lane_count));
         let release = kcore::cpu::interrupts_enabled();
         let mut pending = 0;
         let mut taken = 0;
         let mut queued = 0;
         while !frames.is_empty() {
-            let lane = flow_lane(frames.peek_bytes().unwrap_or(&[]), lane_count);
+            let lane = classify(frames.peek_bytes().unwrap_or(&[]));
             /* A panic report has to leave through here, and the lock it needs
              * may be held by a CPU that is never going to release it. Take it
              * if it is free and go on without it if it is not: the report is
@@ -741,7 +783,7 @@ impl Device {
                 let mut run_queued = 0;
                 while tx.queue.len() < TX_CAPACITY {
                     let Some(bytes) = frames.peek_bytes() else { break };
-                    if flow_lane(bytes, lane_count) != lane {
+                    if classify(bytes) != lane {
                         break;
                     }
                     // Classify and admit a group as one unit. Continuations
@@ -813,19 +855,71 @@ impl Device {
     /// bookkeeping, and the section below is the narrowest one on the
     /// transmit path.
     pub fn submit_tx(&self, frames: FrameQueue) -> usize {
-        let (_, queued, _) = self.submit_tx_impl(frames, false, false);
+        let (_, queued, _) = self.submit_tx_impl(frames, false, false, None);
         queued
     }
 
-    pub(crate) fn submit_tcp(&self, frames: FrameQueue) {
-        self.submit_tx_impl(frames, false, true);
+    pub(crate) fn send_limit(&self) -> usize {
+        self.tx_limit.load(Ordering::Relaxed)
+    }
+
+    /// One application's new segments, constructed while holding the
+    /// same connection lock. Every group has the same IPv4 destination
+    /// and tuple, so the first header classifies the entire batch.
+    /// Leave mixed queues, ACKs and retransmissions on submit_tx_impl.
+    pub(crate) fn submit_send(&self, mut frames: FrameQueue, binding: Option<usize>, unlock: impl FnOnce()) {
+        let mode = self.tx_unlock.load(Ordering::Relaxed);
+        if mode != 0 && frames.len() <= TX_CAPACITY && kcore::cpu::interrupts_enabled()
+            && !kcore::klog::panic_active()
+        {
+            if let Some(first) = frames.peek_bytes().filter(|bytes| goes_anywhere(bytes)) {
+                let lanes = self.active_tx_lanes();
+                let lane = binding.filter(|&i| i < lanes).unwrap_or_else(|| flow_lane(first, lanes));
+                let time = crate::txdiag::QUEUE.begin();
+                let mut tx = self.tx[lane].lock();
+                if tx.queue.is_empty() {
+                    let acquired = if time.is_some() { kcore::time::boot_time_ns() } else { 0 };
+                    let count = frames.len();
+                    tx.queue = frames.take();
+                    // The lane's IRQ guard also keeps preemption disabled.
+                    // Another writer may start building here, but cannot
+                    // submit ahead of this batch or change the driver's SQ.
+                    let later = if mode == 2 {
+                        unlock();
+                        self.tx_early.fetch_add(1, Ordering::Relaxed);
+                        None
+                    } else {
+                        self.tx_moved.fetch_add(1, Ordering::Relaxed);
+                        Some(unlock)
+                    };
+                    tx.flush(&self.tx_sent);
+                    self.tx_load[lane].observe(tx.queue.len());
+                    let finished = tx.done.take();
+                    if let Some(t) = time { t.finish(acquired, count); }
+                    drop(tx);
+                    drop(finished);
+                    if let Some(release) = later { release(); }
+                    return;
+                }
+            }
+        }
+        // Keep the connection locked for the whole ordinary path. A
+        // full software queue can admit only a prefix and must retry
+        // or account for all remaining groups before another writer.
+        if mode != 0 { self.tx_fallback.fetch_add(1, Ordering::Relaxed); }
+        self.submit_tcp(frames, binding);
+        unlock();
+    }
+
+    pub(crate) fn submit_tcp(&self, frames: FrameQueue, binding: Option<usize>) {
+        self.submit_tx_impl(frames, false, true, binding);
     }
 
     /// The same, but what finds no room is returned rather than released:
     /// how many frames were taken, how many of those queued, and the rest.
     /// Only the taken frames are counted by `count_tx`.
     pub fn submit_tx_some(&self, frames: FrameQueue) -> (usize, usize, FrameQueue) {
-        self.submit_tx_impl(frames, true, false)
+        self.submit_tx_impl(frames, true, false, None)
     }
 
     /// How many more frames the queue has room for right now: what a sender
@@ -839,10 +933,26 @@ impl Device {
         room
     }
 
-    pub(crate) fn tx_status(&self, enabled: Option<bool>, out: &mut kcore::cmd::Output) {
+    pub(crate) fn tx_status(&self, mode: Option<&str>, out: &mut kcore::cmd::Output) {
         use core::fmt::Write;
-        if let Some(on) = enabled { self.tx_wait.store(on, Ordering::Relaxed); }
-        let _ = writeln!(out, "wait={} capacity={}", usize::from(self.tx_wait.load(Ordering::Relaxed)), TX_CAPACITY);
+        match mode {
+            Some(m @ ("wait=on" | "wait=off")) => self.tx_wait.store(m == "wait=on", Ordering::Relaxed),
+            Some(m @ ("balance=on" | "balance=off")) => self.tx_balance.store(m == "balance=on", Ordering::Relaxed),
+            Some("unlock=off") => self.tx_unlock.store(0, Ordering::Relaxed),
+            Some("unlock=move") => self.tx_unlock.store(1, Ordering::Relaxed),
+            Some("unlock=early") => self.tx_unlock.store(2, Ordering::Relaxed),
+            Some("limit=8") => self.tx_limit.store(8, Ordering::Relaxed),
+            Some("limit=16") => self.tx_limit.store(16, Ordering::Relaxed),
+            Some("limit=32") => self.tx_limit.store(32, Ordering::Relaxed),
+            Some(_) => { let _ = writeln!(out, "usage: net tx <nic> [wait=on|wait=off|balance=on|balance=off|unlock=off|unlock=move|unlock=early|limit=8|limit=16|limit=32]"); return; }
+            None => {}
+        }
+        let _ = writeln!(out, "wait={} capacity={} balance={} bindings={}",
+            usize::from(self.tx_wait.load(Ordering::Relaxed)), TX_CAPACITY,
+            usize::from(self.tx_balance.load(Ordering::Relaxed)), self.tx_next.load(Ordering::Relaxed));
+        let _ = writeln!(out, "unlock={} limit={} moved={} early={} fallback={}",
+            self.tx_unlock.load(Ordering::Relaxed), self.send_limit(), self.tx_moved.load(Ordering::Relaxed),
+            self.tx_early.load(Ordering::Relaxed), self.tx_fallback.load(Ordering::Relaxed));
         for (i, q) in self.tx_load[..self.tx_lane_count.load(Ordering::Relaxed)].iter().enumerate() {
             let _ = writeln!(out, "q{i}_depth={} q{i}_peak={} q{i}_retry={} q{i}_recovered={} q{i}_drop={} q{i}_wait={} q{i}_exhausted={}",
                 q.depth.load(Ordering::Relaxed), q.peak.load(Ordering::Relaxed), q.retries.load(Ordering::Relaxed),
@@ -851,10 +961,11 @@ impl Device {
         }
     }
 
-    pub(crate) fn busy_tcp_lane(&self, src: u32, dst: u32, sport: u16, dport: u16) -> Option<usize> {
+    pub(crate) fn busy_tcp_lane(&self, binding: Option<usize>, src: u32, dst: u32, sport: u16, dport: u16) -> Option<usize> {
         if !self.tx_wait.load(Ordering::Relaxed) { return None; }
         let ports = u32::from(sport) | (u32::from(dport) << 16);
-        let lane = hashed_lane(src, dst, ports, self.active_tx_lanes());
+        let lanes = self.active_tx_lanes();
+        let lane = binding.filter(|&lane| lane < lanes).unwrap_or_else(|| hashed_lane(src, dst, ports, lanes));
         (self.tx_load[lane].depth.load(Ordering::Relaxed) >= TX_CAPACITY / 2).then_some(lane)
     }
 
@@ -1095,9 +1206,9 @@ impl Device {
             // ordinary dispatch. Never hold a TCP lock across a callback.
             if limit > 1 && !batch.is_empty() && self.local_tcp(frame.bytes()) {
                 let (count, extra) = if interval == 0 {
-                    self.tcp_batch::<{ crate::tcp::RX_GROUP }>(frame, &mut batch, 0)
+                    self.tcp_batch::<{ crate::tcp::RX_GROUP }>(frame, &mut batch, 0, rx.lane)
                 } else {
-                    self.tcp_batch::<{ crate::tcp::gro::MAX_FRAMES }>(frame, &mut batch, interval)
+                    self.tcp_batch::<{ crate::tcp::gro::MAX_FRAMES }>(frame, &mut batch, interval, rx.lane)
                 };
                 seen += count - 1;
                 seen_bytes += extra;
@@ -1128,18 +1239,20 @@ impl Device {
         }
     }
 
-    fn tcp_batch<const N: usize>(&'static self, first: Frame, batch: &mut FrameQueue, interval: usize) -> (usize, usize) {
+    fn tcp_batch<const N: usize>(&'static self, first: Frame, batch: &mut FrameQueue, interval: usize, lane: usize) -> (usize, usize) {
+        let recycle = self.gro.recycle.lane(lane);
         let mut frames = [const { None }; N];
-        frames[0] = Some(first);
+        frames[0] = Some(first.freeze_rx(recycle));
         let mut count = 1;
         let mut extra = 0;
         while count < N && batch.peek_bytes().is_some_and(|p| self.local_tcp(p)) {
             let next = batch.pop().expect("peeked RX packet");
             extra += next.len();
-            frames[count] = Some(next);
+            frames[count] = Some(next.freeze_rx(recycle));
             count += 1;
         }
         crate::tcp::TCP.process_group::<N>(&self.as_nic(), &frames[..count], interval);
+        if let Some(lane) = recycle { lane.put(&mut frames[..count]); }
         (count, extra)
     }
 
@@ -1675,6 +1788,7 @@ impl DeviceTable {
         assert!(!tx.is_empty() && tx.len() <= TX_LANES);
         assert!(!rx.is_empty() && rx.len() <= RX_LANES);
         let lane_count = tx.len();
+        let receive_lanes = rx.len();
         /* Made before any lock is taken: nothing allocates under one. */
         let mut tx_states = tx.into_iter();
         let mut tx_halves: [Option<Box<dyn TxHalf>>; TX_LANES] = core::array::from_fn(|_| {
@@ -1701,6 +1815,7 @@ impl DeviceTable {
             dev.tx[lane].lock().driver = tx_halves[lane].take();
         }
         dev.tx_lane_count.store(lane_count, Ordering::Release);
+        if driver.recycles_rx() { dev.gro.recycle.register(receive_lanes); }
         if let Some(spread) = driver.tx_spread() {
             assert!(dev.tx_spread.set(spread).is_ok());
         }

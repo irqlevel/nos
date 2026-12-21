@@ -16,10 +16,12 @@
 //! the caches is one lockless ring, touched only in batches when a cache runs
 //! dry or fills.
 
+pub(crate) mod recycle;
+
 use core::alloc::Layout;
 use core::cell::Cell;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicIsize, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 
 use kcore::once::Once;
 use kcore::percpu::{ConstInit, CpuLocal, LocalCounter, PerCpu};
@@ -75,6 +77,9 @@ struct RawFrame {
     pooled: bool,
     // Sideband only. The queue hand-off publishes this with the bytes.
     tcp_checksum: AtomicU8,
+    // TCP and the SQ may both retain this payload. Once sealed, the
+    // bytes and length stay immutable until the last reference drops.
+    tx_sealed: AtomicBool,
 }
 
 const SOFTWARE: u8 = 0;
@@ -138,6 +143,7 @@ impl RawFrame {
                 refcount: AtomicIsize::new(0),
                 pooled,
                 tcp_checksum: AtomicU8::new(SOFTWARE),
+                tx_sealed: AtomicBool::new(false),
             });
         }
         Some(IdleFrame(frame))
@@ -148,7 +154,12 @@ impl RawFrame {
     }
 
     /// Never past the buffer, whoever asks: `bytes` trusts this.
+    fn writable(&self) -> bool {
+        !self.tx_sealed.load(Ordering::Relaxed)
+    }
+
     fn set_len(&self, len: usize) {
+        assert!(self.writable());
         self.tcp_checksum.store(SOFTWARE, Ordering::Relaxed);
         self.len.store(len.min(self.capacity), Ordering::Relaxed);
     }
@@ -162,6 +173,7 @@ impl RawFrame {
     /// A module's length: never past its room, so that what it did not write
     /// does not go out with what it did.
     fn set_len_in_room(&self, len: usize) {
+        if !self.writable() { return; }
         self.tcp_checksum.store(SOFTWARE, Ordering::Relaxed);
         self.len.store(len.min(self.room()), Ordering::Relaxed);
     }
@@ -193,6 +205,7 @@ impl IdleFrame {
         header.len.store(0, Ordering::Relaxed);
         header.tcp_checksum.store(SOFTWARE, Ordering::Relaxed);
         header.room.store(header.capacity, Ordering::Relaxed);
+        header.tx_sealed.store(false, Ordering::Relaxed);
         header.refcount.store(1, Ordering::Release);
         Frame(self.0)
     }
@@ -230,7 +243,83 @@ pub struct Frame(NonNull<RawFrame>);
 unsafe impl Send for Frame {}
 unsafe impl Sync for Frame {}
 
+/// Only the recycle queue can recover a writable frame, after
+/// checking the frozen reference is unique.
+pub(crate) struct FrozenRx(Frame, Option<&'static recycle::Lane>);
+struct ViewTicket;
+pub(crate) struct RxView(FrozenRx, ViewTicket);
+
+static RX_VIEWS: AtomicUsize = AtomicUsize::new(0);
+
+/// Only the original Frame can enter the TX queue. TCP owns this
+/// read-only reference until cumulative ACK or connection teardown.
+pub(crate) struct TxPayload(Frame);
+
+impl TxPayload {
+    pub(crate) fn bytes(&self) -> &[u8] { self.0.bytes() }
+
+    // Called after cumulative ACK. Only the SQ could still own a
+    // reference, and its release follows completion of all DMA reads.
+    // If it is still busy, give up this reference without waiting.
+    pub(crate) fn try_reuse(self) -> Option<Frame> {
+        let h = self.0.header();
+        if h.refcount.load(Ordering::Acquire) != 1 { return None; }
+        debug_assert!(h.pooled && h.next.get().is_null());
+        h.tx_sealed.store(false, Ordering::Relaxed);
+        h.set_len(0);
+        Some(self.0)
+    }
+
+    pub(crate) fn budget() -> usize {
+        POOL.frame_count.load(Ordering::Acquire) / 8
+    }
+}
+
+impl FrozenRx {
+    pub(crate) fn bytes(&self) -> &[u8] { self.0.bytes() }
+    pub(crate) fn tcp_verified(&self) -> bool { self.0.tcp_verified() }
+
+    pub(crate) fn hold(&self) -> Option<RxView> {
+        let header = self.0.header();
+        if !header.pooled { return None; }
+        // Count even references moved to a reader that left the TCP
+        // lock. A stalled application cannot pin the entire frame pool.
+        let limit = POOL.frame_count.load(Ordering::Acquire) / 8;
+        RX_VIEWS.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |n| (n < limit).then_some(n + 1)).ok()?;
+        header.refcount.fetch_add(1, Ordering::Relaxed);
+        Some(RxView(FrozenRx(Frame(self.0.0), self.1), ViewTicket))
+    }
+}
+
+impl RxView {
+    pub(crate) fn lane(&self) -> Option<&'static recycle::Lane> { self.0.1 }
+    pub(crate) fn finish(self) -> FrozenRx { self.0 }
+    pub(crate) fn bytes(&self) -> &[u8] { self.0.bytes() }
+    pub(crate) fn live() -> usize { RX_VIEWS.load(Ordering::Relaxed) }
+}
+
+impl Drop for ViewTicket {
+    fn drop(&mut self) {
+        RX_VIEWS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Frame {
+    // Called only for a freshly built, unpublished TX frame. A pooled
+    // buffer can release its final reference while TCP holds a lock.
+    pub(crate) fn seal_tx(&mut self) -> Option<TxPayload> {
+        let h = self.header();
+        if !h.pooled || !h.writable() || h.refcount.load(Ordering::Relaxed) != 1 { return None; }
+        h.tx_sealed.store(true, Ordering::Relaxed);
+        h.refcount.fetch_add(1, Ordering::Relaxed);
+        Some(TxPayload(Frame(self.0)))
+    }
+
+    pub(crate) fn freeze_rx(self, lane: Option<&'static recycle::Lane>) -> FrozenRx {
+        FrozenRx(self, lane)
+    }
+
     fn header(&self) -> &RawFrame {
         /* A handle is a reference, and the frame outlives its references. */
         unsafe { self.0.as_ref() }
@@ -359,6 +448,7 @@ impl Frame {
     /// kept, which the receive path holds a reference to and never reads
     /// again.
     pub fn data_mut(&mut self) -> &mut [u8] {
+        assert!(self.header().writable());
         self.header().tcp_checksum.store(SOFTWARE, Ordering::Relaxed);
         let header = self.header();
         /* The buffer is `capacity` bytes for as long as the frame is, and
@@ -369,6 +459,7 @@ impl Frame {
     /// The buffer itself, up to `capacity` bytes of it -- fewer if it has
     /// room for fewer: for writing into a fresh frame before `set_len`.
     pub fn data_raw_mut(&mut self, capacity: usize) -> &mut [u8] {
+        assert!(self.header().writable());
         self.header().tcp_checksum.store(SOFTWARE, Ordering::Relaxed);
         let header = self.header();
         let len = capacity.min(header.capacity);
@@ -380,7 +471,7 @@ impl Frame {
     /// room for that much.
     pub fn fill(&mut self, data: &[u8]) -> bool {
         let header = self.header();
-        if data.len() > header.capacity {
+        if !header.writable() || data.len() > header.capacity {
             return false;
         }
         /* Within the buffer, by the check above. */
@@ -893,6 +984,7 @@ pub extern "C" fn kernel_netframe_alloc_tx(len: usize) -> usize {
 #[no_mangle]
 pub unsafe extern "C" fn kernel_netframe_data(frame: usize) -> *mut u8 {
     unsafe { peek(frame) }.map_or(core::ptr::null_mut(), |frame| {
+        if !frame.writable() { return core::ptr::null_mut(); }
         // This pointer permits writes outside the Frame accessors.
         frame.tcp_checksum.store(SOFTWARE, Ordering::Relaxed);
         frame.data.as_ptr()
@@ -984,7 +1076,22 @@ fn module_frame_selftest() {
     old.request_tcp_checksum(true);
     assert!(old.needs_tcp_checksum() && !old.tcp_verified());
     let was = old.as_lent();
+    let payload = old.seal_tx().expect("net frame selftest: no pooled TX frame");
+    assert!(!old.fill(&[0]));
+    old.set_len_in_room(1);
+    assert_eq!(old.len(), capacity);
     drop(old);
+    assert_eq!(payload.bytes().len(), capacity);
+    assert!(payload.bytes().iter().all(|&b| b == STALE));
+    let mut again = payload.try_reuse().expect("completed TX frame");
+    assert_eq!(again.len(), 0);
+    assert!(!again.needs_tcp_checksum());
+    again.data_raw_mut(capacity).fill(STALE);
+    again.set_len(capacity);
+    let busy = again.seal_tx().expect("second TX");
+    assert!(busy.try_reuse().is_none());
+    assert_eq!(again.bytes().len(), capacity);
+    drop(again);
 
     let Some(mut frame) = Frame::alloc_for_module(ASK) else {
         panic!("net frame selftest: no frame for a module");

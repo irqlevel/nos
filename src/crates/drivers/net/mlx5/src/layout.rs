@@ -447,15 +447,31 @@ pub mod rss {
     }
 
     /// Test mode for parallel listeners on a private link. Select only
-    /// the TCP destination port. Repeating the same 16 bits keeps the
-    /// low two hash bits independent of the source and of port alignment
+    /// one TCP port. Repeating the same 16 bits keeps the
+    /// low two hash bits independent of the other port and of alignment
     /// within a 32-bit tuple word. A block of four ports uses all lanes.
-    pub fn ports(td: u32, table: u32) -> [u8; 0x110] {
+    pub fn ports(td: u32, table: u32, source: bool) -> [u8; 0x110] {
         let mut key = [0; KEY];
         for pair in key.chunks_exact_mut(2) { pair[1] = 4; }
         let mut i = tir(td, table, &key);
-        put32(&mut i, 0x70, 1 << 3); // L4_DPORT
+        put32(&mut i, 0x70, if source { 1 << 2 } else { 1 << 3 });
         i
+    }
+
+    /// Private link, many connections between one client and one
+    /// listener. The IPv4 addresses still contribute a per-NIC offset.
+    /// In the four-tuple the two ports start at input bits 64 and 80.
+    /// For input bit i the two RQT index bits use key bits i+30 and
+    /// i+31 (MSB first). Set only bits 109 and 125 in that range.
+    /// A varying port then contributes its low two bits in reverse
+    /// order, including for the return traffic. Both ports advancing
+    /// together can cancel. Use the single-port selector in that case.
+    pub fn service(td: u32, table: u32, mut key: [u8; KEY]) -> [u8; 0x110] {
+        key[11] &= 0xfc;
+        key[12..].fill(0);
+        key[13] = 4;
+        key[15] = 4;
+        tir(td, table, &key)
     }
 
     pub fn group(ft: u32) -> [u8; 0x400] {

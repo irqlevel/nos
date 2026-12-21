@@ -99,11 +99,79 @@ pub(super) fn enable(use_local: bool) {
     USE_LOCAL.store(use_local, Ordering::Relaxed);
 }
 
-pub(super) struct Lease(&'static Window);
+/// A wider window borrows multiple adjacent entries of the existing
+/// node-local pool. No larger heap or physically contiguous run is needed.
+pub(super) struct Lease(&'static [Window]);
+
+impl Lease {
+    fn take(windows: &'static [Window], count: usize) -> Option<Self> {
+        'candidate: for group in windows.chunks_exact(count) {
+            for (i, w) in group.iter().enumerate() {
+                if w.taken.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                    // Only the prefix belongs to this attempt.
+                    drop(Lease(&group[..i]));
+                    continue 'candidate;
+                }
+            }
+            // An old reader may still be copying a committed part. Its
+            // guard remains valid independently of the connection lease.
+            for w in group {
+                for part in &w.parts { part.lock().as_mut_slice().fill(0); }
+            }
+            return Some(Self(group));
+        }
+        None
+    }
+
+    fn len(&self) -> usize { self.0.len() * SIZE }
+
+    fn part(&self, at: usize) -> &'static Part {
+        &self.0[at / SIZE].parts[(at % SIZE) / PART]
+    }
+}
+
+pub(crate) struct Sizing {
+    bytes: AtomicUsize,
+    wide_rx: AtomicUsize,
+    wide_tx: AtomicUsize,
+    short: AtomicUsize,
+}
+
+impl Sizing {
+    pub(crate) const fn new() -> Self {
+        Self { bytes: AtomicUsize::new(SIZE), wide_rx: AtomicUsize::new(0),
+               wide_tx: AtomicUsize::new(0), short: AtomicUsize::new(0) }
+    }
+
+    pub(super) fn target(&self) -> usize { self.bytes.load(Ordering::Relaxed) }
+
+    pub(super) fn record(&self, send: bool, target: usize, actual: usize) {
+        if actual < target { self.short.fetch_add(1, Ordering::Relaxed); }
+        if actual > SIZE {
+            let count = if send { &self.wide_tx } else { &self.wide_rx };
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn status(&self, mode: Option<&str>, out: &mut Output) {
+        if let Some(mode) = mode {
+            let size = match mode {
+                "window=512" => SIZE,
+                "window=1024" => SIZE * 2,
+                "window=2048" => SIZE * 4,
+                _ => return,
+            };
+            self.bytes.store(size, Ordering::Relaxed);
+        }
+        let _ = writeln!(out, "window_kib={} wide_rx={} wide_tx={} wide_short={}",
+            self.target() / 1024, self.wide_rx.load(Ordering::Relaxed),
+            self.wide_tx.load(Ordering::Relaxed), self.short.load(Ordering::Relaxed));
+    }
+}
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.0.taken.store(false, Ordering::Release);
+        for w in self.0 { w.taken.store(false, Ordering::Release); }
     }
 }
 
@@ -114,52 +182,83 @@ pub(super) enum Bytes {
 
 impl Bytes {
     pub(super) fn new(size: usize, node: Option<usize>) -> Option<Self> {
-        if size == SIZE && USE_LOCAL.load(Ordering::Relaxed) {
+        if size >= SIZE && USE_LOCAL.load(Ordering::Relaxed) {
             if let Some(windows) = node.and_then(|n| POOLS.get(n)).and_then(Once::get) {
-                for window in windows {
-                    if window.taken.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                        // A reader may still be copying a committed part
-                        // after the old connection released its window.
-                        for part in &window.parts {
-                            part.lock().as_mut_slice().fill(0);
-                        }
-                        HITS.fetch_add(1, Ordering::Relaxed);
-                        return Some(Self::Local(Lease(window)));
-                    }
+                if let Some(lease) = Lease::take(windows, size / SIZE) {
+                    HITS.fetch_add(1, Ordering::Relaxed);
+                    return Some(Self::Local(lease));
                 }
-                MISSES.fetch_add(1, Ordering::Relaxed);
+                if size == SIZE { MISSES.fetch_add(1, Ordering::Relaxed); }
             }
         }
+        if size > SIZE { return None; }
         allocate(size).map(Self::Heap)
     }
 
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Heap(bytes) => bytes.len(),
-            Self::Local(_) => SIZE,
+            Self::Local(lease) => lease.len(),
         }
     }
 
-    pub(super) fn put(&mut self, mut at: usize, mut data: &[u8]) {
+    /// Return the number of local window locks taken for this copy.
+    pub(super) fn put(&mut self, mut at: usize, mut data: &[u8]) -> usize {
+        let mut locks = 0;
         match self {
             Self::Heap(bytes) => bytes[at..at + data.len()].copy_from_slice(data),
-            Self::Local(Lease(w)) => while !data.is_empty() {
+            Self::Local(w) => while !data.is_empty() {
                 let off = at % PART;
                 let n = data.len().min(PART - off);
-                w.parts[at / PART].lock().as_mut_slice()[off..off + n].copy_from_slice(&data[..n]);
+                w.part(at).lock().as_mut_slice()[off..off + n].copy_from_slice(&data[..n]);
+                locks += 1;
                 at += n;
                 data = &data[n..];
             },
         }
+        locks
+    }
+
+    /// Scatter an already checked GRO run into its final ring positions.
+    /// Input segments can cross part boundaries. Hold just the current
+    /// part and release it before going to the next, including at wrap.
+    /// A heap window declines the whole run without consuming any input.
+    pub(super) fn put_run<'a>(&mut self, mut at: usize, mut left: usize,
+                              mut payloads: impl Iterator<Item = &'a [u8]>) -> Option<usize> {
+        let Self::Local(w) = self else { return None };
+        let size = w.len();
+        assert!(at < size && left <= size);
+        let mut src: &[u8] = &[];
+        let mut locks = 0;
+        while left != 0 {
+            let off = at % PART;
+            let n = left.min(PART - off);
+            let mut part = w.part(at).lock();
+            locks += 1;
+            let mut dst = &mut part.as_mut_slice()[off..off + n];
+            while !dst.is_empty() {
+                if src.is_empty() {
+                    src = payloads.next().expect("short GRO run");
+                }
+                let take = src.len().min(dst.len());
+                dst[..take].copy_from_slice(&src[..take]);
+                dst = &mut dst[take..];
+                src = &src[take..];
+            }
+            left -= n;
+            at = (at + n) % size;
+        }
+        assert!(src.is_empty() && payloads.next().is_none(), "long GRO run");
+        Some(locks)
     }
 
     pub(super) fn get(&self, mut at: usize, mut data: &mut [u8]) {
         match self {
             Self::Heap(bytes) => data.copy_from_slice(&bytes[at..at + data.len()]),
-            Self::Local(Lease(w)) => while !data.is_empty() {
+            Self::Local(w) => while !data.is_empty() {
                 let off = at % PART;
                 let n = data.len().min(PART - off);
-                data[..n].copy_from_slice(&w.parts[at / PART].lock().as_slice()[off..off + n]);
+                data[..n].copy_from_slice(&w.part(at).lock().as_slice()[off..off + n]);
                 at += n;
                 data = &mut data[n..];
             },
@@ -171,9 +270,9 @@ impl Bytes {
     /// wraps, or a new connection reusing this window, must wait for the
     /// part. The reader never reacquires Inner while it holds a part.
     pub(super) fn reserve(&self, at: usize, available: usize) -> Option<Read> {
-        let Self::Local(Lease(w)) = self else { return None };
+        let Self::Local(w) = self else { return None };
         let off = at % PART;
-        Some(Read { part: w.parts[at / PART].lock(), off, len: available.min(PART - off) })
+        Some(Read { part: w.part(at).lock(), off, len: available.min(PART - off) })
     }
 }
 

@@ -143,7 +143,7 @@ impl Rx {
             {
                 break;
             }
-            let taken = self.harvest(port, &mut batch, target, pass != 0);
+            let taken = self.harvest(port, queue, &mut batch, target, pass != 0);
             total += taken;
             if self.broken || taken < RX_BUDGET { break; }
         }
@@ -154,7 +154,7 @@ impl Rx {
         }
     }
 
-    fn harvest(&mut self, port: &crate::Port, batch: &mut FrameQueue, target: usize, extra: bool) -> usize {
+    fn harvest(&mut self, port: &crate::Port, queue: &RxQueue<'_>, batch: &mut FrameQueue, target: usize, extra: bool) -> usize {
         use core::sync::atomic::Ordering::Relaxed;
         let first = self.cq.cc;
         let capacity = self.frames.len();
@@ -191,6 +191,9 @@ impl Rx {
         // On an increase, even an empty poll can publish initialized slots.
         let post = refill::producer(self.pc, self.cq.cc, target);
         if self.cq.cc == first && self.pc == post { return 0; }
+        let mut spares = [const { None }; RX_BUDGET];
+        let available = queue.recycled(&mut spares[..count]);
+        let mut fresh_frames = spares[..available].iter_mut().filter_map(Option::take);
         let mut misses = 0;
         let mut checked = 0;
         for (i, &length) in lengths[..count].iter().enumerate() {
@@ -206,7 +209,7 @@ impl Rx {
             if dst != self.mac && dst != [0xff; 6] {
                 continue;
             }
-            if let Some(fresh) = Frame::alloc_rx(RX_DATA) {
+            if let Some(fresh) = fresh_frames.next().or_else(|| Frame::alloc_rx(RX_DATA)) {
                 let w = self.rq_buf.slice(slot * RQ_STRIDE, RQ_STRIDE);
                 w.set_be64(8, fresh.data_phys());
                 let mut packet = core::mem::replace(frame, fresh);
@@ -311,6 +314,14 @@ impl Events {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RssMode {
+    Tuple,
+    Ports,
+    Source,
+    Service,
+}
+
 /// Created only after registration, under the firmware lock. These
 /// objects live with the HCA until quiesce. Keep each successful ID
 /// even if a later command is refused so a retry never leaks an object.
@@ -318,20 +329,18 @@ pub struct Steering {
     ft: u32,
     queues: [u32; rss::LANES],
     table: Option<u32>,
-    tir: Option<u32>,
-    port_tir: Option<u32>,
-    pub ports: bool,
+    tirs: [Option<u32>; 4],
     group: Option<u32>,
-    pub enabled: bool,
+    pub active: Option<RssMode>,
 }
 
 impl Steering {
-    pub fn switch(&mut self, h: &mut Hca, pci: &mut PciIo, on: bool, ports: bool) -> Result<(), crate::cmd::Error> {
-        if self.enabled == on {
+    pub fn switch(&mut self, h: &mut Hca, pci: &mut PciIo, mode: Option<RssMode>) -> Result<(), crate::cmd::Error> {
+        if self.active == mode {
             return Ok(());
         }
         let mut o = [0; 16];
-        if on {
+        if let Some(mode) = mode {
             let group = match self.group {
                 Some(g) => g,
                 None => {
@@ -346,16 +355,21 @@ impl Steering {
                     *self.table.insert(get(&o, 0x08, 23, 0))
                 }
             };
-            let selected = if ports { &mut self.port_tir } else { &mut self.tir };
+            let selected = &mut self.tirs[mode as usize];
             let tir = match *selected {
                 Some(t) => t,
                 None => {
-                    let request = if ports {
-                        rss::ports(h.td, table)
-                    } else {
-                        let mut key = [0; rss::KEY];
-                        if !kcore::random::fill_random(&mut key) { key.fill(0x6d); }
-                        rss::tir(h.td, table, &key)
+                    let request = match mode {
+                        RssMode::Ports | RssMode::Source => rss::ports(h.td, table, mode == RssMode::Source),
+                        RssMode::Service | RssMode::Tuple => {
+                            let mut key = [0; rss::KEY];
+                            if !kcore::random::fill_random(&mut key) { key.fill(0x6d); }
+                            if mode == RssMode::Service {
+                                rss::service(h.td, table, key)
+                            } else {
+                                rss::tir(h.td, table, &key)
+                            }
+                        }
                     };
                     h.try_exec(pci, &request, &mut o)?;
                     *selected.insert(get(&o, 0x08, 23, 0))
@@ -365,8 +379,7 @@ impl Steering {
         } else {
             h.try_exec(pci, &rss::disable(self.ft), &mut o)?;
         }
-        self.enabled = on;
-        self.ports = on && ports;
+        self.active = mode;
         Ok(())
     }
 }
@@ -746,7 +759,7 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
     if e.rx.len() == rss::LANES {
         e.events.rss = Some(Steering {
             ft: e.ft, queues: core::array::from_fn(|i| e.rx[i].rqn),
-            table: None, tir: None, port_tir: None, group: None, enabled: false, ports: false,
+            table: None, tirs: [None; 4], group: None, active: None,
         });
     }
     e.made.ft = true;

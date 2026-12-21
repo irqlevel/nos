@@ -131,7 +131,25 @@ The TCP layer reserves up to sixteen 512 KiB windows per reported node,
 with a budget of one window per 64 MiB free there. It requests fresh
 16 KiB runs from the page allocator and checks each physical page
 against the node. Ports on the same node share this reserve.
-Bulk connections can use one window for each direction. Small connections
+By default each direction of a bulk connection uses one entry.
+`net tcp eth1 window=1024` and `window=2048` let new bulk buffers
+combine two or four entries of that same node's reserve into one
+logical ring. The unit is KiB. The global and per-node memory budgets
+do not increase. A 2 MiB duplex connection can use eight entries,
+leaving room for a second one on a node with all sixteen. Failed
+reservations release any partial claim and try a smaller size. Heap
+allocations retain their ordinary limits.
+
+Choose the size before opening connections. The SYN exchange fixes
+the receive scale and the actual buffer size is fixed when allocated.
+A later change neither resizes a live ring nor renegotiates window
+scaling. The peer must offer scaling to use the full advertised window.
+`net tcp eth1` shows `window_kib`, allocations above 512 KiB by direction
+(`wide_rx` and `wide_tx`), and smaller successful allocations after a
+larger request (`wide_short`). `tcpstat rx` counts physical reserve
+entries under `in_use`. Set `window=512` to restore the default.
+
+Small connections
 keep their embedded rings. An unknown device node, an exhausted reserve
 or a failed allocation leaves the existing heap path available. The
 connection table, send bookkeeping and application buffers retain their
@@ -193,11 +211,129 @@ counts partitions and `gro_flows` reports the switch. It starts disabled,
 and is effective only with a nonzero interval. Use `net gro eth1 flows=off`
 to reset the switch separately from the ACK interval.
 
+With `net gro eth1 view=on`, a new bulk receive window reserves space
+for up to 192 immutable frame references. For an eligible GRO run, TCP
+can leave payload in those frames until the application reads it. Each
+byte still occupies its usual logical ring position and consumes receive
+credit. A reader can return short at the boundary between the two kinds
+of storage. It releases whole frames outside the connection lock. A
+short final fragment is copied under that lock. The cap for the whole
+machine is one eighth of the frame pool. At either limit, on allocation
+failure or for unpooled frames, TCP copies into the window as usual.
+`view_bytes` counts bytes that skipped the first copy on this NIC.
+`view_live_global` counts held references across all NICs, including
+those in active reads. `view=off` stops taking new references and leaves
+outstanding reads intact. This switch starts disabled.
+
+`net gro eth1 gather=on` groups the copies in each verified GRO run
+going to a NUMA-local bulk receive window. The writer copies packet
+payloads into their final ring positions under one lock per touched
+16 KiB part. At a part or ring boundary it drops the old guard before
+acquiring another. The connection stays locked. Its tail advances only
+as each prefix is acknowledged, so the ACK sequence and the advertised
+window still reflect that prefix. No part lock is held when making an ACK.
+There is no intermediate buffer.
+
+This switch starts disabled. Small and heap windows keep the ordinary
+copy path. With `view=on` the view path takes precedence for the whole
+run, including any copies at the limit for held frames. `gather_bytes`
+counts only bytes actually copied by the grouped writer. `gro_write_locks`
+counts local part locks for GRO writes on either copy path, excluding
+readers, ordinary TCP segments and the connection lock. Compare counter
+deltas for equal payload sizes. Use `net gro eth1 gather=off` to restore
+the ordinary path independently of the ACK interval.
+
+### Sender ACK processing
+
+`net tcp eth1 fast=on` lets an established SACK sender retire two or
+more original segments with one update of the send ring. The ACK must
+advance exactly to a segment boundary. The prefix must have increasing
+send order, no retransmissions and no holes. At one observation time
+the last original gives the shortest RTT of that prefix. RACK sees that
+sample once. A partial ACK, an outstanding probe, a SACK block or active
+recovery keeps the ordinary segment walk. `ack_runs` counts successful
+prefixes and `ack_records` counts their segments.
+
+`net tcp eth1 batch=on` allows up to 32 adjacent plain advancing ACKs
+of one established flow under one lock in a large GRO harvest. Each ACK
+retains its own validation, window update, congestion control and timers.
+`ack_groups` and `ack_grouped` count only groups larger than eight and
+the ACKs in those groups. Without GRO the harvest is limited to eight.
+Both controls start disabled. To restore the defaults use `fast=off`
+and `batch=off` on the same interface.
+
+`net tcp eth1` reports per-interface TCP checksum failures. The four
+categories use the unverified header for diagnostics only. A malformed
+header length counts as `bad_other`. SYN, FIN and RST take priority over
+payload, followed by data, empty ACKs and other packets. Their sum is
+`tcp_bad_sum`. `verify=on` additionally checks each TCP segment that
+would have relied on a hardware indication. A mismatch is dropped and
+counts in both `hw_mismatch` and `tcp_bad_sum`. `hw_checked` counts
+these audits. Leave `verify=off` for throughput tests.
+
+### Receive frame recycling
+
+`net gro eth1 recycle=on` enables a separate cache per mlx5 receive
+queue. The poller and a TCP reader can run on different cores, each
+with its own frame pool cache. Returning a consumed frame to its original
+queue lets that queue post a replacement without first going through
+both CPU caches and the shared pool ring. The mode applies to batched
+local TCP, with or without GRO and with or without `view`. The last owner
+checks the pooled frame has a single reference. A buffer still in use
+cannot be reposted. The device resets length, writable room and checksum
+metadata before handing the frame to the driver. DMA completion and
+descriptor ordering are unchanged.
+
+The device reserves space for up to 192 frames per lane, with a combined
+limit of one eighth of the frame pool across devices. The limit for
+outstanding TCP views is independent. A full cache falls back to ordinary
+frame release. `rx_saved` counts cached frames, included in `netpool`'s
+in-flight count. `rx_reused` counts replacements taken from the cache,
+`rx_fallback` the rest of the slots requested by the driver while enabled.
+`net gro eth1 recycle=off` drains all lanes and frees the tables. The
+ordinary `net gro eth1 off` changes only the ACK interval.
+
 Compare deltas of `gro_runs`, `gro_segments`, `gro_bytes` and `gro_acks`
 (replies built inside these runs). `gro_max` is the largest payload
 seen since boot. `paired_ack` in `tcpstat rx` counts only the original
 eight-frame path. Compare actual reverse packet and doorbell counts
 at the interface, including ordinary ACKs outside coalesced runs.
+
+### TCP transmit queues
+
+`net tx eth1 balance=on` distributes new active and passive opens over
+the enabled TX queues in round-robin order. Enable TX spreading first
+(`mlx5stat 1 txq=on` on a four-queue mlx5 interface). The assignment
+is independent on each host. The SYN, data, ACKs and retransmissions
+of a connection use the same local assignment. Application backpressure
+checks that queue too. The `bindings` counter counts assignments. Changing
+`balance` affects subsequent opens. Disabling TX spreading forces all
+traffic through queue zero. Change spreading only on an idle link.
+The ordinary tuple hash remains the default. UDP and receive steering
+are independent of this switch.
+
+### Publishing application writes
+
+`net tx eth1 unlock=move` transfers a complete application batch to an
+empty transmit lane in one queue move. The sender builds each batch
+under one connection lock. All segments share an IPv4 destination and
+tuple, so the first header selects the lane for the entire batch.
+`unlock=early` also releases the connection lock just after the move.
+The lane lock remains held through the driver flush. The next writer
+can build its frames but cannot pass an already published batch.
+
+The default `unlock=off` keeps ordinary queue admission. A busy lane,
+an invalid destination, disabled interrupts and panic output retain
+the ordinary path. Only the application's new TCP data takes the
+shortcut. ACKs, retransmissions and mixed batches use normal admission.
+`net tx eth1` shows `unlock` (0 off, 1 move, 2 early) and counts batches
+under `moved`, `early` and `fallback` since device creation. The counters
+are independent of timing probes.
+
+`net tx eth1 limit=8` or `limit=16` reduces the maximum number of
+frames in each application send critical section. `limit=32` restores
+the default. A shorter write flushes on return in every mode. A call
+samples the limit once, before it queues any segments.
 
 ### Following a TCP receiver
 
@@ -235,6 +371,44 @@ whose worker could not start. By default all receive queues on a port share one 
 `mlx5tx=N` the extra pollers also reap the corresponding send rings,
 including the last completion after senders stop.
 
+### TCP retransmission storage
+
+`net tcp eth1 save=copy` is the default. The sender saves the first
+segment of a hardware group in the byte ring, then saves the remaining
+payload that actually got frames. `save=group` instead copies the whole
+accepted prefix into the ring in one operation after frame construction.
+Both retain the usual per-segment tracking and ACK handling.
+
+`save=share` can keep an immutable reference to each pooled frame of
+a hardware TCP group. The driver owns the original and may read it
+until completion. TCP can independently release its reference when
+the whole segment is cumulatively acknowledged or the connection is
+discarded. A partial ACK leaves the remainder available. Replays always
+build fresh frames, reading both the saved ranges and ordinary ring
+bytes in stream order. The same window credit is consumed in every mode.
+
+`save=reuse` additionally keeps up to 128 cumulatively acknowledged
+references per bulk window within the same reservation. A new group
+can take each buffer back only after the driver released its last
+reference following DMA completion. A busy frame is skipped without
+waiting. `save_reused` counts frame allocations served this way.
+Remaining spares drop with the window. Switching off reuse clears
+them on the next advancing ACK or when the window is released.
+
+Select sharing or reuse before allocating a bulk send buffer. It reserves up to
+512 frame references per connection, subject to a global limit of one
+eighth of the frame pool. The reservation is released with the window.
+A missing reservation, descriptor pressure or a non-pooled frame uses
+the byte ring. Changing mode leaves outstanding data valid. Drivers
+without hardware groups and small or ungrouped sends retain copies.
+
+`net tcp eth1` reports `save` (0 copy, 1 group, 2 share, 3 reuse), bytes saved by
+each experimental path (`save_group_bytes`, `save_shared_bytes`), bytes
+copied on sharing fallback (`save_fallback_bytes`), and bytes read from
+held frames for recovery (`save_replay_bytes`). `save_reserved_global`
+is the system-wide descriptor budget currently reserved by connections.
+It counts slots, including unused ones. Check it after closing the tests.
+
 ### Transmit timings
 
 `tcpstat tx=on` enables per-CPU counters and times one call in 64 for
@@ -245,8 +419,24 @@ for that probe. Times include reading the clock and any preemption.
 
 - `send_wait_ns` measures acquiring the connection lock in TCP send.
   Compare this to `tcpstat rx` for input and reader wait times.
+- `send_work_ns` times the same sampled acquisitions through the last
+  operation under the connection lock. `send_items` counts frames in
+  the sampled batches, including zero for an empty batch.
+- `acklock_wait_ns` and `acklock_work_ns` cover input groups starting
+  with a payload-free ACK. `acklock_items` counts frames in the sampled
+  groups. Later frames in a group can include data.
+- `window_work_ns`, `buffer_work_ns` and `credit_work_ns` sample waits
+  outside the lock. The reasons are the advertised receive window, a
+  full send buffer, and the remaining send limits (congestion credit,
+  recovery or segment table capacity), respectively. A zero sample
+  count gives no duration estimate.
 - `build_work_ns` covers saving new data for retransmission and building
   its initial frame. `build_items` counts bytes in sampled calls.
+- `build_frame_ns` is the portion of those same sampled calls spent
+  building frames, including frame allocation and copying. Subtract
+  it from `build_work_ns` to estimate the remaining work, including
+  preserving the retransmission data and reading the clock. Divide
+  by `build_items` for time per byte.
 - `queue_wait_ns` measures acquiring a transmit lane's lock.
   `queue_work_ns` includes queueing and flushing to the driver.
   `queue_items` counts frames enqueued in sampled runs. This probe

@@ -114,7 +114,10 @@
 //!   peer's largest window. A window of 512 KiB is 64 times as easy to land
 //!   a guess in as one of 8 KiB.
 
-mod local;
+pub(crate) mod local;
+mod view;
+pub(crate) mod ack;
+pub(crate) mod save;
 pub(crate) mod gro;
 
 use alloc::boxed::Box;
@@ -391,31 +394,35 @@ static BULK_OUT: AtomicUsize = AtomicUsize::new(0);
 /// from it (`Sent`), which the connection takes while it has the buffer.
 struct BulkBuf {
     bytes: local::Bytes,
+    views: view::Queue,
+    saved: save::Queue,
     segs: Option<Box<[Seg]>>,
 }
 
 impl BulkBuf {
-    /// The largest of `BULK_SIZES` the heap has -- none once `MAX_BULK` are
-    /// out. Allocates: no lock may be held.
-    fn new(node: Option<usize>) -> Option<BulkBuf> {
-        Self::make(false, node)
+    // Allocate before taking any connection lock. A wide local ring
+    // can fall back to a smaller local ring or the normal heap sizes.
+    fn new(nic: Option<Nic>) -> Option<BulkBuf> {
+        Self::make(false, nic)
     }
 
-    /// The same for sending: with its table of segments, one for every
-    /// `BULK_SEG_BYTES` of it -- or none at all when the heap has not
-    /// both.
-    fn new_send(node: Option<usize>) -> Option<BulkBuf> {
-        Self::make(true, node)
+    fn new_send(nic: Option<Nic>) -> Option<BulkBuf> {
+        Self::make(true, nic)
     }
 
-    fn make(send: bool, node: Option<usize>) -> Option<BulkBuf> {
+    fn make(send: bool, nic: Option<Nic>) -> Option<BulkBuf> {
         /* Counted before it is taken: two connects at once cannot both have
          * the last one. */
         if BULK_OUT.fetch_add(1, Ordering::AcqRel) >= MAX_BULK {
             BULK_OUT.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
-        for size in BULK_SIZES {
+        let node = nic.and_then(|n| n.rx_node());
+        let target = nic.map_or(BULK_SIZES[0], |n| n.sizing.target());
+        let views = !send && nic.is_some_and(|n| n.gro.views());
+        let share = send && nic.is_some_and(|n| n.save.sharing());
+        let wide = [4 * BULK_SIZES[0], 2 * BULK_SIZES[0]];
+        for size in wide.into_iter().filter(|&n| n <= target).chain(BULK_SIZES) {
             let Some(bytes) = local::Bytes::new(size, node) else { continue };
             let segs = if send {
                 let mut segs = Vec::new();
@@ -427,7 +434,10 @@ impl BulkBuf {
             } else {
                 None
             };
-            return Some(BulkBuf { bytes, segs });
+            if target > BULK_SIZES[0] {
+                if let Some(nic) = nic { nic.sizing.record(send, target, size); }
+            }
+            return Some(BulkBuf { bytes, segs, views: view::Queue::new(views), saved: save::Queue::new(share) });
         }
         BULK_OUT.fetch_sub(1, Ordering::AcqRel);
         None
@@ -504,24 +514,30 @@ impl Ring {
     /// either side of the wrap -- a byte at a time, each with a division,
     /// was a CPU's worth at the rates a bulk buffer takes.
     fn put(&mut self, offset: usize, src: &[u8]) -> usize {
+        self.put_counted(offset, src).0
+    }
+
+    /// Bytes copied and local window part locks acquired.
+    fn put_counted(&mut self, offset: usize, src: &[u8]) -> (usize, usize) {
         let free = self.free();
         if offset >= free {
-            return 0;
+            return (0, 0);
         }
         let len = src.len().min(free - offset);
         let size = self.size;
         let at = (self.tail + offset) % size;
         let first = len.min(size - at);
+        let mut locks = 0;
         if let Some(bulk) = &mut self.bulk {
-            bulk.bytes.put(at, &src[..first]);
+            locks += bulk.bytes.put(at, &src[..first]);
             if first < len {
-                bulk.bytes.put(0, &src[first..len]);
+                locks += bulk.bytes.put(0, &src[first..len]);
             }
         } else {
             self.data[at..at + first].copy_from_slice(&src[..first]);
             self.data[..len - first].copy_from_slice(&src[first..len]);
         }
-        len
+        (len, locks)
     }
 
     /// `len` bytes past the tail, which `put` left there, made part of what
@@ -1082,6 +1098,7 @@ struct Inner {
     remote_ip: u32,
     remote_port: u16,
     nic: Option<Nic>,
+    tx_lane: Option<usize>,
     peer_mac: Mac,
     arp_revision: u64,
     // Logical CPU that processed the handshake or a recent valid group.
@@ -1220,7 +1237,7 @@ impl Inner {
         Inner {
             slot: 0,
             local_ip: 0, local_port: 0, remote_ip: 0, remote_port: 0,
-            nic: None, peer_mac: [0; 6], arp_revision: 0, rx_cpu: None, rx_countdown: 0,
+            nic: None, tx_lane: None, peer_mac: [0; 6], arp_revision: 0, rx_cpu: None, rx_countdown: 0,
             state: State::Free,
             snd_una: 0, snd_nxt: 0, snd_wnd: 0, snd_wl1: 0, snd_wl2: 0,
             rcv_nxt: 0, rcv_wnd: RECV_BUF as u32, advertised_wnd: RECV_BUF as u32, rcv_adv: 0,
@@ -1338,6 +1355,7 @@ impl Inner {
         self.remote_ip = 0;
         self.remote_port = 0;
         self.nic = None;
+        self.tx_lane = None;
         self.rx_cpu = None;
         self.rx_countdown = 0;
         self.peer_mac = [0; 6];
@@ -1839,13 +1857,17 @@ impl Poll {
 /// `wait_room`, recorded (`tcp_wait`): what the send waited for, and how
 /// long -- the call's own time, its pauses in the network's hands.
 fn wait_for(conn: &Conn, poll: &mut Poll, deadline: u64, who: (u8, u16, u16), what: TcpWaitFor) {
-    if !trace::on::<TcpWait>() {
-        wait_room(conn, poll, deadline);
-        return;
-    }
-    let from = now_ns();
+    let time = match what {
+        TcpWaitFor::Window => &crate::txdiag::WINDOW,
+        TcpWaitFor::Buffer => &crate::txdiag::BUFFER,
+        _ => &crate::txdiag::CREDIT,
+    }.begin();
+    let from = trace::on::<TcpWait>().then(now_ns);
     wait_room(conn, poll, deadline);
-    trace_wait(who.0, who.1, who.2, what, now_ns().saturating_sub(from));
+    if let Some(t) = time { t.finish(0, 1); }
+    if let Some(start) = from {
+        trace_wait(who.0, who.1, who.2, what, now_ns().saturating_sub(start));
+    }
 }
 
 /// A send's wait for room: on the connection's event, which every segment
@@ -2052,21 +2074,21 @@ impl Tcp {
     /// instead.
     fn send_segment(&'static self, inner: &mut Inner, flags: u8, data: &[u8], why: Option<TcpWhy>) {
         let mut frames = FrameQueue::new();
-        self.queue_segment(inner, flags, data, &[], why, &mut frames);
+        self.queue_segment(inner, flags, data, &[], why, &mut frames, false);
         Self::submit_segments(inner, &mut frames);
     }
 
     fn submit_segments(inner: &Inner, frames: &mut FrameQueue) {
         let Some(nic) = inner.nic else { return };
         if !frames.is_empty() {
-            nic.submit_tcp(frames.take());
+            nic.submit_tcp(frames.take(), inner.tx_lane);
         }
     }
 
     /// Return the number of bytes accepted beyond the first segment.
     /// Only a new application send offers more than one segment here.
     fn queue_segment(&'static self, inner: &mut Inner, flags: u8, data: &[u8], tail: &[u8],
-                     why: Option<TcpWhy>, frames: &mut FrameQueue) -> usize {
+                     why: Option<TcpWhy>, frames: &mut FrameQueue, reuse: bool) -> usize {
         let nic = match inner.nic {
             Some(nic) => nic,
             None => return 0,
@@ -2130,7 +2152,7 @@ impl Tcp {
             offer_window(inner)
         };
 
-        let mut frame = match Frame::alloc_tx(frame_len) {
+        let mut frame = match inner.send_buf.tx_frame(frame_len, reuse) {
             Some(frame) => frame,
             None => return 0,
         };
@@ -2208,7 +2230,7 @@ impl Tcp {
         let mut extra = 0;
         if !tail.is_empty() && frame.tcp_segment() {
             for part in tail.chunks(data.len()) {
-                let Some(mut f) = Frame::alloc_tx(part.len()) else { break };
+                let Some(mut f) = inner.send_buf.tx_frame(part.len(), reuse) else { break };
                 f.data_raw_mut(part.len()).copy_from_slice(part);
                 f.set_len(part.len());
                 more.push(f);
@@ -2384,6 +2406,9 @@ impl Tcp {
         let advance = ack.wrapping_sub(inner.snd_una) as usize;
         let acked = advance.min(inner.send_buf.used());
         inner.send_buf.consume(acked);
+        if let Some(bulk) = &mut inner.send_buf.bulk {
+            bulk.saved.retire(inner.send_buf.head, inner.nic);
+        }
 
         inner.snd_una = ack;
         if inner.rtt_sent_ns != 0 && before_eq(inner.rtt_seq, ack) {
@@ -2441,22 +2466,26 @@ impl Tcp {
         if moved {
             /* The segments it covers off the table -- each whole one the
              * peer had not SACKed newly delivered -- then the bytes */
-            let mut una = inner.snd_una;
-            while let Some((seg, bytes)) = inner.sent.ack_oldest(una, ack) {
-                if seg.fate != Fate::Sacked {
-                    delivered += bytes;
+            if pure && sacks.is_empty() && ack::retire(inner, ack, now_ns, now) {
+                delivered = ack.wrapping_sub(inner.snd_una);
+            } else {
+                let mut una = inner.snd_una;
+                while let Some((seg, bytes)) = inner.sent.ack_oldest(una, ack) {
+                    if seg.fate != Fate::Sacked {
+                        delivered += bytes;
+                    }
+                    /* Cut, not whole: RACK hears of a segment once all of it
+                     * is in */
+                    if before(ack, seg.end) {
+                        break;
+                    }
+                    if seg.fate != Fate::Sacked {
+                        original |= !seg.copies && before_eq(seg.end, inner.recover);
+                        copy |= seg.copies;
+                        rack_delivered(&mut inner.rack, seg, now_ns, now, prior_fack);
+                    }
+                    una = seg.end;
                 }
-                /* Cut, not whole: RACK hears of a segment once all of it
-                 * is in */
-                if before(ack, seg.end) {
-                    break;
-                }
-                if seg.fate != Fate::Sacked {
-                    original |= !seg.copies && before_eq(seg.end, inner.recover);
-                    copy |= seg.copies;
-                    rack_delivered(&mut inner.rack, seg, now_ns, now, prior_fack);
-                }
-                una = seg.end;
             }
             acked = self.take_ack(inner, ack, now);
             if before(inner.rack.fack, inner.snd_una) {
@@ -2703,7 +2732,7 @@ impl Tcp {
         let start = inner.sent.start(i, una);
         let mut segment = [0u8; OUR_MSS as usize];
         let len = (inner.sent.len_of(i, una) as usize).min(segment.len());
-        let got = inner.send_buf.peek(&mut segment[..len], start.wrapping_sub(una) as usize);
+        let got = inner.send_buf.retransmit(&mut segment[..len], start.wrapping_sub(una) as usize, inner.nic);
         let saved = inner.snd_nxt;
         inner.snd_nxt = start;
         self.send_segment(inner, seg::ACK_FLAG | seg::PSH, &segment[..got], Some(why));
@@ -2755,7 +2784,7 @@ impl Tcp {
         let start = inner.sent.start(i, una);
         let mut segment = [0u8; OUR_MSS as usize];
         let len = (inner.sent.len_of(i, una) as usize).min(segment.len());
-        let got = inner.send_buf.peek(&mut segment[..len], start.wrapping_sub(una) as usize);
+        let got = inner.send_buf.retransmit(&mut segment[..len], start.wrapping_sub(una) as usize, inner.nic);
         let saved = inner.snd_nxt;
         inner.snd_nxt = start;
         self.send_segment(inner, seg::ACK_FLAG | seg::PSH, &segment[..got], Some(TcpWhy::Probe));
@@ -3013,7 +3042,7 @@ impl Tcp {
         }
         let len = (used - offset).min(seg_size(inner) as usize);
         let mut segment = [0u8; OUR_MSS as usize];
-        let got = inner.send_buf.peek(&mut segment[..len], offset);
+        let got = inner.send_buf.retransmit(&mut segment[..len], offset, inner.nic);
         let saved = inner.snd_nxt;
         inner.snd_nxt = seq;
         self.send_segment(inner, seg::ACK_FLAG | seg::PSH, &segment[..got], Some(why));
@@ -3968,6 +3997,7 @@ pub(crate) fn rx_stats(args: &str, out: &mut kcore::cmd::Output) {
 #[derive(Clone, Copy)]
 struct Input<'a> {
     gro_header: bool,
+    frame: Option<&'a crate::frame::FrozenRx>,
     local_ip: u32,
     remote_ip: u32,
     local_port: u16,
@@ -4009,24 +4039,25 @@ impl Input<'_> {
 impl Tcp {
     /// A frame the receive path says carries TCP.
     pub fn process(&'static self, nic: &Nic, frame: &[u8]) {
-        if let Some(first) = self.decode(frame, false) {
+        if let Some(first) = self.decode(nic, frame, false) {
             self.input(nic, first, &[], 0);
         }
     }
 
     pub(crate) fn process_frame(&'static self, nic: &Nic, frame: &Frame) {
-        if let Some(first) = self.decode(frame.bytes(), frame.tcp_verified()) {
+        if let Some(first) = self.decode(nic, frame.bytes(), frame.tcp_verified()) {
             self.input(nic, first, &[], 0);
         }
     }
 
     // A group belongs to one device and one lane. Verify every checksum
     // before acquiring a connection lock. A rejected packet ends a run.
-    pub(crate) fn process_group<const N: usize>(&'static self, nic: &Nic, group: &[Option<Frame>], interval: usize) {
+    pub(crate) fn process_group<const N: usize>(&'static self, nic: &Nic, group: &[Option<crate::frame::FrozenRx>], interval: usize) {
         let mut packets = [None; N];
         for (packet, frame) in packets.iter_mut().zip(group) {
             let frame = frame.as_ref().expect("TCP group member");
-            *packet = self.decode(frame.bytes(), frame.tcp_verified());
+            *packet = self.decode(nic, frame.bytes(), frame.tcp_verified());
+            if let Some(p) = packet { p.frame = Some(frame); }
         }
         if interval != 0 {
             nic.gro.group_flows(&mut packets[..group.len()]);
@@ -4038,7 +4069,7 @@ impl Tcp {
         }
     }
 
-    fn decode<'a>(&self, frame: &'a [u8], verified: bool) -> Option<Input<'a>> {
+    fn decode<'a>(&self, nic: &Nic, frame: &'a [u8], verified: bool) -> Option<Input<'a>> {
         if frame.len() < ETH_HDR_LEN + IP_HDR_LEN + seg::HDR_LEN {
             self.rx_too_short.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -4071,7 +4102,8 @@ impl Tcp {
         // Device dispatch already checked the IP checksum and fragmentation.
         let trusted = verified && ip_len == IP_HDR_LEN && total == packet.len()
             && seg::header_len(segment) == seg::HDR_LEN && segment.len() >= seg::HDR_LEN + 256;
-        if !trusted && seg::checksum(src_ip, dst_ip, segment) != 0 {
+        if (!trusted || nic.ack.audit()) && seg::checksum(src_ip, dst_ip, segment) != 0 {
+            nic.ack.bad_sum(segment, trusted);
             self.rx_checksum_err.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -4101,7 +4133,7 @@ impl Tcp {
 
         // Keep IP options, ECN and reserved TCP bits on the per-packet path.
         let gro_header = ip_len == IP_HDR_LEN && packet[1] == 0 && segment[12] == 0x50;
-        Some(Input { local_ip, local_port, remote_ip, remote_port, peer_mac, segment, payload, gro_header })
+        Some(Input { local_ip, local_port, remote_ip, remote_port, peer_mac, segment, payload, gro_header, frame: None })
     }
 
     fn input(&'static self, nic: &Nic, first: Input<'_>, tail: &[Option<Input<'_>>], interval: usize) -> usize {
@@ -4117,7 +4149,13 @@ impl Tcp {
             drop(pool);
             let sample = RX_LOCKS.fetch_add(1, Ordering::Relaxed) % 64 == 0;
             let start = if sample { now_ns() } else { 0 };
+            // The first segment identifies a group headed by a pure
+            // ACK. Later segments still follow the ordinary input rules.
+            let ack_time = if payload.is_empty() && flags == seg::ACK_FLAG {
+                crate::txdiag::ACK.begin()
+            } else { None };
             let mut inner = conn.inner.lock();
+            let acquired = if ack_time.is_some() { kcore::time::boot_time_ns() } else { 0 };
             if sample {
                 RX_WAIT_NS.fetch_add(now_ns().saturating_sub(start), Ordering::Relaxed);
                 RX_SAMPLES.fetch_add(1, Ordering::Relaxed);
@@ -4143,7 +4181,9 @@ impl Tcp {
                 let more = if inner.state == State::Established && first.plain()
                     && inner.quick_ack == 0 && inner.recovery == Recovery::None
                 {
-                    tail.iter().take(RX_GROUP - 1).take_while(|item| item.is_some_and(|p| p.follows(&first))).count()
+                    nic.ack.extended_group(&inner, &first, tail).unwrap_or_else(|| {
+                        tail.iter().take(RX_GROUP - 1).take_while(|item| item.is_some_and(|p| p.follows(&first))).count()
+                    })
                 } else {
                     0
                 };
@@ -4205,6 +4245,7 @@ impl Tcp {
             if data {
                 conn.data_ready.store(true, Ordering::Release);
             }
+            if let Some(t) = ack_time { t.finish(acquired, count); }
             drop(inner);
             if data {
                 if let Some(e) = conn.rx.get() {
@@ -4261,6 +4302,7 @@ impl Tcp {
             drop(pool);
 
             inner.nic = Some(*nic);
+            inner.tx_lane = nic.new_tcp_lane();
             inner.local_ip = local_ip;
             inner.local_port = local_port;
             inner.remote_ip = remote_ip;
@@ -4295,7 +4337,9 @@ impl Tcp {
             if buffers != Buffers::Small {
                 inner.bulk_wanted = buffers == Buffers::Bulk;
                 if let Some(theirs) = seg::parse_wscale(segment) {
-                    let ours = wscale_for(BULK_SIZES[0]);
+                    // Freeze the scale in the SYN exchange. A later
+                    // setting change cannot extend the negotiated field.
+                    let ours = wscale_for(nic.sizing.target());
                     inner.wscale_offer = Some(ours);
                     inner.rcv_wscale = ours;
                     inner.snd_wscale = theirs;
@@ -4425,9 +4469,8 @@ impl Tcp {
         /* Bulk buffers come from the heap before any lock is taken -- and,
          * should the connect go no further, go back after the last one is
          * let go of: they are the first things here, so the last dropped. */
-        let node = nic.rx_node();
-        let bulk = if receive != Receive::Small { BulkBuf::new(node) } else { None };
-        let send_bulk = if receive == Receive::Both { BulkBuf::new_send(node) } else { None };
+        let bulk = if receive != Receive::Small { BulkBuf::new(Some(*nic)) } else { None };
+        let send_bulk = if receive == Receive::Both { BulkBuf::new_send(Some(*nic)) } else { None };
 
         /* Resolved before any lock is taken: it sleeps. Off-subnet goes to
          * the gateway. */
@@ -4503,6 +4546,7 @@ impl Tcp {
         drop(pool);
 
         inner.nic = Some(*nic);
+        inner.tx_lane = nic.new_tcp_lane();
         inner.local_ip = local_ip;
         inner.local_port = src_port;
         inner.remote_ip = dst_ip;
@@ -4760,8 +4804,7 @@ impl Tcp {
                          * listener's connections are looked through again */
                         drop(inner);
                         drop(pool);
-                        let node = nic.rx_node();
-                        bulk = Some((BulkBuf::new(node), BulkBuf::new_send(node)));
+                        bulk = Some((BulkBuf::new(Some(nic)), BulkBuf::new_send(Some(nic))));
                         continue 'look;
                     }
                     inner.accepted = true;
@@ -4826,20 +4869,20 @@ impl Tcp {
         if self.index_of(conn).is_none() {
             return false;
         }
-        let node = {
+        let nic = {
             let inner = conn.inner.lock();
             if !matches!(inner.state, State::Established | State::CloseWait)
                 || (inner.recv_buf.bulk.is_some() && inner.send_buf.bulk.is_some())
             {
                 return false;
             }
-            inner.nic.and_then(|nic| nic.rx_node())
+            inner.nic
         };
         /* From the heap with no lock held -- and, should one go to nobody
          * after all, dropped after the lock, which is declared after them
          * and so goes first */
-        let mut recv = BulkBuf::new(node);
-        let mut send = BulkBuf::new_send(node);
+        let mut recv = BulkBuf::new(nic);
+        let mut send = BulkBuf::new_send(nic);
         let mut inner = conn.inner.lock();
         if !matches!(inner.state, State::Established | State::CloseWait) {
             return false;
@@ -4865,12 +4908,28 @@ impl Tcp {
         grew
     }
 
+    /// End one critical section. The device may release the connection
+    /// as soon as the entire batch is owned by a serialized TX lane.
+    fn finish_send(inner: PreemptSpinGuard<'_, Inner>, batch: &mut FrameQueue,
+                   time: Option<(crate::txdiag::Sample, u64)>) {
+        let nic = inner.nic;
+        let binding = inner.tx_lane;
+        let count = batch.len();
+        let unlock = move || {
+            if let Some((t, acquired)) = time { t.finish(acquired, count); }
+            drop(inner);
+        };
+        if let Some(nic) = nic.filter(|_| count != 0) {
+            nic.submit_send(batch.take(), binding, unlock);
+        } else {
+            unlock();
+        }
+    }
+
     /// Queue and send. Answers with the bytes taken: all of them, fewer once
     /// the timeout passes with no room for the rest -- 0 when there was room
     /// for none -- or -1 when the connection went before any were.
     pub fn send(&'static self, conn: &'static Conn, data: &[u8], timeout_ms: u64) -> isize {
-        const BATCH_FRAMES: usize = 32;
-
         let mut sent = 0;
         /* A deadline for the whole call: a caller that has to notice
          * something else meanwhile -- its server stopping -- calls again
@@ -4882,14 +4941,15 @@ impl Tcp {
         let lock = || {
             let time = crate::txdiag::SEND.begin();
             let inner = conn.inner.lock();
-            if let Some(t) = time { t.finish(kcore::time::boot_time_ns(), 1); }
-            inner
+            (inner, time.map(|t| (t, kcore::time::boot_time_ns())))
         };
-        let mut inner = lock();
+        let (mut inner, mut time) = lock();
+        // Keep the cap fixed until this call has emptied its batch.
+        let batch_limit = inner.nic.map_or(32, |nic| nic.send_limit());
         let mut retries = 0;
         while sent < data.len() {
             if !matches!(inner.state, State::Established | State::CloseWait) {
-                Self::submit_segments(&inner, &mut batch);
+                Self::finish_send(inner, &mut batch, time);
                 return if sent > 0 { sent as isize } else { -1 };
             }
 
@@ -4899,14 +4959,14 @@ impl Tcp {
             // pause and fall back to ordinary TCP loss recovery.
             if batch.is_empty() {
                 if let Some(nic) = inner.nic {
-                    if let Some(lane) = nic.busy_tcp_lane(inner.local_ip, inner.remote_ip,
+                    if let Some(lane) = nic.busy_tcp_lane(inner.tx_lane, inner.local_ip, inner.remote_ip,
                                                            inner.local_port, inner.remote_port) {
                         if retries < 3 {
-                            drop(inner);
+                            Self::finish_send(inner, &mut batch, time);
                             nic.ease_tx(lane, retries);
                             if deadline != 0 && now_ms() >= deadline { return sent as isize; }
                             retries += 1;
-                            inner = lock();
+                            (inner, time) = lock();
                             continue;
                         }
                         nic.tx_exhausted(lane);
@@ -4918,13 +4978,12 @@ impl Tcp {
             let room = inner.send_buf.free();
             let who = (inner.slot, inner.local_port, inner.remote_port);
             if room == 0 {
-                Self::submit_segments(&inner, &mut batch);
-                drop(inner);
+                Self::finish_send(inner, &mut batch, time);
                 if deadline != 0 && now_ms() >= deadline {
                     return sent as isize;
                 }
                 wait_for(conn, &mut poll, deadline, who, TcpWaitFor::Buffer);
-                inner = lock();
+                (inner, time) = lock();
                 continue;
             }
 
@@ -4975,13 +5034,12 @@ impl Tcp {
                 } else {
                     TcpWaitFor::Cwnd
                 };
-                Self::submit_segments(&inner, &mut batch);
-                drop(inner);
+                Self::finish_send(inner, &mut batch, time);
                 if deadline != 0 && now_ms() >= deadline {
                     return sent as isize;
                 }
                 wait_for(conn, &mut poll, deadline, who, what);
-                inner = lock();
+                (inner, time) = lock();
                 continue;
             }
             let window_room = window_room as usize;
@@ -5001,7 +5059,7 @@ impl Tcp {
             {
                 if let Some(nic) = inner.nic {
                     let limit = nic.tcp_bulk().min(crate::frame::MAX_BULK)
-                        .min(BATCH_FRAMES - batch.len()).min(inner.sent.cap() - inner.sent.len);
+                        .min(batch_limit - batch.len()).min(inner.sent.cap() - inner.sent.len);
                     if limit > 1 {
                         let space = room.min(window_room).min(limit * mss);
                         let remaining = data.len() - sent;
@@ -5016,20 +5074,39 @@ impl Tcp {
                 }
             }
 
-            // Keep the retransmission copy for every byte, including
-            // continuations, independently of the driver's DMA buffers.
-            let time = crate::txdiag::BUILD.begin();
+            // No frame reaches the driver before the corresponding
+            // retransmission bytes are retained. The driver may accept
+            // only a prefix, or allocation may fail after the first frame.
+            let mode = if end > sent + chunk {
+                inner.nic.map_or(save::COPY, |nic| nic.save.mode())
+            } else { save::COPY };
+            let reuse = mode == save::REUSE;
+            let share = mode >= save::SHARE && inner.send_buf.can_share((end - sent).div_ceil(mss), reuse);
+            let build_time = crate::txdiag::BUILD.begin();
             let payload = &data[sent..sent + chunk];
-            let len = inner.send_buf.write(payload);
-            debug_assert_eq!(len, chunk);
-            let extra = self.queue_segment(&mut inner, seg::ACK_FLAG | seg::PSH, &payload[..len],
-                &data[sent + chunk..end], Some(TcpWhy::New), &mut batch);
-            if extra != 0 {
-                let copied = inner.send_buf.write(&data[sent + chunk..sent + chunk + extra]);
-                assert_eq!(copied, extra);
+            if mode == save::COPY {
+                assert_eq!(inner.send_buf.write(payload), chunk);
             }
-            let len = len + extra;
-            if let Some(t) = time { t.finish(0, len); }
+            let mut built = FrameQueue::new();
+            let before = build_time.as_ref().map(|_| kcore::time::boot_time_ns());
+            let extra = self.queue_segment(&mut inner, seg::ACK_FLAG | seg::PSH, payload,
+                &data[sent + chunk..end], Some(TcpWhy::New), if share { &mut built } else { &mut batch }, share && reuse);
+            let frame_ns = before.map_or(0, |start| kcore::time::boot_time_ns().saturating_sub(start));
+            let len = chunk + extra;
+            if mode == save::COPY {
+                if extra != 0 {
+                    assert_eq!(inner.send_buf.write(&data[sent + chunk..sent + len]), extra);
+                }
+            } else if let Some(nic) = inner.nic {
+                let full = &data[sent..sent + len];
+                if share && extra != 0 {
+                    inner.send_buf.save_frames(&nic.save, built, &mut batch, chunk, full);
+                } else {
+                    inner.send_buf.save_group(&nic.save, full, mode >= save::SHARE);
+                    while let Some(f) = built.pop() { batch.push(f); }
+                }
+            }
+            if let Some(t) = build_time { t.finish_build(len, frame_ns); }
             // RACK, SACK and partial ACKs still see one end per wire
             // segment. The first end is the one timed for an RTT.
             let sent_ns = now_ns();
@@ -5063,14 +5140,13 @@ impl Tcp {
             sent += len;
             /* Moving again: the next stall is waited for from the start */
             poll = Poll::new();
-            if batch.len() >= BATCH_FRAMES {
-                Self::submit_segments(&inner, &mut batch);
-                drop(inner);
-                inner = lock();
+            if batch.len() >= batch_limit && sent < data.len() {
+                Self::finish_send(inner, &mut batch, time);
+                (inner, time) = lock();
             }
         }
 
-        Self::submit_segments(&inner, &mut batch);
+        Self::finish_send(inner, &mut batch, time);
         sent as isize
     }
 
@@ -5102,14 +5178,23 @@ impl Tcp {
                 // connection. RX can fill another part and TX can handle
                 // acknowledgements while the copy into the caller runs.
                 let ring = &mut inner.recv_buf;
-                let read = ring.bulk.as_ref().and_then(|b| {
-                    b.bytes.reserve(ring.head % ring.size, ring.used().min(buf.len()))
-                });
-                let got = if let Some(chunk) = &read {
-                    ring.consume(chunk.len);
-                    chunk.len
+                let prefix = ring.copied_prefix().min(buf.len());
+                let mut views = None;
+                let mut read = None;
+                let got = if prefix == 0 && !buf.is_empty() {
+                    let chunk = ring.take_views(buf);
+                    let n = chunk.len;
+                    views = Some(chunk);
+                    n
+                } else if let Some(chunk) = ring.bulk.as_ref()
+                    .and_then(|b| b.bytes.reserve(ring.head % ring.size, prefix))
+                {
+                    let n = chunk.len;
+                    ring.consume(n);
+                    read = Some(chunk);
+                    n
                 } else {
-                    ring.read(buf)
+                    ring.read(&mut buf[..prefix])
                 };
                 inner.rcv_wnd = inner.recv_buf.free() as u32;
                 if inner.recv_buf.used() == 0 {
@@ -5133,6 +5218,7 @@ impl Tcp {
                 }
 
                 drop(inner);
+                if let Some(chunk) = views { chunk.copy(buf); }
                 if let Some(read) = read {
                     read.copy(buf);
                 }
@@ -5381,10 +5467,10 @@ impl Tcp {
         let mut earliest = u64::MAX;
         let now = now_ms();
         let mut any_cleanup = false;
-        /* Bulk buffers given back, a connection's two: taken out under the
-         * locks, dropped once none is held */
-        let mut released: [(Option<BulkBuf>, Option<BulkBuf>); MAX_CONNECTIONS] =
-            [const { (None, None) }; MAX_CONNECTIONS];
+        // Each detached buffer still counts against MAX_BULK until
+        // dropped. Bound stack space by that limit across both passes.
+        let mut released: [Option<BulkBuf>; MAX_BULK] = [const { None }; MAX_BULK];
+        let mut releases = released.iter_mut();
 
         /* What each connection owes, with only its own lock */
         for i in 0..MAX_CONNECTIONS {
@@ -5402,12 +5488,12 @@ impl Tcp {
             if !inner.owned_by_app && matches!(inner.state, State::TimeWait | State::Closed) {
                 if let Some(bulk) = inner.recv_buf.detach() {
                     inner.rcv_wnd = inner.recv_buf.free() as u32;
-                    released[i].0 = Some(bulk);
+                    *releases.next().expect("TCP bulk limit") = Some(bulk);
                 }
                 /* Nothing is sent from either state: what the buffer held is
                  * acknowledged, or will never be */
                 if let Some(bulk) = inner.detach_send() {
-                    released[i].1 = Some(bulk);
+                    *releases.next().expect("TCP bulk limit") = Some(bulk);
                 }
             }
 
@@ -5575,12 +5661,10 @@ impl Tcp {
                     /* Closed by its program since the walk above passed it:
                      * its bulk buffers go back now, never with the slot. */
                     if let Some(bulk) = inner.recv_buf.detach() {
-                        assert!(released[i].0.is_none(), "tcp: a slot's bulk buffer given back twice");
-                        released[i].0 = Some(bulk);
+                        *releases.next().expect("TCP bulk limit") = Some(bulk);
                     }
                     if let Some(bulk) = inner.detach_send() {
-                        assert!(released[i].1.is_none(), "tcp: a slot's bulk buffer given back twice");
-                        released[i].1 = Some(bulk);
+                        *releases.next().expect("TCP bulk limit") = Some(bulk);
                     }
                     inner.state = State::Free;
                     inner.need_cleanup = false;

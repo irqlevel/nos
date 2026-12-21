@@ -3,7 +3,7 @@
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use kcore::{cmd::Output, numa};
-use crate::{layout::counters, Control, PORTS};
+use crate::{eth::RssMode, layout::counters, Control, PORTS};
 
 #[derive(Default)]
 pub struct RxStats {
@@ -59,7 +59,7 @@ impl RxStats {
 
 pub fn show(args: &str, out: &mut Output) {
     let mut args = args.split_whitespace();
-    let usage = "usage: mlx5stat <function index> [depth=1024|2048|4096|burst=on|off|rss=on|off|ports|txq=on|off|csum=off|tx|rx|both|tso=off|on|2|bulk]";
+    let usage = "usage: mlx5stat <function index> [depth=1024|2048|4096|burst=on|off|rss=on|off|ports|source|service|txq=on|off|csum=off|tx|rx|both|tso=off|on|2|bulk]";
     let Some(slot) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
         let _ = writeln!(out, "{usage}");
         return;
@@ -70,8 +70,14 @@ pub fn show(args: &str, out: &mut Output) {
     let mut steering = None;
     let mut spread = None;
     let mode = match (args.next(), args.next()) {
-        (Some(arg @ ("rss=on" | "rss=off" | "rss=ports")), None) => {
-            steering = Some((arg != "rss=off", arg == "rss=ports"));
+        (Some(arg @ ("rss=on" | "rss=off" | "rss=ports" | "rss=source" | "rss=service")), None) => {
+            steering = Some(match arg {
+                "rss=ports" => Some(RssMode::Ports),
+                "rss=source" => Some(RssMode::Source),
+                "rss=service" => Some(RssMode::Service),
+                "rss=on" => Some(RssMode::Tuple),
+                _ => None,
+            });
             None
         }
         (None, None) => None,
@@ -133,25 +139,24 @@ pub fn show(args: &str, out: &mut Output) {
         }
         port.spread.store(on, Relaxed);
     }
-    if let Some((on, ports)) = steering {
+    if let Some(mode) = steering {
         let Some(rss) = &mut events.rss else {
             drop(control);
             let _ = writeln!(out, "mlx5stat: no RSS queues, boot with mlx5rss={slot}");
             return;
         };
-        if on && rss.enabled && ports != rss.ports {
+        if mode.is_some() && rss.active.is_some() && mode != rss.active {
             drop(control);
             let _ = writeln!(out, "mlx5stat: set rss=off before changing the hash");
             return;
         }
-        if let Err(e) = rss.switch(hca, pci, on, ports) {
+        if let Err(e) = rss.switch(hca, pci, mode) {
             drop(control);
             let _ = writeln!(out, "mlx5stat: cannot switch RSS: {e}");
             return;
         }
     }
-    let rss = events.rss.as_ref().is_some_and(|r| r.enabled);
-    let ports = events.rss.as_ref().is_some_and(|r| r.ports);
+    let rss = events.rss.as_ref().and_then(|r| r.active);
     let capable = hca.caps.checksum;
     let bytes = hca.caps.lso_bytes;
     let segments = hca.caps.lso_segments;
@@ -202,7 +207,9 @@ pub fn show(args: &str, out: &mut Output) {
         s.lanes.iter().map(|l| l.passes.load(Relaxed)).sum::<u64>(),
         s.lanes.iter().map(|l| l.full.load(Relaxed)).sum::<u64>(),
         s.no_frame.load(Relaxed), s.rejected.load(Relaxed), s.lanes[0].cpu.load(Relaxed));
-    let _ = writeln!(out, "rss={} queues={} ports={}", usize::from(rss), port.lanes, usize::from(ports));
+    let _ = writeln!(out, "rss={} queues={} ports={} source={} service={}", usize::from(rss.is_some()), port.lanes,
+        usize::from(rss == Some(RssMode::Ports)), usize::from(rss == Some(RssMode::Source)),
+        usize::from(rss == Some(RssMode::Service)));
     let _ = writeln!(out, "capacity={} depth={} burst={}", s.total, s.depth.load(Relaxed), usize::from(s.burst.load(Relaxed)));
     for (i, lane) in s.lanes[..port.lanes].iter().enumerate() {
         let _ = writeln!(out, "rq{i}_frames={} rq{i}_cpu={} rq{i}_full={} rq{i}_local={}",

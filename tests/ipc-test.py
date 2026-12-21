@@ -342,6 +342,7 @@ def main():
 
         # One-way raw TCP finishes only after the receiving kernel
         # validates the last byte and sends a confirmation.
+        check("GRO views enabled", "gro_view=1" in b.run("net gro eth0 view=on"))
         check("GRO flow grouping enabled", "gro_flows=1" in b.run("net gro eth0 flows=on"))
         check("GRO enabled on receiving NIC", "gro=16 " in b.run("net gro eth0 16"))
         t, box = in_thread(lambda: b.run("tlsbench raw oneway pattern listen mb=1 nic=eth0 port=39242"))
@@ -352,6 +353,31 @@ def main():
               "client confirmed 1 MB one way" in client and "server verified 1 MB one way" in box["r"],
               client + "\n" + box["r"])
 
+        # Exercise active and passive opens on one port. A rejected
+        # option must fail before binding or creating a worker.
+        base = "tlsbench raw oneway pattern mb=1 nic=eth0 port=39243 "
+        for invalid in ("streams=0", "streams=9", "streams=2 cpu=caller", "streams=2 streams=2"):
+            msg = b.run(base + "listen " + invalid)
+            check("parallel listener rejects " + invalid,
+                  "listening on" not in msg and "streams" in msg, msg)
+        t, box = in_thread(lambda: b.run(base + "listen streams=4"))
+        time.sleep(1)
+        client = a.run(base + "connect=%s streams=4" % ip(1))
+        t.join()
+        server = box["r"]
+        pairs = re.findall(r"stream=(\d+) peer_port=(\d+)", server)
+        check("four TCP streams use one listener and distinct client ports",
+              "client confirmed 4 streams of 1 MB one way" in client
+              and "server verified 4 streams of 1 MB one way" in server
+              and [i for i, _ in pairs] == list("0123") and len({p for _, p in pairs}) == 4
+              and client.count("peer_port=39243") == 4, client + "\n" + server)
+        starts = list(map(int, re.findall(r"tx_start_ns=(\d+)", client)))
+        ends = list(map(int, re.findall(r"rx_done_ns=(\d+)", client)))
+        check("parallel rate covers the first send through the last confirmation",
+              len(starts) == len(ends) == 4 and counter(client, "span_ns") == max(ends) - min(starts)
+              and counter(client, "mbps") == 4 * (1 << 20) * 8000 // max(1, max(ends) - min(starts)), client)
+
+        check("GRO views disabled", "gro_view=0" in b.run("net gro eth0 view=off"))
         check("GRO flow grouping disabled", "gro_flows=0" in b.run("net gro eth0 flows=off"))
         check("GRO disabled on receiving NIC", "gro=0 " in b.run("net gro eth0 off"))
 

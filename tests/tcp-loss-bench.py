@@ -86,6 +86,10 @@ def main():
     ap.add_argument("--window", type=int, default=4, help="megabyte messages in flight at once")
     ap.add_argument("--runs", type=int, default=2, help="runs a scenario")
     ap.add_argument("--only", help="the one scenario to run")
+    ap.add_argument("--early", action="store_true", help="release TCP after publishing a batch to an empty TX lane")
+    ap.add_argument("--fast-ack", action="store_true", help="retire cumulative ACKs and extend pure ACK groups")
+    ap.add_argument("--gather", action="store_true", help="group local TCP window writes with --gro")
+    ap.add_argument("--view", action="store_true", help="enable bulk receive frame views with --gro")
     ap.add_argument("--flows", action="store_true", help="enable grouping of two TCP flows with --gro")
     ap.add_argument("--gro", choices=["off", "pair", "8", "16", "32", "64"],
                     help="set the TCP coalescing mode on eth0 in both guests")
@@ -100,6 +104,10 @@ def main():
     ap.add_argument("--top", metavar="MS", type=int, help="b's `top MS` while the ping runs, from 100 ms into it: "
                     "what the echoing host's CPUs were busy with")
     args = ap.parse_args()
+    if args.gather and args.gro in (None, "off"):
+        ap.error("--gather requires an enabled --gro mode")
+    if args.view and args.gro in (None, "off"):
+        ap.error("--view requires an enabled --gro mode")
     if args.flows and args.gro in (None, "off"):
         ap.error("--flows requires an enabled --gro mode")
     accel = it.accel_of(args.arch)
@@ -125,9 +133,22 @@ def main():
         it.wait_for(lambda: 0 in hub.acked and 1 in hub.acked, 60)
         time.sleep(1)
         a, b = it.Shell(hub.shell(0), timeout=600), it.Shell(hub.shell(1), timeout=600)
+        if args.early:
+            for sh in (a, b):
+                if "unlock=2" not in sh.run("net tx eth0 unlock=early"):
+                    raise RuntimeError("could not enable early TCP unlock")
+        if args.fast_ack:
+            for sh in (a, b):
+                for switch in ("fast", "batch"):
+                    if f"ack_{switch}=1" not in sh.run(f"net tcp eth0 {switch}=on"):
+                        raise RuntimeError(f"could not enable ACK {switch}")
         if args.gro:
             interval = {"off": "0", "pair": "2"}.get(args.gro, args.gro)
             for sh in (a, b):
+                if args.gather and "gro_gather=1" not in sh.run("net gro eth0 gather=on"):
+                    raise RuntimeError("could not enable grouped window writes")
+                if args.view and "gro_view=1" not in sh.run("net gro eth0 view=on"):
+                    raise RuntimeError("could not enable GRO views")
                 if args.flows and "gro_flows=1" not in sh.run("net gro eth0 flows=on"):
                     sys.exit("tcp-loss-bench: cannot enable flow grouping")
                 if f"gro={interval} " not in sh.run("net gro eth0 " + args.gro):

@@ -5,11 +5,17 @@ use super::*;
 
 pub(crate) const MAX_FRAMES: usize = 64;
 const MAX_PAYLOAD: usize = u16::MAX as usize - IP_HDR_LEN - seg::HDR_LEN;
-const USAGE: &str = "usage: net gro <nic> [off|pair|8|16|32|64|flows=on|flows=off]";
+const USAGE: &str = "usage: net gro <nic> [off|pair|8|16|32|64|flows=on|flows=off|view=on|view=off|recycle=on|recycle=off|gather=on|gather=off]";
 
 pub(crate) struct Gro {
+    pub(crate) recycle: crate::frame::recycle::Recycle,
     interval: AtomicUsize,
     flows: AtomicBool,
+    view: AtomicBool,
+    gather: AtomicBool,
+    gathered: AtomicU64,
+    write_locks: AtomicU64,
+    viewed: AtomicU64,
     mixed: AtomicU64,
     runs: AtomicU64,
     segments: AtomicU64,
@@ -21,7 +27,11 @@ pub(crate) struct Gro {
 impl Gro {
     pub(crate) const fn new() -> Self {
         Self {
+            recycle: crate::frame::recycle::Recycle::new(),
             interval: AtomicUsize::new(0), runs: AtomicU64::new(0),
+            gather: AtomicBool::new(false), gathered: AtomicU64::new(0),
+            write_locks: AtomicU64::new(0),
+            view: AtomicBool::new(false), viewed: AtomicU64::new(0),
             flows: AtomicBool::new(false), mixed: AtomicU64::new(0),
             segments: AtomicU64::new(0), bytes: AtomicU64::new(0),
             acks: AtomicU64::new(0), largest: AtomicUsize::new(0),
@@ -76,6 +86,8 @@ impl Gro {
         self.mixed.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(super) fn views(&self) -> bool { self.view.load(Ordering::Relaxed) }
+
     pub(crate) fn interval(&self) -> usize {
         self.interval.load(Ordering::Relaxed)
     }
@@ -84,6 +96,15 @@ impl Gro {
         use core::fmt::Write;
         if let Some(value @ ("flows=on" | "flows=off")) = mode {
             self.flows.store(value == "flows=on", Ordering::Relaxed);
+        } else if let Some(value @ ("view=on" | "view=off")) = mode {
+            self.view.store(value == "view=on", Ordering::Relaxed);
+        } else if let Some(value @ ("gather=on" | "gather=off")) = mode {
+            self.gather.store(value == "gather=on", Ordering::Relaxed);
+        } else if let Some(value @ ("recycle=on" | "recycle=off")) = mode {
+            if let Err(why) = self.recycle.set(value == "recycle=on") {
+                let _ = writeln!(out, "net gro: {why}");
+                return;
+            }
         } else if let Some(mode) = mode {
             let count = match mode {
                 "off" => 0,
@@ -96,11 +117,17 @@ impl Gro {
             };
             self.interval.store(count, Ordering::Relaxed);
         }
-        let _ = writeln!(out, "gro={} gro_runs={} gro_segments={} gro_bytes={} gro_acks={} gro_max={} gro_flows={} gro_mixed={}",
+        let _ = writeln!(out, "gro={} gro_runs={} gro_segments={} gro_bytes={} gro_acks={} gro_max={} gro_flows={} gro_mixed={} gro_view={} view_bytes={} view_live_global={}",
             self.interval(), self.runs.load(Ordering::Relaxed), self.segments.load(Ordering::Relaxed),
             self.bytes.load(Ordering::Relaxed), self.acks.load(Ordering::Relaxed),
             self.largest.load(Ordering::Relaxed),
-            usize::from(self.flows.load(Ordering::Relaxed)), self.mixed.load(Ordering::Relaxed));
+            usize::from(self.flows.load(Ordering::Relaxed)), self.mixed.load(Ordering::Relaxed),
+            usize::from(self.views()), self.viewed.load(Ordering::Relaxed), crate::frame::RxView::live());
+        let _ = writeln!(out, "gro_gather={} gather_bytes={} gro_write_locks={}",
+            usize::from(self.gather.load(Ordering::Relaxed)), self.gathered.load(Ordering::Relaxed),
+            self.write_locks.load(Ordering::Relaxed));
+        let (enabled, saved, reused, misses) = self.recycle.stats();
+        let _ = writeln!(out, "gro_recycle={enabled} rx_saved={saved} rx_reused={reused} rx_fallback={misses}");
     }
 }
 
@@ -152,24 +179,47 @@ impl Tcp {
                          now_ms(), false, &[]);
         let mut replies = FrameQueue::new();
         let mut pending = 0;
+        let view = gro.views();
+        let mut viewed = 0;
         let parts = core::iter::once(first).chain(tail[..count - 1].iter().map(|p| p.expect("GRO prefix")));
+        // The entire run fits the advertised window. Stage its bytes
+        // under Inner without advancing the tail. Release every part lock
+        // before building ACKs, which must still see successive prefixes.
+        // Frame-backed gaps and small or heap rings keep their usual path.
+        let staged = if !view && gro.gather.load(Ordering::Relaxed) {
+            let ring = &mut inner.recv_buf;
+            ring.bulk.as_mut().and_then(|b| {
+                b.bytes.put_run(ring.tail % ring.size, bytes, parts.clone().map(|p| p.payload))
+            })
+        } else {
+            None
+        };
+        let mut locks = staged.unwrap_or(0);
         for (i, packet) in parts.enumerate() {
-            // Scatter directly into the receive ring, including at a wrap.
-            // Commit the prefix before computing its advertised window.
-            let written = inner.recv_buf.put(pending, packet.payload);
-            assert_eq!(written, packet.payload.len());
-            pending += written;
+            if staged.is_none() {
+                if view && inner.recv_buf.hold(pending, packet) {
+                    viewed += packet.payload.len();
+                } else {
+                    let (written, taken) = inner.recv_buf.put_counted(pending, packet.payload);
+                    assert_eq!(written, packet.payload.len());
+                    locks += taken;
+                }
+            }
+            pending += packet.payload.len();
             if (i + 1) % interval == 0 || i + 1 == count {
                 inner.recv_buf.commit(pending);
                 inner.rcv_nxt = inner.rcv_nxt.wrapping_add(pending as u32);
                 inner.rcv_wnd = inner.recv_buf.free() as u32;
                 pending = 0;
-                self.queue_segment(inner, seg::ACK_FLAG, &[], &[], None, &mut replies);
+                self.queue_segment(inner, seg::ACK_FLAG, &[], &[], None, &mut replies, false);
             }
         }
         // Keep ACK order with respect to a concurrent reader or sender.
         let acks = replies.len();
         Self::submit_segments(inner, &mut replies);
+        if locks != 0 { gro.write_locks.fetch_add(locks as u64, Ordering::Relaxed); }
+        if staged.is_some() { gro.gathered.fetch_add(bytes as u64, Ordering::Relaxed); }
+        if viewed != 0 { gro.viewed.fetch_add(viewed as u64, Ordering::Relaxed); }
         gro.runs.fetch_add(1, Ordering::Relaxed);
         gro.segments.fetch_add(count as u64, Ordering::Relaxed);
         gro.bytes.fetch_add(bytes as u64, Ordering::Relaxed);

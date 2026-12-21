@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+pub static RX_VERIFIED: AtomicBool = AtomicBool::new(false);
 pub static TCP_OFFLOAD: AtomicBool = AtomicBool::new(false);
 pub static COMPLETED: AtomicUsize = AtomicUsize::new(0);
 pub static TCP_BULK: AtomicUsize = AtomicUsize::new(0);
@@ -80,6 +81,8 @@ pub fn stall(index: usize, stalled: bool) {
 }
 
 impl net::NetDriver for FuzzNic {
+    fn recycles_rx(&self) -> bool { true }
+
     // Exercise the same per-node bulk storage as hardware with a known
     // receive queue locality. All frames in the model are on node zero.
     fn receive_node(&self) -> Option<usize> { Some(0) }
@@ -161,10 +164,20 @@ impl net::NetDriver for FuzzNic {
     fn process_rx(&'static self, _rx: &mut (), queue: &mut net::RxQueue<'_>) {
         let arrived: Vec<Vec<u8>> = sched::harness(|| wire().inbound[self.index].drain(..).collect());
         let mut frames = net::FrameQueue::new();
+        let mut spares = [const { None }; 64];
+        let count = queue.recycled(&mut spares[..arrived.len().min(64)]);
+        let mut reuse = spares[..count].iter_mut().filter_map(Option::take);
         for bytes in arrived {
-            let frame = net::Frame::alloc_rx(bytes.len()).and_then(|mut f| f.fill(&bytes).then_some(f));
+            let frame = reuse.next().inspect(|f| {
+                assert_eq!(f.len(), 0);
+                assert_eq!(f.room(), f.capacity());
+                assert!(!f.needs_tcp_checksum());
+            }).or_else(|| net::Frame::alloc_rx(bytes.len())).and_then(|mut f| f.fill(&bytes).then_some(f));
             match frame {
-                Some(f) => frames.push(f),
+                Some(mut f) => {
+                    if RX_VERIFIED.load(Ordering::Relaxed) { f.mark_tcp_verified(); }
+                    frames.push(f);
+                }
                 None => sched::harness(|| wire().no_buffer += 1),
             }
         }

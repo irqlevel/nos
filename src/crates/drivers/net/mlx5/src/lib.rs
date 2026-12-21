@@ -183,6 +183,8 @@ impl Port {
 }
 
 impl net::NetDriver for Port {
+    fn recycles_rx(&self) -> bool { true }
+
     fn receive_node(&self) -> Option<usize> {
         Some(self.rx_node)
     }
@@ -230,7 +232,7 @@ pub fn init(rss_slot: usize, tx_slot: usize, rx_slot: usize) {
     let active = ports.iter().any(Option::is_some);
     assert!(PORTS.set(ports).is_ok());
     if active {
-        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [depth=N|burst=on/off|rss=on/off/ports|txq=on/off|csum=off/tx/rx/both|tso=on/off/2/bulk]", stats::show) {
+        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [rss=on/off/ports/source/service|depth=N|burst=...|txq=...|csum=...|tso=...]", stats::show) {
             Ok(cmd) => assert!(STATS.set(cmd).is_ok()),
             Err(_) => alarm!("mlx5: cannot register mlx5stat"),
         }

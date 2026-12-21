@@ -919,13 +919,11 @@ impl State {
         let any = r.u8() & 0x3F;
         let flags = r.pick(&[seg::ACK_FLAG, seg::ACK_FLAG | seg::PSH, seg::RST, seg::RST | seg::ACK_FLAG, seg::SYN,
                              seg::FIN | seg::ACK_FLAG, seg::SYN | seg::ACK_FLAG, any]);
-        /* Far: a sequence number and an acknowledgement at least a
-         * megabyte from anything either end has sent -- and with the
-         * window the machine offers never more than 512 KiB, out of it. */
+        // Beyond even a two MiB bulk window.
         let (seq, ack) = if far {
-            let away = 0x0010_0000 + r.below(0x3000_0000) as u32;
+            let away = 0x0040_0000 + r.below(0x3000_0000) as u32;
             let seq = if r.bool() { ep.snd_nxt.wrapping_add(away) } else { ep.snd_una.wrapping_sub(away) };
-            let away = 0x0010_0000 + r.below(0x3000_0000) as u32;
+            let away = 0x0040_0000 + r.below(0x3000_0000) as u32;
             let ack = if r.bool() { ep.rcv_nxt.wrapping_add(away) } else { ep.rcv_nxt.wrapping_sub(away) };
             (seq, ack)
         } else {
@@ -1022,6 +1020,31 @@ pub fn tcp(r: &mut Input) {
     // Keep the same input sequence for the simulated links. Some
     // machines coalesce and others retain the original receive path.
     if choices & (1 << 60) != 0 { crate::machine::cmd::run("net gro eth0 flows=on"); }
+    if choices & (1 << 61) != 0 { crate::machine::cmd::run("net tcp eth0 fast=on"); }
+    if choices & (1 << 62) != 0 { crate::machine::cmd::run("net tcp eth0 batch=on"); }
+    if choices & (1 << 59) != 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::machine::nic::TCP_OFFLOAD.store(true, Relaxed);
+        crate::machine::nic::TCP_BULK.store(8, Relaxed);
+        crate::machine::cmd::run(if choices & (1 << 63) != 0 {
+            "net tcp eth0 save=reuse"
+        } else if choices & (1 << 58) != 0 {
+            "net tcp eth0 save=share"
+        } else {
+            "net tcp eth0 save=group"
+        });
+    }
+    match (choices >> 50) & 3 {
+        1 => { crate::machine::cmd::run("net tcp eth0 window=1024"); }
+        2 => { crate::machine::cmd::run("net tcp eth0 window=2048"); }
+        _ => {}
+    }
+    match (choices >> 53) & 3 {
+        1 => { crate::machine::cmd::run("net tx eth0 unlock=move"); }
+        2 | 3 => { crate::machine::cmd::run("net tx eth0 unlock=early"); }
+        _ => {}
+    }
+    if choices & (1 << 55) != 0 { crate::machine::cmd::run("net tx eth0 limit=8"); }
     match (choices >> 56) & 3 {
         1 => { crate::machine::cmd::run("net gro eth0 pair"); }
         2 => { crate::machine::cmd::run("net gro eth0 8"); }

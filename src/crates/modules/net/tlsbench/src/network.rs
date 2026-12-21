@@ -11,7 +11,7 @@ use kcore::time::boot_time_ns;
 use tls::pinned::{Client, ClientStream, Fingerprint, Flush, Read, Recv, Server, ServerStream, Socket, HANDSHAKE_MS};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "tlsbench [mb=16] [raw [oneway [pattern] [start_ms=N]]] listen|connect=IP [id=/etc/ipc/tls/identity.pem] \
+const USAGE: &str = "tlsbench [mb=16] [raw [oneway [pattern] [streams=N] [start_ms=N]]] listen|connect=IP [id=/etc/ipc/tls/identity.pem] \
                      [peer=64hex] [nic=eth3] [port=39241] [rto=20] [cpu=auto|any|caller|N]";
 const DEFAULT_IDENTITY: &str = "/etc/ipc/tls/identity.pem";
 const DEFAULT_PORT: u16 = 39241;
@@ -325,10 +325,20 @@ fn worker((job, reply): (Transfer, Reply)) {
     *reply.try_lock().expect("single writer before join") = Some(result);
 }
 
-fn measure(job: Transfer, placement: Placement, source: Option<u32>) -> Result<Sample, String> {
-    if matches!(placement, Placement::Caller) {
-        return transfer(job);
+struct Running {
+    task: task::TaskHandle,
+    reply: Reply,
+}
+
+impl Running {
+    fn join(self) -> Result<Sample, String> {
+        drop(self.task);
+        let result = self.reply.try_lock().expect("worker joined").take();
+        result.ok_or("transfer task did not report")?
     }
+}
+
+fn launch(job: Transfer, placement: Placement, source: Option<u32>) -> Result<Running, String> {
     let reply: Reply = Arc::new(TryLock::new(None));
     let ctx = (job, reply.clone());
     let name = "tlsbench/io";
@@ -338,9 +348,69 @@ fn measure(job: Transfer, placement: Placement, source: Option<u32>) -> Result<S
         Placement::On(i) => task::spawn_on_with(name, cpu::CpuSet::one(i), ctx, worker),
         Placement::Caller => unreachable!(),
     }.ok_or("cannot start transfer task")?;
-    drop(task);
-    let result = reply.try_lock().expect("worker joined").take();
-    result.ok_or("transfer task did not report")?
+    Ok(Running { task, reply })
+}
+
+fn print_sample(out: &mut Output, source: Option<u32>, s: &Sample) {
+    let _ = writeln!(out, "tcp sample rx_start_ns={} rx_done_ns={} tx_start_ns={} tx_done_ns={}",
+        s.rx_start, s.rx_done, s.tx_start, s.tx_done);
+    let _ = writeln!(out, "rx_cpu={} rx_end={} app_cpu={} app_end={}",
+        source.map_or(-1, i64::from), s.rx_end.map_or(-1, i64::from), s.app_cpu, s.app_end);
+}
+
+// One listener for all streams. Keep every worker joined even if an
+// accept, connect, spawn or verification fails partway through the run.
+fn parallel(nic: &Nic, port: u16, count: usize, side: Side, placement: Placement,
+            mb: u64, rto_ms: u32, pattern: bool, start_ms: Option<u64>,
+            out: &mut Output) -> Result<(), String> {
+    let mut tasks = alloc::vec::Vec::new();
+    tasks.try_reserve_exact(count).map_err(|_| "no room for workers")?;
+    let listener = match side {
+        Side::Listen => {
+            let l = TcpListener::bind_bulk(nic, port, count).map_err(|e| alloc::format!("listen: {:?}", e))?;
+            let _ = writeln!(out, "tlsbench: listening on port {} for {} TCP streams", port, count);
+            Some(l)
+        }
+        Side::Connect(_) => None,
+    };
+    let deadline = boot_time_ns() / 1_000_000 + WAIT_MS;
+    for _ in 0..count {
+        let tcp = match side {
+            Side::Listen => {
+                let left = deadline.saturating_sub(boot_time_ns() / 1_000_000);
+                if left == 0 { return Err(String::from("accept timed out")); }
+                listener.as_ref().expect("listener").accept(left).ok_or("accept timed out")?
+            }
+            Side::Connect(ip) => TcpStream::connect_bulk(nic, ip, port).ok_or("connect failed")?,
+        };
+        let tcp = prepare(tcp, rto_ms)?;
+        let source = tcp.rx_cpu();
+        let (_, peer) = tcp.peer();
+        let job = Transfer { side, tcp, total: mb * MB, oneway: true, pattern, start_ms, tls: None };
+        tasks.push((source, peer, launch(job, placement, source)?));
+    }
+    drop(listener);
+    let mut first = u64::MAX;
+    let mut last = 0;
+    for (i, (source, peer, running)) in tasks.into_iter().enumerate() {
+        let s = running.join()?;
+        first = first.min(s.tx_start);
+        last = last.max(s.rx_done);
+        let _ = writeln!(out, "stream={} peer_port={}", i, peer);
+        print_sample(out, source, &s);
+    }
+    let _ = match side {
+        Side::Listen => writeln!(out, "tlsbench: server verified {} streams of {} MB one way", count, mb),
+        Side::Connect(_) => {
+            // Use one initiator clock. Include the last confirmation
+            // and any skew between senders, even on a short transfer.
+            let span = last.saturating_sub(first);
+            let mbps = u128::from(mb * MB) * count as u128 * 8000 / u128::from(span.max(1));
+            writeln!(out, "tlsbench: client confirmed {} streams of {} MB one way, span_ns={} mbps={}",
+                count, mb, span, mbps)
+        }
+    };
+    Ok(())
 }
 
 pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
@@ -348,6 +418,7 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
     let mut placement = None;
     let mut raw = false;
     let mut oneway = false;
+    let mut streams = None;
     let mut pattern = false;
     let mut start_ms = None;
     let mut mb = DEFAULT_MB;
@@ -381,6 +452,10 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
             pattern = true;
         } else if word == "oneway" && !oneway {
             oneway = true;
+        } else if let Some(value) = word.strip_prefix("streams=") {
+            if streams.is_some() { return Err(String::from(USAGE)); }
+            streams = Some(value.parse::<usize>().ok().filter(|n| (1..=8).contains(n))
+                .ok_or("streams is 1 to 8")?);
         } else if let Some(value) = word.strip_prefix("start_ms=") {
             if start_ms.is_some() { return Err(String::from(USAGE)); }
             start_ms = Some(value.parse::<u64>().map_err(|_| USAGE)?);
@@ -406,6 +481,11 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
         }
     }
     let side = side.ok_or(USAGE)?;
+    let placement = placement.unwrap_or(Placement::Auto);
+    let streams = streams.unwrap_or(1);
+    if streams > 1 && (!raw || !oneway || matches!(placement, Placement::Caller)) {
+        return Err(String::from("parallel streams require raw oneway and worker CPUs"));
+    }
     if pattern && !oneway { return Err(String::from("pattern requires raw oneway")); }
     if oneway && !raw { return Err(String::from("oneway requires raw TCP")); }
     if let Some(target) = start_ms {
@@ -427,6 +507,9 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
         Some((load_identity(path)?, peer))
     };
     let nic = Nic::find(&nic_name).ok_or_else(|| alloc::format!("no NIC {}", nic_name))?;
+    if streams > 1 {
+        return parallel(&nic, port, streams, side, placement, mb, rto_ms, pattern, start_ms, out);
+    }
     let total = mb * MB;
     let tcp = match side {
         Side::Listen => {
@@ -441,7 +524,11 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
     let tcp = prepare(tcp, rto_ms)?;
     let source = tcp.rx_cpu();
     let job = Transfer { side, tcp, total, oneway, pattern, start_ms, tls };
-    let s = measure(job, placement.unwrap_or(Placement::Auto), source)?;
+    let s = if matches!(placement, Placement::Caller) {
+        transfer(job)?
+    } else {
+        launch(job, placement, source)?.join()?
+    };
     let rx = rate(total, s.rx_done - s.rx_start);
     let tx = rate(total, s.tx_done - s.tx_start);
     let _ = match side {
@@ -455,9 +542,6 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
         Side::Connect(_) => writeln!(out, "tlsbench: client sent {} MB at {}.{} MB/s, received at {}.{} MB/s",
             mb, tx.0, tx.1, rx.0, rx.1),
     };
-    let _ = writeln!(out, "tcp sample rx_start_ns={} rx_done_ns={} tx_start_ns={} tx_done_ns={}",
-        s.rx_start, s.rx_done, s.tx_start, s.tx_done);
-    let _ = writeln!(out, "rx_cpu={} rx_end={} app_cpu={} app_end={}",
-        source.map_or(-1, i64::from), s.rx_end.map_or(-1, i64::from), s.app_cpu, s.app_end);
+    print_sample(out, source, &s);
     Ok(())
 }

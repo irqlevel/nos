@@ -19,6 +19,7 @@ out/<arch>/modules/tlsbench.ko.
 """
 
 import argparse
+import contextlib
 import os
 import platform
 import re
@@ -96,14 +97,16 @@ def network(args, accel):
     modes = ["auto", "caller", "any", str(args.cpus - 1)]
     with tempfile.TemporaryDirectory(prefix="nos-tlsbench-net-") as tmp, socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        sock.listen(1)
+        sock.listen(2)
         port = sock.getsockname()[1]
         run = f"tlsbench raw connect=10.0.2.2 nic=eth0 port={port} mb=1"
         rc = ["insmod /tlsbench.ko", run + " cpu=invalid", "tcpstat tx=on"]
         rc += [run if m == "auto" else f"{run} cpu={m}" for m in modes]
         rc += [run + " oneway start_ms=18446744073709551615", run + " oneway start_ms=1", run + " oneway"]
-        rc += ["net tx eth0 wait=on", run + " oneway pattern", "net tx eth0 wait=off"]
-        rc += ["tcpstat tx=off", "rmmod tlsbench", "poweroff"]
+        rc += ["net tx eth0 wait=on", "net tx eth0 unlock=early", "net tx eth0 limit=8",
+               run + " oneway pattern", "net tx eth0 wait=off"]
+        rc += [run + " oneway pattern streams=2"] * 2
+        rc += ["net tx eth0 unlock=off", "net tx eth0 limit=32", "tcpstat tx=off", "rmmod tlsbench", "poweroff"]
         log = os.path.join(tmp, "serial.log")
         image = rootfs(tmp, args.arch, rc)
         build = argv_x86 if args.arch == "x86_64" else argv_arm64
@@ -129,6 +132,22 @@ def network(args, accel):
                         peer.sendall(b"?" if mode == "bad-ack" else b"K")
                     else:
                         peer.sendall(b"Z" * (1 << 20))
+            # Require both connections before acknowledging either.
+            # A bad confirmation on just one stream must fail the run,
+            # join both workers, and leave the module safe to unload.
+            for bad in (False, True):
+                with contextlib.ExitStack() as stack:
+                    peers = [stack.enter_context(sock.accept()[0]) for _ in range(2)]
+                    for peer in peers:
+                        peer.settimeout(30)
+                        offset = 0
+                        while offset < len(pattern):
+                            data = peer.recv(min(65536, len(pattern) - offset))
+                            if not data or data != pattern[offset:offset + len(data)]:
+                                raise RuntimeError("bad parallel stream payload")
+                            offset += len(data)
+                    peers[0].sendall(b"?" if bad else b"K")
+                    peers[1].sendall(b"K")
             p.wait(timeout=45)
             with open(log, errors="replace") as f:
                 text = f.read()
@@ -139,16 +158,22 @@ def network(args, accel):
                     or "start_ms exceeds" not in text):
                 raise RuntimeError("one-way confirmation or start time checks failed")
             print("PASS: one-way transfer, start time limit and invalid confirmation")
+            if (text.count("client confirmed 2 streams of 1 MB one way") != 1
+                    or text.count("missing transfer confirmation") != 2):
+                raise RuntimeError("one bad stream must prevent aggregate success")
+            print("PASS: two concurrent streams and partial confirmation failure")
             if "txdiag=1" not in text or "txdiag=0" not in text:
                 raise RuntimeError("TX timing controls missing")
-            for label in ("send", "build", "queue"):
+            if "unlock=2 limit=8" not in text or not re.search(r"unlock=0 limit=32 moved=0 early=[1-9]", text):
+                raise RuntimeError("no early TCP handoff")
+            for label in ("send", "build", "queue", "acklock"):
                 counts = re.findall(rf"{label}_calls=(\d+) {label}_samples=(\d+)", text)
                 if not counts or not 0 < int(counts[-1][1]) <= int(counts[-1][0]):
                     raise RuntimeError((label, counts))
             print("PASS: TX samples for TCP sender, segment build and device queue")
             samples = re.findall(r"rx_cpu=(\d+) rx_end=(\d+) app_cpu=(\d+) app_end=(\d+)", text)
             if ("PANIC" in text or "cpu must be" not in text or "tlsbench unloaded" not in text
-                    or text.count("tlsbench: client sent 1 MB") != len(modes) or len(samples) != len(modes) + 2):
+                    or text.count("tlsbench: client sent 1 MB") != len(modes) or len(samples) not in (len(modes) + 4, len(modes) + 5)):
                 raise RuntimeError("missing rate, CPU, validation or unload")
             for mode, sample in zip(modes, samples):
                 if any(int(i) >= args.cpus for i in sample) or (mode.isdigit() and sample[2:] != (mode, mode)):

@@ -429,29 +429,58 @@ fn lso_layout_holds_the_headers_once_and_every_payload_exactly_once() {
     assert!(lso::Run::new(&first, 8, 12000, 4).is_none());
 }
 
+// Each set input bit selects the corresponding network-order
+// 32-bit slice of the key supplied to the actual TIR.
+fn rss_lane(tir: &[u8], tuple: &[u8]) -> u32 {
+    let key = &tir[0x48..0x70];
+    let mut hash = 0u32;
+    for i in 0..tuple.len()*8 {
+        if tuple[i / 8] & (0x80 >> (i % 8)) == 0 { continue; }
+        let mut word = 0u32;
+        for bit in i..i+32 {
+            word = (word << 1) | u32::from((key[bit/8] >> (7-bit%8)) & 1);
+        }
+        hash ^= word;
+    }
+    hash & 3
+}
+
 #[test]
 fn port_steering_spreads_four_adjacent_listeners() {
-    let b = rss::ports(11, 12);
-    assert_eq!(get(&b, 0x70, 31, 0), 8);
-    let key = &b[0x48..0x70];
-    // For each selected input bit, XOR the corresponding 32-bit
-    // window of the network-order Toeplitz key.
-    let lane = |port: u16| {
-        let mut hash = 0u32;
-        for i in 0..16 {
-            if port & (0x8000 >> i) != 0 {
-                let mut word = 0;
-                for bit in i..i+32 {
-                    word = (word << 1) | u32::from((key[bit/8] >> (7-bit%8)) & 1);
-                }
-                hash ^= word;
+    for source in [false, true] {
+        let t = rss::ports(11, 12, source);
+        assert_eq!(get(&t, 0x70, 31, 0), if source { 4 } else { 8 });
+        for base in [0u16, 39244, 39264, 65532] {
+            let mut lanes = [0u16, 1, 2, 3].map(|i| rss_lane(&t, &(base + i).to_be_bytes()));
+            lanes.sort();
+            assert_eq!(lanes, [0,1,2,3]);
+        }
+    }
+}
+
+#[test]
+fn service_steering_covers_one_listener_in_both_directions() {
+    for seed in [0, 0x6d, 0xff] {
+        let t = rss::service(11, 12, [seed; rss::KEY]);
+        assert_eq!(get(&t, 0x70, 31, 0), 15);
+        let lane = |src: u32, dst: u32, sport: u16, dport: u16| {
+            let mut tuple = [0; 12];
+            tuple[0..4].copy_from_slice(&src.to_be_bytes());
+            tuple[4..8].copy_from_slice(&dst.to_be_bytes());
+            tuple[8..10].copy_from_slice(&sport.to_be_bytes());
+            tuple[10..].copy_from_slice(&dport.to_be_bytes());
+            rss_lane(&t, &tuple)
+        };
+        let (a,b) = (0x0afd1901, 0x0afd1902);
+        for service in [1, 443, 39244, 65535] {
+            for first in [1, 254, 8191, 32767, 49152, 65532] {
+                let mut data = [0,1,2,3].map(|i| lane(a,b,first+i,service));
+                let mut ack = [0,1,2,3].map(|i| lane(b,a,service,first+i));
+                data.sort();
+                ack.sort();
+                assert_eq!(data, [0,1,2,3]);
+                assert_eq!(ack, [0,1,2,3]);
             }
         }
-        hash & 3
-    };
-    for base in [0, 39244, 39264, 65532] {
-        let mut lanes = [0, 1, 2, 3].map(|i| lane(base + i));
-        lanes.sort();
-        assert_eq!(lanes, [0,1,2,3]);
     }
 }
