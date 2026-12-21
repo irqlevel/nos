@@ -79,7 +79,9 @@ Then the hypervisor's test suite failed in a place that had nothing to do with N
 
 And Newton's CPU numbers have gaps: 0-11, 16-27, 32-43 and 48-59. That looked like a bug at first, but it isn't one. nos numbers a CPU by its APIC ID, and these processors number their twelve cores 0 to 5 and 8 to 13.
 
-## What's still missing
+## What remained in November
+
+*Update, 21 December 2026. We have since addressed the first two items. The [dual EPYC story](/blog/epyc-256-cpus-25-gigabit) explains how.*
 
 - nos supports at most 64 CPUs, and it counts them by APIC ID. A two-socket server with more than 16 cores per socket starts its second socket at ID 64 and loses that whole socket. There's no x2APIC support either. Both are [written up as a plan](https://github.com/irqlevel/nos/blob/master/plans/many-cpus.md) and not started yet.
 - Physical memory above 512 GiB isn't used.

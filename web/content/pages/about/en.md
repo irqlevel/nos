@@ -5,7 +5,7 @@ description: "A hypervisor that runs on bare metal, on a kernel of its own in Ru
 
 nos is a hypervisor that you install straight onto a server. Under it is a kernel of its own, written in Rust, C++20 and a little assembly, with no libc, no STL and no C++ exceptions or RTTI. It has its own scheduler and memory manager, network stack, storage and filesystems, and it runs virtual machines on Intel VT-x and AMD-V. Several servers with nos can work as a cluster. VM disks are kept as copies on different servers, VMs on different servers can share one network, and a running VM can move from one server to another.
 
-nos runs on x86-64 and arm64. On x86-64 it boots through GRUB from BIOS or UEFI. arm64 runs in QEMU, and virtual machines run on x86-64 only, for now. Besides QEMU/KVM and the clouds built on KVM, nos runs on the seven real machines listed below. That list is also the limit of what has been tried: other hardware hasn't been tested.
+nos runs on x86-64 and arm64. On x86-64 it boots through GRUB from BIOS or UEFI. arm64 runs in QEMU, and virtual machines run on x86-64 only, for now. Examples of machines we have tested range from a Dell laptop to a dual-socket AMD EPYC server.
 
 ## The goal: safety
 
@@ -53,10 +53,10 @@ The details are in [Rust in the kernel](/docs/rust) and [Project layout](/docs/p
 The full list is in [Features](/docs/features). In short:
 
 - Two architectures behind one HAL. x86-64 boots from an ISO or a disk, under BIOS or UEFI. arm64 runs on QEMU `virt` with a GICv3 interrupt controller, whose ITS delivers PCIe MSIs.
-- Up to 64 CPUs, 48 of them tried on real hardware. Each CPU has its own run queue, with an EEVDF scheduler, preemption and load balancing. On a NUMA server the kernel keeps a task's memory, the pages it zeroes and a guest's memory on the node of the CPUs that use them.
-- Memory: four-level paging and all of a machine's RAM, up to 512 GiB. The kernel image is W^X, and nothing mapped at run time is executable.
+- On x86-64 nos supports up to 256 logical CPUs. We tested all 256 on a server with two EPYC 7713 processors. Each CPU has its own run queue, with an EEVDF scheduler, preemption and load balancing. On a NUMA server the kernel keeps a task's memory, the pages it zeroes and a guest's memory on the node of the CPUs that use them.
+- The kernel uses four-level paging and supports up to [2 TiB of host RAM](/docs/paging). The kernel image is W^X, and nothing mapped at run time is executable.
 - Storage: an asynchronous block layer over NVMe, SATA (AHCI with NCQ, and IDE mode), virtio-blk and virtio-scsi, with MBR and GPT partitions, and a VFS with read-write ext4 and ext2, ramfs and procfs. The root filesystem can be chosen by device, label or UUID.
-- Networking: ARP, IPv4, ICMP, UDP, TCP with SACK, DHCP, DNS, NAT, and an HTTPS client (TLS 1.3 and 1.2 through rustls, with certificates checked against the Mozilla roots). Drivers for virtio-net, Realtek RTL8168 and RTL8125, and Intel 82576, I210, I350 and 82574L.
+- Networking: ARP, IPv4, ICMP, UDP, TCP with SACK, DHCP, DNS, NAT, and an HTTPS client (TLS 1.3 and 1.2 through rustls, with certificates checked against the Mozilla roots). Drivers for virtio-net, Realtek RTL8168 and RTL8125, Intel 82576, I210, I350 and 82574L, and Mellanox ConnectX-3 and ConnectX-6 Lx.
 - Getting into a server with no screen: an SSH server with Ed25519 keys, SFTP and scp; a UDP shell that stays off unless you ask for it; netconsole, which sends the kernel log over UDP; and a disk log for a boot that dies before its network is up.
 - Observability: dmesg, backtraces with symbol names, tracepoints, a sampling profiler on the CPU's performance counters, `top`, a lock watchdog, and memsites, which shows who holds the Rust heap down to the line.
 - Randomness: a ChaCha20 pool seeded from every entropy source the machine has, plus a seed kept on disk for machines that have none.
@@ -71,12 +71,13 @@ The full list is in [Features](/docs/features). In short:
 |---|---|---|
 | QEMU/KVM, Google Cloud, Yandex Cloud | The everyday target: the ISO, or the disk image `nos.qcow2` with virtio devices | Google Cloud imports the image with "Skip OS adaptation", because nos needs no guest agent |
 | Dell Latitude 5480 | A Skylake-U laptop with UEFI, no serial port and no PS/2 controller | The pixel framebuffer console and the xHCI USB keyboard, the only console the laptop has |
-| Hetzner EX44 | Intel i5-13500: 6 P-cores and 8 E-cores, 20 threads, a Realtek RTL8125 | Sparse APIC IDs, from 0 up to 62, which is why `MAX_CPUS` is 64. The first real Intel hardware VT-x ran on (20 October 2026) |
+| Hetzner EX44 | Intel i5-13500: 6 P-cores and 8 E-cores, 20 threads, a Realtek RTL8125 | The 20 logical CPUs have sparse APIC IDs ranging from 0 to 62. The first real Intel hardware VT-x ran on (20 October 2026) |
 | Hetzner AX41 | AMD Ryzen 5 3600 (Zen 2), an Intel I210 | The `igb` driver, the profiler on AMD's counters, two IO-APICs, the first guest on real AMD-V |
 | ASUS RS500-E6-PS4 | Two Xeon L5630 (Westmere-EP, 2010), 16 CPUs, legacy BIOS, SATA in IDE mode, an Intel 82574L, a network with no DHCP | The oldest CPU nos has run on, with no x2APIC, no AVX and no RDRAND. The `ata` and `e1000e` drivers, static addresses, a random seed kept on disk |
 | Supermicro X11SSD-F | A Xeon E3-1230 v6 (Kaby Lake), UEFI, SATA behind the chipset's AHCI, Intel I350, a network with no DHCP | The `ahci` driver with NCQ, and the I350 in `igb` |
 | MSI PRO B760M-P (Hertz) | A Core i3-14100 (Raptor Lake), UEFI, a Realtek RTL8168H, an NVIDIA RTX A2000, no BMC | GPU passthrough: VT-d with interrupt remapping, and the card in a guest running NVIDIA's own driver. The first real chip `r8168` ran on |
 | Supermicro X10DRi (Newton) | Two Xeon E5-2670 v3 (Haswell-EP), 48 CPUs, 256 GiB in two NUMA nodes | NUMA: memory by node, and a guest's memory on its CPUs' node |
+| Yandex Y4N | Two AMD EPYC 7713 processors, 256 logical CPUs, 512 GiB of RAM, ConnectX-6 Lx | [CPU numbering, x2APIC and 23.64 Gbit/s over TCP](/blog/epyc-256-cpus-25-gigabit) |
 
 The two Hetzner servers have neither a serial port nor IPMI. So on the AX41, the network driver we were bringing up was also the only channel the kernel had for saying anything. Its I210 latched 10 Mb/s in the MAC while the PHY ran at 1000, and the card received nothing, even though the link, the receiver, the queue and the descriptors all looked healthy ([the hunt](/blog/i210-ten-megabits)). [Real hardware](/docs/real-hardware) describes each machine in detail.
 
@@ -97,7 +98,7 @@ The roadmap in [`plans/README.md`](https://github.com/irqlevel/nos/blob/master/p
 
 | Stage | Outcome | Where it stands |
 |---|---|---|
-| 0 | nos boots on real servers and can be managed | Done. Seven machines, an address from DHCP or a static one, a shell and the log over the network, and an installer that puts nos on a new server with one command |
+| 0 | nos boots on real servers and can be managed | Done. Servers use DHCP or a static address. The shell and log are available over the network. The installer sets up nos with one command. |
 | 1 | New code in Rust, with as little `unsafe` as possible | A discipline rather than a milestone. Everything written since follows it |
 | 2 | A HAL, and arm64 under QEMU | The arm64 port landed in July 2026, and both architectures have stayed green in CI since. Real arm64 hardware is put off |
 | 3 | A Rust hypervisor that boots guests | In progress. Guests have SMP, disks, networking, ACPI, both VT-x and AMD-V, VMs made from a cloud image's URL, a host's GPU or NVMe passed through, and live migration between hosts. On arm64 the hypervisor only reports what EL2 offers |
