@@ -2554,7 +2554,7 @@ impl Tcp {
             _ => {}
         }
         self.send_lost(inner, now_ns);
-        self.set_early(inner, now, wait, moved);
+        self.set_early(inner, now, now_ns, wait, moved);
     }
 
     /// A D-SACK block, [left, right): something the peer received twice --
@@ -2758,16 +2758,23 @@ impl Tcp {
     /// what it may yet find lost; or else a loss probe's (`probe_at`) --
     /// started again only by an acknowledgement that moved SND.UNA, as by
     /// new data sent; or none.
-    fn set_early(&'static self, inner: &mut Inner, now: u64, wait_ns: u64, moved: bool) {
+    fn set_early(&'static self, inner: &mut Inner, now: u64, stamp_ns: u64, wait_ns: u64, moved: bool) {
         if wait_ns != 0 {
             let at = now + wait_ns.div_ceil(kcore::consts::NS_PER_MS).max(1);
             inner.arm_early(Early::Reorder, at, &self.timer);
-        } else if inner.early == Early::Probe && !moved && probe_at(inner, now).is_some() {
-            /* Armed already, and nothing delivered since to say it should
-             * wait longer */
-        } else if let Some(at) = probe_at(inner, now) {
-            inner.arm_early(Early::Probe, at, &self.timer);
+        } else {
+            self.set_probe(inner, stamp_ns, moved);
+        }
+    }
+
+    fn set_probe(&self, inner: &mut Inner, stamp_ns: u64, restart: bool) {
+        if let Some(at) = probe_at(inner, stamp_ns, restart) {
+            if inner.early != Early::Probe || inner.early_at != at {
+                inner.arm_early(Early::Probe, at, &self.timer);
+            }
         } else if inner.early != Early::None {
+            // A new send can push the probe up against the original RTO.
+            // Retire the old probe deadline without moving the RTO.
             inner.clear_early(&self.timer);
         }
     }
@@ -2827,7 +2834,7 @@ impl Tcp {
                     prr(inner, seg_size(inner), false, lost);
                 }
                 self.send_lost(inner, now_ns);
-                self.set_early(inner, now, wait, false);
+                self.set_early(inner, now, now_ns, wait, false);
             }
             Early::Probe => {
                 if inner.recovery == Recovery::None && inner.sent.len != 0 && inner.probe.is_none()
@@ -3380,17 +3387,25 @@ fn prr(inner: &mut Inner, delivered: u32, moved: bool, newly_lost: u32) {
 /// and the peer's longest delayed acknowledgement more for one segment
 /// alone, unless the peer acknowledges at once (a link given its own
 /// floor); and only before the timeout, which would send the same.
-fn probe_at(inner: &Inner, now: u64) -> Option<u64> {
+fn probe_at(inner: &Inner, stamp_ns: u64, restart: bool) -> Option<u64> {
+    use kcore::consts::{NS_PER_MS, NS_PER_US};
     if !inner.sack_ok || inner.recovery != Recovery::None || inner.sent.len == 0 || inner.sent.sacked != 0
         || inner.probe.is_some() || inner.srtt_us == 0 || inner.rto_at == 0
     {
         return None;
     }
-    let mut pto_us = 2 * inner.srtt_us;
-    if inner.sent.len == 1 && inner.min_rto_ms >= MIN_RTO_MS {
-        pto_us += WC_DELACK_MS * 1000;
+    // A duplicate ACK cannot postpone or cancel a still eligible probe,
+    // even if a fresh wait from this ACK would run past the RTO.
+    if !restart && inner.early == Early::Probe {
+        return Some(inner.early_at);
     }
-    let at = now + pto_us.div_ceil(1000).max(PTO_MIN_MS);
+    let mut wait = inner.srtt_us.saturating_mul(2 * NS_PER_US);
+    if inner.sent.len == 1 && inner.min_rto_ms >= MIN_RTO_MS {
+        wait = wait.saturating_add(WC_DELACK_MS * NS_PER_MS);
+    }
+    // Round the absolute deadline once. Starting from a truncated boot
+    // millisecond would shorten a 2 ms probe wait by up to almost 1 ms.
+    let at = stamp_ns.saturating_add(wait.max(PTO_MIN_MS * NS_PER_MS)).div_ceil(NS_PER_MS);
     (at < inner.rto_at).then_some(at)
 }
 
@@ -5126,16 +5141,14 @@ impl Tcp {
                 inner.prr_out = inner.prr_out.saturating_add(len as u32);
             }
 
-            let now = now_ms();
+            let stamp_ns = now_ns();
             if inner.rto_at == 0 {
-                inner.retransmit_in_rto(now, &self.timer);
+                inner.retransmit_in_rto(stamp_ns / kcore::consts::NS_PER_MS, &self.timer);
             }
             /* New data sent: the loss probe two round trips from now, unless
              * RACK waits on something sooner (RFC 8985 7.2) */
             if inner.early != Early::Reorder {
-                if let Some(at) = probe_at(&inner, now) {
-                    inner.arm_early(Early::Probe, at, &self.timer);
-                }
+                self.set_probe(&mut inner, stamp_ns, true);
             }
             sent += len;
             /* Moving again: the next stall is waited for from the start */

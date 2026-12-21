@@ -186,10 +186,104 @@ pub fn stream(_: &mut Input) {
     mixed_groups(&mut w, dev);
     for kib in [512, 1024, 2048] { gathered_windows(&mut w, dev, kib); }
     wide_fallback(&mut w, dev);
+    probe_deadlines(&mut w, dev);
     cumulative_acks(&mut w, dev);
     saved_groups(&mut w, dev);
     send_lanes(&mut w, dev);
     super::audit();
+}
+
+// Inspect the armed deadline as well as output on the wire. The host
+// scheduler rounds task wakeups to ticks, which can hide an early timer.
+fn probe_deadlines(w: &mut World<Client>, dev: net::Nic) {
+    const MS: u64 = 1_000_000;
+    const SEQ: u32 = 947;
+    let listener = TCP.listen(&dev, PORT).unwrap();
+    for (port, sample, phase, delay) in [
+        (32601, 100_000, 900_000, 3),   // minimum 2 ms, late in the tick
+        (32602, 1_230_000, 200_000, 3), // round the sum only once
+        (32603, 1_230_000, 800_000, 4), // fractional RTT crosses a tick
+    ] {
+        let mut opts = frames::mss(1460);
+        opts.extend(frames::sack_perm());
+        let request = frames::tcp(IP, ETH0_IP, port, PORT, SEQ - 1, 0, seg::SYN, 65535, &opts, &[], Sum::Right);
+        w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &request));
+        w.pump();
+        let reply = ipv4_parts(w.net.sent.last().unwrap()).unwrap().l4;
+        let mut una = seg::seq(reply).wrapping_add(1);
+        receive(w, port, SEQ, una, ACK, &[]);
+        let conn = TCP.accept(listener, 1).unwrap();
+        let info = || TCP.snapshot(TCP.slot_index(conn).unwrap()).unwrap();
+        assert!(info().sack && TCP.set_rto_floor(conn, 20));
+        // One clean RTT. Then start a flight off the ms boundary.
+        assert_eq!(TCP.send(conn, b"r", 1), 1);
+        w.run_for(sample);
+        una = una.wrapping_add(1);
+        receive(w, port, SEQ, una, ACK, &[]);
+        assert_eq!(info().rto_ms, 20);
+        let start = sched::now().div_ceil(MS) * MS + phase;
+        w.run_for(start - sched::now());
+        let payload = [0x73; 2 * 1460];
+        let before = TCP.stats();
+        assert_eq!(TCP.send(conn, &payload, 1), payload.len() as isize);
+        w.pump();
+        assert_eq!(info().retransmit_at, start / MS + delay, "probe after send, port {port}");
+        let middle = una.wrapping_add(1460);
+        let end = middle.wrapping_add(1460);
+        if port == 32601 {
+            // Progress restarts the full wait. A duplicate cannot
+            // postpone it, and an ACK before it expires cancels it.
+            w.run_for(400_000);
+            let progress = sched::now();
+            receive(w, port, SEQ, middle, ACK, &[]);
+            let due = info().retransmit_at;
+            assert_eq!(due, progress / MS + 3);
+            w.run_for(MS);
+            receive(w, port, SEQ, middle, ACK, &[]);
+            assert_eq!(info().retransmit_at, due);
+            w.run_for(800_000);
+            receive(w, port, SEQ, end, ACK, &[]);
+            assert_eq!(info().retransmit_at, 0);
+            w.run_for(14 * MS);
+            assert_eq!(TCP.stats().probes, before.probes);
+
+            // New sends restart the probe but cannot shift the RTO. As
+            // the two meet, even the previous probe must be disarmed.
+            let base = sched::now().div_ceil(MS) * MS;
+            for i in 0..18 {
+                w.run_for(base + i * MS + 300_000 - sched::now());
+                if i == 17 {
+                    // A redundant ACK at this instant must not cancel
+                    // the still eligible probe for the previous send.
+                    receive(w, port, SEQ, end, ACK, &[]);
+                    assert_eq!(info().retransmit_at, base / MS + 19);
+                }
+                assert_eq!(TCP.send(conn, b"x", 1), 1);
+                assert_eq!(info().retransmit_at, base / MS + i + 3);
+            }
+            receive(w, port, SEQ, end.wrapping_add(18), ACK, &[]);
+            assert_eq!(info().retransmit_at, 0);
+            assert_eq!(TCP.stats().probes, before.probes);
+        } else {
+            // A real missing tail must still be probed before the RTO.
+            receive(w, port, SEQ, middle, ACK, &[]);
+            let from = w.net.sent.len();
+            assert!(w.run_until(sched::now() + 16 * MS, || TCP.stats().probes != before.probes));
+            w.pump();
+            assert_eq!(w.net.sent.len(), from + 1);
+            let s = ipv4_parts(&w.net.sent[from]).unwrap().l4;
+            assert_eq!(seg::seq(s), middle);
+            assert_eq!(&s[seg::header_len(s)..], &payload[1460..]);
+            receive(w, port, SEQ, end, ACK, &[]);
+            assert_eq!(TCP.stats().probes, before.probes + 1);
+        }
+        assert_eq!(TCP.stats().timeouts, before.timeouts);
+        assert_eq!(info().send_used, 0);
+        TCP.abort(conn);
+        w.run_for(SEC);
+    }
+    TCP.close(listener);
+    w.run_for(SEC);
 }
 
 // Exercise the two sender controls independently of payload coalescing.

@@ -11,6 +11,7 @@ timeouts and the spurious ones, probes, undos, D-SACKs -- a line a run.
     tests/tcp-loss-bench.py                    arm64: HVF on an Apple Silicon Mac
     tests/tcp-loss-bench.py --mb 8 --runs 3    the megabytes a run, and runs a scenario
     tests/tcp-loss-bench.py --only loss5       one scenario, by name
+    tests/tcp-loss-bench.py --only tail --mb 1  lose the final data segment and check TLP
 
 The hub is Python: it carries some 10 MB/s at most, which a clean link meets
 and every lossy one is far under. Needs a built tree, as ipc-test.py does.
@@ -79,6 +80,68 @@ def delta(after, before):
     return " ".join("%s=%d" % (n, after[n] - before[n]) for n in COUNTERS + ("rxfull", "txfull"))
 
 
+class TailHub(hubmod.Hub):
+    """For the tail test only, omit exactly the last segment of a known transfer."""
+
+    port = None
+
+    def arm(self, port, size):
+        with self.lock:
+            self.port, self.size = port, size
+            self.end = None
+            self.copies = []
+
+    def forward(self, src, dst, frame, now):
+        size = self.tcp_data(frame) if src == 0 and dst == 1 else None
+        if size is not None:
+            tcp = 14 + (frame[14] & 15) * 4
+            port = int.from_bytes(frame[tcp + 2:tcp + 4], "big")
+            seq = int.from_bytes(frame[tcp + 4:tcp + 8], "big")
+            with self.lock:
+                if port == self.port:
+                    if frame[tcp + 13] & 2:
+                        self.end = (seq + 1 + self.size) & 0xffffffff
+                    elif size and (seq + size) & 0xffffffff == self.end:
+                        self.copies.append((seq, size, now))
+                        if len(self.copies) == 1:
+                            self.links[(src, dst)].dropped += 1
+                            return
+        super().forward(src, dst, frame, now)
+
+
+def tail_loss(a, b, hub, args):
+    # A raw flow has no handshake bytes in the application stream. The
+    # peer sends its confirmation only after checking the whole pattern.
+    for sh in (a, b):
+        if "loaded" not in sh.run("insmod /tlsbench.ko"):
+            raise RuntimeError("could not load tlsbench")
+    a.run("trace on tcp_send")
+    for run in range(args.runs):
+        port = 39250 + run
+        hub.arm(port, args.mb << 20)
+        options = f"tlsbench raw oneway pattern mb={args.mb} nic=eth0 port={port} rto=20"
+        worker, reply = it.in_thread(lambda: b.run(options + " listen"))
+        time.sleep(1)
+        a.run("trace clear")
+        before = counters(a)
+        client = a.run(options + " connect=" + hub.ip(1))
+        worker.join()
+        after = counters(a)
+        trace = a.run("trace show 20 tcp_send why=probe")
+        with hub.lock:
+            copies = list(hub.copies)
+        if (f"client confirmed {args.mb} MB one way" not in client
+                or f"server verified {args.mb} MB one way" not in reply.get("r", "")
+                or len(copies) != 2 or copies[0][:2] != copies[1][:2]):
+            raise RuntimeError(f"tail was not recovered exactly once: {copies}")
+        seq, size, dropped = copies[0]
+        if (after["probes"] <= before["probes"] or after["timeouts"] != before["timeouts"]
+                or not re.search(rf"\brport={port} why=probe\b.*\bseq={seq} len={size}\b", trace)):
+            raise RuntimeError(f"no matching loss probe for {seq}+{size}: {delta(after, before)}")
+        print(f"tail run {run+1}: recovered {size} bytes by probe in "
+              f"{(copies[1][2]-dropped)*1000:.3f} ms, {delta(after, before)}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], default="aarch64")
@@ -104,6 +167,8 @@ def main():
     ap.add_argument("--top", metavar="MS", type=int, help="b's `top MS` while the ping runs, from 100 ms into it: "
                     "what the echoing host's CPUs were busy with")
     args = ap.parse_args()
+    if args.only == "tail" and not (1 <= args.mb <= 1024 and 1 <= args.runs <= 65535 - 39250 + 1):
+        ap.error("tail requires 1..1024 MiB and one port per run starting at 39250")
     if args.gather and args.gro in (None, "off"):
         ap.error("--gather requires an enabled --gro mode")
     if args.view and args.gro in (None, "off"):
@@ -118,9 +183,10 @@ def main():
     ip = hubmod.Hub.ip
     hosts = [("a", keys["a"], [("b", ip(1), keys["b"][2])]), ("b", keys["b"], [("a", ip(0), keys["a"][2])])]
     images = [it.rootfs(tmp, args.arch, name, key, peers) for name, key, peers in hosts]
-    hub = hubmod.Hub(2, it.HUB_BASE, shell_port=it.SHELL_PORT).start()
+    hub_type = TailHub if args.only == "tail" else hubmod.Hub
+    hub = hub_type(2, it.HUB_BASE, shell_port=it.SHELL_PORT).start()
     procs, logs = [], []
-    ok = True
+    ok = args.only != 'tail'
     try:
         for i in range(2):
             log = os.path.join(tmp, "serial-%s.log" % "ab"[i])
@@ -153,6 +219,10 @@ def main():
                     sys.exit("tcp-loss-bench: cannot enable flow grouping")
                 if f"gro={interval} " not in sh.run("net gro eth0 " + args.gro):
                     sys.exit("tcp-loss-bench: cannot set GRO")
+        if args.only == "tail":
+            tail_loss(a, b, hub, args)
+            ok = True
+            return 0
         results = []
         for name, loss, delay, jitter in SCENARIOS:
             if args.only and name != args.only:

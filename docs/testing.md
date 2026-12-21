@@ -838,6 +838,19 @@ The TCP model exercises different ACK intervals and flow grouping.
 Use `python3 tests/tcp-loss-bench.py --gro 64 --flows` to exercise the longest
 interval with loss and reordering in two guests and print both GRO counters.
 
+`python3 tests/net-fuzz.py --target tcp_stream` checks loss-probe deadlines
+with a controlled clock. The deadline must include two smoothed round trips
+and at least 2 ms, rounded up once on the millisecond clock. An advancing
+ACK restarts that wait. A duplicate cannot postpone it. The original RTO
+wins when a new send would push the probe up to or past that timeout.
+
+`python3 tests/tcp-loss-bench.py --only tail --mb 1 --runs 3` drops the
+last data segment of a raw TCP transfer between two guests. The hub uses
+the SYN sequence number and the exact payload size. It must see the
+same segment again, the sender must trace that range as `why=probe`
+with no timeout, and the receiver must verify every byte. The time
+between copies is measured by the hub and includes guest scheduling.
+
 Add `--view` to enable receive frame retention before opening the
 connections. `python3 tests/net-fuzz.py --target tcp_stream --target multi_tx`
 checks partial reads, ring wrap, copy fallback under frame pressure,
