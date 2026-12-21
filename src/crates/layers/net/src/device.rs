@@ -246,6 +246,11 @@ pub struct RxQueue<'a> {
 }
 
 impl RxQueue<'_> {
+    /// Whether this interface requested timestamps on short RX frames.
+    pub fn time_acks(&self) -> bool {
+        self.dev.ack.timing.enabled()
+    }
+
     /// Fill a prefix of empty slots with reset pool frames from the
     /// same receive lane. Use ordinary allocation for any remainder.
     pub fn recycled(&self, dest: &mut [Option<Frame>]) -> usize {

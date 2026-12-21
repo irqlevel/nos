@@ -1,10 +1,11 @@
 //! Per-device sender experiments and RX checksum diagnostics.
 use super::*;
 
-pub(crate) const USAGE: &str = "usage: net tcp <nic> [fast=on|fast=off|batch=on|batch=off|verify=on|verify=off|save=copy|save=group|save=share|save=reuse|window=512|window=1024|window=2048]";
+pub(crate) const USAGE: &str = "usage: net tcp <nic> [fast=on|fast=off|batch=on|batch=off|verify=on|verify=off|timing|timing=on|timing=off|save=copy|save=group|save=share|save=reuse|window=512|window=1024|window=2048]";
 const MAX_ACK_GROUP: usize = 32;
 
 pub(crate) struct Control {
+    pub(crate) timing: timing::Timing,
     fast: AtomicBool,
     batch: AtomicBool,
     verify: AtomicBool,
@@ -23,6 +24,7 @@ pub(crate) struct Control {
 impl Control {
     pub(crate) const fn new() -> Self {
         Self {
+            timing: timing::Timing::new(),
             fast: AtomicBool::new(false), batch: AtomicBool::new(false), verify: AtomicBool::new(false),
             runs: AtomicU64::new(0), records: AtomicU64::new(0),
             groups: AtomicU64::new(0), grouped: AtomicU64::new(0),
@@ -35,6 +37,7 @@ impl Control {
     pub(crate) fn status(&self, mode: Option<&str>, out: &mut kcore::cmd::Output) {
         use core::fmt::Write;
         match mode {
+            Some(m @ ("timing" | "timing=on" | "timing=off")) => return self.timing.status(m, out),
             Some(m @ ("fast=on" | "fast=off")) => self.fast.store(m == "fast=on", Ordering::Relaxed),
             Some(m @ ("batch=on" | "batch=off")) => self.batch.store(m == "batch=on", Ordering::Relaxed),
             Some(m @ ("verify=on" | "verify=off")) => self.verify.store(m == "verify=on", Ordering::Relaxed),

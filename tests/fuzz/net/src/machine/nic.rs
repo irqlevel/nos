@@ -175,7 +175,12 @@ impl net::NetDriver for FuzzNic {
             }).or_else(|| net::Frame::alloc_rx(bytes.len())).and_then(|mut f| f.fill(&bytes).then_some(f));
             match frame {
                 Some(mut f) => {
-                    if RX_VERIFIED.load(Ordering::Relaxed) { f.mark_tcp_verified(); }
+                    if RX_VERIFIED.load(Ordering::Relaxed) {
+                        f.mark_tcp_verified();
+                    } else if queue.time_acks() && bytes.len() <= 134 {
+                        let now = sched::now();
+                        f.mark_rx_time(now.saturating_sub(40_000), now.saturating_sub(64_000));
+                    }
                     frames.push(f);
                 }
                 None => sched::harness(|| wire().no_buffer += 1),

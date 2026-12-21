@@ -117,6 +117,7 @@
 pub(crate) mod local;
 mod view;
 pub(crate) mod ack;
+pub(crate) mod timing;
 pub(crate) mod save;
 pub(crate) mod gro;
 
@@ -927,6 +928,8 @@ impl Rack {
 /// data at hand to probe with, its program holding it until there is room.
 #[derive(Clone, Copy)]
 struct Probe {
+    // Decision time until the first advancing ACK. Diagnostic only.
+    at_ns: u64,
     end: u32,
     seg_end: u32,
 }
@@ -2570,6 +2573,7 @@ impl Tcp {
             return None;
         }
         self.dsacks.fetch_add(1, Ordering::Relaxed);
+        if let Some(nic) = inner.nic { nic.ack.timing.dsacks.fetch_add(1, Ordering::Relaxed); }
         let of_probe = inner.probe.is_some_and(|p| right == p.seg_end);
         if !of_probe {
             if let Some(u) = inner.undo.as_mut() {
@@ -2801,8 +2805,9 @@ impl Tcp {
         s.copies = true;
         s.sent_ns = now_ns;
         let seg_end = s.end;
-        inner.probe = Some(Probe { end: inner.snd_nxt, seg_end });
+        inner.probe = Some(Probe { at_ns: now_ns, end: inner.snd_nxt, seg_end });
         self.probes.fetch_add(1, Ordering::Relaxed);
+        if let Some(nic) = inner.nic { nic.ack.timing.probes.fetch_add(1, Ordering::Relaxed); }
         self.retransmits.fetch_add(1, Ordering::Relaxed);
         inner.early = Early::None;
         inner.early_at = 0;
@@ -3447,6 +3452,7 @@ impl Tcp {
         inner.early_at = 0;
         inner.sent.lose_all(inner.snd_una);
         self.timeouts.fetch_add(1, Ordering::Relaxed);
+        if let Some(nic) = inner.nic { nic.ack.timing.timeouts.fetch_add(1, Ordering::Relaxed); }
         if trace::on::<TcpLoss>() {
             trace_loss(inner, TcpLossWhat::Timeout);
         }
@@ -4055,13 +4061,13 @@ impl Tcp {
     /// A frame the receive path says carries TCP.
     pub fn process(&'static self, nic: &Nic, frame: &[u8]) {
         if let Some(first) = self.decode(nic, frame, false) {
-            self.input(nic, first, &[], 0);
+            self.input(nic, first, &[], 0, None);
         }
     }
 
     pub(crate) fn process_frame(&'static self, nic: &Nic, frame: &Frame) {
         if let Some(first) = self.decode(nic, frame.bytes(), frame.tcp_verified()) {
-            self.input(nic, first, &[], 0);
+            self.input(nic, first, &[], 0, Some(frame));
         }
     }
 
@@ -4079,7 +4085,7 @@ impl Tcp {
         }
         let mut remaining = &packets[..group.len()];
         while let Some((&head, tail)) = remaining.split_first() {
-            let n = head.map_or(1, |first| self.input(nic, first, tail, interval));
+            let n = head.map_or(1, |first| self.input(nic, first, tail, interval, None));
             remaining = &remaining[n..];
         }
     }
@@ -4151,7 +4157,8 @@ impl Tcp {
         Some(Input { local_ip, local_port, remote_ip, remote_port, peer_mac, segment, payload, gro_header, frame: None })
     }
 
-    fn input(&'static self, nic: &Nic, first: Input<'_>, tail: &[Option<Input<'_>>], interval: usize) -> usize {
+    fn input(&'static self, nic: &Nic, first: Input<'_>, tail: &[Option<Input<'_>>],
+             interval: usize, single: Option<&Frame>) -> usize {
         let Input { local_ip, local_port, remote_ip, remote_port, peer_mac, segment, payload, .. } = first;
         let flags = seg::flags(segment);
         let pool = self.pool.lock();
@@ -4215,7 +4222,14 @@ impl Tcp {
                         let owed = inner.rcv_adv.wrapping_sub(inner.rcv_nxt);
                         (inner.rcv_nxt, inner.recv_buf.free() as u32, if (owed as i32) > 0 { owed } else { 0 })
                     });
+                    let timing = if payload.is_empty() && seg::flags(segment) == seg::ACK_FLAG
+                        && nic.ack.timing.enabled()
+                    {
+                        packet.frame.and_then(|f| f.rx_time()).or_else(|| single.and_then(Frame::rx_time))
+                            .map(|stamp| timing::Sample::start(stamp, &inner))
+                    } else { None };
                     let (event, verdict) = self.handle(conn, &mut inner, segment, payload, defer);
+                    if let Some(t) = timing { t.finish(&nic.ack.timing, &mut inner); }
                     accepted |= matches!(verdict, TcpVerdict::Taken);
                     if let Some((rcv_nxt, free, owed)) = before {
                         let mut blocks = [(0u32, 0u32); seg::MAX_SACK_BLOCKS];

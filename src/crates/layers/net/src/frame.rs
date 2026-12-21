@@ -21,7 +21,7 @@ pub(crate) mod recycle;
 use core::alloc::Layout;
 use core::cell::Cell;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use kcore::once::Once;
 use kcore::percpu::{ConstInit, CpuLocal, LocalCounter, PerCpu};
@@ -77,6 +77,9 @@ struct RawFrame {
     pooled: bool,
     // Sideband only. The queue hand-off publishes this with the bytes.
     tcp_checksum: AtomicU8,
+    // Occupies existing padding. Valid only under RX_TIMED, so every
+    // mutation that resets the checksum also invalidates the timestamp.
+    rx_time: AtomicU32,
     // TCP and the SQ may both retain this payload. Once sealed, the
     // bytes and length stay immutable until the last reference drops.
     tx_sealed: AtomicBool,
@@ -84,12 +87,13 @@ struct RawFrame {
 
 const SOFTWARE: u8 = 0;
 const RX_VERIFIED: u8 = 1;
-const TX_REQUEST: u8 = 2;
+const RX_TIMED: u8 = 2;
+const TX_REQUEST: u8 = 3;
 // Only locally generated first transmissions may be coalesced.
-const TX_SEGMENT: u8 = 3;
+const TX_SEGMENT: u8 = 4;
 // For n >= 2 the queue holds a complete first packet followed by n-1
 // payload buffers. Only a driver advertising tcp_bulk receives this form.
-const TX_BULK: u8 = 4;
+const TX_BULK: u8 = 5;
 pub(crate) const MAX_BULK: usize = 8;
 fn group_len(tag: u8) -> usize {
     if tag < TX_BULK { 1 } else { usize::from(tag - TX_BULK) + 2 }
@@ -143,6 +147,7 @@ impl RawFrame {
                 refcount: AtomicIsize::new(0),
                 pooled,
                 tcp_checksum: AtomicU8::new(SOFTWARE),
+                rx_time: AtomicU32::new(0),
                 tx_sealed: AtomicBool::new(false),
             });
         }
@@ -284,6 +289,7 @@ impl TxPayload {
 impl FrozenRx {
     pub(crate) fn bytes(&self) -> &[u8] { self.0.bytes() }
     pub(crate) fn tcp_verified(&self) -> bool { self.0.tcp_verified() }
+    pub(crate) fn rx_time(&self) -> Option<u32> { self.0.rx_time() }
 }
 
 impl ViewCredits {
@@ -436,6 +442,20 @@ impl Frame {
 
     pub(crate) fn tcp_verified(&self) -> bool {
         self.header().tcp_checksum.load(Ordering::Relaxed) == RX_VERIFIED
+    }
+
+    /// Record the host's first observation of this completion and the
+    /// start of its most recent empty check, both in boot ns. For short
+    /// frames only. They always undergo software checksum verification.
+    pub fn mark_rx_time(&mut self, seen: u64, empty: u64) {
+        let h = self.header();
+        h.rx_time.store(crate::tcp::timing::pack(seen, empty), Ordering::Relaxed);
+        h.tcp_checksum.store(RX_TIMED, Ordering::Relaxed);
+    }
+
+    pub(crate) fn rx_time(&self) -> Option<u32> {
+        let h = self.header();
+        (h.tcp_checksum.load(Ordering::Relaxed) == RX_TIMED).then(|| h.rx_time.load(Ordering::Relaxed))
     }
 
     pub(crate) fn request_tcp_checksum(&mut self, fresh: bool) {
@@ -1082,6 +1102,7 @@ pub unsafe extern "C" fn kernel_netframe_put(frame: usize) {
 /// asked, and keeps a module's length there. The bytes past its room are
 /// still the last user's. Run before the first NIC takes a frame.
 fn module_frame_selftest() {
+    const _: () = assert!(core::mem::size_of::<RawFrame>() == 64);
     const ASK: usize = 100;
     const STALE: u8 = 0xA5;
     let Some(mut old) = Frame::alloc_tx(FRAME_CAPACITY) else {
@@ -1090,6 +1111,11 @@ fn module_frame_selftest() {
     let capacity = old.capacity();
     old.data_raw_mut(capacity).fill(STALE);
     old.set_len(capacity);
+    old.mark_rx_time(9000, 1000);
+    assert!(!old.tcp_verified() && !old.needs_tcp_checksum());
+    assert!(old.rx_time().is_some());
+    old.set_len(capacity);
+    assert!(old.rx_time().is_none());
     old.mark_tcp_verified();
     assert!(old.tcp_verified() && !old.needs_tcp_checksum());
     old.data_mut()[0] = STALE;

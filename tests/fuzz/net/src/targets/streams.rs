@@ -198,6 +198,12 @@ pub fn stream(_: &mut Input) {
 fn probe_deadlines(w: &mut World<Client>, dev: net::Nic) {
     const MS: u64 = 1_000_000;
     const SEQ: u32 = 947;
+    use crate::machine::cmd;
+    let count = |s: &str, key: &str| -> u64 {
+        s.split_whitespace().find_map(|p| p.strip_prefix(key)).unwrap().parse().unwrap()
+    };
+    let before_time = cmd::run("net tcp eth0 timing=on");
+    assert_eq!(count(&before_time, "ack_timing="), 1);
     let listener = TCP.listen(&dev, PORT).unwrap();
     for (port, sample, phase, delay) in [
         (32601, 100_000, 900_000, 3),   // minimum 2 ms, late in the tick
@@ -274,6 +280,9 @@ fn probe_deadlines(w: &mut World<Client>, dev: net::Nic) {
             let s = ipv4_parts(&w.net.sent[from]).unwrap().l4;
             assert_eq!(seg::seq(s), middle);
             assert_eq!(&s[seg::header_len(s)..], &payload[1460..]);
+            // Fake completion 40 us ago. Once before the timer fired,
+            // once with an empty check strictly after the decision.
+            if port == 32603 { w.run_for(100_000); }
             receive(w, port, SEQ, end, ACK, &[]);
             assert_eq!(TCP.stats().probes, before.probes + 1);
         }
@@ -281,6 +290,14 @@ fn probe_deadlines(w: &mut World<Client>, dev: net::Nic) {
         assert_eq!(info().send_used, 0);
         TCP.abort(conn);
         w.run_for(SEC);
+    }
+    let after_time = cmd::run("net tcp eth0 timing=off");
+    assert_eq!(count(&after_time, "ack_timing="), 0);
+    for (name, expected) in [
+        ("seen_before=", 1), ("empty_after=", 1), ("uncertain=", 0), ("invalid=", 0),
+        ("probes=", 2), ("timeouts=", 0),
+    ] {
+        assert_eq!(count(&after_time, name) - count(&before_time, name), expected, "{after_time}");
     }
     TCP.close(listener);
     w.run_for(SEC);
@@ -350,10 +367,20 @@ fn cumulative_acks(w: &mut World<Client>, dev: net::Nic) {
                         - counter(&start, "ack_runs="), usize::from(fast));
                 }
                 2 => {
+                    let hist = |s: &str, name: &str| -> u64 {
+                        let row = s.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+                        let bins = row.split_whitespace().map(|n| n.parse::<u64>().unwrap());
+                        bins.sum()
+                    };
+                    let before = cmd::run("net tcp eth0 timing=on");
                     for i in 1..=16 {
                         w.net.inject(packet(una.wrapping_add(365 * i), ACK, &[], &[], Sum::Right));
                     }
                     w.pump();
+                    let after = cmd::run("net tcp eth0 timing=off");
+                    for name in ["enter_us ", "done_us ", "upper_us "] {
+                        assert_eq!(hist(&after, name) - hist(&before, name), 16);
+                    }
                 }
                 269 => {
                     let block = frames::sack(&[(una.wrapping_add(1460), una.wrapping_add(2920))]);

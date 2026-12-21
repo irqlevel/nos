@@ -495,7 +495,7 @@ pub fn dhcp(args: &str, out: &mut Output) {
 
 pub fn register_all() {
     let commands: &[(&str, &str, fn(&str, &mut Output))] = &[
-        ("net", "net [lanes|tcp <nic> [fast=on|fast=off|batch=on|batch=off|verify=on|verify=off|save=copy|save=group|save=share|save=reuse|window=512|window=1024|window=2048]|tx <nic> [wait=on|wait=off|balance=on|balance=off|unlock=off|unlock=move|unlock=early|limit=8|limit=16|limit=32]|gro <nic> [off|pair|8|16|32|64|flows=on|flows=off|view=on|view=off|recycle=on|recycle=off|gather=on|gather=off]] - network devices and queues", net),
+        ("net", "net [lanes|tcp <nic> [fast=on|fast=off|batch=on|batch=off|verify=on|verify=off|timing|timing=on|timing=off|save=copy|save=group|save=share|save=reuse|window=512|window=1024|window=2048]|tx <nic> [wait=on|wait=off|balance=on|balance=off|unlock=off|unlock=move|unlock=early|limit=8|limit=16|limit=32]|gro <nic> [off|pair|8|16|32|64|flows=on|flows=off|view=on|view=off|recycle=on|recycle=off|gather=on|gather=off]] - network devices and queues", net),
         ("netpool", "netpool [bench] - recycled net frame pool state, or what taking a frame costs", netpool),
         ("arp", "arp - show ARP table", arp),
         ("nat", "nat [allow|deny <a.b.c.d[/n]>] - NAT state, where guests are kept from, counters and mappings", crate::nat::shell),

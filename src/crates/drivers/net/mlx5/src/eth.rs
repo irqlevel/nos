@@ -95,6 +95,7 @@ mod send;
 
 pub struct Rx {
     lane: usize,
+    last_empty_ns: u64,
     made_cq: bool,
     made_rq: bool,
     diag: Arc<crate::stats::RxStats>,
@@ -159,6 +160,9 @@ impl Rx {
         let first = self.cq.cc;
         let capacity = self.frames.len();
         let previous = batch.len();
+        let time_acks = queue.time_acks();
+        let empty = self.last_empty_ns;
+        let mut seen = [0u64; RX_BUDGET];
         let mut lengths = [0u16; RX_BUDGET];
         let mut verified = [false; RX_BUDGET];
         let check = port.rx_checksum.load(core::sync::atomic::Ordering::Relaxed);
@@ -166,7 +170,13 @@ impl Rx {
         // Check the ownership bit and the full 16-bit sequence before
         // touching each packet. Overlap the first cache misses of a burst.
         for length in &mut lengths {
-            let Some(e) = self.cq.next() else { break };
+            // Bracket the owner-bit check. A full pass has no new
+            // empty observation, including across successive harvests.
+            let check_ns = if time_acks { kcore::time::boot_time_ns() } else { 0 };
+            let Some(e) = self.cq.next() else {
+                self.last_empty_ns = check_ns;
+                break;
+            };
             let counter = e.be16(cqe::WQE_COUNTER);
             let expected = (first as u16).wrapping_add(count as u16);
             let op = e.u8(cqe::OP_OWN) >> 4;
@@ -181,6 +191,10 @@ impl Rx {
             if (14..=MAX_FRAME as u32).contains(&len) {
                 self.frames[refill::slot(u32::from(counter), capacity)].prefetch_rx();
                 *length = len as u16;
+                // Ethernet plus maximal IPv4 and TCP headers fit in 134 bytes.
+                if time_acks && len <= 134 {
+                    seen[count - 1] = kcore::time::boot_time_ns();
+                }
                 if check && len >= 14 + 20 + 20 + 256 {
                     verified[count - 1] = cqe::tcp_verified(e.be32(cqe::HEADERS),
                         e.u8(cqe::LRO_COUNT), e.u8(cqe::OP_OWN));
@@ -214,7 +228,9 @@ impl Rx {
                 w.set_be64(8, fresh.data_phys());
                 let mut packet = core::mem::replace(frame, fresh);
                 packet.set_len(len);
-                if verified[i] {
+                if seen[i] != 0 {
+                    packet.mark_rx_time(seen[i], empty);
+                } else if verified[i] {
                     packet.mark_tcp_verified();
                     checked += 1;
                 }
@@ -488,7 +504,7 @@ pub fn open(h: &mut Hca, pci: &mut PciIo, request_rss: bool, multi_tx: bool, dee
         rx.push(Rx {
             dbr: b.dbr, cq: Ring::new(b.cq, log), rq_buf: b.rq_buf, frames: b.frames, tails: b.tails,
             rqn: 0, pc: 0, mac: [0; 6], broken: false, diag: diag.clone(),
-            lane, made_cq: false, made_rq: false,
+            lane, last_empty_ns: 0, made_cq: false, made_rq: false,
         });
     }
     for r in &rx {

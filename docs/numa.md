@@ -284,6 +284,45 @@ would have relied on a hardware indication. A mismatch is dropped and
 counts in both `hw_mismatch` and `tcp_bad_sum`. `hw_checked` counts
 these audits. Leave `verify=off` for throughput tests.
 
+### ACK latency at the sender
+
+Use `net tcp eth1 timing=on` on the data sender, take a snapshot with
+`net tcp eth1 timing` before and after the transfer and finish with
+`net tcp eth1 timing=off`. The default is off. All counters are cumulative.
+`probes`, `dsacks` and `timeouts` count TCP events on this interface even
+when timing is disabled. Collect snapshots while the traffic is idle.
+The clock reads and accounting under the TCP lock can affect the result.
+
+mlx5 timestamps short completions with the host boot clock after checking
+the ownership bit and the completion. TCP times pure ACKs with this stamp
+on both the individual and grouped receive paths. Each ACK in a group
+gets its own sample. `enter_us` runs from observation to the start of
+TCP handling under the connection lock, `done_us` through its end.
+These intervals include time spent on earlier packets in a batch.
+They exclude time before the driver saw the completion. A third
+histogram, `upper_us`, starts at a conservative lower bound on the last
+empty check of that RX queue and ends after processing. It bounds the
+time since the completion became visible in memory. It does not measure
+arrival at the physical port. Samples without a recent empty observation
+(roughly 4 ms) have no upper bound and skip that histogram.
+
+`probe_done_us` restricts `done_us` to the first timed ACK advancing
+SND.UNA with a tail loss probe pending. `seen_before` means the driver
+had observed this ACK before TCP decided to probe. `empty_after` means
+the same queue still tested empty after that decision and before this
+ACK. `uncertain` counts the remaining cases, including ties at microsecond
+resolution. `probe_lag_us` measures the time from the decision to the
+observation for the latter two cases. Compare the classified count with
+`probes` to check coverage. Other traffic, ACKs carried with data and
+probes cleared without an advancing ACK can leave gaps.
+
+Each row contains 13 counts for whole microseconds, starting at 0, 1,
+2, 4, 8 and successive powers of two through 2048. The last bin is open.
+The driver packs the low 22 bits of microseconds into the frame header.
+The packet must reach TCP within 2.097 s. `invalid` counts detected
+clock reversals and ambiguous ages. A stall spanning the full 4.194 s
+wrap can alias a short delay.
+
 ### Receive frame recycling
 
 `net gro eth1 recycle=on` enables a separate cache per mlx5 receive
