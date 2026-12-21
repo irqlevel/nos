@@ -148,6 +148,7 @@ public:
     /* netnode=N selects the preferred NUMA node for network allocations
        at boot. The default keeps the boot processor's normal preference. */
     ulong get_net_node() const { return net_node_; }
+    bool mlx5_auto() const { return mlx5_auto_; }
     /* Optional mlx5 function index on which to prepare four RX lanes. */
     ulong get_mlx5_rss() const { return mlx5_rss_; }
     /* Optional mlx5 function index on which to prepare four TX lanes. */
@@ -306,6 +307,7 @@ private:
     ulong deadman_secs_;
     ulong net_frame_count_;
     ulong net_node_;
+    bool mlx5_auto_;
     ulong mlx5_rss_;
     ulong mlx5_tx_;
     ulong mlx5_rx_;

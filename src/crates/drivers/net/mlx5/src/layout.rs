@@ -446,6 +446,18 @@ pub mod rss {
         i
     }
 
+    /// Keep a full four-tuple hash. With four queues, the last two
+    /// bits of either port select all lanes in an aligned group of
+    /// four connections. Distinct permutations avoid cancellation
+    /// if both ports advance. All other key bits retain their entropy.
+    pub fn balanced(td: u32, table: u32, mut key: [u8; KEY]) -> [u8; 0x110] {
+        // Input bits 78/79 and 94/95 use key bits 108..110 and
+        // 124..126 for the two low bits of the Toeplitz result.
+        key[13] = (key[13] & !0x0e) | 0x06;
+        key[15] = (key[15] & !0x0e) | 0x0a;
+        tir(td, table, &key)
+    }
+
     /// Test mode for parallel listeners on a private link. Select only
     /// one TCP port. Repeating the same 16 bits keeps the
     /// low two hash bits independent of the other port and of alignment

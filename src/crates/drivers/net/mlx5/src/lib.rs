@@ -27,6 +27,7 @@ mod eth;
 mod hca;
 mod layout;
 mod pci;
+mod policy;
 mod start;
 mod stats;
 
@@ -65,25 +66,31 @@ struct Port {
 
 // A slot per probed function. A refused registration never aliases the next
 // function's poller, even if it is given the same ethN name.
-static PORTS: Once<Vec<Option<&'static Port>>> = Once::new();
+type Registered = (&'static Port, net::Nic);
+static PORTS: Once<Vec<Option<Registered>>> = Once::new();
+static PLAN: Once<policy::Plan> = Once::new();
+static DEVICES: Once<Vec<PciDevice>> = Once::new();
+static NODES: Once<Vec<Option<usize>>> = Once::new();
+static PROBING: TryLock<Vec<Option<Registered>>> = TryLock::new(Vec::new());
 static STATS: Once<kcore::cmd::Command> = Once::new();
 
 fn poll_slot(slot: usize) {
     // Boot publishes the complete table before it enables scheduling.
     while !task::stopping() {
         if let Some(ports) = PORTS.get() {
-            if let Some(port) = ports[slot] {
-                // Only one task raises the lane shared by every port. At
-                // probe time only the BSP can run a worker. Now that the
-                // scheduler is running we can hand it to the queue's node.
-                let data = ports.iter().position(Option::is_some) == Some(slot);
-                if data && kcore::numa::node_count() > 1
-                    && ports.iter().flatten().all(|p| p.rx_node == port.rx_node)
-                {
+            if let Some((port, _)) = ports[slot] {
+                // Soft IRQs run on the raising CPU and serialize each lane.
+                // Elect one poller per DMA node, including when its first
+                // port has fewer queues than a later one.
+                let data = !ports[..slot].iter().flatten().any(|(p, _)| p.rx_node == port.rx_node);
+                if data && kcore::numa::node_count() > 1 {
                     let mask = kcore::numa::node_cpus(port.rx_node) & kcore::cpu::online_mask();
                     if !mask.is_empty() {
                         if let Some(worker) = task::spawn_on_with("mlx5/local", mask, port, poll_local) {
                             worker.detach();
+                            for (peer, nic) in ports.iter().flatten() {
+                                if peer.rx_node == port.rx_node { nic.use_local_poller(); }
+                            }
                             say!("mlx5: shared poll on node {} ({} CPUs)", port.rx_node, mask.count_ones());
                             return;
                         }
@@ -102,9 +109,9 @@ fn poll_local(port: &'static Port) {
     port.poll(true);
 }
 
-fn poll_lane((port, lane): (&'static Port, usize)) {
+fn poll_lane((port, mask): (&'static Port, usize)) {
     while !task::stopping() && !port.stopped.load(Ordering::Acquire) {
-        softirq::raise_mask(port.lane_mask(lane));
+        softirq::raise_mask(mask);
         task::sleep(POLL);
     }
 }
@@ -122,7 +129,9 @@ impl Port {
     // Prefer separate cache domains on the DMA node. Keep polling a
     // missing worker's lane here, so no queue can be left unserviced.
     fn start_lanes(&'static self) -> usize {
-        let lanes = self.lanes.max(self.tx_lanes);
+        let peers = PORTS.get().expect("published ports").iter().flatten()
+            .filter(|(p, _)| p.rx_node == self.rx_node);
+        let lanes = peers.clone().map(|(p, _)| p.lanes.max(p.tx_lanes)).max().unwrap_or(1);
         if lanes == 1 {
             return 0;
         }
@@ -139,18 +148,19 @@ impl Port {
                 continue;
             }
             let name = ["", "mlx5/rss1", "mlx5/rss2", "mlx5/rss3"][lane];
-            if let Some(worker) = task::spawn_on_with(name, group, (self, lane), poll_lane) {
+            let bits = peers.clone().fold(0, |mask, (p, _)| mask | p.lane_mask(lane));
+            if let Some(worker) = task::spawn_on_with(name, group, (self, bits), poll_lane) {
                 worker.detach();
             } else {
                 alarm!("mlx5: shared poll for lane {lane}");
-                fallback |= self.lane_mask(lane);
+                fallback |= bits;
             }
         }
         fallback
     }
 
     fn poll(&'static self, data: bool) {
-        let extra = self.start_lanes();
+        let extra = if data { self.start_lanes() } else { 0 };
         let mask = if data {
             extra | (1 << softirq::TYPE_NET_RX) | (1 << softirq::TYPE_NET_TX)
         } else {
@@ -217,22 +227,75 @@ impl net::NetDriver for Port {
     }
 }
 
-pub fn init(rss_slot: usize, tx_slot: usize, rx_slot: usize) {
-    let mut ports = Vec::new();
+/// Only host-owned functions participate in the budget. The driver
+/// enumerates the same frozen PCI table again when it opens the ports.
+pub fn prepare(rss: usize, tx: usize, rx: usize, cpus: usize, frames: usize) -> usize {
+    let mut devices = Vec::new();
     let mut start = 0;
     while let Some((index, dev)) = kcore::pci::find_device_from(MELLANOX, MT2894, start) {
+        devices.push(dev);
         start = index + 1;
-        say!("mlx5: ConnectX-6 Lx at {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
-        let port = start::open(dev, ports.len(), ports.len() == rss_slot, ports.len() == tx_slot, ports.len() == rx_slot);
-        ports.push(port);
-        if port.is_none() {
-            alarm!("mlx5: initialization failed for {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
-        }
     }
+    let ports = devices.len();
+    assert!(DEVICES.set(devices).is_ok());
+    let plan = policy::Plan { rss, tx, rx, cpus, ports };
+    assert!(PLAN.set(plan).is_ok());
+    if ports == 0 { return frames; }
+    let target = plan.pool(frames, kcore::system::memory().free_pages as usize);
+    say!("mlx5: {ports} functions, auto CPUs {cpus}, frame request {target}");
+    target
+}
+
+pub fn count() -> usize { DEVICES.get().map_or(0, Vec::len) }
+
+pub fn discover(dsdt: &[u8]) {
+    use kcore::{numa, pci};
+    let Some(devices) = DEVICES.get() else { return };
+    let mut nodes = Vec::new();
+    if nodes.try_reserve_exact(devices.len()).is_err() { return; }
+    for &dev in devices {
+        let nearest = pci::root_port(dev).and_then(|(bus, adr)| {
+            let domain = pci::proximity::domain(dsdt, bus, adr)?;
+            let node = (0..numa::node_count()).find(|&n| numa::node_info(n)
+                .is_some_and(|info| info.domain == u64::from(domain) && info.free_pages != 0))?;
+            say!("mlx5: {:02x}:{:02x}.{} root bus {bus:02x} domain {domain} node {node}",
+                 dev.bus, dev.slot, dev.func);
+            Some(node)
+        });
+        nodes.push(nearest);
+    }
+    assert!(NODES.set(nodes).is_ok());
+}
+
+pub fn node(slot: usize) -> Option<usize> {
+    NODES.get()?.get(slot).copied().flatten()
+}
+
+/// The BSP calls once per function, with that function's boot allocation
+/// preference in effect for all DMA, queue backing and TCP reservations.
+pub fn probe(slot: usize) {
+    let dev = DEVICES.get().expect("mlx5 prepared")[slot];
+    say!("mlx5: ConnectX-6 Lx at {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
+    let pool = net::frame::POOL.stats();
+    let q = PLAN.get().expect("mlx5 plan").queues(slot, pool.in_ring + pool.in_caches,
+                                                  kcore::system::memory().free_pages as usize);
+    let port = start::open(dev, slot, q.rss, q.tx, q.deep);
+    if let Some((driver, nic)) = port {
+        if q.tune { stats::autostart(driver, nic); }
+    } else {
+        alarm!("mlx5: initialization failed for {:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func);
+    }
+    let mut ports = PROBING.try_lock().expect("boot probe");
+    assert_eq!(slot, ports.len());
+    ports.push(port);
+}
+
+pub fn finish() {
+    let ports = core::mem::take(&mut *PROBING.try_lock().expect("boot probe"));
     let active = ports.iter().any(Option::is_some);
     assert!(PORTS.set(ports).is_ok());
     if active {
-        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [rss=on/off/ports/source/service|depth=N|burst=...|txq=...|csum=...|tso=...]", stats::show) {
+        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [profile=auto/off|rss=on/off/ports/source/service|depth=N|burst=...|txq=...|csum=...|tso=...]", stats::show) {
             Ok(cmd) => assert!(STATS.set(cmd).is_ok()),
             Err(_) => alarm!("mlx5: cannot register mlx5stat"),
         }
@@ -241,7 +304,7 @@ pub fn init(rss_slot: usize, tx_slot: usize, rx_slot: usize) {
 
 pub fn shutdown() {
     if let Some(ports) = PORTS.get() {
-        for port in ports.iter().flatten() {
+        for (port, _) in ports.iter().flatten() {
             port.quiesce();
         }
     }

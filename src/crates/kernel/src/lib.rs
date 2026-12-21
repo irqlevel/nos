@@ -74,17 +74,51 @@ pub extern "C" fn rust_init() {
     // On x86 the BSP selects the network allocation node around this
     // step. Keep the existing single-node boot order on arm64.
     #[cfg(target_arch = "aarch64")]
-    rust_pci_nics_init(usize::MAX, usize::MAX, usize::MAX);
+    {
+        mlx5::prepare(usize::MAX, usize::MAX, usize::MAX, 0, 0);
+        rust_pci_nics_init();
+        for slot in 0..mlx5::count() { mlx5::probe(slot); }
+        rust_pci_nics_finish();
+    }
 }
 
 #[no_mangle]
-pub extern "C" fn rust_pci_nics_init(mlx5_rss: usize, mlx5_tx: usize, mlx5_rx: usize) {
+pub extern "C" fn rust_mlx5_prepare(rss: usize, tx: usize, rx: usize, auto_cpus: usize, frames: usize) -> usize {
+    mlx5::prepare(rss, tx, rx, auto_cpus, frames)
+}
+
+#[no_mangle]
+pub extern "C" fn rust_mlx5_count() -> usize { mlx5::count() }
+
+/// # Safety
+/// The BSP holds a private copy of the validated table extent for this call.
+#[no_mangle]
+pub unsafe extern "C" fn rust_mlx5_discover(table: *const u8, bytes: usize) {
+    // SAFETY: the C++ caller copied exactly bytes into a live allocation.
+    let dsdt = unsafe { core::slice::from_raw_parts(table, bytes) };
+    mlx5::discover(dsdt);
+}
+
+#[no_mangle]
+pub extern "C" fn rust_mlx5_node(slot: usize) -> usize {
+    mlx5::node(slot).unwrap_or(usize::MAX)
+}
+
+#[no_mangle]
+pub extern "C" fn rust_mlx5_probe(slot: usize) { mlx5::probe(slot); }
+
+#[no_mangle]
+pub extern "C" fn rust_pci_nics_init() {
     r8168::init();
     r8125::init();
     igb::init();
     ixgbe::init();
     mlx4::init();
-    mlx5::init(mlx5_rss, mlx5_tx, mlx5_rx);
+}
+
+#[no_mangle]
+pub extern "C" fn rust_pci_nics_finish() {
+    mlx5::finish();
     /* The 82574L and the PCI/PCI-X 8254x. As with virtio-net and igb,
        the first free ethN goes to the first card probed. */
     e1000e::init();

@@ -773,6 +773,15 @@ fn bulk_groups(w: &mut World<Client>, dev: net::Nic) {
 fn gro_groups(w: &mut World<Client>, dev: net::Nic) {
     use crate::machine::cmd;
     assert!(cmd::run("net gro eth0").contains("gro_view=0"));
+    dev.tune_tcp_queues(true, true).unwrap();
+    let on = cmd::run("net gro eth0");
+    assert!(on.contains("gro=2 ") && on.contains("gro_view=0") && on.contains("gro_gather=1"));
+    assert!(on.contains("gro_recycle=1") && cmd::run("net tx eth0").contains("balance=1"));
+    assert!(cmd::run("net tcp eth0").contains("ack_batch=1"));
+    dev.tune_tcp_queues(false, false).unwrap();
+    assert!(cmd::run("net gro eth0").contains("gro=0 "));
+    assert!(cmd::run("net tcp eth0").contains("ack_batch=0"));
+    assert!(cmd::run("net tx eth0").contains("balance=0"));
     assert!(cmd::run("net gro eth0 view=on").contains("gro_view=1"));
     assert!(cmd::run("net gro eth0").contains("gro_recycle=0 rx_saved=0"));
     assert!(cmd::run("net gro eth0 recycle=on").contains("gro_recycle=1"));

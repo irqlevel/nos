@@ -60,6 +60,7 @@ struct Expected
     int zero_free = 0; /* on, off, verify -- the last of the three said */
     bool mem_sites = false; /* memsites=: the last of on and off said */
     ulong max_cpus = 0, net_frames = 0, tail_kb = 0;
+    bool mlx5_auto = true;
     ulong net_node = ~0UL, mlx5_rss = ~0UL, mlx5_tx = ~0UL, mlx5_rx = ~0UL;
     u16 udp_shell = 0, nc_port = 0;
     u32 nc_ip = 0;
@@ -280,6 +281,8 @@ void take(Expected& e, const std::string& token)
         e.ubsan_set = true;
         e.ubsan_warn = value == "warn";
     }
+    else if (key == "mlx5" && (value == "manual" || value == "auto"))
+        e.mlx5_auto = value == "auto";
     else if (key == "mlx5rss")
     {
         if (number(value, n) && n != ~0UL)
@@ -439,7 +442,7 @@ Expected read(const std::string& line)
 /* ---- the line ---- */
 
 const char* const WORDS[] = {"trace", "panic", "its", "usb", "rc", "hwrng", "hwp", "ucode", "idle", "wxprobe", "smp",
-                             "maxcpus", "serial", "x2apic", "console", "dhcp", "udpshell", "netconsole", "rxpoll", "ubsan", "netframes", "netnode", "mlx5rss", "mlx5tx", "mlx5rx",
+                             "maxcpus", "serial", "x2apic", "console", "dhcp", "udpshell", "netconsole", "rxpoll", "ubsan", "netframes", "netnode", "mlx5", "mlx5rss", "mlx5tx", "mlx5rx",
                              "nctail", "loglevel", "root", "fstest", "disklog", "dns", "hugepages", "tracepoints",
                              "zerofree", "memsites", "guestpci", "splitlock", "ip", "gw"};
 
@@ -453,7 +456,7 @@ const char* const BAD_IPS[] = {"1.2.3", "1.2.3.4.5", "01.2.3.4", "1..2.3", "a.b.
 const char* const STRAYS[] = {"quiet", "splash", "r", "=", "a=", "=b", "foo=bar", "nokaslr", "console=ttyS0,115200",
                               "ro=1"};
 
-const char* const VALUES[] = {"on", "off", "com1", "com2", "vga", "serial", "both", "auto", "text", "heap", "warn", "mwait",
+const char* const VALUES[] = {"on", "off", "com1", "com2", "vga", "serial", "both", "auto", "manual", "text", "heap", "warn", "mwait",
                               "verify", "verif", "verifys", "VERIFY",
                               "mwai", "mwaits", "MWAIT", "halt", "hal", "halts", "HALT", "", "0", "1",
                               "64", "65", "255", "256", "257", "65535", "65536", "1024", "1025", "3600", "3601", "5", "6",
@@ -627,6 +630,7 @@ void run(fuzz::Input& in)
         p.get_netconsole_ip() == e.nc_ip, "netconsole 0x%x:%u, not 0x%x:%u", p.get_netconsole_ip(), p.get_netconsole_port(),
         e.nc_ip, e.nc_port);
     INVARIANT(p.get_netconsole_tail_kb() == e.tail_kb && p.get_net_frame_count() == e.net_frames, "nctail or netframes wrong");
+    INVARIANT(p.mlx5_auto() == e.mlx5_auto, "mlx5 policy wrong");
     INVARIANT(p.get_net_node() == e.net_node, "netnode wrong");
     INVARIANT(p.get_mlx5_rx() == e.mlx5_rx, "mlx5rx wrong");
     INVARIANT(p.get_mlx5_tx() == e.mlx5_tx, "mlx5tx wrong");

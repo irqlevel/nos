@@ -100,6 +100,14 @@ impl Gro {
         self.mixed.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn tune(&self, enable: bool) -> Result<(), &'static str> {
+        self.interval.store(if enable { 2 } else { 0 }, Ordering::Relaxed);
+        self.gather.store(enable, Ordering::Relaxed);
+        self.view.store(false, Ordering::Relaxed);
+        self.flows.store(false, Ordering::Relaxed);
+        self.recycle.set(enable)
+    }
+
     pub(super) fn views(&self) -> bool { self.view.load(Ordering::Relaxed) }
 
     pub(crate) fn interval(&self) -> usize {

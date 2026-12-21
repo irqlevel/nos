@@ -6,7 +6,7 @@ use kcore::{pci::PciDevice, sync::TryLock, task};
 
 use crate::{eth, hca, pci, poll_slot, Control, Port};
 
-pub(super) fn open(dev: PciDevice, slot: usize, rss: bool, multi_tx: bool, deep: bool) -> Option<&'static Port> {
+pub(super) fn open(dev: PciDevice, slot: usize, rss: bool, multi_tx: bool, deep: bool) -> Option<(&'static Port, net::Nic)> {
     let mut name = [0; net::device::ETH_NAME_MAX];
     let name = net::free_eth_name(&mut name)?;
     let mut pci = pci::PciIo::new(dev).ok()?;
@@ -44,10 +44,10 @@ pub(super) fn open(dev: PciDevice, slot: usize, rss: bool, multi_tx: bool, deep:
         dev,
         stopped: AtomicBool::new(false),
     }));
-    if net::register_queues(name, mac, port, tx, rx).is_none() {
+    let Some(nic) = net::register_queues(name, mac, port, tx, rx) else {
         port.quiesce();
         return None;
-    }
+    };
     say!("mlx5: {name} {} link {} (polling)", eth::Mac(mac), if link { "up" } else { "down" });
-    Some(port)
+    Some((port, nic))
 }

@@ -123,6 +123,7 @@ extern "C" fn kernel_task_wait(_: usize) { note("unexpected join"); }
 
 mod sync { pub use std::sync::Mutex as TryLock; }
 mod device { pub const ETH_NAME_MAX: usize = 8; }
+type Nic = ();
 fn free_eth_name(_: &mut [u8]) -> Option<&str> { Some("eth0") }
 fn poll_slot(slot: usize) {
     note(if slot == 3 { "worker" } else { "wrong slot" });
@@ -164,7 +165,7 @@ fn register_queues(name: &str, mac: u8, port: &'static Port, tx: Vec<u8>, rx: Ve
 fn probe(no_task: bool, no_slot: bool, multi: bool, expected: &[&str]) {
     BOOT.with_borrow_mut(|b| *b = Boot { no_task, no_slot, ..Boot::default() });
     let port = start::open(pci::PciDevice, 3, false, multi, false);
-    if let Some(p) = port { assert_eq!(p.tx_lanes, if multi { 4 } else { 1 }); }
+    if let Some((p, _)) = port { assert_eq!(p.tx_lanes, if multi { 4 } else { 1 }); }
     assert_eq!(port.is_some(), !no_task && !no_slot);
     if let Some((entry, ctx)) = BOOT.with_borrow_mut(|b| b.pending.take()) {
         entry(ctx);

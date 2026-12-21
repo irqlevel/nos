@@ -1,5 +1,29 @@
 use ffi::pci;
 
+pub mod proximity;
+
+/// Follow the configured secondary bus numbers to the root. A root
+/// port's _ADR can be more specific than the host bridge's _PXM.
+pub fn root_port(dev: PciDevice) -> Option<(u8, u32)> {
+    let mut bus = u8::try_from(dev.bus).ok()?;
+    let mut adr = u32::from(dev.slot) << 16 | u32::from(dev.func);
+    let mut seen = [false; 256];
+    loop {
+        if core::mem::replace(&mut seen[usize::from(bus)], true) { return None; }
+        let mut parent = None;
+        for i in 0..device_count() {
+            let Some(d) = get_device(i) else { continue };
+            if (d.class, d.subclass) != (6, 4) { continue; }
+            let [primary, secondary, last, _] = d.read_config32(0x18).to_le_bytes();
+            if secondary != bus || secondary == 0 || last < bus { continue; }
+            if u16::from(primary) != d.bus || parent.is_some() { return None; }
+            parent = Some((primary, u32::from(d.slot) << 16 | u32::from(d.func)));
+        }
+        let Some(next) = parent else { return Some((bus, adr)); };
+        (bus, adr) = next;
+    }
+}
+
 /// What the kernel is handed to fill in: zeroes, which no device is.
 const NO_DEVICE: pci::PciDeviceInfo = pci::PciDeviceInfo {
     bus: 0, slot: 0, func: 0, vendor: 0, device: 0,

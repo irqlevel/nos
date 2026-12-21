@@ -484,3 +484,115 @@ fn service_steering_covers_one_listener_in_both_directions() {
         }
     }
 }
+
+#[path = "../../../src/crates/drivers/net/mlx5/src/policy.rs"]
+mod policy;
+#[path = "../../../src/crates/base/kcore/src/pci/proximity.rs"]
+mod proximity;
+
+fn plan(cpus: usize, ports: usize) -> policy::Plan {
+    policy::Plan { rss: usize::MAX, tx: usize::MAX, rx: usize::MAX, cpus, ports }
+}
+
+#[test]
+fn budget_is_for_all_ports_and_an_explicit_pool_wins() {
+    let auto = plan(256, 2);
+    assert_eq!(auto.pool(0, 1 << 24), 49152);
+    for (slot, available) in [(0, 49152), (1, 32768)] {
+        let q = auto.queues(slot, available, 1 << 24);
+        assert!(q.rss && q.tx && q.deep && q.tune);
+    }
+    assert_eq!(auto.pool(4096, 1 << 24), 4096);
+    let small = auto.queues(0, 4096, 1 << 24);
+    assert!(!small.rss && !small.tx && !small.deep && small.tune);
+    assert!(!auto.queues(0, 49152, 4096).deep);
+    assert!(!plan(1, 2).queues(0, 65536, 1 << 20).rss);
+    assert_eq!(plan(128, 0).pool(0, 1 << 24), 0);
+    assert_eq!(plan(128, 16).pool(0, 1 << 24), 65536);
+    assert_eq!(plan(0, 2).pool(0, 1 << 24), 0);
+    assert_eq!(plan(0, 2).queues(0, 65536, 1 << 24), policy::Queues::default());
+}
+
+#[test]
+fn explicit_indices_are_independent_and_manual_keeps_tuning_off() {
+    let mut p = plan(16, 3);
+    p.tx = 2;
+    p.rss = 0;
+    p.rx = 0;
+    for cpus in [16, 0] {
+        p.cpus = cpus;
+        let q = p.queues(0, 32768, 1 << 20);
+        assert!(q.deep && q.rss && !q.tx);
+        assert_eq!(q.tune, cpus != 0);
+        assert_eq!(p.queues(1, 32768, 1 << 20), policy::Queues::default());
+        let q = p.queues(2, 32768, 1 << 20);
+        assert!(q.tx && !q.deep && !q.rss);
+    }
+    assert_eq!(policy::segmentation(false, 65536, 8), (0, 0));
+    assert_eq!(policy::segmentation(true, 65536, 1), (0, 0));
+    assert_eq!(policy::segmentation(true, 1460, 8), (8, 0));
+    assert_eq!(policy::segmentation(true, 4 * 1460, 8), (8, 4));
+}
+
+fn dsdt(items: &[&[u8]]) -> Vec<u8> {
+    let mut d = vec![0; 36];
+    d[..4].copy_from_slice(b"DSDT");
+    for i in items { d.extend_from_slice(i); }
+    let len = d.len() as u32;
+    d[4..8].copy_from_slice(&len.to_le_bytes());
+    d[9] = d.iter().fold(0u8, |a, v| a.wrapping_sub(*v));
+    d
+}
+
+fn dev(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let n = 6 + body.len();
+    let mut d = vec![0x5b, 0x82, (n as u8 & 15) | 0x40, (n >> 4) as u8];
+    d.extend_from_slice(name);
+    d.extend_from_slice(body);
+    d
+}
+
+#[test]
+fn per_bridge_domains_use_bbn_and_adr_even_with_reopened_scope() {
+    // Deliberately use names, buses and domains unrelated to either EPYC.
+    let a = dev(b"RTA0", b"\x08_HID\x0cA\xd0\x0a\x08\x08_BBN\x0a\x60\x08_PXM\x0a\x09");
+    let mut body = b"\x08_HID\x0cA\xd0\x0a\x03\x14\x0b_BBN\x00\xa4FNC0\x08BASE\x0b\x20\x00\x08NUMD\x0a\x05".to_vec();
+    body.extend(dev(b"DEV0", b"\x08_ADR\x0c\x01\x00\x02\x00\x08_PXM\x0a\x07"));
+    let b = dev(b"RTB0", &body);
+    let ext = b"\x10\x22._SB_RTB0\x14\x0bFNC0\x00\xa4BASE\x14\x0b_PXM\x00\xa4NUMD";
+    let d = dsdt(&[&a, &b, ext]);
+    assert_eq!(proximity::domain(&d, 0x60, 0), Some(9));
+    assert_eq!(proximity::domain(&d, 0x20, 0), Some(5));
+    assert_eq!(proximity::domain(&d, 0x20, 0x20001), Some(7));
+    assert_eq!(proximity::domain(&d, 0x21, 0), None);
+    assert_eq!(proximity::domain(&dsdt(&[&a, &a]), 0x60, 0), None);
+    assert_eq!(proximity::domain(&dsdt(&[&b, ext, ext]), 0x20, 0), None);
+    let mut bad = d.clone();
+    bad[9] ^= 1;
+    assert_eq!(proximity::domain(&bad, 0x20, 0), None);
+    for n in 0..b.len() {
+        assert_eq!(proximity::domain(&dsdt(&[&b[..n], ext]), 0x20, 0), None);
+    }
+    let cycle = dev(b"NIC0", b"\x08_HID\x0cA\xd0\x0a\x08\x08_BBN\x00\x14\x0b_PXM\x00\xa4_PXM");
+    assert_eq!(proximity::domain(&dsdt(&[&cycle]), 0, 0), None);
+}
+
+#[test]
+fn tuple_steering_covers_aligned_blocks_of_ephemeral_ports() {
+    for seed in [0, 0x6d, 0xff] {
+        let t = rss::balanced(11, 12, [seed; rss::KEY]);
+        assert_eq!(get(&t, 0x70, 31, 0), 15);
+        for (src, dst) in [(true, false), (false, true), (true, true)] {
+            let mut lanes = [0u16,1,2,3].map(|i| {
+                let mut tuple = [seed; 12];
+                let a = 52148 + if src { i } else { 1 };
+                let b = 8092 + if dst { i } else { 3 };
+                tuple[8..10].copy_from_slice(&a.to_be_bytes());
+                tuple[10..].copy_from_slice(&b.to_be_bytes());
+                rss_lane(&t, &tuple)
+            });
+            lanes.sort();
+            assert_eq!(lanes, [0,1,2,3]);
+        }
+    }
+}

@@ -75,6 +75,9 @@ struct RawFrame {
     refcount: AtomicIsize,
     /// Back to the pool, that is, rather than to the allocator
     pooled: bool,
+    // Zero for the main ring, or one plus a node index. A frame
+    // released on a different node must return to its original ring.
+    home: u8,
     // Sideband only. The queue hand-off publishes this with the bytes.
     tcp_checksum: AtomicU8,
     // Occupies existing padding. Valid only under RX_TIMED, so every
@@ -107,7 +110,7 @@ impl RawFrame {
 
     /// One frame from the allocator, its physical address resolved here and
     /// never again.
-    fn build(capacity: usize, pooled: bool) -> Option<IdleFrame> {
+    fn build(capacity: usize, pooled: bool, home: u8) -> Option<IdleFrame> {
         let layout = Self::layout(capacity)?;
 
         /* Never zero-sized: the header alone is not. */
@@ -145,7 +148,7 @@ impl RawFrame {
                 len: AtomicUsize::new(0),
                 room: AtomicUsize::new(capacity),
                 refcount: AtomicIsize::new(0),
-                pooled,
+                pooled, home,
                 tcp_checksum: AtomicU8::new(SOFTWARE),
                 rx_time: AtomicU32::new(0),
                 tx_sealed: AtomicBool::new(false),
@@ -375,12 +378,21 @@ impl Frame {
             return None;
         }
         POOL.alloc(len)
-            .or_else(|| RawFrame::build(len, false).map(IdleFrame::activate))
+            .or_else(|| RawFrame::build(len, false, 0).map(IdleFrame::activate))
     }
 
     /// A frame to receive into, with room for `len` bytes.
     pub fn alloc_rx(len: usize) -> Option<Frame> {
         Self::alloc_tx(len)
+    }
+
+    /// During probe only the BSP runs. Bypass its CPU cache when
+    /// populating an RX ring on a different node.
+    pub fn alloc_rx_on(len: usize, node: usize) -> Option<Frame> {
+        if len <= FRAME_CAPACITY && POOL.split.load(Ordering::Acquire) {
+            if let Some(frame) = POOL.pop_on(node) { return Some(frame); }
+        }
+        Self::alloc_rx(len)
     }
 
     /// Once the NIC has returned ownership, start fetching the metadata
@@ -702,6 +714,8 @@ impl ConstInit for CacheSeen {
 pub struct FramePool {
     /// Behind the caches, and what says the pool is set up
     ring: Once<LocklessRing>,
+    split: AtomicBool,
+    other: [Once<LocklessRing>; 16],
     frame_count: AtomicUsize,
     cache: CpuLocal<Cache>,
     seen: PerCpu<CacheSeen>,
@@ -724,6 +738,8 @@ const RING_PUSH_TRIES: usize = 64;
 
 pub static POOL: FramePool = FramePool {
     ring: Once::new(),
+    split: AtomicBool::new(false),
+    other: [const { Once::new() }; 16],
     frame_count: AtomicUsize::new(0),
     cache: CpuLocal::new(),
     seen: PerCpu::new(),
@@ -742,10 +758,35 @@ impl FramePool {
     /// Build `count` frames, once, at boot; 0 asks for the default, which is
     /// what boot passes unless `netframes=N` was given.
     pub fn setup(&self, count: usize) -> bool {
-        if self.is_ready() {
+        let count = if count == 0 { DEFAULT_FRAME_COUNT } else { count };
+        self.setup_ring(count, 0)
+    }
+
+    fn home(&self, node: usize) -> u8 {
+        if self.other.get(node).is_some_and(|r| r.get().is_some()) { node as u8 + 1 } else { 0 }
+    }
+
+    fn for_home(&self, home: u8) -> &Once<LocklessRing> {
+        if home == 0 { &self.ring } else { &self.other[usize::from(home - 1)] }
+    }
+
+    fn pop_on(&self, node: usize) -> Option<Frame> {
+        let word = self.for_home(self.home(node)).get()?.pop()?;
+        // SAFETY: every ring holds only IdleFrames built here or returned
+        // after their last reference, just like the normal cache refill.
+        unsafe { IdleFrame::from_word(word) }.map(IdleFrame::activate)
+    }
+
+    fn ring_len(&self) -> usize {
+        let main = self.ring.get().map_or(0, |r| r.len());
+        main + self.other.iter().filter_map(Once::get).map(LocklessRing::len).sum::<usize>()
+    }
+
+    fn setup_ring(&self, count: usize, home: u8) -> bool {
+        let target = self.for_home(home);
+        if self.is_ready() || target.get().is_some() || count < 2 || count > 65536 {
             return false;
         }
-        let count = if count == 0 { DEFAULT_FRAME_COUNT } else { count };
 
         /* The ring has to hold every frame at once -- a flush from a full
          * cache must never fail, or a frame would have to go back to the
@@ -765,7 +806,7 @@ impl FramePool {
 
         let mut built = 0;
         for _ in 0..count {
-            let frame = match RawFrame::build(FRAME_CAPACITY, true) {
+            let frame = match RawFrame::build(FRAME_CAPACITY, true, home) {
                 Some(frame) => frame,
                 None => break,
             };
@@ -781,13 +822,14 @@ impl FramePool {
             return false;
         }
 
-        self.frame_count.store(built, Ordering::Release);
-        if self.ring.set(ring).is_err() {
+        if target.set(ring).is_err() {
             /* Two setups at once, and the other one won: its frames are the
              * pool's. These stay in a ring nobody will ever pop. */
             return false;
         }
 
+        self.frame_count.fetch_add(built, Ordering::Release);
+        if home != 0 { self.split.store(true, Ordering::Release); }
         klog!(0, "netpool: {} frames of {} bytes, ring capacity {}, {} KiB",
             built, FRAME_CAPACITY, capacity,
             built * (core::mem::size_of::<RawFrame>() + FRAME_CAPACITY) / 1024);
@@ -806,6 +848,9 @@ impl FramePool {
          * to pay for. */
         let idle = self.cache.with(|cache, cpu| {
             if cache.count == 0 {
+                let ring = if self.split.load(Ordering::Acquire) {
+                    self.for_home(self.home(kcore::numa::cpu_node(cpu as u32))).get().unwrap_or(ring)
+                } else { ring };
                 for _ in 0..BATCH {
                     /* What the ring carries is what `setup` and `release`
                      * put in it. */
@@ -842,6 +887,12 @@ impl FramePool {
         match idle {
             Some(idle) => Some(idle.activate()),
             None => {
+                if self.split.load(Ordering::Acquire) {
+                    // A remote spare is preferable to the allocator.
+                    for node in 0..=self.other.len() {
+                        if let Some(frame) = self.pop_on(node) { return Some(frame); }
+                    }
+                }
                 self.alloc_misses.fetch_add(1, Ordering::Relaxed);
                 None
             }
@@ -856,7 +907,8 @@ impl FramePool {
          * rather than where it corrupts. */
         debug_assert!(idle.header().refcount.load(Ordering::Acquire) == 0);
 
-        let ring = match self.ring.get() {
+        let home = idle.header().home;
+        let ring = match self.for_home(home).get() {
             Some(ring) => ring,
             /* A pooled frame with no pool: there is no such thing, and the
              * allocator is where it came from if there were. */
@@ -865,6 +917,9 @@ impl FramePool {
 
         let mut idle = Some(idle);
         self.cache.with(|cache, cpu| {
+            if self.split.load(Ordering::Acquire) && self.home(kcore::numa::cpu_node(cpu as u32)) != home {
+                return;
+            }
             if cache.count == CACHE_SIZE {
                 for _ in 0..BATCH {
                     let top = cache.count - 1;
@@ -932,12 +987,8 @@ impl FramePool {
     /// Frames a driver is holding: what the pool built, less what it can
     /// account for.
     pub fn in_flight(&self) -> usize {
-        let ring = match self.ring.get() {
-            Some(ring) => ring,
-            None => return 0,
-        };
         let (cached, _) = self.cached();
-        self.frame_count.load(Ordering::Acquire).saturating_sub(ring.len() + cached)
+        self.frame_count.load(Ordering::Acquire).saturating_sub(self.ring_len() + cached)
     }
 
     pub fn stats(&self) -> Stats {
@@ -945,7 +996,7 @@ impl FramePool {
         /* The ring's count is a snapshot of two independently moving
          * positions, so what it accounts for can read a little high; clamp
          * rather than report a huge number that is really a negative one. */
-        let ring = self.ring.get().map_or(0, |r| r.len());
+        let ring = self.ring_len();
         let total = self.frame_count.load(Ordering::Acquire);
         let held = ring + cached;
 
@@ -983,6 +1034,15 @@ pub struct Stats {
 }
 
 /* ---- what the kernel calls ---- */
+
+/// Boot-only local reserves, before the main ring makes the pool ready.
+#[no_mangle]
+pub extern "C" fn rust_netframe_pool_add(node: usize, count: usize) -> i32 {
+    if node >= POOL.other.len() || count > kcore::system::memory().free_pages as usize / 3 {
+        return -1;
+    }
+    if POOL.setup_ring(count, node as u8 + 1) { 0 } else { -1 }
+}
 
 /// Build the pool: 0 built, -1 not.
 #[no_mangle]

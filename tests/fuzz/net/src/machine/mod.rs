@@ -24,8 +24,27 @@ pub const POOL_FRAMES: usize = 512;
 pub fn boot() {
     sched::boot();
     set_trace_sink(netconsole_log);
-    if !net::frame::POOL.setup(POOL_FRAMES) {
+    let split = std::env::var_os("NOS_TEST_SPLIT_POOL").is_some();
+    let remote = if split { 64 } else { 0 };
+    if split {
+        assert_eq!(net::frame::rust_netframe_pool_add(1, remote), 0);
+    }
+    if !net::frame::POOL.setup(POOL_FRAMES - remote) {
         panic!("the frame pool would not build");
+    }
+    if split {
+        // Model boot on node zero posting node one's RQ. Returning the
+        // frames here must put them back into the same remote ring.
+        let cycle = || {
+            let v: Vec<_> = (0..remote).map(|_| net::Frame::alloc_rx_on(2048, 1).unwrap()).collect();
+            let mut ids = v.iter().map(|f| f.data_phys()).collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+        let first = cycle();
+        assert_eq!(first, cycle());
+        assert_eq!(net::frame::POOL.in_flight(), 0);
+        assert_eq!(net::frame::POOL.stats().in_ring, POOL_FRAMES);
     }
     if net::register("eth0", ETH0_MAC, &nic::DRIVERS[0], (), ()).is_none() {
         panic!("eth0 would not register");

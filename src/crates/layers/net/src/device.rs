@@ -530,6 +530,7 @@ pub struct Device {
     used: AtomicBool,
     identity: Once<Identity>,
     rx_node: Once<usize>,
+    node_poll: AtomicBool,
     tcp_tx_checksum: Once<&'static AtomicBool>,
     tcp_bulk: Once<&'static AtomicUsize>,
 
@@ -594,6 +595,7 @@ impl Device {
             used: AtomicBool::new(false),
             identity: Once::new(),
             rx_node: Once::new(),
+            node_poll: AtomicBool::new(false),
             tcp_tx_checksum: Once::new(),
             tcp_bulk: Once::new(),
             ip: AtomicU32::new(0),
@@ -726,6 +728,14 @@ impl Device {
             let finished = self.tx[lane].lock().done.take();
             drop(finished);
         }
+    }
+
+    /// Called by a driver during probe or on an idle interface. Keep
+    /// the ordinary ACK cadence and leave global TCP policy untouched.
+    pub fn tune_tcp_queues(&self, enable: bool, spread: bool) -> Result<(), &'static str> {
+        self.tx_balance.store(enable && spread, Ordering::Relaxed);
+        self.ack.batch.store(enable, Ordering::Relaxed);
+        self.gro.tune(enable)
     }
 
     fn active_tx_lanes(&self) -> usize {
@@ -1437,6 +1447,22 @@ impl Device {
     }
 
     /// The receive queue's node as reported by its driver at boot.
+    /// Only a permanently polled driver with a running local worker
+    /// can restrict background passes to its DMA node. Explicit sends,
+    /// IRQ-driven devices and panic flushes keep their normal path.
+    pub fn use_local_poller(&self) {
+        if self.rx_node().is_some() { self.node_poll.store(true, Ordering::Release); }
+    }
+
+    pub fn poll_node(&self) -> Option<usize> {
+        if self.node_poll.load(Ordering::Acquire) { self.rx_node() } else { None }
+    }
+
+    fn poll_here(&self) -> bool {
+        self.poll_node().is_none_or(|node| kcore::numa::cpu_node(kcore::cpu::id()) == node
+            || kcore::klog::panic_active())
+    }
+
     pub(crate) fn rx_node(&self) -> Option<usize> {
         self.rx_node.get().copied()
     }
@@ -1987,6 +2013,7 @@ impl DeviceTable {
         let mut rx = RxContext { lane };
 
         for dev in self.devices[..self.count()].iter() {
+            if !dev.poll_here() { continue; }
             dev.harvest(&mut rx);
             /* After the harvest, before the dispatch: what the hardware had
              * waiting. */
@@ -2025,7 +2052,7 @@ impl DeviceTable {
 
     fn process_tx_lane(&'static self, lane: usize) {
         for dev in self.devices[..self.count()].iter() {
-            dev.drain_tx_lane(lane);
+            if dev.poll_here() { dev.drain_tx_lane(lane); }
         }
     }
 

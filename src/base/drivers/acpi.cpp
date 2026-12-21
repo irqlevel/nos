@@ -24,6 +24,7 @@ Acpi::Acpi()
     , pm1a_cnt_port_(0)
     , pm1b_cnt_port_(0)
     , dsdt_phys_(0)
+    , dsdt_size_(0)
     , s5_valid_(false)
     , s5_typ_a_(0)
     , s5_typ_b_(0)
@@ -765,6 +766,8 @@ void Acpi::parse_dsdt()
         return;
     }
 
+    dsdt_size_ = length;
+
     /* A page of it at a time, with as much of the next as a \_S5 begun in
        this one's last byte runs to: two slots of the window at most, each
        mapping given back before the next is taken */
@@ -801,6 +804,24 @@ void Acpi::parse_dsdt()
     }
 
     klog(0, "Acpi: DSDT 0x%lX length %lu holds no \\_S5 to read: no ACPI power-off", phys, (ulong)length);
+}
+
+bool Acpi::copy_dsdt(u8* dst, u32 bytes)
+{
+    if (!dst || !bytes || bytes != dsdt_size_)
+        return false;
+    auto& pt = mm::PageTable::get_instance();
+    for (ulong done = 0; done < bytes; )
+    {
+        const ulong n = stdlib::min((ulong)consts::PAGE_SIZE, (ulong)bytes - done);
+        const ulong va = pt.tmp_map_range(dsdt_phys_ + done, n);
+        if (!va)
+            return false;
+        stdlib::mem_cpy(dst + done, reinterpret_cast<const void*>(va), n);
+        unmap_table_range(reinterpret_cast<void*>(va), n);
+        done += n;
+    }
+    return true;
 }
 
 void Acpi::parse_hpet()

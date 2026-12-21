@@ -338,7 +338,7 @@ pub enum RssMode {
     Service,
 }
 
-/// Created only after registration, under the firmware lock. These
+/// Created after registration, under the firmware lock. These
 /// objects live with the HCA until quiesce. Keep each successful ID
 /// even if a later command is refused so a retry never leaks an object.
 pub struct Steering {
@@ -383,7 +383,7 @@ impl Steering {
                             if mode == RssMode::Service {
                                 rss::service(h.td, table, key)
                             } else {
-                                rss::tir(h.td, table, &key)
+                                rss::balanced(h.td, table, key)
                             }
                         }
                     };
@@ -435,8 +435,9 @@ fn reserve(pci: &mut PciIo, log: u32, lanes: usize) -> Result<Vec<ReceiveMemory>
         }
         let mut frames = Vec::new();
         frames.try_reserve_exact(slots).map_err(|_| Failed)?;
+        let node = kcore::numa::phys_node(cq.dev);
         for _ in 0..slots {
-            frames.push(Frame::alloc_rx(RX_DATA).ok_or(Failed)?);
+            frames.push(Frame::alloc_rx_on(RX_DATA, node).ok_or(Failed)?);
         }
         queues.push(ReceiveMemory { dbr, cq, rq_buf, frames, tails });
     }
@@ -444,6 +445,19 @@ fn reserve(pci: &mut PciIo, log: u32, lanes: usize) -> Result<Vec<ReceiveMemory>
 }
 
 pub fn open(h: &mut Hca, pci: &mut PciIo, request_rss: bool, multi_tx: bool, deep: bool) -> Result<Eth, Failed> {
+    let mut retry = request_rss || multi_tx || deep;
+    let result = open_once(h, pci, request_rss, multi_tx, deep, &mut retry);
+    if result.is_err() && retry && !h.cmdq.stuck() {
+        alarm!("mlx5: optional queues unavailable, retrying with one normal queue pair");
+        return open_once(h, pci, false, false, false, &mut retry);
+    }
+    result
+}
+
+// Retry only if no hardware object can still refer to the first set
+// of rings. Unpublished allocation failures need no firmware teardown.
+fn open_once(h: &mut Hca, pci: &mut PciIo, request_rss: bool, multi_tx: bool, deep: bool,
+             retry: &mut bool) -> Result<Eth, Failed> {
     let max_log = h.caps.log_max_cq_sz.min(h.caps.log_max_wq_sz);
     if !h.caps.nic_flow_table || !h.caps.ft_support || h.caps.log_max_eq_sz < LOG_EQ || max_log < refill::NORMAL_LOG {
         alarm!("mlx5: insufficient queue or steering capabilities");
@@ -520,7 +534,7 @@ pub fn open(h: &mut Hca, pci: &mut PciIo, request_rss: bool, multi_tx: bool, dee
         tis: 0, tir: 0, ft: 0, fg: 0, made: Objects::default(),
     };
     if bring_up(&mut e, h, pci).is_err() {
-        close(e, h, pci);
+        *retry &= close(e, h, pci);
         return Err(Failed);
     }
     for rx in &mut e.rx { rx.mac = e.mac; }
@@ -771,7 +785,7 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
     put(&mut i, 0x18, 7, 0, 2);
     e.ft = create_id(h, pci, &i)?;
     // Reserve entry zero for the more specific IPv4 TCP rule. Install
-    // the direct catch-all first. Only the operator can enable RSS.
+    // the direct catch-all first, so RSS setup can safely fail.
     if e.rx.len() == rss::LANES {
         e.events.rss = Some(Steering {
             ft: e.ft, queues: core::array::from_fn(|i| e.rx[i].rqn),
@@ -822,7 +836,7 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
 
 /// Destroy the data path's objects (steering.md 8, teardown) and free its
 /// memory. Memory of an object the device would not destroy is kept.
-pub fn close(e: Eth, h: &mut Hca, pci: &mut PciIo) {
+pub fn close(e: Eth, h: &mut Hca, pci: &mut PciIo) -> bool {
     let m = &e.made;
     let mut ok = !h.cmdq.stuck();
     if m.fte {
@@ -894,4 +908,5 @@ pub fn close(e: Eth, h: &mut Hca, pci: &mut PciIo) {
         alarm!("mlx5: DMA ownership unresolved, retaining the data path");
         core::mem::forget(e);
     }
+    ok
 }

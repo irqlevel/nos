@@ -461,7 +461,15 @@ void some_task_routine(void *ctx)
    All C++ objects with non-trivial destructors must go out of
    scope before those calls, so the body is wrapped in a block. */
 extern "C" void rust_init();
-extern "C" void rust_pci_nics_init(unsigned long mlx5_rss, unsigned long mlx5_tx, unsigned long mlx5_rx);
+extern "C" unsigned long rust_mlx5_prepare(unsigned long rss, unsigned long tx, unsigned long rx,
+                                           unsigned long auto_cpus, unsigned long frames);
+extern "C" unsigned long rust_mlx5_count();
+extern "C" void rust_mlx5_discover(const unsigned char* table, unsigned long bytes);
+extern "C" unsigned long rust_mlx5_node(unsigned long slot);
+extern "C" void rust_pci_nics_init();
+extern "C" void rust_mlx5_probe(unsigned long slot);
+extern "C" void rust_pci_nics_finish();
+extern "C" int rust_netframe_pool_add(unsigned long node, unsigned long count);
 extern "C" void rust_tco_init();
 /* The network layer is Rust (src/crates/layers/net): the recycled frame pool, the
    log over UDP armed as soon as the command line is known, TCP, and the
@@ -595,23 +603,87 @@ void bp_startup(void* ctx)
            in the receive softirq until the ring had turned over: on the AX41
            two seconds at 256 frames a second, the NIC dropping the rest.
            arm64 has always had this order. */
-        ulong net_node = Parameters::get_instance().get_net_node();
+        auto& net_params = Parameters::get_instance();
+        /* Only the BSP is running. Count the CPUs expected to start, respecting
+           both boot limits. Zero selects the manual mlx5 policy. */
+        ulong net_cpus = cpus.get_present_cpus().count();
+        if (net_params.get_max_cpus() && net_params.get_max_cpus() < net_cpus)
+            net_cpus = net_params.get_max_cpus();
+        if (net_params.is_smp_off())
+            net_cpus = 1;
+        const ulong net_frames = rust_mlx5_prepare(net_params.get_mlx5_rss(), net_params.get_mlx5_tx(),
+            net_params.get_mlx5_rx(), net_params.mlx5_auto() ? net_cpus : 0, net_params.get_net_frame_count());
+        ulong net_node = net_params.get_net_node();
         if (net_node != ~0UL && net_node >= Numa::get_instance().get_node_count())
         {
             klog(0, "netnode: no NUMA node %lu, using the boot CPU's node", net_node);
             net_node = ~0UL;
         }
+        auto& numa = Numa::get_instance();
+        const ulong ports = rust_mlx5_count();
+        const bool discover = ports && net_params.mlx5_auto() && net_node == ~0UL && numa.get_node_count() > 1;
+        if (discover && acpi.dsdt_size())
         {
-            mm::PageTable::BootNode placement(net_node);
-            if (rust_netframe_pool_setup(Parameters::get_instance().get_net_frame_count()) != 0)
+            const u32 bytes = acpi.dsdt_size();
+            auto* table = static_cast<u8*>(mm::alloc(bytes, 0));
+            if (table)
+            {
+                if (acpi.copy_dsdt(table, bytes))
+                    rust_mlx5_discover(table, bytes);
+                mm::free(table);
+            }
+        }
+
+        /* One preferred node per PCI function. Unknown mappings keep the
+           boot CPU's node. Explicit netnode= remains a machine-wide override. */
+        const ulong fallback = net_node == ~0UL ? numa.get_current_node() : net_node;
+        ulong by_node[Numa::MAX_NODES] = {};
+        ulong primary = fallback;
+        for (ulong slot = 0; slot < ports; ++slot)
+        {
+            const ulong hint = discover ? rust_mlx5_node(slot) : net_node;
+            const ulong node = hint < numa.get_node_count() ? hint : fallback;
+            if (discover && hint != node)
+                klog(0, "mlx5: function %lu has no usable PCI proximity, using node %lu", slot, node);
+            ++by_node[node];
+            if (by_node[node] > by_node[primary])
+                primary = node;
+        }
+        /* Split the existing pool budget. The main ring is also the
+           fallback for CPUs without a local ring. */
+        ulong main_frames = net_frames;
+        if (discover && net_frames >= ports * 64)
+        {
+            for (ulong node = 0; node < numa.get_node_count(); ++node)
+            {
+                if (node == primary || !by_node[node])
+                    continue;
+                mm::PageTable::BootNode placement(node);
+                const ulong share = net_frames * by_node[node] / ports;
+                if (rust_netframe_pool_add(node, share) == 0)
+                    main_frames -= share;
+            }
+        }
+        {
+            mm::PageTable::BootNode placement(primary);
+            if (rust_netframe_pool_setup(main_frames) != 0)
                 PANIC("cannot set up the network frame pool");
         }
 
         rust_init();
         {
             mm::PageTable::BootNode placement(net_node);
-            rust_pci_nics_init(Parameters::get_instance().get_mlx5_rss(),
-                Parameters::get_instance().get_mlx5_tx(), Parameters::get_instance().get_mlx5_rx());
+            rust_pci_nics_init();
+        }
+        for (ulong slot = 0; slot < ports; ++slot)
+        {
+            const ulong hint = discover ? rust_mlx5_node(slot) : net_node;
+            mm::PageTable::BootNode placement(hint < numa.get_node_count() ? hint : fallback);
+            rust_mlx5_probe(slot);
+        }
+        {
+            mm::PageTable::BootNode placement(net_node);
+            rust_pci_nics_finish();
         }
         rust_tco_init();
         rust_virtio_net_init();

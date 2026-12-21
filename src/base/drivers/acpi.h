@@ -47,6 +47,11 @@ public:
        \_S5 this kernel can read, which Parse has said. */
     bool get_s5(u8& typ_a, u8& typ_b);
 
+    /* Optional firmware hints after the heap comes up. Copy from short
+       mappings, keeping the original DSDT length as the hard bound. */
+    u32 dsdt_size() const { return dsdt_size_; }
+    bool copy_dsdt(u8* dst, u32 bytes);
+
     /* FADT: ACPI reset register (I/O port) and value (0/false if not available) */
     bool has_reset_reg();
     ulong get_reset_reg_port();
@@ -579,6 +584,7 @@ private:
     ulong pm1b_cnt_port_;
     /* Where the FADT says the DSDT is, 0 when it names none */
     ulong dsdt_phys_;
+    u32 dsdt_size_;
 
     /* DSDT-derived values: its \_S5, when s5_valid_ */
     bool s5_valid_;

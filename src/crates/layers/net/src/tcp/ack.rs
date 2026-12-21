@@ -7,7 +7,7 @@ const MAX_ACK_GROUP: usize = 32;
 pub(crate) struct Control {
     pub(crate) timing: timing::Timing,
     fast: AtomicBool,
-    batch: AtomicBool,
+    pub(crate) batch: AtomicBool,
     verify: AtomicBool,
     runs: AtomicU64,
     records: AtomicU64,

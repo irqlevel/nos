@@ -57,13 +57,54 @@ impl RxStats {
     }
 }
 
+// Both callers hold the non-blocking control lock. RSS is optional:
+// the direct rule is already installed. Leave the other improvements
+// available even when the firmware refuses the additional rule.
+fn profile(port: &crate::Port, nic: net::Nic, c: &mut Control, enable: bool) -> Result<(), &'static str> {
+    let Control { hca, pci, events } = c;
+    let mut result = Ok(());
+    if let Some(rss) = &mut events.rss {
+        if enable && rss.active.is_some_and(|mode| mode != RssMode::Tuple) {
+            return Err("set rss=off before changing the hash");
+        }
+        if rss.switch(hca, pci, enable.then_some(RssMode::Tuple)).is_err() {
+            if !enable { return Err("cannot disable RSS"); }
+            result = Err("RSS unavailable, using direct receive");
+        }
+    }
+    let spread = enable && port.tx_lanes > 1;
+    let checksum = enable && hca.caps.checksum;
+    let (tso, bulk) = crate::policy::segmentation(checksum, hca.caps.lso_bytes, hca.caps.lso_segments);
+    events.diag.depth.store(if enable { events.diag.total } else { crate::layout::refill::NORMAL }, Relaxed);
+    events.diag.burst.store(false, Relaxed);
+    port.spread.store(spread, Relaxed);
+    port.rx_checksum.store(checksum, Relaxed);
+    port.tx_checksum.store(checksum, Relaxed);
+    port.tso.store(tso, Relaxed);
+    port.bulk.store(bulk, Relaxed);
+    let recycle = nic.tune_tcp_queues(enable, spread);
+    result.and(recycle)
+}
+
+pub(crate) fn autostart(port: &crate::Port, nic: net::Nic) {
+    // The port is not yet visible to polling tasks.
+    let mut c = port.control.try_lock().expect("unpublished port");
+    if let Err(why) = profile(port, nic, &mut c, true) {
+        alarm!("mlx5: partial auto setup: {why}");
+    }
+    say!("mlx5: {} auto RX {}/{} TX {} checksum {} bulk {} DMA node {}",
+        core::str::from_utf8(nic.name()).unwrap_or("?"), port.lanes, c.events.diag.total, port.tx_lanes,
+        port.tx_checksum.load(Relaxed), port.bulk.load(Relaxed), port.rx_node);
+}
+
 pub fn show(args: &str, out: &mut Output) {
     let mut args = args.split_whitespace();
-    let usage = "usage: mlx5stat <function index> [depth=1024|2048|4096|burst=on|off|rss=on|off|ports|source|service|txq=on|off|csum=off|tx|rx|both|tso=off|on|2|bulk]";
+    let usage = "usage: mlx5stat <function index> [profile=auto|off|depth=1024|2048|4096|burst=on|off|rss=on|off|ports|source|service|txq=on|off|csum=off|tx|rx|both|tso=off|on|2|bulk]";
     let Some(slot) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
         let _ = writeln!(out, "{usage}");
         return;
     };
+    let mut tune = None;
     let mut depth = None;
     let mut burst = None;
     let mut tso = None;
@@ -81,6 +122,10 @@ pub fn show(args: &str, out: &mut Output) {
             None
         }
         (None, None) => None,
+        (Some(arg @ ("profile=auto" | "profile=off")), None) => {
+            tune = Some(arg == "profile=auto");
+            None
+        }
         (Some(arg @ ("burst=on" | "burst=off")), None) => {
             burst = Some(arg == "burst=on");
             None
@@ -106,7 +151,7 @@ pub fn show(args: &str, out: &mut Output) {
             return;
         }
     };
-    let Some(&Some(port)) = PORTS.get().and_then(|ports| ports.get(slot)) else {
+    let Some(&Some((port, nic))) = PORTS.get().and_then(|ports| ports.get(slot)) else {
         let _ = writeln!(out, "mlx5stat: no function {slot}");
         return;
     };
@@ -118,6 +163,7 @@ pub fn show(args: &str, out: &mut Output) {
         let _ = writeln!(out, "mlx5stat: stopped");
         return;
     }
+    let warning = tune.and_then(|enable| profile(port, nic, &mut control, enable).err());
     let Control { hca, pci, events } = &mut *control;
     if let Some(value) = depth {
         let Some(n) = crate::layout::refill::target(value, events.diag.total) else {
@@ -173,7 +219,7 @@ pub fn show(args: &str, out: &mut Output) {
         };
         // Publish a conservative limit even for a peer using the full MSS.
         // Queued requests retain their own size across mode changes.
-        let bulk = if value == "tso=bulk" { n.min(bytes / 1460) } else { 0 };
+        let bulk = if value == "tso=bulk" { crate::policy::segmentation(true, bytes, n).1 } else { 0 };
         if value == "tso=bulk" && bulk < 2 {
             drop(control);
             let _ = writeln!(out, "mlx5stat: insufficient LSO payload capacity");
@@ -199,9 +245,13 @@ pub fn show(args: &str, out: &mut Output) {
     let s = events.diag.clone();
     drop(control);
 
+    if let Some(why) = warning { let _ = writeln!(out, "mlx5stat: {why}"); }
     let dev = &port.dev;
     let _ = writeln!(out, "mlx5 {slot} pci={:02x}:{:02x}.{} rx_cq_node={} rq_node={} sq_node={} initial_rx_on_cq_node={}/{}",
         dev.bus, dev.slot, dev.func, s.cq_node, s.rq_node, s.sq_node, s.initial_local, s.total);
+    let _ = writeln!(out, "interface={} pci_node={} poll_node={}",
+        core::str::from_utf8(nic.name()).unwrap_or("?"),
+        crate::node(slot).map_or(-1, |n| n as i32), nic.poll_node().map_or(-1, |n| n as i32));
     let _ = writeln!(out, "rx_cqe={} batches={} budget_hits={} no_frame={} rejected={} last_cpu={}",
         s.lanes.iter().map(|l| l.frames.load(Relaxed)).sum::<u64>(),
         s.lanes.iter().map(|l| l.passes.load(Relaxed)).sum::<u64>(),

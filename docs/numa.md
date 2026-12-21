@@ -118,14 +118,31 @@ tables, each taken where its mapping was made.
 
 ## TCP placement
 
-On x86-64, `netnode=N` selects the preferred node for the initial network
-frame pool and physical NIC probe. Use the node the PCI device is attached
-to. The default is the boot CPU's node. All physical NICs share this boot
-preference. A driver can report the actual node of its receive DMA at
-registration. For mlx5 this is the node of the receive completion ring
-shown by `mlx5stat`. This does not discover a PCI root bridge's proximity
-domain. A local completion ring still depends on selecting the right
-boot node.
+On x86-64 the default `mlx5=auto` policy follows each host-owned
+ConnectX-6 Lx function up the configured PCI bridges. It matches the
+root bus against `_BBN` and a root port against `_ADR` in the firmware
+DSDT. A port's `_PXM` takes precedence over its host bridge's. A matching
+SRAT domain gives the dense node index. Different PCI functions may
+share a root port. Their numbers say nothing about socket placement.
+
+This is a bounded static reader for segment zero. It recognizes PCI
+root devices with a leading integer PNP0A03/PNP0A08 ID, local integer
+names, simple zero-argument returns and a matching system bus scope.
+It does not evaluate arbitrary AML, run firmware methods or load SSDTs.
+A missing or unusable hint falls back to the boot CPU's node. An explicit
+`netnode=N` overrides all functions. Other PCI drivers keep their original
+placement. Check `mlx5stat N` for `interface`, `pci_node` (discovered
+hint), `rx_cq_node`, `rq_node`, `sq_node`, `poll_node` and per-lane
+`rqN_local`. A value of -1 indicates an unavailable hint or no pinned
+poller. The actual receive completion ring determines the stack's node.
+
+The kernel scopes allocations to the port during probe. Where mlx5
+functions span multiple nodes, it divides the common frame budget by
+function count. Each additional node gets its own ring, with the largest
+share serving as the default. CPU caches refill locally. A frame released
+on another node goes home, and a local shortage can use remote spares.
+The shell reports the total over all rings. Changing a profile cannot
+migrate live DMA or create new hardware queues.
 
 The TCP layer reserves up to sixteen 512 KiB windows per reported node,
 with a budget of one window per 64 MiB free there. It requests fresh
@@ -155,12 +172,12 @@ or a failed allocation leaves the existing heap path available. The
 connection table, send bookkeeping and application buffers retain their
 usual placement.
 
-If all mlx5 receive completion rings share a node, the common poller
-tries to run on the online CPUs of that node once scheduling has started.
-If there is no suitable CPU or the worker cannot be started, the original
-poller continues. This affects the CPU requesting a soft IRQ. Other
-devices, the timer and callers can also request one. The application
-keeps its own CPU mask.
+After CPU bring-up, one data poller per mlx5 DMA node requests
+network soft IRQs on an online CPU of that node. A remote pass skips
+these devices once their local poller has started. The lane remains
+serial across devices, including listeners sharing per-lane state. If
+a worker cannot start, its parent keeps polling. Explicit transmission,
+panic output and application CPU masks retain their existing behaviour.
 
 `tcpstat rx` shows cumulative counters across all interfaces. Compare
 two snapshots with no other workload if possible. Each connection lock
@@ -182,7 +199,7 @@ Use `batch=on` and `local=on` separately to restore the defaults.
 ### TCP receive coalescing
 
 `net gro <nic>` shows one interface's cumulative GRO counters. The
-default is `off`. With `tcpstat batch=on`, the device can hand up to
+default is `pair` on auto-tuned mlx5 and `off` elsewhere. With `tcpstat batch=on`, the device can hand up to
 64 adjacent frames to TCP. The maximum combined payload of each run
 is 65,495 bytes, allowing for IPv4 and TCP headers. The stack verifies
 each segment before combining in-order payloads on an established
@@ -247,7 +264,7 @@ as each prefix is acknowledged, so the ACK sequence and the advertised
 window still reflect that prefix. No part lock is held when making an ACK.
 There is no intermediate buffer.
 
-This switch starts disabled. Small and heap windows keep the ordinary
+Automatic mlx5 tuning enables gathered copies. Small and heap windows keep the ordinary
 copy path. With `view=on` the view path takes precedence for the whole
 run, including any copies at the limit for held frames. `gather_bytes`
 counts only bytes actually copied by the grouped writer. `gro_write_locks`
@@ -272,8 +289,7 @@ of one established flow under one lock in a large GRO harvest. Each ACK
 retains its own validation, window update, congestion control and timers.
 `ack_groups` and `ack_grouped` count only groups larger than eight and
 the ACKs in those groups. Without GRO the harvest is limited to eight.
-Both controls start disabled. To restore the defaults use `fast=off`
-and `batch=off` on the same interface.
+Automatic mlx5 tuning enables ACK batching. Fast retirement remains off.
 
 `net tcp eth1` reports per-interface TCP checksum failures. The four
 categories use the unverified header for diagnostics only. A malformed
@@ -361,7 +377,8 @@ of a connection use the same local assignment. Application backpressure
 checks that queue too. The `bindings` counter counts assignments. Changing
 `balance` affects subsequent opens. Disabling TX spreading forces all
 traffic through queue zero. Change spreading only on an idle link.
-The ordinary tuple hash remains the default. UDP and receive steering
+Automatic mlx5 tuning enables balancing when TX spreading is active.
+Other interfaces retain the ordinary tuple hash. UDP and receive steering
 are independent of this switch.
 
 ### Publishing application writes
@@ -417,11 +434,9 @@ command tasks keep their own policies. To measure placement on both
 ends, use `tlsbench` in network mode with `cpu=auto`, then repeat with
 `cpu=any` for an ordinary worker or `cpu=caller` for the calling task.
 
-With `mlx5rss=N`, the three extra receive workers prefer separate L3
-groups on the completion ring's node. The common poller covers lanes
-whose worker could not start. By default all receive queues on a port share one send queue. With
-`mlx5tx=N` the extra pollers also reap the corresponding send rings,
-including the last completion after senders stop.
+When extra queues are available the pollers prefer separate L3 groups
+on their node. A single set handles all ports there, covering the union
+of RX and TX lanes, including final completions after senders stop.
 
 ### TCP retransmission storage
 

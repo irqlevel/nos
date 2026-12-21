@@ -57,6 +57,7 @@ Parameters::Parameters()
     , deadman_secs_(0)
     , net_frame_count_(0)
     , net_node_(~0UL)
+    , mlx5_auto_(true)
     , mlx5_rss_(~0UL)
     , mlx5_tx_(~0UL)
     , mlx5_rx_(~0UL)
@@ -774,6 +775,15 @@ bool Parameters::parse_parameter(const char *cmdline, size_t start, size_t end)
     {
         /* Meaningful in a UBSAN=1 build only, and harmless in any other. */
         ubsan::set_warn_only(stdlib::str_cmp(value, "warn") == 0);
+    }
+    else if (stdlib::str_cmp(key, "mlx5") == 0)
+    {
+        if (stdlib::str_cmp(value, "manual") == 0)
+            mlx5_auto_ = false;
+        else if (stdlib::str_cmp(value, "auto") == 0)
+            mlx5_auto_ = true;
+        else
+            klog(0, "Invalid mlx5 %s", value);
     }
     else if (stdlib::str_cmp(key, "mlx5rss") == 0)
     {
