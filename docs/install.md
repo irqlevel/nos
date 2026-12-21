@@ -659,7 +659,7 @@ On the partition, which is nos's root:
 | `/etc/ssh/authorized_keys` | `--ssh-key` | the keys sshd lets in (`sshd allow` adds one from inside) |
 | `/etc/ssh/ssh_host_ed25519_key` | sshd, at its first start | nos's host key |
 | `/etc/api/` | `--panel`, and the host API at its first start | `panel.pass`, root's password's hash for the panel; the host API's key, its clients, api.toml ([The host API](api.md#the-folder)) |
-| `/etc/ipc/` | `--nbs`, and ipcnet at its first start | `hosts.toml`: this host's name, cluster id and interface, then its peers; its key and certificate ([ipcnet](ipc.md#between-hosts)) |
+| `/etc/ipc/` | `--nbs`, and ipcnet at its first start | `hosts.toml`: this host's name, cluster id and interface, then its peers; its key and certificate ([ipcnet](ipc.md#between-hosts-ipcnet)) |
 
 On the server's Linux there is one file, `/etc/grub.d/42_nos`, which holds
 the partition's UUID and nothing else of the machine's. It is run by

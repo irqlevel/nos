@@ -2604,7 +2604,9 @@ Under TCG, Linux 6.18 on two CPUs through `hv-linux-test.py --net --cpus 2`
 took both pairs, and its receive interrupts each on its own CPU: 41 of the
 first pair's on its first CPU, 72 of the second's on its second.
 
-**Offloads, both ways.** The device completes a checksum the driver leaves
+### Offloads, both ways
+
+The device completes a checksum the driver leaves
 to it (`VIRTIO_NET_F_CSUM`) -- a UDP datagram's that comes to 0 as all ones,
 over IPv4 or over IPv6 past its extension headers, since 0 there is no
 checksum at all and IPv6 refuses it -- and cuts TCP over IPv4 the driver hands it as
@@ -2679,6 +2681,8 @@ and `switch` where each send and frame goes, whole or finished; six mutants
 driver that takes none, a send whole to one that takes none, the switch not
 told what a driver takes, a partial checksum or a whole send handed to
 every port -- each failed within 17 inputs.
+
+### The virtual switch and its ports
 
 **nos's end is a virtual NIC, `hv0`, in its own stack** (`layers/net/src/vnic.rs`).
 A module cannot register a NIC -- there is no C name for a driver to be bound
