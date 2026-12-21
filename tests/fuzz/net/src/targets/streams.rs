@@ -883,13 +883,22 @@ fn gathered_windows(w: &mut World<Client>, dev: net::Nic, kib: usize) {
         let mut replies = Vec::new();
         let mut total = 0usize;
         let mut locks = 0usize;
+        let mut packets = 0;
+        let mut largest = counter(&status, "gro_max=");
         let part = 16 * 1024;
         for round in 0..18 * (kib / 512) {
             // The first group ends exactly on a part boundary. Later
             // ones split segments across parts, leases and ring wrap.
-            let (mode, interval) = [("pair", 2), ("16", 16), ("64", 64)][round % 3];
+            let intervals = [("pair", 2), ("8", 8), ("16", 16), ("32", 32), ("64", 64)];
+            let (mode, interval) = intervals[round % intervals.len()];
             cmd::run(&format!("net gro eth0 {mode}"));
-            let count = if round == 0 { 16 } else { 41 };
+            let count = match round {
+                0 => 16,
+                1 => 8, 2 => 17, 3 => 31, 4 => 41,
+                6 => 24, 7 => 32, 8 => 33,
+                _ => 41,
+            };
+            packets += count;
             let before = w.net.sent.len();
             let mut wanted = Vec::new();
             let mut ends = Vec::new();
@@ -903,6 +912,7 @@ fn gathered_windows(w: &mut World<Client>, dev: net::Nic, kib: usize) {
                 seq = seq.wrapping_add(size as u32);
                 if (i + 1) % interval == 0 || i + 1 == count { ends.push(seq); }
             }
+            largest = largest.max(wanted.len());
             if local && gather { locks += (total % part + wanted.len()).div_ceil(part); }
             total += wanted.len();
             w.pump();
@@ -923,7 +933,11 @@ fn gathered_windows(w: &mut World<Client>, dev: net::Nic, kib: usize) {
             assert_eq!(got, wanted);
         }
         let after = cmd::run("net gro eth0");
-        assert_eq!(counter(&after, "gro_write_locks=") - counter(&status, "gro_write_locks="), locks);
+        for (name, expected) in [("gro_runs=", 18 * (kib / 512)), ("gro_segments=", packets),
+                                 ("gro_bytes=", total), ("gro_acks=", replies.len()), ("gro_write_locks=", locks)] {
+            assert_eq!(counter(&after, name) - counter(&status, name), expected, "{name}");
+        }
+        assert_eq!(counter(&after, "gro_max="), largest);
         assert_eq!(counter(&after, "gather_bytes=") - counter(&status, "gather_bytes="),
                    if local && gather { total } else { 0 });
         assert!(replies[0].1 > replies[1].1);

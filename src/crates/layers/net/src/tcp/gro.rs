@@ -2,10 +2,35 @@
 //! each packet's checksum and found the live connection under its lock.
 //! No pending data or ACK timer survives this call.
 use super::*;
+use kcore::percpu::{ConstInit, LocalCounter, PerCpu};
 
 pub(crate) const MAX_FRAMES: usize = 64;
 const MAX_PAYLOAD: usize = u16::MAX as usize - IP_HDR_LEN - seg::HDR_LEN;
 const USAGE: &str = "usage: net gro <nic> [off|pair|8|16|32|64|flows=on|flows=off|view=on|view=off|recycle=on|recycle=off|gather=on|gather=off]";
+
+// A single interface may receive on four different cache domains.
+// Each completed run updates just one local line under the connection
+// lock. Only the shell needs the sum and maximum over all CPUs.
+#[repr(align(64))]
+struct RunStats {
+    runs: LocalCounter,
+    segments: LocalCounter,
+    bytes: LocalCounter,
+    acks: LocalCounter,
+    largest: LocalCounter,
+    gathered: LocalCounter,
+    write_locks: LocalCounter,
+    viewed: LocalCounter,
+}
+
+impl ConstInit for RunStats {
+    const INIT: Self = Self {
+        runs: LocalCounter::new(), segments: LocalCounter::new(),
+        bytes: LocalCounter::new(), acks: LocalCounter::new(),
+        largest: LocalCounter::new(), gathered: LocalCounter::new(),
+        write_locks: LocalCounter::new(), viewed: LocalCounter::new(),
+    };
+}
 
 pub(crate) struct Gro {
     pub(crate) recycle: crate::frame::recycle::Recycle,
@@ -13,28 +38,17 @@ pub(crate) struct Gro {
     flows: AtomicBool,
     view: AtomicBool,
     gather: AtomicBool,
-    gathered: AtomicU64,
-    write_locks: AtomicU64,
-    viewed: AtomicU64,
     mixed: AtomicU64,
-    runs: AtomicU64,
-    segments: AtomicU64,
-    bytes: AtomicU64,
-    acks: AtomicU64,
-    largest: AtomicUsize,
+    stats: PerCpu<RunStats>,
 }
 
 impl Gro {
     pub(crate) const fn new() -> Self {
         Self {
             recycle: crate::frame::recycle::Recycle::new(),
-            interval: AtomicUsize::new(0), runs: AtomicU64::new(0),
-            gather: AtomicBool::new(false), gathered: AtomicU64::new(0),
-            write_locks: AtomicU64::new(0),
-            view: AtomicBool::new(false), viewed: AtomicU64::new(0),
-            flows: AtomicBool::new(false), mixed: AtomicU64::new(0),
-            segments: AtomicU64::new(0), bytes: AtomicU64::new(0),
-            acks: AtomicU64::new(0), largest: AtomicUsize::new(0),
+            interval: AtomicUsize::new(0), gather: AtomicBool::new(false),
+            view: AtomicBool::new(false), flows: AtomicBool::new(false),
+            mixed: AtomicU64::new(0), stats: PerCpu::new(),
         }
     }
 
@@ -117,15 +131,19 @@ impl Gro {
             };
             self.interval.store(count, Ordering::Relaxed);
         }
+        let sum = |field: fn(&RunStats) -> &LocalCounter| {
+            self.stats.iter().fold(0usize, |total, stats| total.wrapping_add(field(stats).get()))
+        };
+        let largest = self.stats.iter().map(|s| s.largest.get()).max().unwrap_or(0);
         let _ = writeln!(out, "gro={} gro_runs={} gro_segments={} gro_bytes={} gro_acks={} gro_max={} gro_flows={} gro_mixed={} gro_view={} view_bytes={} view_live_global={}",
-            self.interval(), self.runs.load(Ordering::Relaxed), self.segments.load(Ordering::Relaxed),
-            self.bytes.load(Ordering::Relaxed), self.acks.load(Ordering::Relaxed),
-            self.largest.load(Ordering::Relaxed),
+            self.interval(), sum(|s| &s.runs), sum(|s| &s.segments),
+            sum(|s| &s.bytes), sum(|s| &s.acks),
+            largest,
             usize::from(self.flows.load(Ordering::Relaxed)), self.mixed.load(Ordering::Relaxed),
-            usize::from(self.views()), self.viewed.load(Ordering::Relaxed), crate::frame::RxView::live());
+            usize::from(self.views()), sum(|s| &s.viewed), crate::frame::RxView::live());
         let _ = writeln!(out, "gro_gather={} gather_bytes={} gro_write_locks={}",
-            usize::from(self.gather.load(Ordering::Relaxed)), self.gathered.load(Ordering::Relaxed),
-            self.write_locks.load(Ordering::Relaxed));
+            usize::from(self.gather.load(Ordering::Relaxed)), sum(|s| &s.gathered),
+            sum(|s| &s.write_locks));
         let (enabled, saved, reused, misses) = self.recycle.stats();
         let _ = writeln!(out, "gro_recycle={enabled} rx_saved={saved} rx_reused={reused} rx_fallback={misses}");
     }
@@ -178,7 +196,6 @@ impl Tcp {
         self.process_ack(inner, last_seq, seg::ack(first.segment), seg::window(first.segment),
                          now_ms(), false, &[]);
         let mut replies = FrameQueue::new();
-        let mut pending = 0;
         let view = gro.views();
         let mut viewed = 0;
         let parts = core::iter::once(first).chain(tail[..count - 1].iter().map(|p| p.expect("GRO prefix")));
@@ -195,8 +212,24 @@ impl Tcp {
             None
         };
         let mut locks = staged.unwrap_or(0);
-        for (i, packet) in parts.enumerate() {
-            if staged.is_none() {
+        if staged.is_some() {
+            // Validation proved contiguous sequence numbers, even across
+            // wrap. The next segment starts at the end of each ACK prefix.
+            // Avoid walking every payload again after the gathered write.
+            let mut end = interval;
+            let mut committed = 0;
+            while end < count {
+                let next = tail[end - 1].expect("checked GRO prefix");
+                let len = seg::seq(next.segment).wrapping_sub(inner.rcv_nxt) as usize;
+                self.ack_prefix(inner, len, &mut replies);
+                committed += len;
+                end += interval;
+            }
+            self.ack_prefix(inner, bytes - committed, &mut replies);
+        } else {
+            let mut pending = 0;
+            let mut end = interval.min(count);
+            for (i, packet) in parts.enumerate() {
                 if view && inner.recv_buf.hold(pending, packet) {
                     viewed += packet.payload.len();
                 } else {
@@ -204,27 +237,33 @@ impl Tcp {
                     assert_eq!(written, packet.payload.len());
                     locks += taken;
                 }
-            }
-            pending += packet.payload.len();
-            if (i + 1) % interval == 0 || i + 1 == count {
-                inner.recv_buf.commit(pending);
-                inner.rcv_nxt = inner.rcv_nxt.wrapping_add(pending as u32);
-                inner.rcv_wnd = inner.recv_buf.free() as u32;
-                pending = 0;
-                self.queue_segment(inner, seg::ACK_FLAG, &[], &[], None, &mut replies, false);
+                pending += packet.payload.len();
+                if i + 1 == end {
+                    self.ack_prefix(inner, pending, &mut replies);
+                    pending = 0;
+                    end = (end + interval).min(count);
+                }
             }
         }
         // Keep ACK order with respect to a concurrent reader or sender.
         let acks = replies.len();
         Self::submit_segments(inner, &mut replies);
-        if locks != 0 { gro.write_locks.fetch_add(locks as u64, Ordering::Relaxed); }
-        if staged.is_some() { gro.gathered.fetch_add(bytes as u64, Ordering::Relaxed); }
-        if viewed != 0 { gro.viewed.fetch_add(viewed as u64, Ordering::Relaxed); }
-        gro.runs.fetch_add(1, Ordering::Relaxed);
-        gro.segments.fetch_add(count as u64, Ordering::Relaxed);
-        gro.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-        gro.acks.fetch_add(acks as u64, Ordering::Relaxed);
-        gro.largest.fetch_max(bytes, Ordering::Relaxed);
+        let stats = gro.stats.here();
+        stats.write_locks.add(locks);
+        if staged.is_some() { stats.gathered.add(bytes); }
+        if viewed != 0 { stats.viewed.add(viewed); }
+        stats.runs.add(1);
+        stats.segments.add(count);
+        stats.bytes.add(bytes);
+        stats.acks.add(acks);
+        if bytes > stats.largest.get() { stats.largest.set(bytes); }
         count
+    }
+
+    fn ack_prefix(&'static self, inner: &mut Inner, len: usize, replies: &mut FrameQueue) {
+        inner.recv_buf.commit(len);
+        inner.rcv_nxt = inner.rcv_nxt.wrapping_add(len as u32);
+        inner.rcv_wnd = inner.recv_buf.free() as u32;
+        self.queue_segment(inner, seg::ACK_FLAG, &[], &[], None, replies, false);
     }
 }

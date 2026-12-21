@@ -192,6 +192,14 @@ receive ring. Gaps, duplicates, pending FINs, options, quick ACKs,
 recovery, invalid packets and per-packet tracing interrupt aggregation.
 No unacknowledged run is kept between harvests.
 
+When the entire run was copied into a local window, the first sequence
+number of the next prefix supplies the ACK boundary. The last prefix
+ends at the validated byte count. Each prefix still advances the ring
+and its advertised window separately. The receive CPUs update their
+own run counters. The shell sums them across CPUs and reports the
+largest individual run in `gro_max`. Take snapshots with traffic
+stopped for an exact comparison of several fields.
+
 Use `net gro eth1 pair` to preserve an ACK every two segments while
 submitting replies in one batch. The numeric modes are experiments for
 isolated links. Their larger intervals can delay congestion feedback and
