@@ -42,7 +42,8 @@ use crate::groups::{self, Kind};
 
 /// The most functions held at once, by every guest together -- a route slot
 /// each -- the other functions of their devices, blocked, among them.
-const MAX_PASSED: usize = 16;
+const MAX_PASSED: usize = crate::vms::MAX_VMS;
+const _: () = assert!(MAX_PASSED <= 256 && MAX_VECTORS <= 256); // Vector uses byte indices.
 
 /// Where each held function's interrupts go: its guest and what it wrote
 /// of its MSI or MSI-X. Static, as an interrupt's target has to be; a slot

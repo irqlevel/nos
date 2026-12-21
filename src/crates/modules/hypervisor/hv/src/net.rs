@@ -104,7 +104,10 @@ use netwire::{icmpv6, ipv6};
 use crate::dhcp;
 
 /// The most ports: a VM each.
-pub const MAX_PORTS: usize = 16;
+pub const MAX_PORTS: usize = 128;
+// The last octet names the port in both its IPv4 address and MAC.
+// Leave .255 for broadcast and at least one hv0 slot per active port.
+const _: () = assert!(PORT_BASE + MAX_PORTS <= 255 && MAX_PORTS <= BACKLOG);
 /// A port alone on the switch: its group (`Port::group`) is this and its
 /// number, apart from every network's, which are 1 to `MAX_PORTS`.
 const ALONE: u32 = 1 << 31;
@@ -981,7 +984,7 @@ pub struct Ports {
 /// task (`Switch::hand_in`) woken as one is put in (`Switch::on_answers`).
 /// A full ring drops, counted with what `hv0` would not take.
 struct ToHost {
-    frames: [[u8; ARP_FRAME]; TO_HOST],
+    frames: Vec<[u8; ARP_FRAME]>,
     head: usize,
     count: usize,
     /// What is woken as one is put in: called under this lock, interrupts
@@ -2533,6 +2536,11 @@ impl Switch {
     pub fn new() -> Result<Switch, String> {
         let vnic = Vnic::open(HOST_IF, HOST_MAC, HOST_IP, MASK)
             .ok_or_else(|| String::from("no hv0: the kernel's virtual NICs are all taken, or one is being made"))?;
+        // Allocate the whole reply ring once, off the boot task's stack.
+        // Producers run with interrupts off and only write existing slots.
+        let mut replies = Vec::new();
+        replies.try_reserve_exact(TO_HOST).map_err(|_| String::from("out of memory for switch replies"))?;
+        replies.resize(TO_HOST, [0; ARP_FRAME]);
         let mut ports = Vec::new();
         ports.try_reserve_exact(MAX_PORTS).map_err(|_| String::from("out of memory for the switch"))?;
         let bindings = Bindings::new().ok_or_else(|| String::from("out of memory for the switch"))?;
@@ -2581,7 +2589,7 @@ impl Switch {
             firewalls: IrqSpinLock::new(firewalls),
             arps: AtomicU64::new(0), echoes: AtomicU64::new(0),
             clusters: IrqSpinLock::new(Vec::new()),
-            answers: IrqSpinLock::new(ToHost { frames: [[0; ARP_FRAME]; TO_HOST], head: 0, count: 0, wake: None }),
+            answers: IrqSpinLock::new(ToHost { frames: replies, head: 0, count: 0, wake: None }),
             carrier: IrqSpinLock::new(None),
             served: IrqSpinLock::new(Vec::new()),
             served_drain: AtomicU64::new(0),

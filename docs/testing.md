@@ -2004,8 +2004,10 @@ input says: a guest refused only where no place exists, and for the reason
 that comes first; each vCPU on a CPU of its own the extension is on for,
 the first where `cpu=` said; and, its cores its own, none of them with
 another guest's CPU on it, every one of them but one filled before the next
-is taken, and its disks' task on a spare thread of its own cores, then on a
-core no guest has, then beside a vCPU of its own. Five mutants of the rule
+is taken. The disk worker prefers a spare thread of the guest's cores.
+Only guests spanning several cores try to obtain an extra core before
+sharing a vCPU's thread. Fixed cases fill all 128 SMT2 cores with
+two-vCPU guests with disks, and claim, exhaust and reuse 128 switch ports. Five mutants of the rule
 -- later cores not checked, one vCPU a core, the disks' task on a held core,
 `cpu=`'s core not checked, the disks' task elsewhere before a spare thread
 of its own -- each failed within two inputs. And what the guest is told of

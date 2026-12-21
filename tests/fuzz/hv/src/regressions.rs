@@ -197,7 +197,8 @@ fn halted_timer() {
 
 pub fn check(only: &[String]) {
     for (target, run) in [("pit", pit_clock as fn()), ("pm", pm_clock), ("lapic", apic_clock),
-                          ("vmstate", waiting_ap), ("hyperv", synic), ("platform", halted_timer)] {
+                          ("vmstate", waiting_ap), ("hyperv", synic), ("platform", halted_timer),
+                          ("place", crate::placemodel::dense_host), ("switch", crate::guestnet::full_switch)] {
         if only.is_empty() || only.iter().any(|t| t == target) {
             run();
         }

@@ -332,7 +332,9 @@ private:
     };
 
     static const size_t TABLE_ENTRIES = 512;
-    static const size_t MAX_DOMAINS = 64;
+    // One slot per potential guest. A unit's advertised DID limit
+    // and the reserved IDs still bound allocations on that unit.
+    static const size_t MAX_DOMAINS = 128;
     static const size_t MAX_DOMAIN_DEVICES = 8;
     /* The domain ids a unit hands out, of the 2^(4 + 2 ND) it has: 0 is
        kept by a unit in caching mode, 1 is the passed-through entries' */

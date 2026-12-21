@@ -143,6 +143,28 @@ fn allow_all(sw: &Switch) {
     sw.install(ALLOW_ALL, &rules).expect("a place for a firewall");
 }
 
+/// Fill the complete switch once, including indices past both 32 and 64.
+pub fn full_switch() {
+    network::reset();
+    let sw = Switch::new().unwrap();
+    allow_all(&sw);
+    assert_eq!(MAX_PORTS, 128);
+    let owners: Vec<_> = (0..MAX_PORTS).map(|_| Arc::new(Shared::default())).collect();
+    for (p, vm) in owners.iter().enumerate() {
+        assert_eq!(sw.claim(vm, None, ALLOW_ALL), Ok(p));
+        assert_eq!(switch::port_at(switch::port_ip(p)), Some(p));
+        assert_eq!(switch::port_mac(p)[5] as usize, p + 2);
+    }
+    assert!(sw.claim(&owners[0], None, ALLOW_ALL).is_err());
+    assert!(sw.claim_at(MAX_PORTS, &owners[0], None, ALLOW_ALL).is_err());
+    assert_eq!(switch::port_at(0x0a00_6482), None);
+    for p in [0, 15, 16, 63, 64, 95, 96, 127] {
+        sw.release(p);
+        assert_eq!(sw.claim(&owners[p], None, ALLOW_ALL), Ok(p));
+    }
+    for p in 0..MAX_PORTS { sw.release(p); }
+}
+
 /// A port's counts as the model keeps them: the flows its firewall holds
 /// and gave up for room are the `firewall` target's.
 fn counted(c: switch::PortCounts) -> switch::PortCounts {

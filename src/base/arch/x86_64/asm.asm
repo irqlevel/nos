@@ -626,7 +626,7 @@ RustInterruptSlot 7
 ; their table, which rust_ffi.cpp hands out by slot: RUST_MSIX_SLOTS of them,
 ; the count rust_ffi.cpp holds its own (hal/irq_stubs.h) to at the first
 ; registration.
-%define RUST_MSIX_SLOTS 64
+%define RUST_MSIX_SLOTS (0xEF - 0x40 + 1)
 %assign MsixSlot 0
 %rep RUST_MSIX_SLOTS
 rust_msix_stub%+MsixSlot:

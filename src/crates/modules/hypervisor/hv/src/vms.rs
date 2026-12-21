@@ -73,8 +73,9 @@ const START_USAGE: &str =
 /// its CPU for good.
 const RESTART_BURST: u32 = 5;
 const RESTART_WINDOW_NS: u64 = 60 * NS_PER_SEC;
-/// The most VMs at once: each is a task and at least 64 MiB of RAM.
-pub(crate) const MAX_VMS: usize = 16;
+/// Keep room for one primary port per guest, including disk-only
+/// guests that may be started with networking on their next boot.
+pub(crate) const MAX_VMS: usize = net::MAX_PORTS;
 /// The most input waiting for one guest.
 const INPUT_MAX: usize = 4096;
 /// What `hv console` shows unless asked for more.

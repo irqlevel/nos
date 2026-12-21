@@ -176,7 +176,9 @@ void IrqBalance::balance()
     /* What was done, said once the lock is down: the entries as they were
        applied. A table's address is only printed, never followed, so one
        removed meanwhile is no matter. */
-    Entry applied[MAX_ENTRIES];
+    // Only the first balance() call passes the locked check below.
+    // Keep its full snapshot off the boot stack.
+    static Entry applied[MAX_ENTRIES];
     ulong count = 0;
     {
         stdlib::AutoLock lock(lock_);

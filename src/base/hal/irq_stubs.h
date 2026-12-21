@@ -44,5 +44,5 @@ extern const unsigned long rust_msix_stub_count;
 
 /* How many Rust MSI-X slots there are (rust_ffi.cpp): a driver's interrupt
    each, a vector of a host function a guest holds each */
-static const unsigned long RUST_MSIX_SLOT_COUNT = 64;
+static const unsigned long RUST_MSIX_SLOT_COUNT = 176; // The full x86 device vector range.
 #endif

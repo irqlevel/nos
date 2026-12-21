@@ -815,8 +815,10 @@ def phase_v2(args, tmp):
                  ipct.wait_for(lambda: "(shut:" in sh.run("hv probe"), 20, 1), sh.run("hv probe"))
         run = ping(sh, "a", V2_B, secs=3)
         pt.check("and nothing reaches b any more", run is not None and run[1] == 0, run)
-        said = sh.run("dmesg 2000 hv:")
-        pt.check("the keeper says so in the log", "shut -- revoked by vnet" in said, said[-1500:])
+        # The keeper uses the hypervisor file log. Its writer drains asynchronously.
+        pt.check("the keeper records the revocation in hv.log",
+                 ipct.wait_for(lambda: "shut -- revoked by vnet" in sh.run("cat /logs/hv.log"), 20, 1),
+                 sh.run("cat /logs/hv.log")[-1500:])
 
         # -- a VM's port made with its folder and deleted with it --
         out = sh.run("hv create vx /no/bzImage net network=vnet:lan address=%s firewall=default" % V2_VM_AT)

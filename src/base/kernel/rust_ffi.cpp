@@ -2076,6 +2076,8 @@ struct RustMsixSlot
     kernel::Atomic in_flight; /* ISRs currently executing Handler */
 };
 
+static_assert(RUST_MSIX_SLOT_COUNT == kernel::MsixTable::MSIX_VECTOR_LIMIT -
+              kernel::MsixTable::MSIX_VECTOR_BASE + 1, "one Rust handler slot per device vector");
 static RustMsixSlot rust_msix_slots[RUST_MSIX_SLOT_COUNT];
 static kernel::RawRwSpinLock rust_msix_lock;
 

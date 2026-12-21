@@ -527,6 +527,21 @@ What the VMX backend does not do yet, and says so rather than pretends:
 
 ## What it does today
 
+The host can list **128 VMs** at once. A stopped guest still on the list
+holds its place until `hv stop` removes it. The switch has 128 ports
+numbered 0 through 127. Local ports use 10.0.100.2 through 10.0.100.129.
+Probes also take ports. Check `hv list`, `hv cores`, `numa` and the
+`vms_listed` and `vms_max` fields of `mgmt call vm host`.
+
+Size a deployment by physical cores, memory and I/O as well as slots.
+For example, on two 64-core sockets with SMT2, 48 two-vCPU guests per
+node use 96 physical cores in total under the default policy, leaving
+32 cores unassigned to guests. At 2 GiB per guest this consumes 192 GiB
+of huge pages if the pool can supply all of them. Use `node=N` to spread
+guests deliberately. The startup line reports whether the guest actually
+uses the huge pool and how much memory came from the requested node.
+Host tasks may run on guest CPUs too.
+
     hv                          what the machine has, and which CPUs it is on for
     hv info                     the whole of what the CPU said, a line a feature
     hv on [cpu|all]             turn the extension on
@@ -2301,7 +2316,7 @@ the host: its MSI-X where it has it, with its table and PBA in BARs given --
 the real table the host's to program (`kcore::msix::MsixTable`, reached through
 a mapping of its BAR from its start, so that the kernel does not size the BAR
 again while it decodes), a vector of the host's for each entry the guest is
-given, `MAX_VECTORS` (16) at most, each a slot of the kernel's 64
+given, `MAX_VECTORS` (16) at most, each a slot of the x86 kernel's 176
 (`RUST_MSIX_SLOT_COUNT`, their entry points generated in `asm.asm`) and an
 entry of its unit's interrupt table -- else its MSI
 (`kcore::msix::MsixTable::new_msi`). Once the guest's RAM is there, the
@@ -4126,7 +4141,7 @@ console_log = true
 | `node` | the NUMA node its CPUs are placed on and its memory taken from ([NUMA](numa.md)): a node the machine has, and `cpu` one of its CPUs | where its first CPU falls, its memory with it |
 | `disks` | its disks, `vda` first, `:ro` after one it only reads | none |
 | `net` | a NIC on the guests' switch | `false` |
-| `port` | its port of the switch, 0..15: its address `10.0.100.(port+2)` and its MAC the same at every start | at its first start, the lowest no other VM's vm.toml names and none running holds -- written in, as its `uuid` is |
+| `port` | its port of the switch, 0..127: its address `10.0.100.(port+2)` and its MAC the same at every start | at its first start, the lowest no other VM's vm.toml names and none running holds -- written in, as its `uuid` is |
 | `forward` | `"<nos's port>:<the guest's>"`s, relayed once it runs and taken away with it | none |
 | `restart` | booted again when it resets itself | `false` |
 | `protected` | stopped and deleted through the host API, and deleted by `hv delete`, only when told `force` | `false` |
@@ -5028,10 +5043,12 @@ where neither has room alone. The first where `cpu=` says, or on the free
 core with the most threads -- CPU 0's last, where the boot CPU's own work
 runs, and the higher threads of a core first, CPU 0 the last of all -- then
 the threads left on it, then on cores sharing its last-level cache, the
-faster kind first. Its disks' task goes on a spare thread of its own cores,
-then on a core no guest has, of the slower kind where its cache has one --
-the task waits on the disk, and a fast core is a guest's; it then holds that
-core as well -- then beside a vCPU of its own. A guest
+faster kind first. The disk worker prefers a spare thread of the guest's
+cores. For a guest on one physical core with no spare thread it shares the
+last vCPU's thread. This keeps another core available for another guest,
+at the cost of competing for CPU time during heavy I/O. For a guest spanning
+several cores the worker can take another free core, preferring the same
+cache and slower cores there, before falling back to the last vCPU. A guest
 that would need a core another has -- `cpu=` on one, or more CPUs than the
 free cores have threads -- is refused, saying so. The place and the hold on
 it are taken under one lock (`modules/hypervisor/hv/src/cores.rs`), so two guests

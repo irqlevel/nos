@@ -382,13 +382,17 @@ fn best_core(topo: &Topology, free: CpuSet, chosen: CpuSet, home: Option<u32>) -
 
 /// Where a guest whose vCPUs have the cores `chosen` serves its disks: on a
 /// thread of those cores no vCPU of its is on, where there is one online;
-/// then on a core no guest has, sharing its cache where one does, of the
+/// for a guest on one core keep the worker on that core even if this
+/// means sharing the last vCPU. Otherwise a two-thread guest would
+/// reserve a second entire core just to wait for I/O. For larger guests
+/// prefer a core no guest has, sharing its cache where one does, of the
 /// slower kind where there is one -- the task waits on the disk, and a fast
 /// core is a guest's -- which the guest then holds as well; then on its own
 /// last vCPU's CPU, sharing time with it rather than a core with another
 /// guest. CPU 0 last at each.
 fn own_disk(topo: &Topology, online: CpuSet, held: CpuSet, chosen: CpuSet, vcpus: &[u32], home: Option<u32>) -> u32 {
     let mine = vcpus.iter().fold(CpuSet::EMPTY, |m, &cpu| m | bit(cpu));
+    let single_core = chosen.count_ones() == 1;
     let mut best: Option<(u32, (bool, bool, bool, bool, u32))> = None;
     for cpu in 0..MAX_CPUS as u32 {
         if (online & bit(cpu)).is_empty() || !(mine & bit(cpu)).is_empty() {
@@ -396,7 +400,7 @@ fn own_disk(topo: &Topology, online: CpuSet, held: CpuSet, chosen: CpuSet, vcpus
         }
         let core = topo.core(cpu);
         let own_core = !(chosen & bit(core)).is_empty();
-        if !own_core && !(held & bit(core)).is_empty() {
+        if !own_core && (single_core || !(held & bit(core)).is_empty()) {
             continue;
         }
         let key = (own_core, home.map_or(true, |h| topo.llc(cpu) == h), topo.slow(cpu), cpu != 0, cpu);

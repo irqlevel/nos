@@ -3,7 +3,8 @@
 //! no core with CPUs of two guests on it -- vCPUs or the task that serves a
 //! guest's disks -- a guest's vCPUs filling the threads of its cores before
 //! another is taken, its disks' task on a spare thread of its own cores
-//! where there is one, then on a core no guest has, then on a vCPU's CPU of
+//! where there is one, otherwise on a free core only for a multi-core
+//! guest, falling back to a vCPU's CPU of
 //! its own; under either rule each vCPU on a CPU of its own the extension is
 //! on for, the first where it was asked to be; and a guest refused only
 //! where it has no place, for the reason that comes first. On a hybrid
@@ -41,6 +42,26 @@ fn cores_of(topo: &Topology, cpus: CpuSet) -> CpuSet {
 /// The CPUs of `mask` on any of `cores`.
 fn on_cores(topo: &Topology, mask: CpuSet, cores: CpuSet) -> CpuSet {
     (0..CPUS).filter(|&c| !(mask & bit(c)).is_empty() && !(cores & bit(topo.core(c))).is_empty()).fold(CpuSet::EMPTY, |m, c| m | bit(c))
+}
+
+/// Two threads per physical core, with the second thread in the upper
+/// half of the CPU table. A disk worker must not halve the VM capacity.
+pub fn dense_host() {
+    assert_eq!(CPUS, 256);
+    let ids = core::array::from_fn(|i| ((i % 128) * 2 + i / 128) as u32);
+    let topo = Topology::from_ids(1, 4, &ids);
+    let all = (0..CPUS).fold(CpuSet::EMPTY, |set, cpu| set | bit(cpu));
+    let mut taken = Taken::none();
+    for count in 1..=128 {
+        let p = place::place(&topo, Cores::Own, all, all, &taken, None, 2, true).unwrap();
+        assert_eq!(p.vcpus.len(), 2);
+        assert_eq!(p.vcpus[0].abs_diff(p.vcpus[1]), 128);
+        assert!(p.vcpus.contains(&p.disk));
+        taken.cpus |= bit(p.vcpus[0]) | bit(p.vcpus[1]) | bit(p.disk);
+        assert_eq!(taken.cpus.count_ones(), count * 2);
+    }
+    assert_eq!(place::place(&topo, Cores::Own, all, all, &taken, None, 2, true),
+               Err(Refused::NoCores { asked: 2, room: 0 }));
 }
 
 pub fn place_target(r: &mut Input) {
@@ -228,6 +249,10 @@ fn check(topo: &Topology, own: bool, enabled: CpuSet, online: CpuSet, taken_by: 
         invariant!(!(spare & bit(p.disk)).is_empty(), "the disks' task on cpu {} with a thread of its own cores spare ({:#x})",
                    p.disk, spare);
         placed("place: disks on a spare thread of its own");
+    } else if p.vcpus.iter().all(|&cpu| topo.core(cpu) == topo.core(p.vcpus[0])) {
+        invariant!(Some(&p.disk) == p.vcpus.last(),
+                   "one-core guest {:?} reserved another CPU {} for disk work", p.vcpus, p.disk);
+        placed("place: disks beside a vCPU of its own");
     } else if !(elsewhere).is_empty() {
         invariant!(!(elsewhere & bit(p.disk)).is_empty(), "the disks' task on cpu {}, with no thread of its own cores spare \
                                                   and a core no guest has ({:#x})", p.disk, elsewhere);

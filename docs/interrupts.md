@@ -124,6 +124,13 @@ early in `main2`.
 
 ## MSI-X
 
+On x86 the Rust callback table and assembly entry points cover the full
+device-vector range 0x40 through 0xEF (176 slots). All drivers and
+passed-through functions draw on the same vector pool. The IRQ balancer
+has 256 records, enough for that range and legacy lines together.
+An emulated virtio queue uses the guest's own MSI-X table. Its virtual
+vector consumes no extra slot in the host's IDT.
+
 `drivers/msix.h` is one class with two backends: `drivers/msix.cpp` for x86
 (a LAPIC-addressed message) and `arch/arm64/msix_its.cpp` for arm64 (a
 message the ITS translates). On arm64, PCI setup assigns a 64-bit BAR

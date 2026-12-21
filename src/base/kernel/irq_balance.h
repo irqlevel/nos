@@ -75,7 +75,8 @@ private:
     void apply_lock_held(Entry& entry);
     static void trace_entry(const Entry& entry);
 
-    static const ulong MAX_ENTRIES = 64;
+    // A record for every possible x86 vector, including legacy lines.
+    static const ulong MAX_ENTRIES = 256;
 
     Entry entries_[MAX_ENTRIES];
     ulong entry_count_;
