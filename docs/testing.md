@@ -1538,6 +1538,21 @@ The raw `oneway` mode of tlsbench times concurrent transfers using the
 sender's clock through receiver confirmation. The network test checks
 an invalid confirmation and the IPC test exercises two NOS endpoints.
 
+For sustained tests use `tlsbench raw oneway` without `pattern`.
+This mode accepts up to 131072 MiB per connection. Other modes keep
+the 1024 MiB limit. Above 1024 MiB, each worker records a local
+monotonic timestamp in nanoseconds every 256 MiB and prints its
+`marks` lines after confirmation. Compare times on the same host only.
+
+During a transfer, run `tlsbench meter=20000` on each host in a
+second shell. Each host reports its start and end times, nanoseconds
+of task runtime by class, and the idle time on each logical CPU in
+order. Divide each class by elapsed nanoseconds for the equivalent
+number of busy CPUs. Only tasks present in both snapshots count.
+Compare the sum to total CPU time less idle time. The command rejects
+a full 1024-entry table or missing idle tasks. Take a separate sample
+at idle and allow for other services running during the measurement.
+
 The [firmware layouts](https://github.com/torvalds/linux/blob/master/include/linux/mlx5/mlx5_ifc.h)
 and [counter group IDs](https://github.com/torvalds/linux/blob/master/include/linux/mlx5/device.h)
 give the field positions used for these queries. Compare the

@@ -13,6 +13,8 @@ use zeroize::Zeroizing;
 
 const USAGE: &str = "tlsbench [mb=16] [raw [oneway [pattern] [streams=N] [start_ms=N]]] listen|connect=IP [id=/etc/ipc/tls/identity.pem] \
                      [peer=64hex] [nic=eth3] [port=39241] [rto=20] [cpu=auto|any|caller|N]";
+const LONG_MB: u64 = 128 * 1024;
+const STEP: u64 = 256 * MB;
 const DEFAULT_IDENTITY: &str = "/etc/ipc/tls/identity.pem";
 const DEFAULT_PORT: u16 = 39241;
 const DEFAULT_RTO_MS: u32 = 20;
@@ -202,7 +204,24 @@ fn send_pattern(stream: &mut NetStream, total: u64) -> bool {
     true
 }
 
-fn receive_all(stream: &mut NetStream, total: u64, pattern: bool) -> Result<(), String> {
+// Timestamps stay in the worker until after the final confirmation.
+struct Marks(alloc::vec::Vec<u64>);
+
+impl Marks {
+    fn new(total: u64) -> Result<Self, String> {
+        let mut times = alloc::vec::Vec::new();
+        if total > MAX_MB * MB {
+            times.try_reserve_exact((total / STEP) as usize).map_err(|_| "no room for timestamps")?;
+        }
+        Ok(Self(times))
+    }
+
+    fn observe(&mut self, n: u64) {
+        if self.0.capacity() != 0 && n / STEP > self.0.len() as u64 { self.0.push(boot_time_ns()); }
+    }
+}
+
+fn receive_all(stream: &mut NetStream, total: u64, pattern: bool, marks: &mut Marks) -> Result<(), String> {
     let mut buf = vec![0u8; CHUNK];
     let mut got = 0u64;
     while got < total {
@@ -227,6 +246,7 @@ fn receive_all(stream: &mut NetStream, total: u64, pattern: bool) -> Result<(), 
                     return Err(String::from("the received bytes differ"));
                 }
                 got += n as u64;
+                marks.observe(got);
             }
             other => return Err(alloc::format!("reading ended {:?} at {} of {} bytes", other, got, total)),
         }
@@ -253,6 +273,7 @@ struct Transfer {
 }
 
 struct Sample {
+    marks: Marks,
     rx_start: u64,
     rx_done: u64,
     tx_start: u64,
@@ -276,10 +297,11 @@ fn transfer(job: Transfer) -> Result<Sample, String> {
         (Side::Listen, Some((id, peer))) => server_session(&id, peer, tcp)?,
         (Side::Connect(ip), Some((id, peer))) => client_session(&id, peer, tcp, ip)?,
     };
+    let mut marks = Marks::new(total)?;
     let (rx_start, rx_done, tx_start, tx_done);
     if matches!(side, Side::Listen) {
         rx_start = boot_time_ns();
-        receive_all(&mut stream, total, pattern)?;
+        receive_all(&mut stream, total, pattern, &mut marks)?;
         rx_done = boot_time_ns();
         tx_start = boot_time_ns();
         if oneway {
@@ -294,7 +316,9 @@ fn transfer(job: Transfer) -> Result<Sample, String> {
         tx_done = boot_time_ns();
     } else {
         tx_start = boot_time_ns();
-        let sent = if pattern { send_pattern(&mut stream, total) } else { send_all(&mut stream, total) };
+        let sent = if pattern { send_pattern(&mut stream, total) }
+            else if oneway && total > MAX_MB * MB { super::send_observed(&mut stream, total, |n| marks.observe(n)) }
+            else { send_all(&mut stream, total) };
         if !sent {
             return Err(String::from("the client's sending failed"));
         }
@@ -306,14 +330,14 @@ fn transfer(job: Transfer) -> Result<Sample, String> {
                 return Err(String::from("missing transfer confirmation"));
             }
         } else {
-            receive_all(&mut stream, total, pattern)?;
+            receive_all(&mut stream, total, pattern, &mut marks)?;
         }
         rx_done = boot_time_ns();
     }
     let app_end = cpu::id();
     let rx_end = stream.tcp().rx_cpu();
     stream.close();
-    Ok(Sample { rx_start, rx_done, tx_start, tx_done, app_cpu, app_end, rx_end })
+    Ok(Sample { marks, rx_start, rx_done, tx_start, tx_done, app_cpu, app_end, rx_end })
 }
 
 // Keep the command output on its caller. The worker owns both the
@@ -352,6 +376,11 @@ fn launch(job: Transfer, placement: Placement, source: Option<u32>) -> Result<Ru
 }
 
 fn print_sample(out: &mut Output, source: Option<u32>, s: &Sample) {
+    for times in s.marks.0.chunks(16) {
+        let _ = write!(out, "marks");
+        for stamp in times { let _ = write!(out, " {stamp}"); }
+        let _ = writeln!(out);
+    }
     let _ = writeln!(out, "tcp sample rx_start_ns={} rx_done_ns={} tx_start_ns={} tx_done_ns={}",
         s.rx_start, s.rx_done, s.tx_start, s.tx_done);
     let _ = writeln!(out, "rx_cpu={} rx_end={} app_cpu={} app_end={}",
@@ -462,7 +491,7 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
         } else if word == "raw" {
             raw = true;
         } else if let Some(text) = word.strip_prefix("mb=") {
-            mb = text.parse().ok().filter(|mb| (1..=MAX_MB).contains(mb)).ok_or("mb is 1 to 1024")?;
+            mb = text.parse().ok().filter(|mb| (1..=LONG_MB).contains(mb)).ok_or("mb is 1 to 131072")?;
         } else if let Some(text) = word.strip_prefix("id=") {
             identity_path = Some(String::from(text));
         } else if let Some(text) = word.strip_prefix("peer=") {
@@ -485,6 +514,9 @@ pub fn run(args: &str, out: &mut Output) -> Result<(), String> {
     let streams = streams.unwrap_or(1);
     if streams > 1 && (!raw || !oneway || matches!(placement, Placement::Caller)) {
         return Err(String::from("parallel streams require raw oneway and worker CPUs"));
+    }
+    if mb > MAX_MB && (!raw || !oneway || pattern) {
+        return Err(String::from("large transfers require plain raw oneway"));
     }
     if pattern && !oneway { return Err(String::from("pattern requires raw oneway")); }
     if oneway && !raw { return Err(String::from("oneway requires raw TCP")); }

@@ -64,6 +64,7 @@ suppressed while the shell is active (it still lands in `dmesg`).
 | `net tx <nic> unlock=off`, `unlock=move` or `unlock=early` | Admit application TCP batches normally (default), move them to an empty lane, or also release TCP before driver flush. |
 | `net tx <nic> limit=8`, `limit=16` or `limit=32` | Maximum frames in a TCP application send batch. The default is 32. |
 | `net tx <nic> balance=on` or `balance=off` | Assign new TCP connections round-robin when TX spreading is active. `bindings` counts assignments since boot. Off by default. |
+| `tlsbench meter=MS` | Sample task runtime by class and per-CPU idle time over 100 to 30000 ms. Run in a second shell during a transfer. |
 | `tlsbench raw oneway streams=N listen` or `connect=IP` | With `tlsbench.ko` loaded, run 1 to 8 TCP connections to one port. Use the same stream count, `mb=` per connection and `pattern` setting on each end. Parallel runs need workers (`cpu=auto` by default). |
 | `net tcp <nic>` | Per-device cumulative ACK, grouping and checksum counters. `tcpstat` retains its global `rxerr` count. |
 | `net tcp <nic> window=512`, `window=1024` or `window=2048` | Requested KiB per direction of new bulk buffers on this device. The default is 512. Larger rings combine existing node-local entries. |

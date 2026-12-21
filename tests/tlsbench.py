@@ -100,7 +100,9 @@ def network(args, accel):
         sock.listen(2)
         port = sock.getsockname()[1]
         run = f"tlsbench raw connect=10.0.2.2 nic=eth0 port={port} mb=1"
-        rc = ["insmod /tlsbench.ko", run + " cpu=invalid", "tcpstat tx=on"]
+        rc = ["insmod /tlsbench.ko", "tlsbench meter=99", "tlsbench meter=30001", "tlsbench meter=200",
+              "tlsbench raw listen mb=1025", "tlsbench raw oneway pattern listen mb=1025",
+              "tlsbench raw oneway listen mb=131073", run + " cpu=invalid", "tcpstat tx=on"]
         rc += [run if m == "auto" else f"{run} cpu={m}" for m in modes]
         rc += [run + " oneway start_ms=18446744073709551615", run + " oneway start_ms=1", run + " oneway"]
         rc += ["net tx eth0 wait=on", "net tx eth0 unlock=early", "net tx eth0 limit=8",
@@ -153,7 +155,17 @@ def network(args, accel):
                 text = f.read()
             if "wait=1 capacity=256" not in text or "wait=0 capacity=256" not in text:
                 raise RuntimeError("TX queue wait controls missing")
-            print("PASS: TX wait controls and 1 MiB offset-dependent pattern")
+            if (text.count("meter is 100 to 30000 ms") != 2 or
+                    text.count("large transfers require plain raw oneway") != 2 or
+                    "mb is 1 to 131072" not in text):
+                raise RuntimeError("missing meter or transfer bounds")
+            sample = re.search(rf"meter start=(\d+) end=(\d+) cpus={args.cpus} tasks=\d+ workers=0", text)
+            if not sample or int(sample[2]) <= int(sample[1]):
+                raise RuntimeError("CPU snapshot unavailable")
+            idle = re.findall(r"^idle ([\d ]+)\r?$", text, re.M)
+            if len(" ".join(idle).split()) != args.cpus:
+                raise RuntimeError("missing per-CPU idle times")
+            print("PASS: meter at idle, TX wait controls and 1 MiB offset-dependent pattern")
             if (text.count("client confirmed 1 MB one way") != 2 or "missing transfer confirmation" not in text
                     or "start_ms exceeds" not in text):
                 raise RuntimeError("one-way confirmation or start time checks failed")

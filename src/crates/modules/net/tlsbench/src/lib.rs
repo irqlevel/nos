@@ -47,9 +47,10 @@ use kcore::sync::{Event, Mutex};
 use kcore::time::{boot_time_ns, Duration};
 use tls::pinned::{Client, Fingerprint, Flush, Read, Recv, Server, Socket, Suite, HANDSHAKE_MS};
 
+mod meter;
 mod network;
 
-const HELP: &str = "tlsbench [mb=N] [suite=S] | [raw [oneway [streams=N]]] listen|connect=IP [peer=FP] [nic=X]";
+const HELP: &str = "tlsbench meter=MS | [mb=N] [suite=S] | [raw [oneway [streams=N]]] listen|connect=IP [nic=X]";
 const _: () = assert!(HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it short");
 
 const MB: u64 = 1 << 20;
@@ -214,6 +215,10 @@ impl<S: Socket, E: tls::pinned::End> BenchWrite for tls::pinned::Session<S, E> {
 
 /// `total` bytes through the session `s`, a chunk at a time, all of it out.
 fn send_all<W: BenchWrite>(s: &mut W, total: u64) -> bool {
+    send_observed(s, total, |_| {})
+}
+
+fn send_observed<W: BenchWrite>(s: &mut W, total: u64, mut observe: impl FnMut(u64)) -> bool {
     let chunk = [0x5Au8; CHUNK];
     let mut sent = 0u64;
     while sent < total {
@@ -224,6 +229,7 @@ fn send_all<W: BenchWrite>(s: &mut W, total: u64) -> bool {
             }
         }
         sent += n as u64;
+        observe(sent);
     }
     s.flush_chunk(WAIT_MS) == Flush::Done
 }
@@ -269,7 +275,8 @@ fn ids() -> Result<Ids, String> {
 
 /// MB/s of `bytes` in `ns`, as tenths.
 fn rate(bytes: u64, ns: u64) -> (u64, u64) {
-    let tenths = bytes.saturating_mul(10).saturating_mul(NS_PER_SEC) / ns.max(1) / MB;
+    let tenths = (u128::from(bytes) * 10 * u128::from(NS_PER_SEC)
+        / u128::from(ns.max(1)) / u128::from(MB)) as u64;
     (tenths / 10, tenths % 10)
 }
 
@@ -385,6 +392,9 @@ fn aead_alone(mb: u64, size: usize, aad: &[u8], what: &str, out: &mut Output) ->
 }
 
 fn run(args: &str, out: &mut Output) -> Result<(), String> {
+    if let Some(value) = args.trim().strip_prefix("meter=") {
+        return meter::run(value, out);
+    }
     if args.split_whitespace().any(|word| word == "listen" || word.starts_with("connect=")) {
         return network::run(args, out);
     }
