@@ -65,8 +65,9 @@ and interrupt remapping, and the device's function on the guest's bus.
 Windows Server and desktop Windows, the platform and devices they need.
 [review-2026-11-open.md](review-2026-11-open.md) is what the review of
 2026-11-12 -- the Rust ffi, base and hypervisor -- left open.
-[many-cpus.md](many-cpus.md) is nos past 64 CPUs, planned and not started:
-a set of CPUs wider than a word, and x2APIC for APIC ids past 254.
+[many-cpus.md](many-cpus.md) covers dense numbering and x2APIC on
+256 logical CPUs. [mlx5.md](mlx5.md) records the 25 Gbit/s TCP runs
+on two such hosts and the next steps for tracing late ACKs.
 
 ### Reordering history
 

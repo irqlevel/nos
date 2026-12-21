@@ -665,5 +665,22 @@ and netconsole reached the collector. SSH served the shell and SFTP
 copied 4 MiB and 96 MiB test files to the NVMe root and back byte for
 byte. Both packet counts crossed 65535 during the larger transfer.
 The receive and transmit queues reported no overflows.
-The second port had no IP address. This was a connectivity test with
-one polled queue pair per port. Throughput at 25 Gbit/s is unmeasured.
+The second port was unused during this first connectivity test with
+one polled queue pair per port.
+
+### TCP over the private 25 Gbit/s link
+
+Two Y4N hosts then exchanged traffic over their second ports. Each booted
+with 256 logical CPUs and a 400 GiB huge-page pool. Four TCP connections
+shared four RX and four TX queues on each port. Each receiver verified the
+payload and confirmed it to the sender. The 25 Gbit/s line rate includes
+framing and headers. The figures below count application data only.
+
+On 21 December 2026 the median of four transfers of 96 GiB each, two per
+direction, reached 23.63 Gbit/s with grouped copies and 23.64 Gbit/s with
+[receive views](numa.md#tcp-receive-coalescing). Views saved about 4.5%
+of CPU time per GiB across both machines, but increased tail loss probes
+from 18 to 477 per 384 GiB. A separate 512 GiB transfer with views took
+185.983 s at 23.65 Gbit/s. Neither test interface reported TCP timeouts
+or hardware discards. See the [run log and follow-up experiments](https://github.com/irqlevel/nos/blob/master/plans/mlx5.md)
+for the optional settings, measurement windows and ACK timings.

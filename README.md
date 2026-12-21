@@ -7,10 +7,10 @@ Tested primarily in QEMU/KVM environments, including Google Cloud and Yandex Clo
 #### Highlights
 
 - **Two architectures** — x86-64 (Multiboot2/GRUB, BIOS and UEFI) and arm64 (QEMU `virt`, Linux `Image` protocol) behind a HAL layer; both stay green in CI
-- **SMP** — up to 64 CPUs, preemptive multitasking with per-CPU queues and load balancing, per-CPU tick, TLB shootdown via IPI
-- **Memory** — 4-level paging, all of the machine's RAM up to 512 GiB, page and pool allocators, W^X kernel image
+- **SMP** — up to 256 logical CPUs on x86-64, preemptive multitasking with per-CPU queues and load balancing, per-CPU tick, TLB shootdown via IPI
+- **Memory** — 4-level paging, up to 2 TiB of host RAM, page and pool allocators, W^X kernel image
 - **Interrupts** — IDT/IOAPIC/LAPIC and MSI-X on x86-64, GICv3 with ITS-delivered LPIs on arm64, IRQ balancing across CPUs
-- **Drivers** — virtio blk/net/scsi/rng (virtio-pci and virtio-mmio), **NVMe in Rust**, Realtek RTL8168/RTL8125 and Intel I210 NICs in Rust, xHCI USB keyboard, 8042, serial, VGA text and pixel framebuffer consoles
+- **Drivers** — virtio blk/net/scsi/rng (virtio-pci and virtio-mmio), **NVMe in Rust**, Realtek RTL8168/RTL8125, Intel I210 and Mellanox ConnectX-6 Lx NICs in Rust, xHCI USB keyboard, 8042, serial, VGA text and pixel framebuffer consoles
 - **Networking** — ARP, IPv4, ICMP, DHCP, DNS, UDP, TCP, an HTTP client, a [UDP remote shell](docs/udp-shell.md) and a [netconsole](docs/netconsole.md) that ships the kernel log over UDP
 - **Storage** — async interrupt-driven block layer, MBR and GPT partitions, VFS with ext4 and ext2 on disk, ramfs and procfs
 - **Observability** — dmesg ring buffer, symbolized stack traces, a sampling profiler on the PMU, `top`, stack high-water marks, a lock watchdog
