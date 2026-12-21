@@ -229,8 +229,9 @@ impl Tcp {
         } else {
             let mut pending = 0;
             let mut end = interval.min(count);
+            let mut credits = if view { inner.recv_buf.view_credits(count) } else { Default::default() };
             for (i, packet) in parts.enumerate() {
-                if view && inner.recv_buf.hold(pending, packet) {
+                if view && inner.recv_buf.hold(pending, packet, &mut credits) {
                     viewed += packet.payload.len();
                 } else {
                     let (written, taken) = inner.recv_buf.put_counted(pending, packet.payload);

@@ -755,6 +755,10 @@ fn gro_groups(w: &mut World<Client>, dev: net::Nic) {
     // A gathered suffix between two frame-backed ranges must not
     // disturb the unread tail of the first frame.
     assert!(cmd::run("net gro eth0 gather=on").contains("gro_gather=1"));
+    let counter = |status: &str, name: &str| -> u64 {
+        status.split_whitespace().find_map(|s| s.strip_prefix(name)).unwrap().parse().unwrap()
+    };
+    let before_views = counter(&status, "view_bytes=");
     for enabled in [false, true] {
         if enabled { cmd::run("net gro eth0 view=on"); }
         for data in [b"left", b"tail"] {
@@ -766,7 +770,18 @@ fn gro_groups(w: &mut World<Client>, dev: net::Nic) {
     }
     let saved = cmd::run("net gro eth0 gather=off");
     assert!(saved.contains("gather_bytes=8 "), "{saved}");
-    for bytes in expected[93..].chunks(313) { read(bytes); }
+    // Only one credit was free for the last two-frame run. The first
+    // packet uses it and the second must fall back to a normal copy.
+    assert_eq!(counter(&saved, "view_live_global="), 64);
+    assert_eq!(counter(&saved, "view_bytes=") - before_views, 4);
+    // One partial frame and ten whole frames fit. The trailing byte
+    // belongs to the next view and cannot release it yet.
+    let stop = 12 * 83 + 1;
+    let mut group = vec![0; stop - 93];
+    assert_eq!(TCP.recv(conn, &mut group, 1), group.len() as isize);
+    assert_eq!(group, &expected[93..stop]);
+    assert_eq!(counter(&cmd::run("net gro eth0"), "view_live_global="), 53);
+    for bytes in expected[stop..].chunks(313) { read(bytes); }
     assert!(cmd::run("net gro eth0").contains("view_live_global=0"));
 
     // A changed window and a checksum failure each end a run. Reuse

@@ -246,8 +246,14 @@ unsafe impl Sync for Frame {}
 /// Only the recycle queue can recover a writable frame, after
 /// checking the frozen reference is unique.
 pub(crate) struct FrozenRx(Frame, Option<&'static recycle::Lane>);
-struct ViewTicket;
-pub(crate) struct RxView(FrozenRx, ViewTicket);
+
+pub(crate) struct RxView(Option<FrozenRx>);
+
+/// Credits owned by a GRO run or by a reader returning a batch. Each
+/// live view owns one credit between those two transfers. No charge is
+/// lost when a connection closes or a run cannot use its full grant.
+#[derive(Default)]
+pub(crate) struct ViewCredits(usize);
 
 static RX_VIEWS: AtomicUsize = AtomicUsize::new(0);
 
@@ -278,30 +284,54 @@ impl TxPayload {
 impl FrozenRx {
     pub(crate) fn bytes(&self) -> &[u8] { self.0.bytes() }
     pub(crate) fn tcp_verified(&self) -> bool { self.0.tcp_verified() }
+}
 
-    pub(crate) fn hold(&self) -> Option<RxView> {
-        let header = self.0.header();
-        if !header.pooled { return None; }
-        // Count even references moved to a reader that left the TCP
-        // lock. A stalled application cannot pin the entire frame pool.
+impl ViewCredits {
+    pub(crate) fn reserve(wanted: usize) -> Self {
+        if wanted == 0 { return Self(0); }
         let limit = POOL.frame_count.load(Ordering::Acquire) / 8;
-        RX_VIEWS.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
-            |n| (n < limit).then_some(n + 1)).ok()?;
+        let old = RX_VIEWS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < limit).then(|| n + wanted.min(limit - n))
+        });
+        Self(old.map_or(0, |n| wanted.min(limit - n)))
+    }
+
+    pub(crate) fn hold(&mut self, frame: &FrozenRx) -> Option<RxView> {
+        if self.0 == 0 { return None; }
+        let header = frame.0.header();
+        if !header.pooled { return None; }
+        self.0 -= 1;
         header.refcount.fetch_add(1, Ordering::Relaxed);
-        Some(RxView(FrozenRx(Frame(self.0.0), self.1), ViewTicket))
+        Some(RxView(Some(FrozenRx(Frame(frame.0.0), frame.1))))
+    }
+}
+
+impl Drop for ViewCredits {
+    fn drop(&mut self) {
+        if self.0 != 0 { RX_VIEWS.fetch_sub(self.0, Ordering::Relaxed); }
     }
 }
 
 impl RxView {
-    pub(crate) fn lane(&self) -> Option<&'static recycle::Lane> { self.0.1 }
-    pub(crate) fn finish(self) -> FrozenRx { self.0 }
-    pub(crate) fn bytes(&self) -> &[u8] { self.0.bytes() }
+    fn frame(&self) -> &FrozenRx { self.0.as_ref().expect("live RX view") }
+
+    pub(crate) fn lane(&self) -> Option<&'static recycle::Lane> { self.frame().1 }
+    pub(crate) fn bytes(&self) -> &[u8] { self.frame().bytes() }
     pub(crate) fn live() -> usize { RX_VIEWS.load(Ordering::Relaxed) }
+
+    /// Take the frame and move its charge to the batch. A partial read
+    /// leaves the view in the connection, still charged.
+    pub(crate) fn finish(mut self, returned: &mut ViewCredits) -> FrozenRx {
+        let frame = self.0.take().expect("live RX view");
+        returned.0 += 1;
+        frame
+    }
 }
 
-impl Drop for ViewTicket {
+impl Drop for RxView {
     fn drop(&mut self) {
-        RX_VIEWS.fetch_sub(1, Ordering::Relaxed);
+        // Abort and connection teardown have no reader to take the frame.
+        if self.0.is_some() { RX_VIEWS.fetch_sub(1, Ordering::Relaxed); }
     }
 }
 

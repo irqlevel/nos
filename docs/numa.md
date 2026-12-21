@@ -229,8 +229,13 @@ short final fragment is copied under that lock. The cap for the whole
 machine is one eighth of the frame pool. At either limit, on allocation
 failure or for unpooled frames, TCP copies into the window as usual.
 `view_bytes` counts bytes that skipped the first copy on this NIC.
-`view_live_global` counts held references across all NICs, including
-those in active reads. `view=off` stops taking new references and leaves
+`view_live_global` counts credits across all NICs, including those
+in active reads. Each coalesced run reserves up to the number of free
+slots needed and returns unused credits before dropping its connection
+lock. A short grant allows the first packets to use views and leaves
+the rest to ordinary copies. A reader returns the credits for whole
+frames together after the copy. A partial frame keeps its credit.
+An idle snapshot therefore shows exactly the outstanding views. `view=off` stops taking new references and leaves
 outstanding reads intact. This switch starts disabled.
 
 `net gro eth1 gather=on` groups the copies in each verified GRO run
