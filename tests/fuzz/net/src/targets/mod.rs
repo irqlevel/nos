@@ -45,6 +45,7 @@ pub static ALL: &[Target] = &[
     Target { name: "terminal", run: terminal::terminal, max_len: 4096, gate: 20000 },
     Target { name: "api", run: api::api, max_len: 1024, gate: 500 },
     Target { name: "ipcnet", run: ipcnet::ipcnet, max_len: 1024, gate: 2000 },
+    Target { name: "poll_numa", run: multi_tx::poll_numa, max_len: 32, gate: 1000 },
     Target { name: "multi_tx", run: multi_tx::multi_tx, max_len: 64, gate: 1000 },
     Target { name: "aead", run: aead::aead, max_len: 512, gate: 3000 },
 ];

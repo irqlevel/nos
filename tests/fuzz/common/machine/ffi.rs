@@ -702,9 +702,13 @@ pub extern "C" fn kernel_numa_phys_node(_phys: u64) -> usize {
     0
 }
 
+/// Only the net poll_numa target overrides the executing CPU's node.
+/// It runs one poll pass at a time. Page ownership stays on node zero.
+pub static POLL_CPU_NODE: AtomicU32 = AtomicU32::new(0);
+
 #[no_mangle]
 pub extern "C" fn kernel_numa_cpu_node(_cpu: usize) -> usize {
-    0
+    POLL_CPU_NODE.load(Ordering::Relaxed) as usize
 }
 
 /// The one node's distance to itself; none to a node it has not.

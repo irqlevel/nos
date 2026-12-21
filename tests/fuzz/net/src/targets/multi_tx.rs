@@ -113,6 +113,77 @@ impl net::NetDriver for PolledNic {
     fn process_rx(&'static self, _rx: &mut (), _queue: &mut net::RxQueue<'_>) {}
 }
 
+struct NodePort(usize);
+static NODES: [NodePort; 2] = [NodePort(0), NodePort(1)];
+static RX_MASK: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static REAPED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+impl net::NetDriver for NodePort {
+    type Tx = Option<net::Frame>;
+    type Rx = usize;
+    fn receive_node(&self) -> Option<usize> { Some(self.0) }
+    fn flush_tx(&'static self, flight: &mut Self::Tx, queue: &mut net::TxQueue<'_>) {
+        if let Some(frame) = flight.take() {
+            REAPED[self.0].fetch_add(1, Ordering::Relaxed);
+            queue.done(frame);
+        }
+        if let Some(frame) = queue.dequeue() {
+            *flight = Some(frame);
+            queue.request_reap();
+        }
+    }
+    fn process_rx(&'static self, lane: &mut Self::Rx, _: &mut net::RxQueue<'_>) {
+        RX_MASK[self.0].fetch_or(1 << *lane, Ordering::Relaxed);
+    }
+}
+
+fn poll() -> [usize; 2] {
+    use net::device::DEVICES;
+    DEVICES.process_all_rx();
+    DEVICES.process_rx_lane_1();
+    DEVICES.process_rx_lane_2();
+    DEVICES.process_rx_lane_3();
+    DEVICES.process_all_tx();
+    core::array::from_fn(|i| RX_MASK[i].swap(0, Ordering::Relaxed))
+}
+
+// The machine runs one CPU at a time. Vary the number of queues on
+// each function and both the worker startup and completion order.
+pub fn poll_numa(input: &mut Input) {
+    use crate::machine::ffi::POLL_CPU_NODE;
+    let counts: [usize; 2] = core::array::from_fn(|_| if input.bool() { 4 } else { 1 });
+    let masks = counts.map(|lanes| (1usize << lanes) - 1);
+    let first = usize::from(input.bool());
+    let owner = usize::from(input.bool());
+    let ports: [_; 2] = core::array::from_fn(|i| {
+        net::register_queues(["node0", "node1"][i], [2, 0, 0, 0, 1, i as u8], &NODES[i],
+            alloc::vec![None], (0..counts[i]).collect()).unwrap()
+    });
+    let local = |i: usize| core::array::from_fn(|j| if i == j { masks[i] } else { 0 });
+    let cpu = |node: usize| POLL_CPU_NODE.store(node as u32, Ordering::Relaxed);
+    assert_eq!(poll(), masks);
+    ports[first].use_local_poller();
+    cpu(1 - first);
+    assert_eq!(poll(), local(1 - first));
+    cpu(first);
+    assert_eq!(poll(), masks); // second worker unavailable
+    ports[1 - first].use_local_poller();
+    for (node, port) in ports.into_iter().enumerate() {
+        assert_eq!(port.poll_node(), Some(node));
+        assert_eq!(port.submit_tx(one(udp_frame(1000, 9000, 42))), 1);
+    }
+    let reaped = || REAPED.each_ref().map(|a| a.load(Ordering::Relaxed));
+    cpu(owner);
+    assert_eq!(poll(), local(owner));
+    assert_eq!(reaped(), [1 - owner, owner]);
+    cpu(1 - owner);
+    assert_eq!(poll(), local(1 - owner));
+    assert_eq!(reaped(), [1, 1]);
+    cpu(0);
+    for port in ports { port.release_tx_done(); }
+    super::audit();
+}
+
 pub fn multi_tx(_r: &mut Input) {
     let mac = [2, 4, 6, 8, 10, 12];
     let dev = net::register_queues(
