@@ -475,6 +475,21 @@ test('the cluster\'s VM networks: listed, one made, one overlapping refused, a f
   await page.goto(`/en/h/${host}/p/vnet`);
   await expect(networks).toContainText('pw-net');
 
+  /* Tunnel encryption of a network: on by default, turned off from its row's
+   * Encryption form and back on */
+  const pwRow = networks.locator('tr', { hasText: 'pw-net' });
+  await expect(pwRow.locator('td').nth(5)).toHaveText('yes');
+  await pwRow.getByRole('button', { name: /^Encryption/ }).click();
+  const enc = page.getByTestId('form-vnet-network_encrypt');
+  await enc.locator('select[name=encrypt]').selectOption('false');
+  await enc.locator('button[type=submit]').click();
+  await expect(enc.getByTestId('answer')).toContainText('"encrypt": false');
+  await expect(pwRow.locator('td').nth(5)).toHaveText('no');
+  await enc.locator('select[name=encrypt]').selectOption('true');
+  await enc.locator('button[type=submit]').click();
+  await expect(enc.getByTestId('answer')).toContainText('"encrypt": true');
+  await expect(pwRow.locator('td').nth(5)).toHaveText('yes');
+
   const firewalls = page.getByTestId('resource-firewalls');
   await expect(firewalls).toContainText('default');
   await firewalls.locator('tr', { hasText: 'default' }).getByRole('button', { name: 'Add a rule' }).click();
@@ -869,10 +884,23 @@ test('a host of no cluster: its registry made, then its NBS, a device given to i
   await page.getByRole('button', { name: /^Make an NBS cluster/ }).click();
   const nbsInit = page.getByTestId('form-nbs-init');
   await nbsInit.locator('input[name=name]').fill('pw-store');
+  await expect(nbsInit.locator('select[name=encrypt]')).toHaveValue('true');
+  await nbsInit.locator('select[name=encrypt]').selectOption('false');
   await nbsInit.getByRole('button', { name: 'Make an NBS cluster' }).click();
   await expect(nbsInit.getByTestId('answer')).toContainText('"cluster": "pw-store"');
+  await expect(nbsInit.getByTestId('answer')).toContainText('"encrypt": false');
   await page.goto(`/en/h/${b}/p/nbs`);
   await expect(page.getByTestId('resource-hosts')).toContainText('nos-b');
+  /* Cluster traffic encryption switched back on live from the provider */
+  await page.getByRole('button', { name: /^Traffic encryption/ }).click();
+  const setEnc = page.getByTestId('form-nbs-set_encrypt');
+  await setEnc.locator('select[name=encrypt]').selectOption('true');
+  await setEnc.locator('button[type=submit]').click();
+  await expect(setEnc.getByTestId('answer')).toContainText('"encrypt": true');
+  await page.getByRole('button', { name: /^Member\b/ }).click();
+  const st = page.getByTestId('form-nbs-status');
+  await st.locator('button[type=submit]').click();
+  await expect(st.getByTestId('answer')).toContainText('"encrypt": true');
   await expect(page.getByTestId('resource-devices')).toContainText('Nothing');
   /* No device on any host yet: room on fewer than three, said first */
   const alerts = page.getByTestId('resource-alerts');
@@ -1262,6 +1290,7 @@ test('cluster setup: three fresh hosts join, NBS is made and each device is chos
   await setup.getByLabel('First host node-c', { exact: true }).check();
   await setup.locator('input[name=cluster_name]').fill('test');
   await setup.locator('input[name=nbs_name]').fill('store');
+  await expect(setup.locator('input[name=nbs_encrypt]')).toBeChecked();
   await setup.getByRole('button', { name: 'Review the setup' }).click();
   await expect(setup.getByTestId('setup-node-c')).toBeVisible();
   await expect(setup.getByTestId('setup-node-d')).toBeVisible();

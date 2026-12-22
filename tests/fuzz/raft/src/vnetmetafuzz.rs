@@ -38,6 +38,7 @@ struct MNet {
     prefix: u8,
     mtu: u16,
     out: bool,
+    encrypt: bool,
     next: u32,
 }
 
@@ -272,7 +273,7 @@ impl Model {
                 let vni = self.next_vni;
                 self.next_vni += 1;
                 self.nets.push(MNet { name: name.clone(), vni, net: *net, prefix: *prefix, mtu: *mtu, out: *out,
-                                      next: net + 2 });
+                                      encrypt: true, next: net + 2 });
                 self.nets.sort_by_key(|n| n.vni);
                 self.revision += 1;
                 Ok(Answer::Done(u64::from(vni)))
@@ -284,6 +285,16 @@ impl Model {
                 }
                 self.nets.retain(|n| n.vni != vni);
                 self.revision += 1;
+                Ok(Answer::Done(u64::from(vni)))
+            }
+            Command::NetworkEncrypt { name, encrypt } => {
+                let vni = self.net(name).map(|n| n.vni).ok_or(Refusal::NoSuchNetwork)?;
+                if self.net(name).is_some_and(|n| n.encrypt != *encrypt) {
+                    if let Some(n) = self.nets.iter_mut().find(|n| n.vni == vni) {
+                        n.encrypt = *encrypt;
+                    }
+                    self.revision += 1;
+                }
                 Ok(Answer::Done(u64::from(vni)))
             }
             Command::PortCreate { uuid, nic, network, node, address, firewall } => {
@@ -514,10 +525,10 @@ fn differs(s: &State, m: &Model) -> Option<String> {
         return Some(format!("voters {:?}, learners {:?}, the model's {:?} and {:?}", s.voters(), s.learners(), voters,
                             learners));
     }
-    let nets: Vec<(String, u32, u32, u8, u16, bool, u32)> =
-        s.networks().map(|n| (n.name.clone(), n.vni, n.net, n.prefix, n.mtu, n.out, n.next)).collect();
-    let mnets: Vec<(String, u32, u32, u8, u16, bool, u32)> =
-        m.nets.iter().map(|n| (n.name.clone(), n.vni, n.net, n.prefix, n.mtu, n.out, n.next)).collect();
+    let nets: Vec<(String, u32, u32, u8, u16, bool, bool, u32)> =
+        s.networks().map(|n| (n.name.clone(), n.vni, n.net, n.prefix, n.mtu, n.out, n.encrypt, n.next)).collect();
+    let mnets: Vec<(String, u32, u32, u8, u16, bool, bool, u32)> =
+        m.nets.iter().map(|n| (n.name.clone(), n.vni, n.net, n.prefix, n.mtu, n.out, n.encrypt, n.next)).collect();
     if nets != mnets {
         return Some(format!("networks {:?}, the model's {:?}", nets, mnets));
     }
@@ -665,7 +676,7 @@ fn command(r: &mut Rng, wide: bool, m: &Model) -> Command {
         public_address(r)
     };
     let node = |r: &mut Rng| -> u64 { r.pick(&NODES).unwrap_or(1) };
-    match r.below(if wide { 24 } else { 22 }) {
+    match r.below(if wide { 25 } else { 23 }) {
         0 => Command::Init { group: [r.below(3) as u8; 16], name: host(r), host: host(r), member: r.below(4) },
         1 => Command::Add { host: host(r), member: r.below(6) },
         2 => Command::Remove { host: host(r) },
@@ -704,6 +715,7 @@ fn command(r: &mut Rng, wide: bool, m: &Model) -> Command {
         }
         20 => Command::FirewallDelete { name: fw(r) },
         21 => Command::Digest { at: r.below(200), digest: [r.below(2) as u8; 32] },
+        22 => Command::NetworkEncrypt { name: net(r), encrypt: r.chance(50) },
         /* Wide: many ports, so that a /28 fills and the ports go round */
         _ => Command::PortCreate { uuid: [r.below(250) as u8; 16], nic: 0, network: net(r), node: 1 + r.below(3),
                                    address: 0, firewall: String::new() },
@@ -716,7 +728,8 @@ fn fits(cmd: &Command) -> bool {
     match cmd {
         Command::Init { name, host, .. } => name.len() <= 63 && host.len() <= 63,
         Command::Add { host, .. } | Command::Remove { host } => host.len() <= 63,
-        Command::NetworkCreate { name, .. } | Command::NetworkDelete { name } => name.len() <= 26,
+        Command::NetworkCreate { name, .. } | Command::NetworkDelete { name }
+        | Command::NetworkEncrypt { name, .. } => name.len() <= 26,
         Command::PortCreate { network, firewall, .. } => network.len() <= 26 && firewall.len() <= 32,
         Command::PortFirewall { firewall, .. } => firewall.len() <= 32,
         Command::FirewallCreate { name } | Command::FirewallDelete { name } => name.len() <= 32,
@@ -1160,8 +1173,87 @@ fn vnetmeta_bounds() -> Result<(), String> {
     Ok(())
 }
 
+/// A network's tunnel encryption: on when made, set on or off, the revision
+/// moving only on a change, an unknown network refused, a snapshot keeping
+/// it, and a VNM1 snapshot (no encrypt byte) read with every network sealed.
+fn vnetmeta_network_encrypt() -> Result<(), String> {
+    let mut fresh = State::new();
+    expect("before init", fresh.apply_command(1, &Command::NetworkEncrypt { name: String::from("lan"), encrypt: false }),
+           Answer::Refused(Refusal::NotInitialized))?;
+    let mut s = made();
+    expect("before any network", s.apply_command(2, &Command::NetworkEncrypt { name: String::from("lan"), encrypt: false }),
+           Answer::Refused(Refusal::NoSuchNetwork))?;
+    expect("lan made", net(&mut s, 3, "lan", LAN, 24), Answer::Done(1))?;
+    if s.network("lan").map(|n| n.encrypt) != Some(true) {
+        return Err(String::from("a network made without encrypt is not encrypted"));
+    }
+    let r0 = s.revision();
+    let enc = |s: &mut State, i: u64, name: &str, on: bool| {
+        s.apply_command(i, &Command::NetworkEncrypt { name: String::from(name), encrypt: on })
+    };
+    expect("already on asked again", enc(&mut s, 4, "lan", true), Answer::Done(1))?;
+    expect("missing network", enc(&mut s, 5, "nope", false), Answer::Refused(Refusal::NoSuchNetwork))?;
+    if s.revision() != r0 {
+        return Err(String::from("a no-op or refused encryption ask moved the revision"));
+    }
+    expect("off", enc(&mut s, 6, "lan", false), Answer::Done(1))?;
+    if s.network("lan").map(|n| n.encrypt) != Some(false) || s.revision() != r0 + 1 {
+        return Err(String::from("encryption off left the flag or revision unmoved"));
+    }
+    expect("already off asked again", enc(&mut s, 7, "lan", false), Answer::Done(1))?;
+    if s.revision() != r0 + 1 {
+        return Err(String::from("an already-off ask moved the revision"));
+    }
+    let bytes = s.encode();
+    let back = State::decode(&bytes).map_err(|e| format!("VNM2 snapshot refused: {}", e.0))?;
+    if back != s || back.network("lan").map(|n| n.encrypt) != Some(false) {
+        return Err(String::from("a snapshot lost or changed a network's encryption off"));
+    }
+    /* A VNM1 snapshot of this state is these bytes without the network's
+     * encrypt byte and with VNM1's magic. `encrypt` follows name, vni, net,
+     * prefix, mtu and out in the first network's record, after a header of
+     * fixed fields and length-prefixed names. */
+    let mut vnm1 = bytes.clone();
+    let mut at = 4usize;
+    if vnm1[at] == 1 {
+        at += 1 + 16;
+        let gl = vnm1[at] as usize;
+        at += 1 + gl;
+    } else {
+        at += 1;
+    }
+    at += 4 + 8 + 8 + 4 + 8 + 8; // next_vni .. next_check
+    let members = vnm1[at] as usize;
+    at += 1;
+    for _ in 0..members {
+        let hl = vnm1[at] as usize;
+        at += 1 + hl + 8 + 8;
+    }
+    /* removed count (0 here) and networks count */
+    at += 4 + 4;
+    let nl = vnm1[at] as usize;
+    at += 1 + nl + 4 + 4 + 1 + 2 + 1; // name, vni, net, prefix, mtu, out -> encrypt's byte
+    if vnm1[at] != 0 {
+        return Err(format!("the network's encrypt byte not found where its layout puts it: {}", vnm1[at]));
+    }
+    vnm1.remove(at);
+    vnm1[0..4].copy_from_slice(b"VNM1");
+    let old = State::decode(&vnm1).map_err(|e| format!("VNM1 snapshot refused: {}", e.0))?;
+    let mut want = bytes.clone();
+    want[at] = 1;
+    if old.network("lan").map(|n| n.encrypt) != Some(true) || old.encode() != want {
+        return Err(String::from("a VNM1 snapshot did not read with its networks' encryption on"));
+    }
+    expect("on again", enc(&mut s, 8, "lan", true), Answer::Done(1))?;
+    if s.network("lan").map(|n| n.encrypt) != Some(true) || s.revision() != r0 + 2 {
+        return Err(String::from("encryption back on left the flag or revision wrong"));
+    }
+    Ok(())
+}
+
 pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("vnetmeta_port_once", vnetmeta_port_once),
+    ("vnetmeta_network_encrypt", vnetmeta_network_encrypt),
     ("vnetmeta_move_cas", vnetmeta_move_cas),
     ("vnetmeta_numbers", vnetmeta_numbers),
     ("vnetmeta_subnets", vnetmeta_subnets),

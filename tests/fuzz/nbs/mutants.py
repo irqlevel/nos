@@ -26,6 +26,18 @@ VENDOR = os.path.join(ROOT, 'src', 'crates', 'vendor')
 
 # name, what it takes out, the file, the text it changes, what it becomes
 MUTANTS = [
+    ('set_encrypt_ignored', 'SetEncrypt leaving traffic encryption as it was',
+     'nbsmeta/src/lib.rs',
+     '            self.encrypt = *on;',
+     '            let _ = on;'),
+    ('set_encrypt_default_off', 'traffic encryption off on a new state by default',
+     'nbsmeta/src/lib.rs',
+     '            encrypt: true,\n            cs: Vec::new(),',
+     '            encrypt: false,\n            cs: Vec::new(),'),
+    ('nbs7_encrypt_off', 'an NBM7 snapshot read with encryption off',
+     'nbsmeta/src/snapshot.rs',
+     '    } else if magic == OLD_MAGIC {\n        true',
+     '    } else if magic == OLD_MAGIC {\n        false'),
     ('home_first', "a replica on the volume's own host",
      'nbsmeta/src/place.rs',
      'if self.candidates[h].free > 0 {',

@@ -53,7 +53,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use vnetwire::{Header, Kind, Message, HEADER, KEY, PORT, TAG};
+use vnetwire::{Header, Kind, Message, HEADER, KEY, PLAIN_BIT, PORT, TAG};
 
 use crate::aead::RustCrypto;
 use crate::device::{ETH0, HV0};
@@ -255,6 +255,8 @@ struct Host {
     tunnel: Arc<Tunnel>,
     /// The ports elsewhere, as it was last told.
     table: Vec<RemotePort>,
+    /// VNIs this host's tunnel was last told go cleartext (`encrypt=no`).
+    plain_vnis: Vec<u32>,
     /// Its ports' public addresses' hosts, as it was told them
     /// (`Switch::public_way`), by `PORTS`' place.
     ways: BTreeMap<usize, u64>,
@@ -298,6 +300,8 @@ struct World {
     /// does; and whether this input looks for that to be said.
     narrowed: Option<(usize, usize)>,
     narrow_check: bool,
+    /// Networks whose encryption the world has last toggled off.
+    plain_nets: Vec<u32>,
     /// The packets of guests' that went out of the uplink.
     out_seen: BTreeSet<u64>,
     /// Each port's last migration, while its marks may last: the host it
@@ -344,7 +348,7 @@ impl World {
             slots: (0..PORTS.len()).map(|_| None).collect(), generation: vec![1; PORTS.len()],
             wire: VecDeque::new(), history: Vec::new(), mail: BTreeMap::new(), keys: Vec::new(),
             sealed: BTreeSet::new(), sent: BTreeMap::new(), delivered: BTreeSet::new(), next_id: 1,
-            narrowed: None, narrow_check: r.u8() < 64, out_seen: BTreeSet::new(),
+            narrowed: None, narrow_check: r.u8() < 64, plain_nets: Vec::new(), out_seen: BTreeSet::new(),
             came: vec![None; PORTS.len()], away: Vec::new(), carried_on_by: BTreeSet::new(),
         };
         /* The uplink NAT goes out by, and its gateway's MAC; and who
@@ -373,11 +377,11 @@ impl World {
             let subnets: Vec<(u32, u8)> = NETS.iter().map(|n| (n.1, 24)).collect();
             invariant!(sw.cluster_networks(&subnets), "the cluster's networks not taken");
             let table = w.truth(h);
-            let tunnel = start(h, nic, &sw, rekey_s, keylife_s, &layout.hosts(), &table);
+            let tunnel = start(h, nic, &sw, rekey_s, keylife_s, &layout.hosts(), &table, &[]);
             if !nat {
                 tunnel.tick(crate::time::boot_time_ns(), &mut Clock::default());
             }
-            w.hosts.push(Host { nic, sw, sink, tunnel, table, ways: BTreeMap::new() });
+            w.hosts.push(Host { nic, sw, sink, tunnel, table, ways: BTreeMap::new(), plain_vnis: Vec::new() });
         }
         for i in 0..PORTS.len() {
             w.claim(i, w.at[i]);
@@ -576,7 +580,7 @@ impl World {
         for f in frames {
             /* From its uplink's own address and its own port: a NAT on the
              * way makes the first the NAT's */
-            invariant!(f.len() >= ETH + IP + UDP + HEADER + TAG && f[6..12] == uplink_mac(h)
+            invariant!(f.len() >= ETH + IP + UDP + HEADER && f[6..12] == uplink_mac(h)
                        && be32(&f, ETH + 12) == l.uplink_ip(h) && be16(&f, ETH + IP) == l.port(h),
                        "host {} sent a frame not its own: {:02x?}", NAMES[h], &f[..f.len().min(48)]);
             let to = l.host_at(be32(&f, ETH + 16), be16(&f, ETH + IP + 2));
@@ -585,13 +589,27 @@ impl World {
                        be32(&f, ETH + 16), be16(&f, ETH + IP + 2), &f[..6]);
             let to = to.unwrap_or(0);
             let at = ETH + IP + UDP;
-            let header = Header::read(&f[at..]).expect("a header");
+            let plain = f[at] & PLAIN_BIT != 0;
+            let header = if plain {
+                let hdr = vnetwire::plain_header(&f[at..]).expect("a cleartext header");
+                invariant!(hdr.kind != Kind::Echo && hdr.kind != Kind::EchoAnswer && self.hosts[h].plain_vnis.contains(&hdr.network),
+                           "{} sent cleartext of kind {:?} on network {} -- none of those this host has unsealed",
+                           NAMES[h], hdr.kind, hdr.network);
+                hdr
+            } else {
+                Header::read(&f[at..]).expect("a header")
+            };
+            invariant!(usize::from(be16(&f, ETH + 2)) + ETH == f.len()
+                       && usize::from(be16(&f, ETH + IP + 4)) == f.len() - ETH - IP,
+                       "{} sent a frame whose IP or UDP length field is not its length", NAMES[h]);
             /* Which key: the one `to` gave `h` by that number that opens it */
             let mut found = None;
             for &(giver, taker, number, key) in self.keys.iter() {
                 if giver == to && taker == h && number == header.key {
                     let mut copy = f[at..].to_vec();
-                    if vnetwire::open(&RustCrypto, &key, &mut copy).is_ok() {
+                    let opens = if plain { vnetwire::open_plain(&mut copy).is_ok() }
+                                else { vnetwire::open(&RustCrypto, &key, &mut copy).is_ok() };
+                    if opens {
                         found = Some(key);
                         break;
                     }
@@ -665,7 +683,7 @@ impl World {
                 held -= 1;
                 continue;
             }
-            let kind = f.get(ETH + IP + UDP).copied().and_then(Kind::of);
+            let kind = f.get(ETH + IP + UDP).copied().map(|b| b & !PLAIN_BIT).and_then(Kind::of);
             invariant!(kind == Some(Kind::EchoAnswer) || carrying_on && kind == Some(Kind::PortToPort),
                        "{} sent a datagram of kind {:?} as it took one: from the tunnel into it", NAMES[to], kind);
         }
@@ -775,7 +793,7 @@ impl World {
 
     /// A whole TCP send to another host: every segment sealed and submitted
     /// in one batch, checked against the offload model's independent cut.
-    fn guest_tcp4(&mut self, r: &mut Input) {
+    fn guest_tcp4(&mut self, r: &mut Input, arp_known: bool) {
         let sources: Vec<usize> = (0..PORTS.len()).filter(|&i| {
             let h = self.at[i];
             (0..PORTS.len()).any(|j| j != i && PORTS[j].0 == PORTS[i].0 && self.at[j] != h)
@@ -804,6 +822,11 @@ impl World {
         let expected = crate::offloadmodel::cut(&frame, mss).expect("the model cuts the TCP send");
         let tunnel = self.hosts[h].tunnel.clone();
         underlay::set_dry(false);
+        if arp_known {
+            for o in 0..HOSTS {
+                underlay::set_hop(self.layout.addr(o), self.layout.hop_mac(o), true);
+            }
+        }
         if let Some(u) = underlay::get(self.hosts[h].nic) {
             u.room.store(256, std::sync::atomic::Ordering::Relaxed);
         }
@@ -811,7 +834,7 @@ impl World {
         for x in 0..HOSTS {
             let table = self.truth(x);
             ipc::set_current(x);
-            self.hosts[x].tunnel.set_table(node(x), &hosts, &table, MTU);
+            self.hosts[x].tunnel.set_table(node(x), &hosts, &table, MTU, &self.hosts[x].plain_vnis);
             self.hosts[x].table = table;
         }
         self.warm();
@@ -878,12 +901,21 @@ impl World {
                    underlay::submissions(self.hosts[h].nic) - before);
         for (k, f) in frames.iter().enumerate() {
             let at = ETH + IP + UDP;
-            let header = Header::read(&f[at..]).expect("a batch's tunnel header");
+            let plain = f[at] & PLAIN_BIT != 0;
+            let header = if plain {
+                let hdr = vnetwire::plain_header(&f[at..]).expect("a batch's cleartext header");
+                invariant!(self.hosts[h].plain_vnis.contains(&hdr.network), "a batch cleartext on a sealed network");
+                hdr
+            } else {
+                Header::read(&f[at..]).expect("a batch's tunnel header")
+            };
             let mut found = None;
             for &(giver, taker, number, key) in self.keys.iter() {
                 if giver == to_host && taker == h && number == header.key {
                     let mut copy = f[at..].to_vec();
-                    if vnetwire::open(&RustCrypto, &key, &mut copy).is_ok() {
+                    let opens = if plain { vnetwire::open_plain(&mut copy).is_ok() }
+                                else { vnetwire::open(&RustCrypto, &key, &mut copy).is_ok() };
+                    if opens {
                         found = Some(key);
                         break;
                     }
@@ -893,7 +925,8 @@ impl World {
                 panic!("invariant: a batch's datagram was sealed by a key nobody gave");
             };
             let mut copy = f[at..].to_vec();
-            let Ok((_, packet)) = vnetwire::open(&RustCrypto, &key, &mut copy) else {
+            let opened = if plain { vnetwire::open_plain(&mut copy) } else { vnetwire::open(&RustCrypto, &key, &mut copy) };
+            let Ok((_, packet)) = opened else {
                 panic!("invariant: a batch's datagram does not open");
             };
             let want = &expected[k][ETH..];
@@ -933,7 +966,15 @@ impl World {
             }
             1 | 2 => {
                 let at = r.below(bytes.len() as u64) as usize;
+                let was_plain = bytes.len() > ETH + IP + UDP && bytes[ETH + IP + UDP] & PLAIN_BIT != 0;
                 bytes[at] ^= 1 << r.below(8);
+                /* Cleartext has no AEAD tag to catch a flipped bit: what an
+                 * Ethernet NIC would refuse on its FCS, a real underlay never
+                 * hands to the tunnel -- model that NIC here. */
+                if was_plain {
+                    seen(Seen::Lost);
+                    return;
+                }
                 seen(Seen::Damaged);
             }
             3 => {
@@ -1006,6 +1047,69 @@ impl World {
         self.deliver(to, from, sealer, &frame, None);
     }
 
+    /// A cleartext `PortToPort` datagram as a host `from` would send it to a
+    /// port on `to`: a key's number `to` gave `from` and a counter `counter`,
+    /// from a port `to`'s table has on `from` to a port local on `to`. Put
+    /// straight to `to`'s listener, and to the model's sent packets iff
+    /// `to`'s table has network `vni` unsealed: if `to` lets it out to a port
+    /// otherwise, `check` finds a packet nobody modelled as allowed. Its id.
+    fn forge_plain_to(&mut self, from: usize, to: usize, vni: u32, counter: u64) -> Option<u64> {
+        let number = self.keys.iter().rev().find(|k| k.0 == to && k.1 == from).map(|k| k.2)?;
+        let src = self.hosts[to].table.iter().find(|r| r.vni == vni && r.node == node(from)).map(|r| r.address)?;
+        let dst = (0..PORTS.len()).find(|&j| PORTS[j].0 == vni && self.at[j] == to).map(|j| PORTS[j].1)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut data = MARK.to_vec();
+        data.extend_from_slice(&id.to_be_bytes());
+        let packet = ipv4(src, dst, 17, id as u16, 0, &udp(GUEST_PORT, 7, &data));
+        let header = Header { kind: Kind::PortToPort, network: vni, key: number, counter };
+        let mut payload = vec![0u8; HEADER + packet.len()];
+        let n = vnetwire::seal_plain(&header, &packet, &mut payload).expect("room");
+        payload.truncate(n);
+        let l = self.layout;
+        let frame = eth(l.hop_mac(to), uplink_mac(from), 0x0800,
+                        &ipv4(l.uplink_ip(from), l.addr(to), 17, 0, 0x4000, &udp(l.port(from), l.port(to), &payload)));
+        if self.hosts[to].plain_vnis.contains(&vni) {
+            self.sent.insert(id, Sent { host: from, kind: Kind::PortToPort, vni, to: dst, packet });
+        }
+        self.deliver(to, from, from, &frame, None);
+        Some(id)
+    }
+
+    /// A network's encryption toggled in the world's intent, and applied by
+    /// most hosts now and left for later by some -- keepers' tables a moment
+    /// apart on a private cluster.
+    fn toggle_plain(&mut self, r: &mut Input) {
+        let vni = NETS[r.below(NETS.len() as u64) as usize].0;
+        let off = if self.plain_nets.contains(&vni) {
+            self.plain_nets.retain(|&x| x != vni);
+            false
+        } else {
+            self.plain_nets.push(vni);
+            true
+        };
+        for h in 0..HOSTS {
+            if r.u8() >= 192 {
+                continue;
+            }
+            let mut pv = self.hosts[h].plain_vnis.clone();
+            if off {
+                if !pv.contains(&vni) {
+                    pv.push(vni);
+                    pv.sort_unstable();
+                }
+            } else {
+                pv.retain(|&x| x != vni);
+            }
+            self.hosts[h].plain_vnis = pv;
+            let hosts = self.layout.hosts();
+            let table = self.hosts[h].table.clone();
+            ipc::set_current(h);
+            self.hosts[h].tunnel.set_table(node(h), &hosts, &table, MTU, &self.hosts[h].plain_vnis);
+        }
+        self.collect_all();
+    }
+
     /// Host `h`'s messages from host `from`: the next one taken, or lost.
     fn mail_step(&mut self, r: &mut Input) {
         let queued: Vec<(usize, usize)> = self.mail.iter().filter(|(_, q)| !q.is_empty()).map(|(k, _)| *k).collect();
@@ -1063,7 +1167,7 @@ impl World {
         self.put_on_wire(h, frames);
         let table = self.hosts[h].table.clone();
         let fresh = start(h, self.hosts[h].nic, &self.hosts[h].sw, self.rekey_s, self.keylife_s, &self.layout.hosts(),
-                          &table);
+                          &table, &self.hosts[h].plain_vnis);
         let old = core::mem::replace(&mut self.hosts[h].tunnel, fresh);
         drop(old);
         seen(Seen::Restarted);
@@ -1088,7 +1192,7 @@ impl World {
         for x in 0..HOSTS {
             ipc::set_current(x);
             let table = self.hosts[x].table.clone();
-            self.hosts[x].tunnel.set_table(node(x), &hosts, &table, MTU);
+            self.hosts[x].tunnel.set_table(node(x), &hosts, &table, MTU, &self.hosts[x].plain_vnis);
         }
         ipc::set_current(h);
         self.hosts[h].tunnel.uplink(Nic::from_handle(self.hosts[h].nic));
@@ -1110,7 +1214,7 @@ impl World {
         }
         ipc::set_current(h);
         let hosts = self.layout.hosts();
-        self.hosts[h].tunnel.set_table(node(h), &hosts, &table, MTU);
+        self.hosts[h].tunnel.set_table(node(h), &hosts, &table, MTU, &self.hosts[h].plain_vnis);
         self.hosts[h].table = table;
     }
 
@@ -1240,10 +1344,11 @@ impl World {
             for o in (0..HOSTS).filter(|&o| o != h) {
                 underlay::set_hop(self.layout.addr(o), self.layout.hop_mac(o), true);
             }
+            self.hosts[h].plain_vnis = self.plain_nets.clone();
             let table = self.truth(h);
             let hosts = self.layout.hosts();
             ipc::set_current(h);
-            self.hosts[h].tunnel.set_table(node(h), &hosts, &table, MTU);
+            self.hosts[h].tunnel.set_table(node(h), &hosts, &table, MTU, &self.hosts[h].plain_vnis);
             self.hosts[h].tunnel.uplink(Nic::from_handle(self.hosts[h].nic));
             self.hosts[h].table = table;
         }
@@ -1349,11 +1454,11 @@ impl World {
 /// Host `h`'s tunnel, as hv makes it: its mailbox, its table -- `hosts`
 /// and the ports elsewhere -- its uplink, carried into by its switch.
 fn start(h: usize, nic: usize, sw: &Arc<Switch>, rekey_s: u64, keylife_s: u64, hosts: &[TableHost],
-         table: &[RemotePort]) -> Arc<Tunnel> {
+         table: &[RemotePort], plain_vnis: &[u32]) -> Arc<Tunnel> {
     ipc::set_current(h);
     let t = Tunnel::new(sw.clone(), &RustCrypto, rekey_s, keylife_s).expect("a tunnel");
     t.open_mailbox();
-    t.set_table(node(h), hosts, table, MTU);
+    t.set_table(node(h), hosts, table, MTU, plain_vnis);
     t.uplink(Nic::from_handle(nic));
     let carrier: Arc<dyn crate::switch::Carrier> = t.clone();
     drop(sw.carrier(Some(carrier)));
@@ -1383,7 +1488,7 @@ pub fn tunnel_target(r: &mut Input) {
                         else { r.below(PORTS.len() as u64) as usize };
                 w.world_out(i, r.below(200) as usize);
             }
-            15 => w.guest_tcp4(r),
+            15 => w.guest_tcp4(r, false),
             0..=2 => {
                 /* A guest sends: to a port of its network on another host,
                  * mostly; on its own host, of another network, or to no one */
@@ -1558,5 +1663,336 @@ fn workers_reverse_completion() {
             assert_eq!(&buf[hdr..hdr + n], packet);
         }
         assert!(backend.recv_with(&mut buf).is_none());
+    }
+}
+
+#[test]
+fn workers_plain_open() {
+    crate::time::reset();
+    crate::random::reset();
+    crate::network::reset();
+    underlay::reset();
+    let mut w = World::new(&mut Input::new(&[255; 128]));
+    w.warm();
+    w.collect_all();
+    let v_open = NETS[0].0;
+    w.plain_nets = vec![v_open];
+    for h in 0..HOSTS {
+        w.hosts[h].plain_vnis = vec![v_open];
+        let hosts = w.layout.hosts();
+        let table = w.truth(h);
+        ipc::set_current(h);
+        w.hosts[h].tunnel.set_table(node(h), &hosts, &table, MTU, &w.hosts[h].plain_vnis);
+    }
+    w.warm();
+    w.collect_all();
+    let tx = w.hosts[0].tunnel.clone();
+    let rx = w.hosts[1].tunnel.clone();
+    tx.model_workers();
+    rx.model_workers();
+    let listen = underlay::listener(w.hosts[1].nic, w.layout.port(1)).unwrap();
+    let mut ctx = RxContext::for_the_target();
+
+    // Small cleartext datagrams through worker TX and worker RX, with a repeat.
+    let mut ids = Vec::new();
+    for size in 1..=12 {
+        ids.push(w.guest_send(0, PORTS[1].1, size));
+    }
+    ipc::set_current(0);
+    tx.model_finish();
+    let frames = underlay::take_sent(w.hosts[0].nic);
+    assert_eq!(frames.len(), 12);
+    assert!(frames.iter().all(|f| f[ETH + IP + UDP] & PLAIN_BIT != 0));
+    w.put_on_wire(0, frames.clone());
+    ipc::set_current(1);
+    for batch in frames.chunks(3) {
+        for frame in batch {
+            listen.on_frame(Lent::lend(frame), &mut ctx);
+        }
+        listen.on_batch_end(&mut ctx);
+    }
+    listen.on_frame(Lent::lend(&frames[0]), &mut ctx);
+    listen.on_batch_end(&mut ctx);
+    rx.model_finish();
+    let mut buf = vec![0u8; 2048];
+    for id in ids {
+        let (n, _) = w.slots[1].as_mut().unwrap().2.recv_with(&mut buf).unwrap();
+        let at = ETH + IP + UDP + MARK.len();
+        assert_eq!(u64::from_be_bytes(buf[at..at + 8].try_into().unwrap()), id);
+        w.check(1, 1, &buf[..n], Some(0));
+    }
+    assert!(w.slots[1].as_mut().unwrap().2.recv_with(&mut buf).is_none());
+
+    // A TCP burst on a cleartext network is segmented and sealed plain on
+    // the workers and arrives as its original segments.
+    let mut packet = crate::offloadmodel::build(&mut Input::new(&[5; 128]), 6, 20, 20, 20_000, 0x0800, 0x4000, 0x18, true);
+    let src = PORTS[0].1;
+    let dst = PORTS[1].1;
+    packet[..6].copy_from_slice(&mac_for(dst));
+    packet[6..12].copy_from_slice(&mac_for(src));
+    packet[ETH + 12..ETH + 16].copy_from_slice(&src.to_be_bytes());
+    packet[ETH + 16..ETH + 20].copy_from_slice(&dst.to_be_bytes());
+    let layout = crate::offload::check_tcp4(&packet, 1360).unwrap();
+    let expected = crate::offloadmodel::cut(&packet, 1360).unwrap();
+    w.slots[1].as_mut().unwrap().2.takes(crate::offload::Takes { partial: true, whole: false });
+    ipc::set_current(0);
+    crate::net::Carrier::carry_tcp4(tx.as_ref(), 1, dst, &packet, layout);
+    assert_eq!(tx.model_finish(), (1, 0));
+    let frames = underlay::take_sent(w.hosts[0].nic);
+    assert_eq!(frames.len(), expected.len());
+    assert!(frames.iter().all(|f| f[ETH + IP + UDP] & PLAIN_BIT != 0));
+    ipc::set_current(1);
+    for f in &frames {
+        listen.on_frame(Lent::lend(f), &mut ctx);
+    }
+    listen.on_batch_end(&mut ctx);
+    rx.model_finish();
+    let mut big = vec![0u8; 65549];
+    for f in &expected {
+        let (n, _) = w.slots[1].as_mut().unwrap().2.recv_with(&mut big).unwrap();
+        assert_eq!(&big[..n], f);
+    }
+    assert!(w.slots[1].as_mut().unwrap().2.recv_with(&mut big).is_none());
+
+    // The receiver's table turning encryption back on refuses cleartext
+    // on the worker receive path too, advancing neither delivery nor state.
+    w.hosts[1].plain_vnis = Vec::new();
+    {
+        let hosts = w.layout.hosts();
+        let table = w.truth(1);
+        ipc::set_current(1);
+        rx.set_table(node(1), &hosts, &table, MTU, &[]);
+    }
+    let mut plain_ids = Vec::new();
+    for size in 0..4 {
+        plain_ids.push(w.guest_send(0, PORTS[1].1, 24 + size));
+    }
+    ipc::set_current(0);
+    tx.model_finish();
+    let frames = underlay::take_sent(w.hosts[0].nic);
+    assert_eq!(frames.len(), plain_ids.len());
+    assert!(frames.iter().all(|f| f[ETH + IP + UDP] & PLAIN_BIT != 0));
+    ipc::set_current(1);
+    for f in &frames {
+        listen.on_frame(Lent::lend(f), &mut ctx);
+    }
+    listen.on_batch_end(&mut ctx);
+    rx.model_finish();
+    assert!(w.slots[1].as_mut().unwrap().2.recv_with(&mut big).is_none());
+    let mut rep = String::new();
+    rx.report(&mut rep);
+    let line = rep.lines().find(|l| l.contains("unsealed networks 0")).expect("unsealed line");
+    let refused: u64 = line.rsplit(' ').next().unwrap().parse().unwrap();
+    assert!(refused > 0, "cleartext refused not counted: {}", line);
+}
+
+/// A deterministic opening of `tunnel_plain_target`: network `NETS[0]`'s
+/// cleartext on every host and `NETS[1]`'s sealed reach every port with the
+/// wire showing cleartext on one and sealed on the other; a sender whose
+/// table has a network cleartext against a receiver whose table has it
+/// sealed is refused by the receiver though its frames are cleartext on
+/// the wire, and the reverse (sealed sent to a receiver that has cleartext
+/// is taken); forged cleartext of a valid key and addresses delivered on a
+/// cleartext network and refused on a sealed one. Left all sealed and warm.
+fn plain_tunnel_smoke(w: &mut World) {
+    let v_open = NETS[0].0;
+    let v_sealed = NETS[1].0;
+    let apply = |w: &mut World, h: usize, pv: Vec<u32>| {
+        w.collect_all();
+        w.hosts[h].plain_vnis = pv;
+        let hosts = w.layout.hosts();
+        let table = w.truth(h);
+        ipc::set_current(h);
+        w.hosts[h].tunnel.set_table(node(h), &hosts, &table, MTU, &w.hosts[h].plain_vnis);
+        w.hosts[h].table = table;
+    };
+
+    for h in 0..HOSTS {
+        apply(w, h, vec![v_open]);
+    }
+    w.collect_all();
+    w.warm();
+    invariant!(w.all_reach(), "a network cleartext on every host does not reach over the tunnel");
+    let at = ETH + IP + UDP;
+    let mut plain_n = 0;
+    let mut sealed_n = 0;
+    for (_, f) in w.history.iter() {
+        if f.len() < at + HEADER {
+            continue;
+        }
+        if f[at] & PLAIN_BIT != 0 {
+            if let Some(h) = vnetwire::plain_header(&f[at..]) {
+                if h.network == v_open && h.kind == Kind::PortToPort {
+                    plain_n += 1;
+                    let mut copy = f[at..].to_vec();
+                    let Ok((_, p)) = vnetwire::open_plain(&mut copy) else { panic!("plain did not open") };
+                    invariant!(p.len() + HEADER == f.len() - at,
+                               "cleartext packet {} bytes for frame's {} past header", p.len(), f.len() - at);
+                }
+            }
+        } else if let Some(h) = Header::read(&f[at..]) {
+            if h.network == v_sealed && h.kind == Kind::PortToPort {
+                sealed_n += 1;
+            }
+        }
+    }
+    invariant!(plain_n > 0 && sealed_n > 0, "wire has plain on {} ({}) or sealed on {} ({})", v_open, plain_n, v_sealed, sealed_n);
+
+    /* Sender has v_open cleartext, receiver has it sealed: plain frames put
+     * on the wire, none out to a port. */
+    apply(w, 0, vec![v_open]);
+    apply(w, 1, Vec::new());
+    w.collect_all();
+    let i = (0..PORTS.len()).find(|&i| PORTS[i].0 == v_open && w.at[i] == 0).expect("port on 0");
+    let j = (0..PORTS.len()).find(|&j| PORTS[j].0 == v_open && w.at[j] == 1).expect("port on 1");
+    let before = w.history.len();
+    let id = w.guest_send(i, PORTS[j].1, 24);
+    w.flush();
+    let plain_sent = w.history[before..].iter().any(|(_, f)| f.len() > at && f[at] & PLAIN_BIT != 0);
+    invariant!(plain_sent, "host 0 with network cleartext sent no cleartext datagram");
+    invariant!(!w.delivered.contains(&id), "host 1 with network sealed delivered cleartext");
+
+    /* Reverse skew: sender sealed, receiver cleartext -- sealed taken. */
+    apply(w, 0, Vec::new());
+    apply(w, 1, vec![v_open]);
+    w.collect_all();
+    let id2 = w.guest_send(i, PORTS[j].1, 24);
+    w.flush();
+    invariant!(w.delivered.contains(&id2), "host 1 with network cleartext refused sealed packets");
+
+    /* Forged cleartext of valid key number and fresh counter on each. */
+    apply(w, 0, vec![v_open]);
+    apply(w, 1, vec![v_open]);
+    w.collect_all();
+    let id3 = w.forge_plain_to(0, 1, v_open, 5_000_000).expect("key and ports for plain forge on v_open");
+    invariant!(w.delivered.contains(&id3), "forged cleartext on an unsealed network not delivered");
+    let id4 = w.forge_plain_to(1, 0, v_sealed, 5_000_001).expect("key and ports for plain forge on v_sealed");
+    invariant!(!w.delivered.contains(&id4), "forged cleartext on a sealed network delivered");
+
+    /* All sealed again for the random part. */
+    for h in 0..HOSTS {
+        apply(w, h, Vec::new());
+    }
+    w.plain_nets.clear();
+    w.collect_all();
+}
+
+/// The tunnel with some networks' encryption off (`set_table`'s `unsealed`):
+/// cleartext sent only for a network the sender's table has unsealed and
+/// taken only for one the receiver's table has unsealed, echoes always
+/// sealed, keys and windows and anti-replay as for sealed datagrams, public
+/// addresses and whole TCP sends through it, tables skewed between hosts
+/// mid-flight. The `tunnel` target itself keeps all networks sealed.
+pub fn tunnel_plain_target(r: &mut Input) {
+    crate::network::reset();
+    underlay::reset();
+    let mut w = World::new(r);
+    plain_tunnel_smoke(&mut w);
+    while let Some(op) = r.op(20) {
+        match op {
+            0..=2 => {
+                let i = r.below(PORTS.len() as u64) as usize;
+                let (vni, _, _) = PORTS[i];
+                let others: Vec<usize> = (0..PORTS.len()).filter(|&j| j != i && PORTS[j].0 == vni).collect();
+                let to = match r.u8() % 8 {
+                    0 => r.pick(&[0x0A0A_0063u32, 0x0A14_0063]),
+                    1 => PORTS[r.below(PORTS.len() as u64) as usize].1,
+                    _ => PORTS[r.pick(&others)].1,
+                };
+                let size = if r.u8() < 16 { r.pick(&[1300usize, 1340, 1347, 1348]) } else { r.below(200) as usize };
+                w.guest_send(i, to, size);
+            }
+            3..=5 => w.wire_step(r),
+            6 | 7 => w.mail_step(r),
+            8 => {
+                let h = r.below(HOSTS as u64) as usize;
+                let ms = r.pick(&[1u64, 500, 2_100, 5_000, 21_000, w.rekey_s * 1000 + 1, w.keylife_s * 1000 + 1]);
+                crate::time::advance(ms * NS_PER_MS);
+                crate::time::progressed();
+                w.turn(h, r.bool());
+            }
+            9 => w.replay(r),
+            10 => {
+                if r.bool() {
+                    let from = r.below(HOSTS as u64) as usize;
+                    let to = (from + 1 + r.below(HOSTS as u64 - 1) as usize) % HOSTS;
+                    let vni = NETS[r.below(NETS.len() as u64) as usize].0;
+                    let counter = r.u64();
+                    if w.forge_plain_to(from, to, vni, counter).is_some() {
+                        seen(Seen::Forged);
+                    }
+                } else {
+                    w.forge(r);
+                }
+            }
+            11 => {
+                let h = r.below(HOSTS as u64) as usize;
+                w.restart(h, r.bool());
+            }
+            12 => {
+                let h = r.below(HOSTS as u64) as usize;
+                w.collect_all();
+                w.tell(h, r);
+            }
+            13 => {
+                let i = r.below(PORTS.len() as u64) as usize;
+                let to = r.below(HOSTS as u64) as usize;
+                if r.bool() {
+                    w.moved(i, to);
+                } else {
+                    w.migrated(i, to);
+                }
+            }
+            14 => {
+                let h = r.below(HOSTS as u64) as usize;
+                w.spoof(h, r);
+            }
+            15 => w.guest_tcp4(r, true),
+            16 => {
+                if r.u8() % 2 == 0 {
+                    w.collect_all();
+                    w.toggle_plain(r);
+                } else {
+                    let k = r.below(PUBLICS.len() as u64) as usize;
+                    w.world_in(k, r.below(200) as usize);
+                }
+            }
+            17 => {
+                let i = if r.u8() < 160 { PUBLICS[r.below(PUBLICS.len() as u64) as usize].1 }
+                        else { r.below(PORTS.len() as u64) as usize };
+                w.world_out(i, r.below(200) as usize);
+            }
+            18 => {
+                w.collect_all();
+                w.port_moved(r);
+            }
+            _ => {
+                let h = r.below(HOSTS as u64) as usize;
+                match r.u8() % 5 {
+                    0 => {
+                        if let Some(u) = underlay::get(w.hosts[h].nic) {
+                            u.room.store(r.pick(&[0usize, 10, 32, 33, 256]), std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    1 => underlay::set_dry(r.u8() < 64),
+                    2 => {
+                        let o = (h + 1 + r.below(HOSTS as u64 - 1) as usize) % HOSTS;
+                        underlay::set_hop(w.layout.addr(o), w.layout.hop_mac(o), r.bool());
+                    }
+                    3 => ipc::set_refuse(r.u8() < 64),
+                    _ => {
+                        let mut out = String::new();
+                        w.hosts[h].tunnel.report(&mut out);
+                        invariant!(out.contains("unsealed networks"), "hv tunnel lacks the unsealed line: {:?}", out);
+                    }
+                }
+            }
+        }
+    }
+    w.settle();
+    for h in 0..HOSTS {
+        ipc::set_current(h);
+        w.hosts[h].tunnel.close();
+        drop(w.hosts[h].sw.carrier(None));
     }
 }

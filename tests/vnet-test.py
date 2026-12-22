@@ -102,6 +102,9 @@ host's switch: pa, pb, pc on lan on a, b and c, qa and qc on dev on a and c:
 - across hosts, through the tunnel: pa reaches pb, pb pc, pc pa, qa qc --
   and pa reaches none of dev's; `hv tunnel` counts what went and came, and
   nothing forged;
+- a network made `encrypt=no` (`open`): inner IPv4 addresses of its pings on
+  the hub's wire, `vnet encrypt` / `network_encrypt` switching it back to
+  sealed and plain again live, a network made `encrypt=false` over the bus;
 - pings every two seconds for half a minute, across four changes of keys:
   every one answered;
 - a narrow link between a and b -- nothing past 1450 bytes: small echoes
@@ -907,6 +910,14 @@ def tunnel_counts(sh):
     return tuple(int(g) for g in m.groups()) if m else None
 
 
+def tunnel_unsealed(sh):
+    """`hv tunnel`'s unsealed line: networks, datagrams unsealed sent and
+    received, cleartext refused."""
+    m = re.search(r"unsealed networks (\d+), datagrams unsealed sent (\d+), received (\d+), refused (\d+)",
+                  sh.run("hv tunnel"))
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
 def keyed(sh, others):
     rows = tunnel_rows(sh)
     return all(rows.get(o, (False, False)) == (True, True) for o in others)
@@ -1071,6 +1082,81 @@ def phase_v3(args, tmp):
         counts = tunnel_counts(a)
         pt.check("hv tunnel on a counts datagrams sent and taken, none forged",
                  counts is not None and counts[0] > 0 and counts[1] > 0 and counts[2] == 0, a.run("hv tunnel"))
+
+        # -- a network with tunnel encryption off, switched live --
+        out = a.run("vnet create open 10.30.0.0/24 mtu=1400 out=no encrypt=no")
+        need("open made with encrypt=no", "network open" in out and "encryption off" in out, out)
+        need("open plain and lan still sealed in vnet list on every host",
+             ipct.wait_for(lambda: all(re.search(r"^\s+open\s+.*\splain$", x.run("vnet list"), re.M)
+                                       and re.search(r"^\s+lan\s+.*\ssealed$", x.run("vnet list"), re.M)
+                                       for x in sh), 30, 1), [x.run("vnet list") for x in sh])
+        js = json_of(a.run("mgmt call vnet networks"))
+        nets = {n["name"]: n for n in (js or {}).get("networks", [])} if isinstance(js, dict) else {}
+        pt.check("vnet networks on the bus says encrypt false for open, true for lan",
+                 nets.get("open", {}).get("encrypt") is False and nets.get("lan", {}).get("encrypt") is True, js)
+
+        for host, probe, at in ((a, "oa", "10.30.0.11"), (b, "ob", "10.30.0.12"), (c, "oc", "10.30.0.13")):
+            out = host.run("hv probe add %s network=vnet:open address=%s" % (probe, at))
+            need("%s on open" % probe, "%s (vnet:open)" % at in out, out)
+        pt.check("oa on a reaches ob on b over cleartext tunnel datagrams",
+                 ipct.wait_for(lambda: answered(a, "oa", "10.30.0.12", 1, 3), 60, 1))
+        pt.check("ob on b reaches oc on c over cleartext tunnel datagrams",
+                 ipct.wait_for(lambda: answered(b, "ob", "10.30.0.13", 1, 3), 60, 1))
+        pt.check("unsealed networks 1 counted in hv tunnel on all three",
+                 ipct.wait_for(lambda: all((tunnel_unsealed(x) or (0,))[0] == 1 for x in sh), 30, 1),
+                 [tunnel_unsealed(x) for x in sh])
+
+        # Inner IPv4 src 10.30.0.11 then dst 10.30.0.12: on the hub's LAN
+        # (10.9.0.0/24) those eight bytes together appear only inside a vnet
+        # datagram of open whose payload is not sealed.
+        inner_pair = bytes([10, 30, 0, 11, 10, 30, 0, 12])
+        w = hub.watch(inner_pair)
+        for _ in range(4):
+            ping(a, "oa", "10.30.0.12", count=2, secs=3)
+        got_plain = hub.watched(w)
+        hub.unwatch(w)
+        s0 = tunnel_unsealed(a)
+        pt.check("inner IPv4 addresses of open's pings on the hub's wire while open is plain", got_plain > 0,
+                 got_plain)
+
+        out = a.run("vnet encrypt open yes")
+        need("vnet encrypt open yes accepted", "encryption on" in out, out)
+        need("open unsealed on no host within seconds", ipct.wait_for(
+            lambda: all((tunnel_unsealed(x) or (1,))[0] == 0 for x in sh), 30, 1),
+            [tunnel_unsealed(x) for x in sh])
+        w = hub.watch(inner_pair)
+        runs = [ping(a, "oa", "10.30.0.12", count=2, secs=3) for _ in range(4)]
+        got_sealed = hub.watched(w)
+        hub.unwatch(w)
+        s1 = tunnel_unsealed(a)
+        pt.check("open still reaches ob once encrypted again", all(r == (2, 2, 0, 0) for r in runs), runs)
+        pt.check("and no cleartext datagram of open sent once it is sealed again",
+                 got_sealed == 0 and s1 is not None and s0 is not None and s1[1] == s0[1], (got_sealed, s0, s1))
+
+        # Provider actions from another host than the maker: network_encrypt
+        # and network_create's encrypt parameter over the bus.
+        js = json_of(c.run('mgmt call vnet network_encrypt {"name":"open","encrypt":false}'))
+        need("network_encrypt over the bus on c turns open plain again",
+             js is not None and js.get("encrypt") is False, js)
+        need("open plain on every host again, ob still reached",
+             ipct.wait_for(lambda: all((tunnel_unsealed(x) or (0,))[0] == 1 for x in sh), 30, 1)
+             and answered(a, "oa", "10.30.0.12", 1, 3), [tunnel_unsealed(x) for x in sh])
+
+        js = json_of(b.run('mgmt call vnet network_create {"name":"raw2","subnet":"10.31.0.0/24","mtu":1400,"out":false,"encrypt":false}'))
+        need("network_create with encrypt=false over the bus on b makes raw2",
+             js is not None and js.get("name") == "raw2" and isinstance(js.get("vni"), int), js)
+        js = json_of(b.run("mgmt call vnet networks"))
+        nets = {n["name"]: n for n in (js or {}).get("networks", [])} if isinstance(js, dict) else {}
+        pt.check("networks on the bus says raw2 encrypt false and open encrypt false",
+                 nets.get("raw2", {}).get("encrypt") is False and nets.get("open", {}).get("encrypt") is False, js)
+        need("raw2 plain in vnet list, then sealed by vnet encrypt raw2 yes",
+             re.search(r"^\s+raw2\s+.*\splain$", a.run("vnet list"), re.M) is not None
+             and "encryption on" in a.run("vnet encrypt raw2 yes"), a.run("vnet list"))
+        a.run("vnet encrypt open yes")
+        need("open and raw2 sealed on every host at the end of the plain section",
+             ipct.wait_for(lambda: all((tunnel_unsealed(x) or (1,))[0] == 0 for x in sh), 30, 1)
+             and len(re.findall(r"^\s+(?:open|raw2)\s+.*\ssealed$", a.run("vnet list"), re.M)) == 2,
+             a.run("vnet list"))
 
         # -- keys changed and run out under traffic --
         runs = []

@@ -3272,12 +3272,14 @@ unloaded under them.
 
 A port of the network on another host is reached through the tunnel
 (plans/vnet.md, V3; `modules/hypervisor/hv/src/tunnel.rs`, its datagram in
-`common/net/vnetwire`): the guest's packet, IPv4 as it sent it, sealed into
-a UDP datagram to the other host where the registry has it, and opened
+`common/net/vnetwire`): the guest's packet, IPv4 as it sent it, into a UDP
+datagram (sealed by default, cleartext on a network whose `encrypt` is off)
+to the other host where the registry has it, and opened
 there into that port's inbox.
 
 ```
 Ethernet | IPv4, DF | UDP 39241 -> 39241 | kind 1, network 3, key 4, counter 8 | the packet, sealed | tag 16
+Ethernet | IPv4, DF | UDP 39241 -> 39241 | kind|0x80, network 3, key 4, counter 8 | the packet, cleartext (no tag)   [network encrypt=no]
 ```
 
 - **Where a host is**: its `underlay` address in the registry, its `ipc`
@@ -3307,6 +3309,39 @@ Ethernet | IPv4, DF | UDP 39241 -> 39241 | kind 1, network 3, key 4, counter 8 |
   ChaCha20-Poly1305 -- carrying a packet from a port the table has on that
   very host. Anything else is counted (`hv tunnel`) and, with `trace on
   tunnel`, a `tunnel_drop` saying why.
+- **Unsealed networks (`encrypt=no`, `PLAIN_BIT` 0x80)**: `set_table`
+  takes the VNIs of networks the vnet keeper's table has `encrypt` false
+  (`NetworkEncrypt` in `vnetmeta` moves `encrypt` and the table's
+  `revision` only when the value changes; default `true` for every
+  network; snapshots `VNM2` write the byte and read `VNM1` with `true`).
+  `Tunnel::set_table` keeps them sorted and deduplicated in `plain`
+  (its own lock, never held inside another tunnel lock), and a change
+  to it moves `generation` like any other table change. On send,
+  `send_to_gather` seals cleartext (`seal_plain_in_place`, `PLAIN_BIT`
+  or'd into byte 0 of the same 16-byte header, no tag appended, and
+  `plain_sent` counted) when the kind is not `Echo`/`EchoAnswer` and the
+  VNI is in `plain`, and seals as always otherwise; a datagram's `kind`
+  byte with `0x80` fails `Kind::of`, so `Header::read` and `open` refuse
+  cleartext datagrams and `plain_header`/`open_plain` refuse sealed ones
+  (`open_plain` returns `&datagram[HEADER..]` as the packet -- no tag
+  length to cut). On receive, a UDP payload with `PLAIN_BIT` set must
+  parse by `plain_header` (`Malformed` otherwise), be no echo and name a
+  VNI in *this* host's current `plain` -- else it is dropped as
+  `TunnelWhy::Forged` with `plain_refused` counted, so neither a forged
+  bit nor an old build's downgrade turns cleartext on for a sealed
+  network. Past that gate it takes the common path with sealed ones:
+  sender host found by `header.key` among keys `given` to it, counter
+  checked fresh in that key's `Window` (`fresh` before taking,
+  `take` only once `open_plain` succeeds, so a refused or replayed
+  counter never advances the window), then the switch's `from_tunnel`
+  port/network/firewall checks. Sealed datagrams pass `Header::read` as
+  before and are accepted on every network, sealed or unsealed. Echoes
+  never go cleartext. The last line of `hv tunnel` is `unsealed networks
+  N, datagrams unsealed sent S, received R, refused F`. A cleartext
+  datagram on the wire adds 44 bytes to the IPv4 packet (20 IP + 8 UDP +
+  16 header, no 16-byte tag), less than `OVERHEAD` (60): MTU budgeting
+  is unchanged, so turning `encrypt` on or off never changes a guest's
+  MTU.
 - **The cipher** is the crypto crate's ChaCha20-Poly1305, CRYPTOGAMS'
   assembly in the kernel's SIMD sections ([tls.md](tls.md#the-assembly)),
   which hv.ko hands vnetwire (`aead.rs`, its `Aead`): a datagram sealed on
@@ -3383,6 +3418,7 @@ hv tunnel: instance 5a1c..., node 1, at 10.9.0.1:39241
   b                10.9.0.2:39241        hop known  key to it had  keys given it 2  echo answered 3 s ago, a full one 13 s ago
   c                203.0.113.7:39242     hop known  key to it had  keys given it 1  echo answered 3 s ago, a full one never
   sent 1873, received 1869; not sent: no key 2, no room 0, no hop 0; not taken: unknown 0, replayed 0, forged 0, stale 0; echoes answered 41
+  unsealed networks 0, datagrams unsealed sent 0, received 0, refused 0
 ```
 
 For the time each stage of a packet's way takes -- the guest's notify and
@@ -3401,10 +3437,51 @@ address -- or another of its own -- and any port, and a host's port moved
 under traffic: no key and counter sealed twice, nothing delivered that was
 not sent, or twice, or from a port the receiver's table has elsewhere, and
 every port reaching its network's others once the wire is kind -- its
-`vnetwire` target, and thirty-nine mutants of the tunnel's and the
-datagram's rules among `hv-fuzz.py --mutants`; and `tests/vnet-test.py
+`vnetwire` target, and `tunnelplain` (a fixed opening of a cleartext
+network reaching, skewed sender/receiver policy both ways and forged
+cleartext accepted on an unsealed network and refused on a sealed one;
+then random ops with `toggle_plain` applying `encrypt` changes to a
+random ~75% of hosts at a time and cleartext `PortToPort` forgeries
+`forge_plain_to`, held to the same invariants plus cleartext only for a
+VNI the sender's `plain_vnis` has and taken only on networks the
+receiver has unsealed, no cleartext echo, frames' IP/UDP lengths and
+inner IP lengths agreeing, and a L2-FCS-drop model for flipped bits on
+datagrams that were cleartext before the bit flip -- cleartext has no
+AEAD tag to catch them) beside `vnetwireplain` (`seal_plain`,
+`seal_plain_in_place`, `plain_header`, `open_plain` against a plain
+wire layout built without vnetwire), `tunnel` itself still all sealed
+and unchanged in its inputs, and mutants of the tunnel's and
+the datagram's rules: of the forty-seven selected (among two hundred and
+forty-three in `hv-fuzz.py --mutants`, whose `targets` touch `tunnel`,
+`vnetwire`, `tunnelplain` or `vnetwireplain`) forty-six are caught, the
+one exception being `narrow_while_answered`, which survives the
+50k-input `tunnel` gate on pure `master` too (verified on
+`git show master:` sources: 50,000 inputs, exit 0 -- a pre-existing
+coverage gap of that rule's condition, not of cleartext encryption).
+Beside the fuzzer, `workers_plain_open` in
+`tests/fuzz/hv/src/tunnelmodel.rs` holds the worker pipeline itself to
+`encrypt=no` (cleartext marked `PLAIN_BIT` and replayed frames dropped,
+a TCP burst reaching as its original segments, cleartext refused once
+the receiver seals the network); `tunnelmodel`'s tests share the
+harness's global network and ipc, so run them with
+`cargo test ... -- --test-threads=1`.
+The seven new ones among those 47 are -- cleartext bit, tag bytes kept in `open_plain`,
+`open_plain` taking sealed frames, cleartext taken without policy,
+never sending cleartext, cleartext always refused, and `drop_finish`
+flushing a batch of an old generation -- `SendBatch::drop_finish` now
+checks `self.generation != generation` and marks `stale` like `flush`
+does, so `send_to(..., hold=false)` (`carry_to`, echoes, `drain_in`)
+never flushes held frames of an older table/port/generation onto the
+NIC; previously it could after a table or port change moved
+`generation`); and `tests/vnet-test.py
 --phase v3`, three nos with probes on each, keys changed under traffic, a
-narrow link, a host killed, hv reloaded, a port moved. The fuzzer seals
+narrow link, a host killed, hv reloaded, a port moved -- and `open` made
+`encrypt=no`, its inner IPv4 source+destination byte string found in
+frames on `tests/hub.py`'s switch while plain and gone once `vnet encrypt
+open yes` seals it again (with `unsealed networks` counts and
+`plain_sent` unchanged while sealed), switched again by
+`network_encrypt` over the bus from another host and `raw2` made by
+`network_create` `encrypt=false` over the bus. The fuzzer seals
 with RustCrypto's ChaCha20-Poly1305 in hv.ko's place, its `vnetwire` target
 holding every datagram to the wire built without vnetwire; net-fuzz's
 `aead` target holds the crypto crate to the same RustCrypto code.

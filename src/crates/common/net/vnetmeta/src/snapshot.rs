@@ -24,7 +24,10 @@ use crate::{
     NETWORK_NAME_MAX, NICS_MAX, PORTS_MAX, PUBLIC_MAX, PUBLIC_PER_GATEWAY, VNI_MAX,
 };
 
-const MAGIC: [u8; 4] = *b"VNM1";
+/* VNM1 had no per-network `encrypt` byte; a VNM1 snapshot reads with every
+ * network's encryption on, and a new snapshot is always written as VNM2. */
+const MAGIC: [u8; 4] = *b"VNM2";
+const OLD_MAGIC: [u8; 4] = *b"VNM1";
 const BAD: RestoreError = RestoreError("not vnet's state");
 
 /// Where the stream is.
@@ -125,6 +128,7 @@ impl FrozenState {
                     w.u8(n.prefix);
                     w.u16(n.mtu);
                     w.u8(u8::from(n.out));
+                    w.u8(u8::from(n.encrypt));
                     w.u32(n.next);
                     self.i += 1;
                     At::Networks
@@ -205,7 +209,8 @@ impl Frozen for FrozenState {
 /// A state read off `r`, as `FrozenState` writes it, every count bounded
 /// before anything is made of it, and held to every rule applying keeps.
 pub(crate) fn read<S: Source>(r: &mut Stream<S>) -> Result<State, RestoreError> {
-    if r.fixed::<4>().ok_or(BAD)? != MAGIC {
+    let magic = r.fixed::<4>().ok_or(BAD)?;
+    if magic != MAGIC && magic != OLD_MAGIC {
         return Err(BAD);
     }
     let mut s = State::new();
@@ -255,8 +260,17 @@ pub(crate) fn read<S: Source>(r: &mut Stream<S>) -> Result<State, RestoreError> 
             1 => true,
             _ => return Err(BAD),
         };
+        let encrypt = if magic == OLD_MAGIC {
+            true
+        } else {
+            match r.u8().ok_or(BAD)? {
+                0 => false,
+                1 => true,
+                _ => return Err(BAD),
+            }
+        };
         let next = r.u32().ok_or(BAD)?;
-        if networks.insert(vni, Network { name, vni, net, prefix, mtu, out, next }).is_some() {
+        if networks.insert(vni, Network { name, vni, net, prefix, mtu, out, encrypt, next }).is_some() {
             return Err(RestoreError("a network's number twice"));
         }
     }

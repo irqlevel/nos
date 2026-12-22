@@ -71,6 +71,9 @@ pub struct TableNetwork {
     /// Whether it goes out to the world: a public address is served on a
     /// network that does, and on no other.
     pub out: bool,
+    /// Whether its packets between hosts are sealed in the tunnel: off on a
+    /// private underlay only.
+    pub encrypt: bool,
 }
 
 /// A public address on a port, as the table has it: the address, the host
@@ -306,6 +309,7 @@ pub fn table(known: Option<(u64, u64, u64)>) -> Result<Option<Table>, NoTable> {
             networks.push(TableNetwork {
                 name: String::from(n.get("name")?.as_str()?), vni: u32::try_from(uint(n, "vni")?).ok()?, net, prefix,
                 mtu: u16::try_from(uint(n, "mtu")?).ok()?, out: n.get("out")?.as_bool()?,
+                encrypt: n.get("encrypt")?.as_bool()?,
             });
         }
         let mut ports = Vec::new();
@@ -567,7 +571,14 @@ impl Keeper {
             self.switch.cluster_networks(&subnets);
         }
         let mtu = table.networks.iter().map(|n| n.mtu).max().unwrap_or(0);
-        self.tunnel.set_table(table.node, &table.hosts, &table.remote, mtu);
+        let mut unsealed = Vec::new();
+        if unsealed.try_reserve_exact(table.networks.len()).is_err() {
+            return;
+        }
+        unsealed.extend(table.networks.iter().filter(|n| !n.encrypt).map(|n| n.vni));
+        unsealed.sort_unstable();
+        unsealed.dedup();
+        self.tunnel.set_table(table.node, &table.hosts, &table.remote, mtu, &unsealed);
         self.public(&table);
         for why in self.firewalls.refresh_cluster(&self.switch, &table.firewalls) {
             kcore::flog_limited!(crate::HV, "a firewall of the cluster's not changed here -- {}", why);

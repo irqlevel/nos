@@ -193,6 +193,8 @@ struct MChunk {
 #[derive(Default, Clone)]
 struct Model {
     init: bool,
+    /// Traffic encryption on (`SetEncrypt` changes it); on by default.
+    encrypt: bool,
     members: Vec<(String, u64)>,
     removed: Vec<(String, u64)>,
     cs: Vec<MCs>,
@@ -212,6 +214,10 @@ struct Model {
     pending: BTreeMap<(u32, u32), (u64, u64)>,
     /// A copy-up's new chunk just made: its number the metadata's answer.
     fresh: Option<u64>,
+}
+
+fn model_new() -> Model {
+    Model { encrypt: true, ..Model::default() }
 }
 
 /// The sets the metadata keeps at most.
@@ -609,6 +615,13 @@ impl Model {
     fn change(&mut self, cmd: &Command, unfair: &mut bool) -> Result<Answer, Refusal> {
         use Refusal::*;
         match cmd {
+            Command::SetEncrypt { on } => {
+                if !self.init {
+                    return Err(NotInitialized);
+                }
+                self.encrypt = *on;
+                Ok(Answer::Done { member: 0 })
+            }
             Command::Init { name, host, member, .. } => {
                 if self.init {
                     return Err(Initialized);
@@ -1231,6 +1244,9 @@ impl Model {
 
 /// Where the metadata differs from the model, said.
 fn differs(s: &State, m: &Model) -> Option<String> {
+    if s.encrypt() != m.encrypt {
+        return Some(format!("traffic encryption {}, the model {}", s.encrypt(), m.encrypt));
+    }
     let members: Vec<(String, u64)> = s.members().iter().map(|x| (x.host.clone(), x.id)).collect();
     if members != m.members {
         return Some(format!("members {:?}, the model {:?}", members, m.members));
@@ -2462,7 +2478,10 @@ fn detach_releases_token() -> Result<(), String> {
                           expect: 0 },
     ];
     let mut s = State::new();
-    let mut m = Model { next_device: 1, next_volume: 1, next_generation: 1, ..Model::default() };
+    let mut m = model_new();
+    m.next_device = 1;
+    m.next_volume = 1;
+    m.next_generation = 1;
     for (i, cmd) in commands.iter().enumerate() {
         let got = s.apply_command(i as u64 + 1, cmd);
         let (want, _) = m.apply(Some(cmd));
@@ -2481,7 +2500,70 @@ pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
     let mut r = Rng::new(mix(seed, 0x6e62_7366));
     let mut fresh = 0x1000;
     let mut s = State::new();
-    let mut m = Model::default();
+    /* NBM7 (no encrypt byte after the magic) reads with encryption on; an
+     * NBM8 byte of 2 there is refused. */
+    {
+        let v8 = s.encode();
+        if v8[4] != 1 {
+            return Err(String::from("a fresh state's NBM8 snapshot not encrypted by default"));
+        }
+        let mut v7 = v8.clone();
+        v7.remove(4);
+        v7[0..4].copy_from_slice(b"NBM7");
+        let old = State::decode(&v7).map_err(|e| format!("an NBM7 snapshot refused: {:?}", e))?;
+        if old != s || !old.encrypt() || old.encode() != v8 {
+            return Err(String::from("an NBM7 snapshot did not read with encryption on"));
+        }
+        let mut bad = v8;
+        bad[4] = 2;
+        if State::decode(&bad).is_ok() {
+            return Err(String::from("an NBM8 snapshot with encrypt byte 2 taken"));
+        }
+    }
+    /* SetEncrypt on a scratch state, drawing no bytes from `r`: refused
+     * before Init, idempotent off and on, kept by NBM8, an NBM7 made of an
+     * unencrypted state reading encrypted again. */
+    {
+        let mut t = State::new();
+        if t.apply_command(1, &Command::SetEncrypt { on: false })
+            != Answer::Refused(Refusal::NotInitialized)
+        {
+            return Err(String::from("SetEncrypt before Init not refused NotInitialized"));
+        }
+        let init_done = t.apply_command(2, &Command::Init { cluster: [3; 16], name: String::from("store"),
+                                                            host: String::from("a"), member: 1 });
+        if !matches!(init_done, Answer::Done { .. }) || !t.encrypt() {
+            return Err(String::from("Init left a fresh cluster's encryption off or refused"));
+        }
+        for at in 3..=4 {
+            if t.apply_command(at, &Command::SetEncrypt { on: false }) != (Answer::Done { member: 0 })
+                || t.encrypt()
+            {
+                return Err(String::from("SetEncrypt off did not turn encryption off"));
+            }
+        }
+        let off8 = t.encode();
+        if off8[4] != 0 {
+            return Err(String::from("an unencrypted state's NBM8 not carrying encrypt 0"));
+        }
+        let back = State::decode(&off8).map_err(|e| format!("an unencrypted NBM8 refused: {:?}", e))?;
+        if back != t || back.encrypt() {
+            return Err(String::from("an unencrypted NBM8 not reading back unencrypted"));
+        }
+        if t.apply_command(5, &Command::SetEncrypt { on: true }) != (Answer::Done { member: 0 })
+            || !t.encrypt()
+        {
+            return Err(String::from("SetEncrypt on did not turn encryption on"));
+        }
+        let mut v7off = off8;
+        v7off.remove(4);
+        v7off[0..4].copy_from_slice(b"NBM7");
+        let old_off = State::decode(&v7off).map_err(|e| format!("an unencrypted NBM7 refused: {:?}", e))?;
+        if old_off != t || !old_off.encrypt() {
+            return Err(String::from("an NBM7 of an unencrypted state did not read with encryption on"));
+        }
+    }
+    let mut m = model_new();
     m.next_device = 1;
     m.next_volume = 1;
     m.next_generation = 1;

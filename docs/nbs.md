@@ -49,7 +49,19 @@ On the first host:
 
 ```
 a$ nbs init store
-nbs: NBS cluster store made (53f0...), a its first member (1730...) -- `nbs host add` the next
+nbs: NBS cluster store made (53f0...), a its first member (1730...), traffic encryption on -- `nbs host add` the next
+```
+
+Traffic encryption is on unless turned off when the cluster is made or
+later ([Traffic encryption](#traffic-encryption-encrypt)):
+
+```
+a$ nbs init store encrypt=no
+nbs: NBS cluster store made (53f0...), a its first member (1730...) (private network: bulk links cleartext after TLS handshake), traffic encryption off -- `nbs host add` the next
+a$ nbs encrypt yes
+nbs: traffic encryption on
+a$ nbs encrypt no
+nbs: traffic encryption off -- bulk links cleartext after TLS handshake
 ```
 
 On any member, a host of the registry made a member:
@@ -62,7 +74,8 @@ nbs: b is member 9512... -- a learner until it holds the log, then a voter while
 And then:
 
 ```
-nbs                        this host's member: incarnation, role, term, leader, what it applied, members and voters
+nbs                        this host's member: incarnation, role, term, leader, what it applied, members and voters; and traffic encryption on or off
+nbs encrypt yes|no         traffic encryption of the cluster on or off, live on every member (`yes`/`on`, `no`/`off`)
 nbs hosts                  every member: its incarnation, voter or learner, the leader, a member that lost its state
 nbs host remove <host>     <host>'s member out, for good: its incarnation never taken again
 nbs host replace <host>    <host>, which lost its state, back as a new member
@@ -115,7 +128,8 @@ number, nothing read or written.
 
 The same is on the management bus as the `nbs` provider (`provider.rs`,
 `nbs.descriptor.json`), which the panel shows:
-- to read: `status`, `hosts`, `cs`, `devices` (every host's chunk server's
+- to read: `status` (carrying `encrypt`, and `encrypt: true` beside
+  `member: false` where this host is in no NBS cluster), `hosts`, `cs`, `devices` (every host's chunk server's
   devices: their ids, sizes and states), `volumes`, `volume` -- each volume
   with its `kind` (`volume`, `image` or `snapshot`) and its `origin`, the
   image or snapshot a clone was made of and the volume a snapshot was taken
@@ -146,8 +160,12 @@ The same is on the management bus as the `nbs` provider (`provider.rs`,
 - to change: `volume_create`, `volume_delete`, `volume_resize`, and
   `volume_snapshot`, `volume_freeze`, `volume_clone` (N10d) -- a snapshot of
   an attached volume asked on its writer's host, as the command is;
-- the cluster itself, as `nbs init` and `nbs host` make it: `init`, an NBS
-  cluster of this host alone; `host_add` and `host_replace`, jobs -- an
+- the cluster itself, as `nbs init` and `nbs host` make it: `init` with
+  `name` and optional `encrypt` (bool, default `true`, answered as
+  `encrypt`), `set_encrypt` with `encrypt` (bool, answered as `encrypt`)
+  changing cluster-wide traffic encryption live
+  ([Traffic encryption](#traffic-encryption-encrypt)); `host_add` and
+  `host_replace`, jobs -- an
   offer is waited on for up to 30 seconds, and given up when the job is
   cancelled; `host_remove`, the host's name typed again in the panel;
 - the devices: `device_add`, a device of this host's to its chunk server,
@@ -166,6 +184,106 @@ adds anything.
 Reads are this member's view, at the entry it has applied. Every change is a
 command through the leader, answered once this member has applied it too:
 what is read next on the same host holds it.
+
+### Traffic encryption (`encrypt`)
+
+NBS's traffic between hosts is **encrypted by default** (`State::encrypt`
+true): it goes over ipcnet's bulk lanes, which carry TLS 1.3 records by
+default. Where the underlay between the hosts is a private network the
+administrator trusts not to read or alter frames, a cluster's traffic
+encryption can be turned off -- per NBS cluster in its Raft metadata, not
+per host's local wish:
+
+- **Set at creation or live, in Raft**:
+  - `nbs init <name>` makes the cluster with `encrypt` on; `nbs init <name>
+    encrypt=no` (or `encrypt=off`; `yes`/`on` and `no`/`off` are taken both
+    by `init`'s `encrypt=` and by `nbs encrypt`) makes it with `encrypt`
+    off and prints `traffic encryption off` and `(private network: bulk
+    links cleartext after TLS handshake)` in its answer line.
+  - `nbs encrypt yes|no` (`on`/`off` too) changes it live on the running
+    cluster. It answers `nbs: traffic encryption on` or `nbs: traffic
+    encryption off -- bulk links cleartext after TLS handshake`.
+  - On the bus (`provider.rs`, `nbs.descriptor.json`): `init` takes an
+    optional `encrypt` (bool, default `true`) and answers `encrypt`
+    alongside `cluster`, `id`, `host`, `member`. If `Init` was committed
+    and the following `SetEncrypt` off failed, `init` answers an error
+    saying explicitly that the cluster is made and still has encryption
+    on and what to run to turn it off -- never silent cleartext, never a
+    silent failure to turn it off. `set_encrypt` is an action taking
+    `{encrypt: bool}` and answering `{encrypt}`; like `init` it goes
+    through `raftmember::ask`, so `mgmt call nbs set_encrypt` on a member
+    that is not the leader is handed to the leader. `status` answers
+    `encrypt` on members and `true` in the no-member answer (`{member:
+    false, encrypt: true, stopped: ...}`).
+  - In `nbsmeta`: `State::encrypt` (`encrypt()`, `true` on a fresh state
+    and on `Init`), `Command::SetEncrypt { on }` (code 29, two bytes: tag
+    and `0`/`1` -- any other byte fails decode). Before `Init` it is
+    refused `NotInitialized`; otherwise it sets `encrypt` and answers
+    `Done { member: 0 }`. It is part of `State` equality (`PartialEq`),
+    and of the Raft log history in `/logs/nbs.log` (`traffic encryption
+    on` / `traffic encryption off` per applied `SetEncrypt`).
+- **How the flag reaches the wire**:
+  - `encrypt` is cluster-wide in Raft, while `ipcnet`'s `bulk_plain` is
+    local to each host's `ipcnet`. Every member's `nbs-mds` therefore runs
+    a task of its own, `nbs/linkenc` (`sync_main` in `lib.rs`), separate
+    from the Raft loop (so telling `ipcnet` or retrying it never stalls
+    Raft's turns).
+  - Every 500 ms (`POLL_MS`) `sync_main` reads this member's **applied**
+    view and computes `plain = cluster.is_some() && !encrypt` -- so a
+    member that has not applied `SetEncrypt` yet still seals, and a host
+    with no member or before `Init` is sealed (safe default). When `plain`
+    differs from what it last told `ipcnet`, or every 15 s (`AGAIN_MS`)
+    since the last successful tell, it calls local `ipcnet.ctl` with
+    `TAG_BULK_PLAIN` and payload `[1]` or `[0]` (`raftmember::ipcnet::call`).
+    A failed call is logged limitedly in NBS's log and retried after 5 s.
+    `Server::set_bulk_plain` is a no-op when the value is unchanged, so
+    the 15 s re-assert never interrupts live links -- and it brings a
+    reloaded `ipcnet` (whose `bulk_plain` starts false) back to the
+    cluster's setting within 15 s.
+  - When `set_bulk_plain` does change the flag on a member, `ipcnet` drops
+    peers' live sessions and wakes their dialers so connections redial:
+    bulk lanes 1..4 with `nos-ipc-bulk-plain/N` ALPN (full mutual TLS 1.3
+    handshake with pinned keys first; then `Hello` and all `ipcwire`
+    frames cleartext on TCP), control with `nos-ipc/1` (TLS records as
+    always). A member's bulk links are cleartext once all members have
+    applied and reconnected, typically within a second of the Raft commit
+    (`0.5 s` poll plus the redial handshakes).
+  - The task sleeps in slices of at most 100 ms and watches its stop flag,
+    so `nbs-mds` unloading (`Drop` of `Nbs`) stops and joins it before
+    `group.shut()` runs -- within ~100 ms when it is in its sleep, and
+    bounded by one `ipcctl` call's timeout (`CTL_MS`, 15 s) if it is
+    inside a `TAG_BULK_PLAIN` call at that moment (an `ipcnet` unloaded
+    ends the call at once by its mailbox's `Down`). While `nbs-mds` is unloaded, local
+    `ipcnet` keeps the `bulk_plain` it last had: reset it yourself with
+    `ipcnet bulk-plain no` if you want bulk links sealed without an mds
+    (an `ipcnet stop` followed by `ipcnet start` keeps the flag too --
+    it is kept in `ipcnet`'s `State` across stop/start; only reloading
+    `ipcnet.ko` resets it to `no`). A new `nbs-mds`'s `sync_main` tells
+    `ipcnet` the cluster's state on its first loop pass (`told` starts
+    `None`).
+- **Scope, security and limits**:
+  - After the handshake there is no TLS record encryption on a plain
+    bulk link: no confidentiality and no cryptographic integrity against
+    an on-path attacker on that TCP stream. Authentication (pinned keys,
+    signatures, ALPN, IP allowlist, `Hello` names/cluster/session) still
+    gates who joins the session.
+  - **The bulk lanes are shared**: `bulk_plain` belongs to `ipcnet`, not
+    to NBS alone. On links negotiated plain, all bulk traffic (`TAG_BULK`
+    / `TAG_STRIPE` messages -- NBS's client/cs traffic, striped Raft
+    appends and snapshots of any group on those links, `ipc ping ...
+    bulk`) crosses without TLS record encryption. Messages without
+    `TAG_BULK` use the control lane and always stay inside TLS records.
+  - **A peer on an older build** (no `ALPN_PLAIN` in its `SERVER_ALPN`)
+    refuses a plain-ALPN dial at ALPN (`ServerAlert`/`Incompatible`, before
+    key checks): that bulk lane redials once with its TLS ALPN for that
+    session, logs it and increments `plain fallbacks`, so a mixed-version
+    pair still comes up -- with that lane sealed.
+  - `nbs status` prints `nbs: traffic encryption on` or `nbs: traffic
+    encryption off (bulk links cleartext after TLS handshake)` as its
+    second line. In the panel, the cluster setup wizard has an
+    `Encrypt NBS traffic` (`Шифровать трафик NBS`) checkbox (checked by default) whose value goes to
+    `nbs.init`'s `encrypt`, and the provider's descriptor exposes
+    `init`'s `encrypt` and the `set_encrypt` action.
 
 ## What it keeps
 
@@ -634,6 +752,14 @@ from a snapshot has none until the next 64th entry.
 - **Read back as a stream too**, and held to every rule applying keeps:
   every count, the free list walked, each cs's reserved room. A snapshot
   that breaks one is refused.
+- **The format's magic is `NBM8`** (and `NBM7` still read): byte 4, right
+  after the 4-byte magic, is the cluster's `encrypt` byte -- strictly `0`
+  or `1`, anything else (`2` and up) refused -- and byte 5 is the cluster
+  flag (`nbsmetafuzz`'s `nbsmeta_snapshot_rules` and `nbs-fuzz`'s `meta`
+  both check byte `2` refused). `NBM7` has the cluster flag at byte 4 and
+  no `encrypt` byte: it decodes with `encrypt = true` (a snapshot from
+  before traffic encryption could be turned off always had TLS on).
+  Setting or changing `encrypt` changes the snapshot's bytes.
 - **Sent whole** to a member added after the log it needs was compacted, as
   raft sends any snapshot.
 
@@ -1573,8 +1699,9 @@ only its metadata.
   its generation, not attaching anew, and writes the block once its memory
   is back (the `starved_past_deadline` end, a quarter of the seeds).
 
-  `--mutants` takes two hundred and seventy-eight rules out one at a time --
-  eighty-five of the metadata's, six of them the controller's; sixty of the
+  `--mutants` takes two hundred and eighty-one rules out one at a time --
+  eighty-eight of the metadata's (six of them the controller's, three
+  traffic encryption's); sixty of the
   cs's engine; sixty-two of the wire's, its `serve`'s, the mds's, the
   copy's and the scrub's; sixty-eight of the client's -- each caught but
   three: some only at the cluster seeds the gate runs past its range
@@ -1677,6 +1804,27 @@ only its metadata.
     spoiled sector back as it was in the image, and the finding shown as
     history; at the end, a chunk written and found alike, the volumes'
     others held by none, and no finding of now;
+  - traffic encryption (`--phase plain` boots the three hosts and runs
+    this part alone, then stops the run cleanly (`PlainDone`), the shared
+    `finally` still checking `nothing panicked` and the exit code; the
+    default `--phase all` runs the encrypted NBS phases without this part
+    and also checks `encrypt` on by default in `nbs status` and in
+    `mgmt call nbs status` and `encrypt: true` in `status` before `init`):
+    `nbs init store encrypt=no` on a, b and c all added and three voters,
+    every cs serving its one device, `nbs status` and bus `status` saying
+    encryption off / `encrypt` false, `ipcnet` saying `bulk plain` and
+    `plain links 4` on all four bulk links between every pair of hosts
+    (control links TLS throughout); a 16 MiB volume `clear` written and
+    read back whole and flushed with every chunk at three replicas; a
+    256-byte run of `0x5a` watched in forwarded frames on `tests/hub.py`'s
+    switch (`Hub.watch`/`watched`/`unwatch`) seen there while encryption
+    is off; `nbs encrypt yes` back to `bulk sealed` and `plain links 0`
+    and none of that `0x5a` run on the hub while encrypted; `mgmt call nbs
+    set_encrypt {"encrypt":false}` from `c` (a non-leader also served via
+    Raft's hand-to-leader) turning it off again and the `0x5a` run back on
+    the hub; `traffic encryption off` and `traffic encryption on` lines
+    in `/logs/nbs.log` after `logs sync`, and every chunk at three
+    replicas at the end;
   - nothing panicked.
 - **`tests/hv-nbs-test.py`** (x86-64, manual: a guest kernel and an
   initrd): Linux guests of hv's on volumes -- an image poured with `hv

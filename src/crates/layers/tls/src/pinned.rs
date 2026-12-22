@@ -835,7 +835,34 @@ impl<S: Socket, E: End> Session<S, E> {
 
     /// One read of the socket into `incoming`, for at most `wait_ms`. A
     /// record larger than the buffer is not TLS this server can follow.
+    /// During the handshake: never past one record's end, a 5-byte header
+    /// read then that record's body. An end whose ALPN switches the stream
+    /// to raw bytes right after the handshake (`into_cleartext`) may write
+    /// those raw bytes the moment its own handshake returns, while the
+    /// other end is still in `handshake`; if `fill` read them in with the
+    /// last handshake record, rustls's `process` would parse them as TLS
+    /// records and fail. Record-exact reads leave every byte after the last
+    /// handshake record in the socket's queue for `into_cleartext`, and
+    /// cost normal sessions nothing once the handshake is done.
     fn fill(&mut self, wait_ms: u64) -> Recv {
+        if self.conn.common().is_handshaking() {
+            let want = if self.used < 5 {
+                5
+            } else {
+                5 + usize::from(u16::from_be_bytes([self.incoming[3], self.incoming[4]]))
+            };
+            if want > self.incoming.len() || want <= self.used {
+                self.fail(Failure::Oversize);
+                return Recv::Failed;
+            }
+            return match self.sock.recv(&mut self.incoming[self.used..want], wait_ms.max(1)) {
+                Recv::Data(n) => {
+                    self.used += n.min(want - self.used);
+                    Recv::Data(n)
+                }
+                other => other,
+            };
+        }
         if self.used == self.incoming.len() {
             self.fail(Failure::Oversize);
             return Recv::Failed;
@@ -1145,5 +1172,32 @@ impl<S: Socket, E: End> Session<S, E> {
     /// The socket back, nothing more said: for a reset.
     pub fn into_socket(self) -> S {
         self.sock
+    }
+
+    /// The socket for a session that, its handshake done, speaks its frames
+    /// directly on TCP instead of inside TLS records -- bulk links of a
+    /// private network whose administrator turned TLS record encryption off.
+    /// The handshake that ran is still TLS 1.3 with both keys pinned and both
+    /// signatures checked (`accept` / `connect`), and ALPN already told both
+    /// ends which framing follows, so the socket and the framing are bound
+    /// together: nobody can start such a link without holding the peer's key.
+    ///
+    /// Hands back the socket and whatever raw bytes `fill` already read from
+    /// it past the handshake's last record (to be read first, before the
+    /// socket again -- none lost; `fill` reads record-exact during a
+    /// handshake, so in practice none were read past it). Err with the
+    /// socket back for a reset where
+    /// the session still holds unread plaintext, unsent ciphertext, or has
+    /// closed or failed: nothing is silently dropped on that path either.
+    pub fn into_cleartext(self) -> Result<(S, Vec<u8>), S> {
+        if self.pending() != 0 || self.closed || self.failed || self.plain_pos < self.plain.len() {
+            return Err(self.sock);
+        }
+        let mut leftover = Vec::new();
+        if leftover.try_reserve_exact(self.used).is_err() {
+            return Err(self.sock);
+        }
+        leftover.extend_from_slice(&self.incoming[..self.used]);
+        Ok((self.sock, leftover))
     }
 }

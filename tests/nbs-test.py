@@ -93,6 +93,8 @@ what it stores, then a volume's bytes through the chunk servers.
     tests/nbs-test.py                  arm64: HVF on an Apple Silicon Mac, TCG otherwise
     tests/nbs-test.py --arch x86_64    KVM where the host has it, from nos-test.iso
     tests/nbs-test.py --keep           keep the logs and images
+    tests/nbs-test.py --phase plain    three hosts only: an NBS made with encrypt=no, toggled live,
+                                       payload watched on the hub in cleartext and back in TLS
 
 Needs a built tree: nos-arm64.img, or for x86-64 an ISO whose command line
 has the UDP shell (`make nos-test.iso TEST_ISO_ARGS=udpshell=9100`), and
@@ -176,6 +178,10 @@ def part_slots(sectors):
 
 class Stop(Exception):
     """A step the rest of the test stands on failed."""
+
+
+class PlainDone(Exception):
+    """`--phase plain` finished: on to `finally` and the summary."""
 
 
 def check(name, ok, detail=""):
@@ -457,10 +463,122 @@ def commits(sh):
     return "no member of that host" in sh.run("nbs host remove nosuch")
 
 
+def plain_phase(a, b, c, sh, hub, ids):
+    """NBS traffic encryption off from `nbs init ... encrypt=no`, on again by
+    `nbs encrypt yes` and off again by `set_encrypt` through the bus -- with
+    NBS's bytes read back as written each time and a run of 0x5a watched on
+    hub.py's switch: seen there while encryption is off, never while it is on.
+    Control links stay TLS throughout (ipcnet's `plain links` counts the four
+    bulk links alone)."""
+    needle = b"\x5a" * 256
+
+    def bulk_ok(plain):
+        def one(x):
+            st = x.run("ipcnet")
+            if (", bulk %s" % ("plain" if plain else "sealed")) not in st:
+                return False
+            lines = re.findall(r"^\s+[abc]\s+.*$", st, re.M)
+            return len(lines) == 2 and all("-- up " in l
+                                          and l.rstrip().endswith("plain links %d" % (4 if plain else 0))
+                                          for l in lines)
+        return all(one(x) for x in sh)
+
+    def status_enc(on):
+        return all("nbs: traffic encryption %s" % ("on" if on else "off") in x.run("nbs status") for x in sh)
+
+    def write_read(offset, name):
+        w = a.run("nbs io write clear %d 65536 0x5a" % offset)
+        r = a.run("nbs io read clear %d 65536" % offset)
+        return check(name, "65536 bytes of 0x5a written at %d of clear" % offset in w and "from a: 0x5ax65536" in r,
+                     (w, r[-300:]))
+
+    out = a.run("cluster init test")
+    need("plain: the registry made on a", "made" in out, out)
+    for i, host in ((1, "b"), (2, "c")):
+        out = a.run("cluster invite %s %s %s" % (host, hubmod.Hub.ip(i), key_of(sh[i])))
+        m = re.search(r"(nos1-[0-9a-f]+)", out)
+        need("plain: a invites %s" % host, m is not None, out)
+        out = sh[i].run("cluster join %s" % m.group(1))
+        need("plain: %s joins the registry" % host, "joined as node" in out, out)
+    need("plain: every host up to every other", ipct.wait_for(lambda: all(
+        ipct.peer_up(sh[i], peer) for i in range(3) for peer in HOSTS if peer != HOSTS[i]), 60, 1))
+
+    out = a.run("nbs init store encrypt=no")
+    need("plain: nbs init store encrypt=no makes the cluster unencrypted", "NBS cluster store made" in out
+         and "traffic encryption off" in out, out)
+    for host in ("b", "c"):
+        out = a.run("nbs host add %s" % host)
+        need("plain: %s added to NBS" % host, "is member" in out, out)
+    need("plain: three members, three voters, one leader", ipct.wait_for(lambda: agreed(sh, 3), 60, 1))
+
+    for i, h in enumerate(HOSTS):
+        out = sh[i].run("nbs devices add %s" % ids[h][0])
+        need("plain: %s's first partition its cs's device" % h, "device " in out and " in the metadata" in out, out)
+
+    def cs_serving_one(x):
+        g = cs_of(x)
+        return g is not None and g[0][0] == "serving" and len(g[1]) == 1 and g[1][0][5] == "active"
+
+    need("plain: every cs serving its one device", ipct.wait_for(lambda: all(cs_serving_one(x) for x in sh), CS_S, 1),
+         [x.run("nbscs") for x in sh])
+    need("plain: every member's nbs status says encryption off", ipct.wait_for(lambda: status_enc(False), 30, 1),
+         [x.run("nbs status") for x in sh])
+    for i, x in enumerate(sh):
+        js = json_of(x.run("mgmt call nbs status"))
+        check("plain: %s's bus status says encrypt false" % HOSTS[i], js is not None and js.get("encrypt") is False, js)
+    need("plain: all four bulk links cleartext between every pair of hosts",
+         ipct.wait_for(lambda: bulk_ok(True), 60, 1), [x.run("ipcnet") for x in sh])
+
+    out = a.run("nbs volume create clear 16")
+    need("plain: volume clear made", re.search(r"volume clear \(\d+\), 16 MiB", out) is not None, out)
+    write_read(0, "plain: a first write/read over cleartext bulk links")
+    check("plain: flushed and every chunk at three replicas", "flushed" in a.run("nbs io flush clear")
+          and ipct.wait_for(lambda: whole(a), 60, 1), a.run("nbs status"))
+
+    w0 = hub.watch(needle)
+    for k in range(1, 5):
+        write_read(k * 65536, "plain: write/read %d over cleartext links" % k)
+    got = hub.watched(w0)
+    hub.unwatch(w0)
+    check("plain: the run of 0x5a seen on the hub between VMs while encryption is off", got > 0, got)
+
+    out = a.run("nbs encrypt yes")
+    need("plain: nbs encrypt yes accepted", "traffic encryption on" in out, out)
+    need("plain: nbs status on all hosts says encryption on", ipct.wait_for(lambda: status_enc(True), 30, 1))
+    need("plain: bulk links back in TLS records, plain links 0 on every peer",
+         ipct.wait_for(lambda: bulk_ok(False), 60, 1), [x.run("ipcnet") for x in sh])
+    w1 = hub.watch(needle)
+    for k in range(3):
+        write_read((5 + k) * 65536, "plain: write/read %d once encrypted" % (5 + k))
+    got = hub.watched(w1)
+    hub.unwatch(w1)
+    check("plain: none of the 0x5a run on the hub once encryption is back on", got == 0, got)
+
+    out = c.run('mgmt call nbs set_encrypt {"encrypt":false}')
+    js = json_of(out)
+    need("plain: set_encrypt false through the bus on a host not leading", js is not None and js.get("encrypt") is False, out)
+    need("plain: encryption off seen on every member after set_encrypt", ipct.wait_for(lambda: status_enc(False), 30, 1))
+    need("plain: cleartext bulk links back after set_encrypt", ipct.wait_for(lambda: bulk_ok(True), 60, 1),
+         [x.run("ipcnet") for x in sh])
+    w2 = hub.watch(needle)
+    for k in range(3):
+        write_read((9 + k) * 65536, "plain: write/read %d over cleartext again" % (9 + k))
+    got = hub.watched(w2)
+    hub.unwatch(w2)
+    check("plain: the 0x5a run back on the hub after the second switch off", got > 0, got)
+
+    a.run("logs sync")
+    nbslog = a.run("tail /logs/nbs.log 400")
+    check("plain: SetEncrypt's history in /logs/nbs.log",
+          "traffic encryption off" in nbslog and "traffic encryption on" in nbslog, nbslog[-2000:])
+    check("plain: every chunk at three replicas at the end", ipct.wait_for(lambda: whole(a), 90, 2), a.run("nbs status"))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], default="aarch64")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--phase", choices=["all", "plain"], default="all")
     ap.add_argument("--iso", default=os.path.join(ROOT, "nos-test.iso"),
                     help="x86-64: an ISO whose command line has udpshell=%d" % SHELL_PORT)
     args = ap.parse_args()
@@ -518,6 +636,10 @@ def main():
         sh = [ipct.Shell(hub.shell(i)) for i in range(n)]
         a, b, c = sh
 
+        if args.phase == "plain":
+            plain_phase(a, b, c, sh, hub, ids)
+            raise PlainDone
+
         # -- the registry: the hosts that trust each other --
         out = a.run("cluster init test")
         need("the registry made on a", "made" in out, out)
@@ -534,7 +656,8 @@ def main():
         out = a.run("nbs")
         check("a, in no NBS cluster yet, says so", "in no NBS cluster" in out, out)
         js = json_of(a.run("mgmt call nbs status"))
-        check("and through the bus: no member, and none stopped", js == {"member": False, "stopped": None}, js)
+        check("and through the bus: no member, and none stopped",
+              js == {"member": False, "encrypt": True, "stopped": None}, js)
         # Made through the bus, as the panel makes it
         out = a.run('mgmt call nbs init {"name":"store"}')
         js = json_of(out)
@@ -543,6 +666,9 @@ def main():
              and js.get("host") == "a" and num(js.get("member")) is not None, out)
         need("a leads it, its one member and voter",
              ipct.wait_for(lambda: (status(a) or {}).get("leader") == "a" and status(a)["voters"] == 1, 10, 0.5))
+        js = json_of(a.run("mgmt call nbs status"))
+        check("NBS traffic encryption on by default, said by the member and the bus",
+              js is not None and js.get("encrypt") is True and "nbs: traffic encryption on" in a.run("nbs status"), js)
         out = a.run("nbs init again")
         check("a second init refused", "member of an NBS cluster already" in out, out)
         out = a.run('mgmt call nbs init {"name":"again"}')
@@ -1429,6 +1555,8 @@ def main():
              ("one voter now; removed for good: %s" % ALL[xi]) in out, out)
         need("%s leads alone, one member and one voter" % ALL[si], ipct.wait_for(lambda: agreed([s], 1), 30, 1))
         check("and commits", commits(s))
+    except PlainDone:
+        pass
     except Stop as e:
         print("nbs-test: stopped at \"%s\": the rest stands on it" % e, flush=True)
     finally:

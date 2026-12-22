@@ -295,9 +295,12 @@ fail the gate.
 ## Between hosts: the wire
 
 `ipcwire` (`src/crates/common/ipc/ipcwire`, no kernel and no `unsafe`) is what ipcnet
-says to another host inside their TLS session (plans/ipc.md, I4): frames of
+says to another host inside their session (plans/ipc.md, I4) -- inside TLS
+records on control and sealed bulk lanes, or directly on the TCP stream
+after the handshake on cleartext bulk lanes: frames of
 an 8-byte head -- kind, flags, two bytes kept at zero, a length -- and at
-most 16 KiB, a TLS record's worth. `Hello` first, both ways (the version,
+most 16 KiB (the size of a TLS record's payload at most, and the wire
+frame's own bound on every lane). `Hello` first, both ways (the version,
 the cluster's id, the session -- the dialing host's number for the pair of
 connections, which the other pairs them by -- both hosts' names); `Ping`
 and `Pong`; a message as a `Head` (its number on the connection, where it
@@ -342,7 +345,14 @@ hosts and back.
   list: one writer of the file. And it stages a new key for this host and
   switches to it when asked (`TAG_KEY_STAGE`, `TAG_KEY_USE`: `cluster
   rekey`), the server and every peer's clients made anew with it and the
-  connections up kept. It answers while the module is loaded, serving or
+  connections up kept. It also takes `TAG_BULK_PLAIN` (`ipcwire::control`
+  tag 8) from a module of this host alone (NBS's mds): one payload byte `0`
+  or `1` sets whether this host's bulk lanes dial cleartext after their
+  TLS handshake (`Server::set_bulk_plain`); answered `TAG_OK` or
+  `TAG_REFUSED` (any payload but `[0]`/`[1]`). It is not written to
+  hosts.toml, is kept in memory across `ipcnet stop`/`start` (and starts
+  `no` at module load), and `ipcnet bulk-plain yes|no` (`yes|on`,
+  `no|off`) sets the same flag from the shell. It answers while the module is loaded, serving or
   not (docs/cluster.md).
 - **Five TCP connections a peer**, control and four bulk lanes, on the host's
   one port -- 39240 unless hosts.toml's `port` says another -- on the interface
@@ -366,6 +376,53 @@ hosts and back.
   lane. Then the `Hello` each way: the cluster's id, the session, both names
   -- the name the dialer says has to be the one its key is pinned under, its
   address that peer's.
+- **Bulk lanes cleartext after the handshake** (`bulk_plain`, off by
+  default; for a private network, as NBS's `encrypt=no` sets it): a dialer
+  whose local `bulk_plain` is set offers `ALPN_PLAIN[class]` --
+  `nos-ipc-bulk-plain/1` through `nos-ipc-bulk-plain/4` (`link.rs`) -- on
+  bulk lanes only, never on control. The listener offers all nine ALPNs
+  (`SERVER_ALPN`: the five TLS ones and the four plain bulk ones) and
+  accepts a plain bulk ALPN from any peer, whatever its own `bulk_plain`
+  says. Either way the full mutual TLS 1.3 handshake runs first with both
+  keys pinned and signatures checked, on the same port 39240 with the TCP
+  allowlist and handshake limits above, and ALPN binds the choice before
+  anything else is said: nobody can get cleartext framing without holding
+  a pinned key. After it, `Session::into_cleartext` hands back the socket
+  (and any raw bytes already read past the handshake's records, read
+  first); `Hello` and all later `ipcwire` frames then go as raw bytes on
+  the TCP stream with no TLS records (`Session::Plain`, a `Plain` wrapper
+  with the same `MAX_PENDING`/`WRITE_ROOM` bounds and read/write/flush
+  shape as `tls::pinned`'s session). Both `close` and `reset` of a `Plain`
+  link abort TCP (RST): there is no TLS goodbye to send, and the peer
+  drops the dead session at once instead of sitting in TIME-WAIT. On a
+  `Plain` link `Hello` and a frame the peer's loop already queued can share
+  one TCP segment: `hear_hello` may then read past `Hello` into `inbuf`.
+  For TLS `dial`/`accept` still require `inbuf` empty (`Hello` alone on
+  its record); for `Plain`, `Session::requeue` puts those bytes back at
+  the head of `Plain.rx` (before any still-unread `leftover` bytes), so
+  `serve_link` reads them next and none are lost.
+  - **What changes on a flag change, and what stays TLS**: `set_bulk_plain`
+    is a no-op when the value is already what is asked (a periodic
+    re-assert never breaks links). When it changes, `ipcnet` drops every
+    peer's live session and wakes its dialers so all five connections
+    redial in the new mode (control dials `nos-ipc/1` and stays TLS
+    records always). A peer running an older build without `ALPN_PLAIN`
+    refuses the handshake at ALPN (`ServerAlert`/`Incompatible`, before
+    it judges our key): that lane falls back once to its ordinary TLS
+    ALPN for the session, logging it and counting `plain fallbacks` --
+    a mixed-version pair keeps working, sealed. Because `bulk_plain` is a
+    property of this host's bulk links, not of one service, every bulk
+    message on a plain-negotiated lane travels without TLS record
+    encryption -- NBS volume data and striped Raft appends/snapshots and
+    `ipc ping ... bulk` alike; control-lane messages (heartbeats, small
+    messages without `TAG_BULK`, which take the control lane, stay in TLS
+    records; a plain bulk lane's own `Hello` and link `Ping`/`Pong`
+    frames are cleartext on it like its other `ipcwire` frames).
+  - **In `ipcnet` status**: the header line ends `, bulk plain` or `,
+    bulk sealed`; each up peer's line ends `, plain links N` (`plain_mask`
+    bits 1..4 set under `peer.st` only while `st.session == session`, so
+    0..4 lanes currently cleartext on the live session); the last line
+    adds `plain fallbacks N`.
 - **Who dials**: of two names, the one that sorts first, a session at a
   time: control, then each bulk lane once the connection before it has said
   its Hello; the other end pairs them by the session's number, a new session
@@ -418,7 +475,15 @@ on the host against a world that is the other host, docs/testing.md) and
 megabyte held to every byte and to their order, bounces of a name nobody
 has and of a full mailbox, the wire lossy and late, a cut seen within 3 s
 on both sides and its monitors told, a host with the wrong key never let
-in, a stranger's SYNs dropped, and `rmmod ipcnet` under traffic.
+in, a stranger's SYNs dropped, and `rmmod ipcnet` under traffic. Also
+`bulk-plain`: starting sealed (`plain links 0`), the dialing host alone
+setting `bulk-plain yes` brings all four bulk lanes to `plain links 4` on
+both ends while the other host's header still says `bulk sealed`, bulk
+and control pings pass whole, asking `yes` again changes no session
+(`ups` unchanged), the stranger `c` stays down; both hosts setting `yes`
+switches both headers to `bulk plain` with bulk megabytes whole from `b`
+too; `bulk-plain no` on both returns `plain links 0` and `bulk sealed`
+with five TCP links up and `plain fallbacks 0`, megabytes still whole.
 
 ## Limits
 

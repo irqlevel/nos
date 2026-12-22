@@ -3,6 +3,17 @@
 //! retransmissions; TLS 1.3 with both keys pinned; the `Hello` each way;
 //! the session joined; and then, until it ends, frames both ways.
 //!
+//! A bulk connection of `class` may, when this host's `bulk_plain` says so
+//! and the peer takes the ALPN, go without TLS record encryption after that
+//! handshake: `ALPN_PLAIN[class]` (`nos-ipc-bulk-plain/N`) is chosen at the
+//! handshake itself, and once it is done (`Session::into_cleartext`) the
+//! `ipcwire` frames go as they are on the very TCP stream the handshake
+//! pinned both keys on -- `Hello` and its cluster, session and name checks
+//! still follow on it. A peer whose build has no such ALPN refuses it with
+//! an alert at the handshake, and this end dials that lane afresh with
+//! ordinary TLS ALPN: a mixed cluster never fails to come up over it.
+//! Control is always TLS records.
+//!
 //! Out, small frames go first and messages after, a frame at a time and the
 //! messages begun in turn, so that a megabyte never stands in front of a
 //! Pong or another pair's message; at most OPEN_MAX of them begun at once
@@ -30,6 +41,16 @@ use super::server::Shared;
 /// What a connection says it is, by ALPN: control, or its bulk lane.
 pub const ALPN: [&[u8]; CLASSES] = [b"nos-ipc/1", b"nos-ipc-bulk/1", b"nos-ipc-bulk/2", b"nos-ipc-bulk/3",
                                     b"nos-ipc-bulk/4"];
+/// Bulk lanes dialed cleartext after their TLS handshake: by class, with
+/// `ALPN_PLAIN[0]` never used (control stays TLS).
+pub const ALPN_PLAIN: [&[u8]; CLASSES] = [b"nos-ipc/1", b"nos-ipc-bulk-plain/1", b"nos-ipc-bulk-plain/2",
+                                          b"nos-ipc-bulk-plain/3", b"nos-ipc-bulk-plain/4"];
+/// Every ALPN the listener's TLS server takes: TLS control and bulk, and the
+/// four cleartext-after-handshake bulk lanes (`CLASSES` + 4 = 9).
+pub const SERVER_ALPN: [&[u8]; 2 * CLASSES - 1] = [
+    ALPN[0], ALPN[1], ALPN[2], ALPN[3], ALPN[4],
+    ALPN_PLAIN[1], ALPN_PLAIN[2], ALPN_PLAIN[3], ALPN_PLAIN[4],
+];
 /// A link's floor for its retransmissions: both ends are nos, which
 /// acknowledges every segment at once (plans/tcp.md, T2).
 const LINK_RTO_MS: u32 = 20;
@@ -109,17 +130,122 @@ impl Socket for Sock {
     }
 }
 
-/// A session either way, and what both do with it.
+/// A link after a cleartext-negotiated TLS handshake: `ipcwire` bytes on the
+/// TCP stream itself, with the same pending/write/flush/read contract as
+/// `tls::pinned::Session` so `serve_link` runs unchanged over it. `rx` holds
+/// raw bytes `into_cleartext` got with the socket (read before the socket
+/// again); `tx` holds encoded frames waiting to go to TCP.
+struct Plain {
+    sock: Sock,
+    rx: Vec<u8>,
+    pos: usize,
+    tx: Vec<u8>,
+    sent: usize,
+    failed: bool,
+}
+
+impl Plain {
+    fn new(sock: Sock, rx: Vec<u8>) -> Plain {
+        Plain { sock, rx, pos: 0, tx: Vec::new(), sent: 0, failed: false }
+    }
+
+    fn read(&mut self, buf: &mut [u8], wait_ms: u64) -> Read {
+        if self.failed {
+            return Read::Failed;
+        }
+        if self.pos < self.rx.len() {
+            let n = buf.len().min(self.rx.len() - self.pos);
+            buf[..n].copy_from_slice(&self.rx[self.pos..self.pos + n]);
+            self.pos += n;
+            if self.pos == self.rx.len() {
+                self.rx.clear();
+                self.pos = 0;
+            }
+            return Read::Data(n);
+        }
+        match self.sock.recv(buf, wait_ms) {
+            Recv::Data(n) => Read::Data(n),
+            Recv::End => Read::End,
+            Recv::Idle => Read::Idle,
+            Recv::Failed => {
+                self.failed = true;
+                Read::Failed
+            }
+        }
+    }
+
+    fn write(&mut self, data: &[u8], max_pending: usize) -> bool {
+        if self.failed || self.pending().saturating_add(data.len()) > max_pending {
+            return false;
+        }
+        if data.is_empty() {
+            return true;
+        }
+        if self.tx.try_reserve(data.len()).is_err() {
+            self.failed = true;
+            return false;
+        }
+        self.tx.extend_from_slice(data);
+        true
+    }
+
+    /// What waits sent, for at most `wait_ms`, like `pinned`'s `flush`: all
+    /// of it `Done`, part of it `More`, and the socket's failure `Failed`.
+    fn flush(&mut self, wait_ms: u64) -> Flush {
+        if self.failed {
+            return Flush::Failed;
+        }
+        let until = kcore::time::boot_time_ns().saturating_add(wait_ms.saturating_mul(NS_PER_MS));
+        while self.sent < self.tx.len() {
+            let left = until.saturating_sub(kcore::time::boot_time_ns());
+            if left == 0 {
+                if self.sent > self.tx.len() / 2 {
+                    self.tx.drain(..self.sent);
+                    self.sent = 0;
+                }
+                return Flush::More;
+            }
+            let ms = left.div_ceil(NS_PER_MS).clamp(1, POLL_MS);
+            match self.sock.send(&self.tx[self.sent..], ms) {
+                Some(n) => self.sent += n.min(self.tx.len() - self.sent),
+                None => {
+                    self.failed = true;
+                    return Flush::Failed;
+                }
+            }
+        }
+        self.tx.clear();
+        self.sent = 0;
+        Flush::Done
+    }
+
+    fn pending(&self) -> usize {
+        self.tx.len() - self.sent
+    }
+
+    fn buffered(&self) -> bool {
+        self.pos < self.rx.len()
+    }
+}
+
+/// A session either way, and what both do with it: TLS records inside, or
+/// cleartext `ipcwire` frames after the handshake (`Plain`).
 enum Session {
     Server(tls::pinned::ServerStream<Sock>),
     Client(tls::pinned::ClientStream<Sock>),
+    Plain(Plain),
 }
 
 impl Session {
+    fn is_plain(&self) -> bool {
+        matches!(self, Session::Plain(_))
+    }
+
     fn read(&mut self, buf: &mut [u8], wait_ms: u64) -> Read {
         match self {
             Session::Server(s) => s.read(buf, wait_ms),
             Session::Client(s) => s.read(buf, wait_ms),
+            Session::Plain(p) => p.read(buf, wait_ms),
         }
     }
 
@@ -127,6 +253,7 @@ impl Session {
         match self {
             Session::Server(s) => s.write(data, max_pending),
             Session::Client(s) => s.write(data, max_pending),
+            Session::Plain(p) => p.write(data, max_pending),
         }
     }
 
@@ -134,6 +261,7 @@ impl Session {
         match self {
             Session::Server(s) => s.flush(wait_ms),
             Session::Client(s) => s.flush(wait_ms),
+            Session::Plain(p) => p.flush(wait_ms),
         }
     }
 
@@ -141,6 +269,7 @@ impl Session {
         match self {
             Session::Server(s) => s.pending(),
             Session::Client(s) => s.pending(),
+            Session::Plain(p) => p.pending(),
         }
     }
 
@@ -148,6 +277,35 @@ impl Session {
         match self {
             Session::Server(s) => s.buffered(),
             Session::Client(s) => s.buffered(),
+            Session::Plain(p) => p.buffered(),
+        }
+    }
+
+    /// Bytes `hear_hello` read past `Hello` handed back to be read first by
+    /// the link's loop; false when they may not stay there. A TLS session
+    /// reads one record at a time and must have none (`Hello` alone on its
+    /// record). A `Plain` link reads a TCP stream: the next frames -- a Ping
+    /// the peer's loop already queued -- can share this read's segment, and
+    /// they are its own frames to come, never dropped.
+    fn requeue(&mut self, bytes: &[u8]) -> bool {
+        match self {
+            Session::Server(_) | Session::Client(_) => bytes.is_empty(),
+            Session::Plain(p) => {
+                if bytes.is_empty() {
+                    return true;
+                }
+                let unread = p.rx.len() - p.pos;
+                let Some(total) = unread.checked_add(bytes.len()) else { return false };
+                let mut v = Vec::new();
+                if v.try_reserve_exact(total).is_err() {
+                    return false;
+                }
+                v.extend_from_slice(bytes);
+                v.extend_from_slice(&p.rx[p.pos..]);
+                p.rx = v;
+                p.pos = 0;
+                true
+            }
         }
     }
 
@@ -155,6 +313,7 @@ impl Session {
         match self {
             Session::Server(s) => s.socket().tcp.waker(),
             Session::Client(s) => s.socket().tcp.waker(),
+            Session::Plain(p) => p.sock.tcp.waker(),
         }
     }
 
@@ -162,15 +321,24 @@ impl Session {
         match self {
             Session::Server(s) => s.failure(),
             Session::Client(s) => s.failure(),
+            Session::Plain(_) => None,
         }
     }
 
     /// Its goodbye, and the connection closed -- or reset, when the goodbye
-    /// did not go.
+    /// did not go. A `Plain` link has no close_notify to tell the other end
+    /// to close first: closing TCP from here would leave this end in
+    /// TIME_WAIT for two minutes, so a `Plain` link is reset on `close` too
+    /// (its session has already ended -- lost, superseded or stopping -- and
+    /// what went unsent was already bounced).
     fn close(self) {
         let (sock, ok) = match self {
             Session::Server(s) => s.close(CLOSE_MS),
             Session::Client(s) => s.close(CLOSE_MS),
+            Session::Plain(p) => {
+                p.sock.tcp.abort();
+                return;
+            }
         };
         if !ok {
             sock.tcp.abort();
@@ -182,6 +350,7 @@ impl Session {
         let sock = match self {
             Session::Server(s) => s.into_socket(),
             Session::Client(s) => s.into_socket(),
+            Session::Plain(p) => p.sock,
         };
         sock.tcp.abort();
     }
@@ -224,7 +393,14 @@ fn serve(shared: &Arc<Shared>, side: Side) {
         Side::Accepted { stream, ip } => accept(shared, stream, ip),
     };
     let Some((mut sess, peer, class, session)) = up else { return };
+    let plain = sess.is_plain();
+    if plain {
+        peer.st.with(|st| if st.session == session { peer.plain_mask.fetch_or(1u8 << class, Ordering::Relaxed); });
+    }
     let why = run(shared, &mut sess, &peer, class, session);
+    if plain {
+        peer.st.with(|st| if st.session == session { peer.plain_mask.fetch_and(!(1u8 << class), Ordering::Relaxed); });
+    }
     peer.lose(&shared.router, session, why);
     if why == "stopping" || why == "the session ended" {
         sess.close();
@@ -237,9 +413,17 @@ fn serve(shared: &Arc<Shared>, side: Side) {
 /// class and the session's number.
 type Up = Option<(Session, Arc<Peer>, usize, u64)>;
 
-/// The connection of `class` for `session` dialed, its handshake made, its
-/// Hello said and heard, and the peer's session joined.
-fn dial(shared: &Arc<Shared>, peer: Arc<Peer>, class: usize, session: u64) -> Up {
+/// Why a connection's transport was not made: TCP did not connect, TLS
+/// refused (`why`), or a plain link could not take the socket over cleanly.
+enum DialFail {
+    Tcp,
+    Tls(Sock, tls::pinned::Refused),
+    Convert(Sock),
+}
+
+/// The connection of `class` dialed and its handshake made: `Plain` after a
+/// cleartext-ALPN handshake, `Session::Client` (TLS records) otherwise.
+fn open_dial(shared: &Arc<Shared>, peer: &Arc<Peer>, class: usize, plain: bool) -> Result<Session, DialFail> {
     let ip = peer.conf.ip;
     /* Its own port where it says one (#99), else ipcnet's */
     let port = if peer.conf.port != 0 { peer.conf.port } else { super::files::DEFAULT_PORT };
@@ -248,22 +432,62 @@ fn dial(shared: &Arc<Shared>, peer: Arc<Peer>, class: usize, session: u64) -> Up
     } else {
         TcpStream::connect(&shared.nic, ip, port)
     };
-    let Some(stream) = stream else {
-        peer.lose(&shared.router, session, "no answer");
-        return None;
-    };
+    let Some(stream) = stream else { return Err(DialFail::Tcp) };
     let _ = stream.set_rto_floor(LINK_RTO_MS);
     let sock = Sock { tcp: stream, shared: shared.clone() };
-    let clients = peer.clients();
-    let mut sess = match clients[class].connect(sock, ip, HANDSHAKE_MS) {
-        Ok(s) => Session::Client(s),
-        Err((sock, why)) => {
+    let clients = peer.clients(plain);
+    let s = clients[class].connect(sock, ip, HANDSHAKE_MS).map_err(|(sock, why)| DialFail::Tls(sock, why))?;
+    if !plain {
+        return Ok(Session::Client(s));
+    }
+    match s.into_cleartext() {
+        Ok((sock, leftover)) => Ok(Session::Plain(Plain::new(sock, leftover))),
+        Err(sock) => Err(DialFail::Convert(sock)),
+    }
+}
+
+fn dial_failed(shared: &Arc<Shared>, peer: &Arc<Peer>, session: u64, fail: DialFail) -> Up {
+    match fail {
+        DialFail::Tcp => {
+            peer.lose(&shared.router, session, "no answer");
+        }
+        DialFail::Tls(sock, why) => {
             sock.tcp.abort();
             add(&shared.counters.refused_out, 1);
             kcore::klog!(0, "ipcnet: {} refused this host's handshake: {}", peer.conf.name, why.name());
             peer.lose(&shared.router, session, "handshake refused");
-            return None;
         }
+        DialFail::Convert(sock) => {
+            sock.tcp.abort();
+            add(&shared.counters.refused_out, 1);
+            kcore::klog!(0, "ipcnet: {} left TLS bytes behind after a cleartext handshake", peer.conf.name);
+            peer.lose(&shared.router, session, "handshake not clean after it");
+        }
+    }
+    None
+}
+
+/// The connection of `class` for `session` dialed, its handshake made, its
+/// Hello said and heard, and the peer's session joined.
+fn dial(shared: &Arc<Shared>, peer: Arc<Peer>, class: usize, session: u64) -> Up {
+    let want_plain = class != CONTROL && shared.bulk_plain.load(Ordering::Acquire);
+    let mut sess = match open_dial(shared, &peer, class, want_plain) {
+        Ok(s) => s,
+        Err(DialFail::Tls(sock, why)) if want_plain
+            && matches!(why, tls::pinned::Refused::ServerAlert | tls::pinned::Refused::Incompatible) =>
+        {
+            /* A build without cleartext bulk ALPN refuses it at ALPN, before
+             * it judges our key: dial this lane sealed once. */
+            sock.tcp.abort();
+            add(&shared.counters.plain_fallback, 1);
+            kcore::klog!(0, "ipcnet: {} refused cleartext bulk ALPN -- bulk lane {} sealed this session",
+                         peer.conf.name, class);
+            match open_dial(shared, &peer, class, false) {
+                Ok(s) => s,
+                Err(e) => return dial_failed(shared, &peer, session, e),
+            }
+        }
+        Err(e) => return dial_failed(shared, &peer, session, e),
     };
     let hello = Frame::Hello { version: ipcwire::VERSION, cluster: shared.cfg.cluster, session,
                                from: shared.cfg.name.as_bytes(), to: peer.conf.name.as_bytes() };
@@ -286,7 +510,7 @@ fn dial(shared: &Arc<Shared>, peer: Arc<Peer>, class: usize, session: u64) -> Up
         peer.lose(&shared.router, session, "its hello not this cluster's");
         return None;
     }
-    if !inbuf.is_empty() || peer.attach(&shared.router, class, session, false).is_err() {
+    if !sess.requeue(&inbuf) || peer.attach(&shared.router, class, session, false).is_err() {
         sess.reset();
         peer.lose(&shared.router, session, "not let into its session");
         return None;
@@ -325,13 +549,27 @@ fn accept(shared: &Arc<Shared>, stream: TcpStream, ip: u32) -> Up {
         }
     };
     let key = *s.client();
-    let class = s.alpn().and_then(|p| ALPN.iter().position(|a| *a == p));
-    let Some(class) = class else {
+    let chosen = s.alpn().and_then(|p| {
+        ALPN.iter().position(|&a| a == p).map(|c| (c, false))
+            .or_else(|| ALPN_PLAIN.iter().position(|&a| a == p).filter(|&c| c != CONTROL).map(|c| (c, true)))
+    });
+    let Some((class, plain)) = chosen else {
         s.into_socket().tcp.abort();
         add(&shared.counters.hello_refused, 1);
         return None;
     };
-    let mut sess = Session::Server(s);
+    let mut sess = if plain {
+        match s.into_cleartext() {
+            Ok((sock, leftover)) => Session::Plain(Plain::new(sock, leftover)),
+            Err(sock) => {
+                sock.tcp.abort();
+                add(&shared.counters.hello_refused, 1);
+                return None;
+            }
+        }
+    } else {
+        Session::Server(s)
+    };
     let mut inbuf = Vec::new();
     let Some(h) = hear_hello(&mut sess, &mut inbuf) else {
         add(&shared.counters.hello_refused, 1);
@@ -356,7 +594,7 @@ fn accept(shared: &Arc<Shared>, stream: TcpStream, ip: u32) -> Up {
         return None;
     };
     let session = h.session;
-    if !inbuf.is_empty() || peer.attach(&shared.router, class, session, true).is_err() {
+    if !sess.requeue(&inbuf) || peer.attach(&shared.router, class, session, true).is_err() {
         sess.reset();
         return None;
     }

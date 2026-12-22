@@ -2,10 +2,12 @@
 """The guests' firewall's and the cluster networks' mutants: one rule of the
 firewall's crate (src/crates/common/net/firewall), of the switch's use of
 it, of the switch's cluster networks and its tunnel to the other hosts
-(src/crates/modules/hypervisor/hv/src/net.rs, plans/vnet.md), or of the
-tunnel's datagram (src/crates/common/net/vnetwire) taken out at a time, and
+(src/crates/modules/hypervisor/hv/src/net.rs and tunnel.rs, plans/vnet.md),
+or of the tunnel's datagram, sealed or cleartext
+(src/crates/common/net/vnetwire) taken out at a time, and
 the hv fuzzer's targets that hold it (`firewall`, `fwswitch`, `switch`,
-`guestnet`, `vnetswitch`, `vnetwire`, `tunnel`, and for a migration's
+`guestnet`, `vnetswitch`, `vnetwire`, `vnetwireplain`, `tunnel`,
+`tunnelplain`, and for a migration's
 network `flowmove`) must find it -- a rule whose loss no
 target notices is one the gate does not hold the code to. So too each rule
 of a host's PCI function as a guest sees it (src/crates/hypervisor/hv/src/
@@ -393,6 +395,21 @@ MUTANTS = [
      'pub fn decode(bytes: &[u8]) -> Option<Message> {',
      'pub fn decode(bytes: &[u8]) -> Option<Message> {\n        let bytes = if bytes.len() == HELLO_BYTES + 1 { &bytes[..HELLO_BYTES] } else { bytes };',
      ['vnetwire']),
+    ('wire_plain_tag', 'a cleartext datagram not keeping its tag bytes out of the packet',
+     WIRE,
+     '    Ok((header, &datagram[HEADER..]))',
+     '    let end = datagram.len() - TAG;\n    Ok((header, &datagram[HEADER..end]))',
+     ['vnetwireplain']),
+    ('wire_plain_bit', 'a cleartext datagram not marked plain in its kind byte',
+     WIRE,
+     '    let mut head = header.bytes().ok_or(SealError::Network)?;\n    head[0] |= PLAIN_BIT;',
+     '    let head = header.bytes().ok_or(SealError::Network)?;',
+     ['vnetwireplain']),
+    ('wire_plain_kind_unchecked', "open_plain taking a sealed datagram as cleartext",
+     WIRE,
+     '    if datagram.len() < HEADER || datagram[0] & PLAIN_BIT == 0 {',
+     '    if datagram.len() < HEADER {',
+     ['vnetwireplain']),
     # ... and the switch's use of the tunnel (net.rs)
     ('tunnel_arp', 'ARP answered for a port of the network on another host',
      NET,
@@ -454,6 +471,28 @@ MUTANTS = [
      '            if fallback {\n                let mut seg = [0u8; FRAME];\n',
      '            if false && fallback {\n                let mut seg = [0u8; FRAME];\n',
      ['vnetswitch']),
+    # A network's encryption off (private underlay): cleartext sent only then,
+    # and taken only then.
+    ('tunnel_plain_unpoliced', "a cleartext datagram taken on a network this host's table has sealed",
+     TUN,
+     'if matches!(header.kind, Kind::Echo | Kind::EchoAnswer) || !self.plain_net(header.network) {',
+     'if false && (matches!(header.kind, Kind::Echo | Kind::EchoAnswer) || !self.plain_net(header.network)) {',
+     ['tunnelplain']),
+    ('tunnel_never_plain', "a network with encryption off still sending sealed datagrams",
+     TUN,
+     'let plain = !matches!(kind, Kind::Echo | Kind::EchoAnswer) && self.plain_net(vni);',
+     'let plain = false && !matches!(kind, Kind::Echo | Kind::EchoAnswer) && self.plain_net(vni);',
+     ['tunnelplain']),
+    ('tunnel_plain_never_taken', "a cleartext datagram on an unsealed network refused",
+     TUN,
+     'if matches!(header.kind, Kind::Echo | Kind::EchoAnswer) || !self.plain_net(header.network) {',
+     'if true || (matches!(header.kind, Kind::Echo | Kind::EchoAnswer) || !self.plain_net(header.network)) {',
+     ['tunnelplain']),
+    ('tunnel_drop_finish_stale', "frames of an old table's generation flushed by drop_finish",
+     TUN,
+     '    fn drop_finish(&mut self, counts: &Counts, generation: u64) {\n        if !self.frames.is_empty() && self.generation != generation {\n            self.stale = true;\n            return;\n        }',
+     '    fn drop_finish(&mut self, counts: &Counts, generation: u64) {\n        let _ = generation;',
+     ['tunnelplain', 'tunnel']),
     # ... and the tunnel itself (tunnel.rs): its keys, its window, what it lets through
     ('tunnel_window_moved', "a datagram's counter taken by its key's window once it opened",
      TUN,

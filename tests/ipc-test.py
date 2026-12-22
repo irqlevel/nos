@@ -324,6 +324,75 @@ def main():
               and len([l for l in links(out) if ip(0) in l]) == 5,
               a.run("tcpstat") + "\n" + out)
 
+        # -- bulk lanes cleartext after each pinned TLS handshake --
+        def lane_state(x, peer):
+            m = re.search(r"^\s+%s\s+\S+\s+(dials|takes)\s+-- up .*plain links (\d+)$" % re.escape(peer),
+                          x.run("ipcnet"), re.M)
+            return (m.group(1), int(m.group(2))) if m else None
+
+        def four_plain():
+            return (lane_state(a, "b") or ("", -1))[1] == 4 and (lane_state(b, "a") or ("", -1))[1] == 4
+
+        def zero_plain():
+            return (lane_state(a, "b") or ("", -1))[1] == 0 and (lane_state(b, "a") or ("", -1))[1] == 0
+
+        check("bulk links start in TLS records, plain links 0",
+              zero_plain() and ", bulk sealed" in a.run("ipcnet") and ", bulk sealed" in b.run("ipcnet"))
+        dm = re.search(r"\s(dials|takes)\s+-- up", ipcnet_line(a, "b"))
+        check("a says whether it dials b", dm is not None, ipcnet_line(a, "b"))
+        a_dials = dm is not None and dm.group(1) == "dials"
+        dialer, taker, peer_of_dialer = (a, b, "b") if a_dials else (b, a, "a")
+        check("the dialing host alone can ask cleartext bulk lanes",
+              "bulk links cleartext after each pinned TLS handshake" in dialer.run("ipcnet bulk-plain yes")
+              and wait_for(four_plain, 60, 1)
+              and ", bulk plain" in dialer.run("ipcnet") and ", bulk sealed" in taker.run("ipcnet"),
+              (dialer.run("ipcnet"), taker.run("ipcnet")))
+        r = ping(dialer, "kernel.echo@%s" % peer_of_dialer, "count=16 bytes=1048576 window=4 bulk timeout=10000")
+        check("and megabytes by bulk come back whole over cleartext bulk links",
+              r is not None and r["answered"] == 16 and r["wrong"] == 0 and r["reordered"] == 0, r)
+        r = ping(dialer, "kernel.echo@%s" % peer_of_dialer, "count=100 bytes=64")
+        check("and small pings on the control lane too", r is not None and r["answered"] == 100 and r["wrong"] == 0, r)
+
+        def ups_on(x, peer):
+            m = re.search(r"\bups (\d+),", ipcnet_line(x, peer))
+            return m.group(1) if m else None
+
+        dname = 'a' if a_dials else 'b'
+        ups_before = (ups_on(dialer, peer_of_dialer), ups_on(taker, dname))
+        dialer.run("ipcnet bulk-plain yes")
+        ups_after = (ups_on(dialer, peer_of_dialer), ups_on(taker, dname))
+        check("asking bulk-plain yes again changes no session (no loss of the links up)",
+              four_plain() and None not in ups_before and ups_before == ups_after,
+              (ups_before, ups_after, dialer.run("ipcnet"), taker.run("ipcnet")))
+        check("the stranger c is still not up while bulk links go cleartext", "down:" in ipcnet_line(a, "c"),
+              ipcnet_line(a, "c"))
+
+        taker.run("ipcnet bulk-plain yes")
+        check("with both hosts bulk-plain, both say bulk plain and all four lanes are plain",
+              "cleartext after each pinned TLS handshake" in taker.run("ipcnet bulk-plain yes")
+              and wait_for(lambda: four_plain() and ", bulk plain" in a.run("ipcnet")
+                           and ", bulk plain" in b.run("ipcnet"), 60, 1),
+              (a.run("ipcnet"), b.run("ipcnet")))
+        r = ping(b, "kernel.echo@a", "count=16 bytes=1048576 window=4 bulk timeout=10000")
+        check("b's bulk megabytes to a whole over cleartext links too",
+              r is not None and r["answered"] == 16 and r["wrong"] == 0 and r["reordered"] == 0, r)
+
+        a.run("ipcnet bulk-plain no")
+        out_b = b.run("ipcnet bulk-plain no")
+        check("ipcnet bulk-plain no back to TLS records on both, plain links 0",
+              "sealed in TLS records" in out_b
+              and wait_for(lambda: zero_plain() and ", bulk sealed" in a.run("ipcnet")
+                           and ", bulk sealed" in b.run("ipcnet"), 60, 1),
+              (a.run("ipcnet"), b.run("ipcnet")))
+        r = ping(a, "kernel.echo@b", "count=16 bytes=1048576 window=4 bulk timeout=10000")
+        check("and bulk megabytes still whole once sealed again",
+              r is not None and r["answered"] == 16 and r["wrong"] == 0 and r["reordered"] == 0, r)
+        check("five TCP links up between a and b again, no plain fallback needed",
+              len([l for l in links(a.run("tcpstat")) if ip(1) in l]) == 5
+              and counter(a.run("ipcnet"), "plain fallbacks") == 0
+              and counter(b.run("ipcnet"), "plain fallbacks") == 0,
+              a.run("ipcnet") + "\n" + a.run("tcpstat"))
+
         # -- the network benchmark, with and without the pinned session --
         for name, sh in (("a", a), ("b", b)):
             check("tlsbench loads on %s" % name, "loaded" in sh.run("insmod /tlsbench.ko"))

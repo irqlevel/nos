@@ -2,7 +2,14 @@
 //! packet from a port here to a port of the same network on another host,
 //! sealed into a UDP datagram on the underlay (`vnetwire`), and opened on
 //! the other side into that port's inbox -- by the AEAD the tunnel is made
-//! with: in hv.ko the kernel's crypto crate's (`aead.rs`).
+//! with: in hv.ko the kernel's crypto crate's (`aead.rs`). A network whose
+//! `encrypt` is off in vnet's table (`encrypt=no` at `vnet create`, or `vnet
+//! encrypt <network> no`) is carried cleartext instead, for a private
+//! underlay: its datagrams carry `PLAIN_BIT` in the kind byte and no tag,
+//! still the key's number and counter and the window's check. Cleartext is
+//! sent only for such a network and accepted only for one this host's
+//! table has `encrypt` off (echoes are always sealed); on a sealed network
+//! cleartext is refused, so the bit alone never downgrades a network.
 //!
 //! - **What it knows** comes from vnet's table, by the keeper
 //!   (`vnet::Keeper`): this host's node, every other host's underlay
@@ -82,7 +89,7 @@ use kcore::sync::{IrqSpinLock, Mutex};
 use kcore::time::Duration;
 use kcore::trace::{self, TunnelDrop, TunnelKey, TunnelKeyWhat, TunnelKind, TunnelWhy, VnetIoSpan, VnetIoStage};
 use netwire::{eth, ip, ETH_HDR_LEN, ETH_TYPE_IP, IP_HDR_LEN, IP_PROTO_UDP, UDP_HDR_LEN};
-use vnetwire::{Header, Kind, Message, Window, HEADER, KEY, MESSAGE_MAX, PORT, TAG};
+use vnetwire::{Header, Kind, Message, Window, HEADER, KEY, MESSAGE_MAX, PLAIN_BIT, PORT, TAG};
 
 use crate::net::Switch;
 
@@ -253,6 +260,11 @@ struct Counts {
     forged: AtomicU64,
     stale: AtomicU64,
     echoes: AtomicU64,
+    /// Cleartext datagrams sent, taken and refused (of a network this host's
+    /// table has sealed, or of an echo kind).
+    plain_sent: AtomicU64,
+    plain_received: AtomicU64,
+    plain_refused: AtomicU64,
 }
 
 /// The tunnel: the hosts and their keys, the ports elsewhere, the uplink.
@@ -266,6 +278,9 @@ pub struct Tunnel {
     peers: IrqSpinLock<Vec<Peer>>,
     /// Every port on another host, sorted by network and address.
     remote: IrqSpinLock<Vec<RemotePort>>,
+    /// VNIs of networks whose packets go cleartext, sorted. Held alone,
+    /// never nested with another lock of the tunnel's.
+    plain: IrqSpinLock<Vec<u32>>,
     /// This host's node, and the address and port the registry has for
     /// it: the port listened on and sent from.
     node: AtomicU64,
@@ -501,7 +516,11 @@ impl SendBatch {
         self.flush(counts, generation);
     }
 
-    fn drop_finish(&mut self, counts: &Counts) {
+    fn drop_finish(&mut self, counts: &Counts, generation: u64) {
+        if !self.frames.is_empty() && self.generation != generation {
+            self.stale = true;
+            return;
+        }
         let Some(nic) = self.nic else { return };
         let count = self.frames.len();
         if count != 0 {
@@ -549,6 +568,7 @@ impl Tunnel {
         let tunnel = Arc::new(Tunnel {
             rx_cpu: AtomicU32::new(u32::MAX), pipeline: IrqSpinLock::new(None),
             instance, peers: IrqSpinLock::new(peers), remote: IrqSpinLock::new(Vec::new()),
+            plain: IrqSpinLock::new(Vec::new()),
             node: AtomicU64::new(0), me: AtomicU32::new(0), port: AtomicU16::new(PORT), nic: IrqSpinLock::new(None),
             out, generation: AtomicU64::new(1), switch, aead,
             counts: Counts::default(), rekey_ns: rekey_s.saturating_mul(NS_PER_SEC),
@@ -565,12 +585,21 @@ impl Tunnel {
 
     /// vnet's table's hosts and ports elsewhere taken -- a host gone dropped
     /// with its keys, a new one added, one whose address or port moved
-    /// asked again -- and the largest MTU of its networks, `mtu`. Two hosts
+    /// asked again -- the largest MTU of its networks, `mtu`, and `unsealed`,
+    /// the VNIs of its networks that go cleartext. Two hosts
     /// at one address and port are said: what is sent to one reaches
     /// whichever the address's NAT forwards it to. Task context: allocates
     /// and logs outside the locks.
-    pub fn set_table(&self, node: u64, hosts: &[TableHost], remote: &[RemotePort], mtu: u16) {
-        let mut changed = self.node.load(Ordering::Relaxed) != node || self.mtu.load(Ordering::Relaxed) != u32::from(mtu);
+    pub fn set_table(&self, node: u64, hosts: &[TableHost], remote: &[RemotePort], mtu: u16, unsealed: &[u32]) {
+        let mut plain_list = Vec::new();
+        if plain_list.try_reserve_exact(unsealed.len()).is_err() {
+            return;
+        }
+        plain_list.extend_from_slice(unsealed);
+        plain_list.sort_unstable();
+        plain_list.dedup();
+        let mut changed = self.node.load(Ordering::Relaxed) != node || self.mtu.load(Ordering::Relaxed) != u32::from(mtu)
+            || self.plain.lock().as_slice() != plain_list.as_slice();
         if let Some(me) = hosts.iter().find(|h| h.node == node) {
             changed |= self.me.load(Ordering::Relaxed) != me.underlay || self.port.load(Ordering::Relaxed) != port_of(me);
         }
@@ -592,6 +621,8 @@ impl Tunnel {
         }
         self.node.store(node, Ordering::Relaxed);
         self.mtu.store(u32::from(mtu), Ordering::Relaxed);
+        let old_plain = core::mem::replace(&mut *self.plain.lock(), plain_list);
+        drop(old_plain);
         if let Some(me) = hosts.iter().find(|h| h.node == node) {
             self.me.store(me.underlay, Ordering::Relaxed);
             self.port.store(port_of(me), Ordering::Relaxed);
@@ -666,6 +697,11 @@ impl Tunnel {
     pub fn elsewhere(&self, vni: u32, addr: u32) -> Option<u64> {
         let remote = self.remote.lock();
         remote.binary_search_by_key(&(vni, addr), |r| (r.vni, r.address)).ok().map(|i| remote[i].node)
+    }
+
+    /// Whether this host's table has network `vni` going cleartext.
+    fn plain_net(&self, vni: u32) -> bool {
+        self.plain.lock().binary_search(&vni).is_ok()
     }
 
     /* ---- sending ---- */
@@ -779,7 +815,7 @@ impl Tunnel {
             if hold {
                 batch.finish(&self.counts, generation);
             } else {
-                batch.drop_finish(&self.counts);
+                batch.drop_finish(&self.counts, generation);
             }
             (built, batch.take_stale(&self.counts))
         }).expect("a tunnel send batch is not reentered");
@@ -793,6 +829,10 @@ impl Tunnel {
     fn send_to_gather(&self, peer: SendPeer, index: usize, kind: Kind, vni: u32, packet: OutPacket<'_>,
                       batch: &mut SendBatch, generation: u64) -> bool {
         let Some(ip_len) = packet.ip_len() else { return false };
+        /* Echoes stay sealed on every network: liveness, MTU and narrow-way
+         * checks are of the host, not of one network's privacy. */
+        let plain = !matches!(kind, Kind::Echo | Kind::EchoAnswer) && self.plain_net(vni);
+        let datagram_len = HEADER + ip_len + if plain { 0 } else { TAG };
         let mut span = VnetIoSpan::new(VnetIoStage::TunnelTx, 0,
             u32::try_from(ip_len).unwrap_or(u32::MAX), 1, 0, 0);
         let id = if span.active() {
@@ -813,7 +853,7 @@ impl Tunnel {
             return false;
         }
         let at = ETH_HDR_LEN + IP_HDR_LEN + UDP_HDR_LEN;
-        let len = at + HEADER + ip_len + TAG;
+        let len = at + datagram_len;
         let Some(mut frame) = kcore::net::NetFrame::alloc_tx(len) else {
             self.counts.no_room.fetch_add(1, Ordering::Relaxed);
             dropped(addr, port, None, TunnelWhy::NoRoom);
@@ -832,9 +872,13 @@ impl Tunnel {
         }
         let header = Header { kind, network: vni, key: number, counter };
         let sealed = {
-            let _span = VnetIoSpan::new(VnetIoStage::Seal, id,
-                u32::try_from(ip_len).unwrap_or(u32::MAX), 1, 0, 0);
-            vnetwire::seal_in_place(self.aead, &key, &header, ip_len, &mut buf[at..len])
+            if plain {
+                vnetwire::seal_plain_in_place(&header, ip_len, &mut buf[at..len])
+            } else {
+                let _span = VnetIoSpan::new(VnetIoStage::Seal, id,
+                    u32::try_from(ip_len).unwrap_or(u32::MAX), 1, 0, 0);
+                vnetwire::seal_in_place(self.aead, &key, &header, ip_len, &mut buf[at..len])
+            }
         };
         if sealed.is_err() {
             self.counts.no_room.fetch_add(1, Ordering::Relaxed);
@@ -843,7 +887,7 @@ impl Tunnel {
         /* From the uplink's own address -- a NAT's makes it the address
          * the others know -- and this host's port */
         eth::write(buf, &mac, &nic.mac(), ETH_TYPE_IP);
-        let udp_len = UDP_HDR_LEN + HEADER + ip_len + TAG;
+        let udp_len = UDP_HDR_LEN + datagram_len;
         ip::write_flags(&mut buf[ETH_HDR_LEN..], IP_PROTO_UDP, nic.ip(), addr, udp_len, 0, ip::DONT_FRAGMENT);
         let u = ETH_HDR_LEN + IP_HDR_LEN;
         buf[u..u + 2].copy_from_slice(&self.port.load(Ordering::Relaxed).to_be_bytes());
@@ -852,6 +896,9 @@ impl Tunnel {
         buf[u + 6..u + 8].copy_from_slice(&[0, 0]);
         frame.set_len(len);
         if batch.push(frame, id) {
+            if plain {
+                self.counts.plain_sent.fetch_add(1, Ordering::Relaxed);
+            }
             true
         } else {
             self.counts.no_room.fetch_add(1, Ordering::Relaxed);
@@ -879,19 +926,36 @@ impl Tunnel {
     }
 
     /// The frame stays exclusively owned until delivery. A failed open
-    /// never reaches the ordered receiver.
+    /// never reaches the ordered receiver. A cleartext datagram (`PLAIN_BIT`)
+    /// is parsed as a header only and let through only for a network this
+    /// host's table has unsealed and never for an echo.
     fn envelope(&self, frame: &NetFrame) -> Option<Envelope> {
         let udp = netwire::udp::parse(frame.data())?;
         if udp.dst_port != self.port.load(Ordering::Relaxed) {
             return None;
         }
-        let Some(header) = Header::read(udp.payload) else {
-            self.counts.stale.fetch_add(1, Ordering::Relaxed);
-            dropped(udp.src_ip, udp.src_port, None, TunnelWhy::Malformed);
-            return None;
+        let (header, plain) = if udp.payload.first().is_some_and(|&b| b & PLAIN_BIT != 0) {
+            let Some(header) = vnetwire::plain_header(udp.payload) else {
+                self.counts.stale.fetch_add(1, Ordering::Relaxed);
+                dropped(udp.src_ip, udp.src_port, None, TunnelWhy::Malformed);
+                return None;
+            };
+            if matches!(header.kind, Kind::Echo | Kind::EchoAnswer) || !self.plain_net(header.network) {
+                self.counts.plain_refused.fetch_add(1, Ordering::Relaxed);
+                dropped(udp.src_ip, udp.src_port, Some(&header), TunnelWhy::Forged);
+                return None;
+            }
+            (header, true)
+        } else {
+            let Some(header) = Header::read(udp.payload) else {
+                self.counts.stale.fetch_add(1, Ordering::Relaxed);
+                dropped(udp.src_ip, udp.src_port, None, TunnelWhy::Malformed);
+                return None;
+            };
+            (header, false)
         };
         Some(Envelope { from: udp.src_ip, from_port: udp.src_port, payload_at: udp.payload_at,
-                        len: udp.payload.len(), header })
+                        len: udp.payload.len(), header, plain })
     }
 
     fn lookup(peers: &[Peer], env: &Envelope) -> Lookup {
@@ -908,7 +972,7 @@ impl Tunnel {
     }
 
     fn authenticate(&self, frame: &mut NetFrame, env: Envelope, found: Lookup) -> Option<Opened> {
-        let Envelope { from, from_port, payload_at, len, header } = env;
+        let Envelope { from, from_port, payload_at, len, header, plain } = env;
         let (node, addr, port, key) = match found {
             Err(false) => {
                 self.counts.unknown.fetch_add(1, Ordering::Relaxed);
@@ -930,7 +994,9 @@ impl Tunnel {
         /* Kept, and opened where it lies */
         let data = frame.data_mut();
         let Some(datagram) = data.get_mut(payload_at..payload_at + len) else { return None };
-        let opened = {
+        let opened = if plain {
+            vnetwire::open_plain(datagram)
+        } else {
             let _span = VnetIoSpan::new(VnetIoStage::Open, 0,
                 u32::try_from(datagram.len()).unwrap_or(u32::MAX), 1, 0, 0);
             vnetwire::open(self.aead, &key, datagram)
@@ -941,7 +1007,7 @@ impl Tunnel {
             return None;
         };
         let start = payload_at + HEADER;
-        Some(Opened { node, addr, port, header, packet: start..start + packet.len() })
+        Some(Opened { node, addr, port, header, plain, packet: start..start + packet.len() })
     }
 
     /// Recheck under the peer lock in delivery order. The worker may
@@ -969,11 +1035,14 @@ impl Tunnel {
             return;
         }
         self.counts.received.fetch_add(1, Ordering::Relaxed);
+        if info.plain {
+            self.counts.plain_received.fetch_add(1, Ordering::Relaxed);
+        }
         self.accepted(frame.data(), info, gro);
     }
 
     fn accepted(&self, data: &[u8], info: Opened, mut gro: Option<&mut crate::net::GroBatch>) {
-        let Opened { node, addr, port, header, packet } = info;
+        let Opened { node, addr, port, header, packet, .. } = info;
         let packet = &data[packet];
         if header.kind != Kind::PortToPort {
             if let Some(g) = gro.as_deref_mut() {
@@ -1481,6 +1550,8 @@ impl Tunnel {
                                replayed {}, forged {}, stale {}; echoes answered {}",
                          l(&c.sent), l(&c.received), l(&c.no_key), l(&c.no_room), l(&c.no_hop), l(&c.unknown),
                          l(&c.replayed), l(&c.forged), l(&c.stale), l(&c.echoes));
+        let _ = writeln!(out, "  unsealed networks {}, datagrams unsealed sent {}, received {}, refused {}",
+                         self.plain.lock().len(), l(&c.plain_sent), l(&c.plain_received), l(&c.plain_refused));
     }
 }
 
@@ -1490,6 +1561,7 @@ struct Envelope {
     payload_at: usize,
     len: usize,
     header: Header,
+    plain: bool,
 }
 
 type Lookup = Result<(u64, u32, u16, Option<[u8; KEY]>), bool>;
@@ -1499,6 +1571,7 @@ struct Opened {
     addr: u32,
     port: u16,
     header: Header,
+    plain: bool,
     packet: core::ops::Range<usize>,
 }
 

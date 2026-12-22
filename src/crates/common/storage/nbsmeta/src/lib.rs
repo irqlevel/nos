@@ -10,7 +10,9 @@
 //!
 //! - **The cluster**: its id, 128 random bits made at `nbs init`, and a
 //!   name. Every NBS message carries the id, and an mds takes none of
-//!   another cluster's.
+//!   another cluster's. Its traffic between hosts is encrypted by default
+//!   (`encrypt`); `SetEncrypt` turns that off cluster-wide for a private
+//!   network -- NBS's members set their local ipcnet's bulk links from it.
 //! - **Its members**, in the order they joined: a host's ipc name and the
 //!   incarnation its mds made when it was offered the cluster -- 64 random
 //!   bits, never 0, the member's raft node. A host whose mds lost its state
@@ -96,6 +98,11 @@ pub fn valid_name(name: &str) -> bool {
 pub struct State {
     /// The cluster, its members and those removed.
     members: members::Members,
+    /// Whether traffic of this cluster between hosts is encrypted (TLS
+    /// record encryption on ipcnet's bulk links). True by default and on
+    /// `Init`; `SetEncrypt` turns it off for a private network. Kept on every
+    /// member, never per host.
+    encrypt: bool,
     /* What is stored (storage.rs) */
     cs: Vec<Cs>,
     sets: Pieces<Set>,
@@ -137,6 +144,7 @@ impl Default for State {
     fn default() -> State {
         State {
             members: members::Members::new(),
+            encrypt: true,
             cs: Vec::new(),
             sets: Pieces::new(),
             chunks: Pieces::new(),
@@ -159,7 +167,7 @@ impl Default for State {
 /// member keeps of its own -- its digests -- is not compared.
 impl PartialEq for State {
     fn eq(&self, o: &State) -> bool {
-        self.members == o.members && self.cs == o.cs
+        self.members == o.members && self.encrypt == o.encrypt && self.cs == o.cs
             && self.sets == o.sets && self.chunks == o.chunks && self.volumes == o.volumes
             && self.next_device == o.next_device && self.next_volume == o.next_volume
             && self.next_generation == o.next_generation
@@ -218,6 +226,12 @@ impl State {
         self.members.group()
     }
 
+    /// Whether this cluster's traffic between hosts is to be encrypted:
+    /// `true` until `SetEncrypt` turns it off.
+    pub fn encrypt(&self) -> bool {
+        self.encrypt
+    }
+
     /// The cluster, its members and those removed, as a whole: what a group
     /// whose hosts are offered it keeps of them (raftmember's `offered`).
     pub fn roll(&self) -> &members::Members {
@@ -259,6 +273,13 @@ impl State {
 
     /// `command`, applied at entry `index`: what its proposer is answered.
     pub fn apply_command(&mut self, index: u64, command: &Command) -> Answer {
+        if let Command::SetEncrypt { on } = command {
+            if self.cluster().is_none() {
+                return Answer::Refused(Refusal::NotInitialized);
+            }
+            self.encrypt = *on;
+            return Answer::Done { member: 0 };
+        }
         match command {
             Command::Init { .. } | Command::Add { .. } | Command::Remove { .. } => match self.change(index, command) {
                 Ok(member) => Answer::Done { member },

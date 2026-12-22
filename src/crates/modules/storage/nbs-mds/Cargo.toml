@@ -18,6 +18,8 @@ crate-type = ["staticlib"]
 kmod = { path = "../../../base/kmod" }
 kcore = { path = "../../../base/kcore" }
 raft = { path = "../../../common/cluster/raft" }
+# ipcnet's control tags (TAG_BULK_PLAIN) and control mailbox protocol.
+ipcwire = { path = "../../../common/ipc/ipcwire" }
 raftmember = { path = "../../cluster/raftmember" }
 nbsmeta = { path = "../../../common/storage/nbsmeta" }
 # The cluster's members, as every group whose hosts are offered it keeps them.

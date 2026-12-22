@@ -190,6 +190,9 @@ fn say(s: &State, index: u64, c: &Command, a: &Answer) {
         (Command::Clone { from, name, host }, _) => {
             kcore::flog!(NBS, "volume {} made, a clone of {}, for {}", name, from, host);
         }
+        (Command::SetEncrypt { on }, _) => {
+            kcore::flog!(NBS, "traffic encryption {}", if *on { "on" } else { "off" });
+        }
         /* The digests, the copy-ups: not history a person reads */
         _ => {}
     }
@@ -204,6 +207,7 @@ impl core::fmt::Display for Asked<'_> {
             Command::Init { name, .. } => write!(f, "the NBS cluster {} made", name),
             Command::Add { host, .. } => write!(f, "{} a member", host),
             Command::Remove { host } => write!(f, "{} out of the members", host),
+            Command::SetEncrypt { on } => write!(f, "traffic encryption {}", if *on { "on" } else { "off" }),
             Command::DeviceAdd { host, ident, .. } => write!(f, "device {} of {} added", ident, host),
             Command::DeviceDrain { host, ident } => write!(f, "device {} of {} drained", ident, host),
             Command::DeviceFormatted { device, .. } => write!(f, "device {}'s format recorded", device),

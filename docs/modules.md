@@ -877,18 +877,25 @@ $ ipcnet id                                  # its key, which every peer pins
 $ ipcnet add b 10.9.0.2 9c1e...              # a peer, by its key
 $ ipcnet start
 $ ipcnet
-ipcnet: a in cluster 0123..., on eth0 port 39240, key 5f3a... -- serving 12 s
-  b            10.9.0.2        dials -- up 10 s as host 65; sent 200 got 200, ...
+ipcnet: a in cluster 0123..., on eth0 port 39240, key 5f3a... -- serving 12 s, bulk sealed
+  b            10.9.0.2        dials -- up 10 s as host 65; sent 200 got 200, ... links .../.../.../.../..., plain links 0
+$ ipcnet bulk-plain yes    # bulk links cleartext after a pinned TLS handshake; control stays TLS (private net only)
 $ ipc ping kernel.echo@b count=100
 ```
 
-    ipcnet [start | stop | id | init <name> [cluster=<hex>] | add <name> <ip> <key> [<key>] | remove <name>]
+    ipcnet [start | stop | id | init <name> [cluster=<hex>] | add <name> <ip> <key> [<key>] | remove <name> | bulk-plain yes|no]
 
 `add` and `remove` change a running server too: a peer taken off is lost
 and its connections closed; one whose address changed is lost and dialed
 again; one whose keys changed keeps its connections -- each made with a key
 it had -- and the next is made with a key it has now (to cut a key's
-connections at once, `remove` the peer). `tests/ipc-test.py` runs three of them on a LAN of
+connections at once, `remove` the peer). `bulk-plain` (and `ipcnet.ctl`'s
+`TAG_BULK_PLAIN`) switches this host's bulk lanes between TLS records and
+cleartext frames after the full pinned TLS 1.3 handshake, live by
+reconnecting sessions only when the value actually changes; control
+always stays TLS, and `plain links N` in `ipcnet` says how many bulk lanes
+of each peer are cleartext now ([ipc.md](ipc.md#between-hosts-ipcnet)).
+`tests/ipc-test.py` runs three of them on a LAN of
 `tests/hub.py`'s.
 
 A host of a cluster has its peers from the cluster's registry instead
@@ -946,15 +953,22 @@ $ insmod /vnet.ko
 $ vnet init lab                                   # the first host
 $ vnet host add b                                 # a host of the registry, offered the vnet
 $ vnet create lan 10.10.0.0/24                    # .1 the gateway on every host
+$ vnet create open 10.30.0.0/24 out=no encrypt=no # cleartext tunnel datagrams (private underlay only)
+$ vnet encrypt open yes                           # back to sealed, live cluster-wide (no back to plain)
 $ vnet port create lan <uuid>                     # as hv makes a VM's port (V2)
 $ vnet fw create edge && vnet fw edge add allow in tcp 22
 ```
 
 It is on the management bus as the `vnet` provider too, whose descriptor
 the panel builds its page of networks, ports, public addresses and
-firewalls of. hv takes its ports and its table from the member on its host
+firewalls of: `network_create` takes `encrypt` (default `true`),
+`network_encrypt` changes a network's encryption live (`{name, encrypt}`),
+and `networks` and `table` say each network's `encrypt`; `vnet list` ends
+each line `sealed` or `plain` ([vnet.md](vnet.md#making-them)). hv takes
+its ports and its table from the member on its host
 from V2 on; `tests/vnet-test.py --phase v1b` makes a vnet of three on
-`tests/hub.py`'s LAN.
+`tests/hub.py`'s LAN, and `--phase v3` checks `encrypt=no` on the wire and
+live `vnet encrypt`/`network_encrypt` switches.
 
 ## nbs-mds and nbs-cs
 
@@ -974,7 +988,8 @@ parameters, and is loaded after nbs-mds.
 ```
 $ insmod /nbs-mds.ko
 $ insmod /nbs-cs.ko
-$ nbs init store                                   # the first host
+$ nbs init store                                   # the first host (encrypt=no: unencrypted bulk links, private net only)
+$ nbs encrypt yes|no                               # or change traffic encryption live cluster-wide (`SetEncrypt` in Raft)
 $ nbs host add b                                   # on a member: b, a host of the registry
 $ nbs devices add part:4f7661ab-...                # on each host: a device for its cs
 $ nbs volume create disk1 64
@@ -982,7 +997,16 @@ $ nbs io write disk1 0 65536 0x5a                  # a volume's bytes, through t
 $ nbscs                                            # the cs: its devices, what it served
 ```
 
-`tests/nbs-test.py` runs both on three hosts of `tests/hub.py`'s LAN.
+Traffic encryption is on unless turned off in the cluster's Raft state
+(`nbsmeta` `State::encrypt`): while off, each member's own mds task tells
+its local `ipcnet` to dial bulk links with cleartext-after-handshake ALPN
+(`TAG_BULK_PLAIN`), so NBS bytes (and other bulk traffic on those links)
+cross the LAN cleartext after a full pinned TLS 1.3 handshake, while
+control links stay TLS. `nbs status` says `traffic encryption on` or
+`off (...)` and the bus `status` returns `encrypt`; the provider also has
+`init`'s `encrypt` and the `set_encrypt` action (`encrypt: bool`). See
+[nbs.md](nbs.md). `tests/nbs-test.py` runs both on three hosts of
+`tests/hub.py`'s LAN (`--phase plain` for the encryption-off path alone).
 
 ## Backtraces
 

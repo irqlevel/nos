@@ -8,7 +8,7 @@
 //!   `firewalls`, `firewall` (one, its rules among it), `rules` (every
 //!   firewall's, a row each: the panel's table of them), `alerts`;
 //! - actions: `init`, `host_remove`, `network_create`, `network_delete`,
-//!   `port_move`, `port_delete`, `port_firewall`, `public_add`, `public_set`,
+//!   `network_encrypt`, `port_move`, `port_delete`, `port_firewall`, `public_add`, `public_set`,
 //!   `public_move`, `public_remove`, `firewall_create`, `firewall_delete`,
 //!   `firewall_policy`, `firewall_add`, `firewall_remove`, `firewall_move`;
 //! - jobs: `host_add` and `host_replace` -- the host's own member offered
@@ -42,7 +42,7 @@ use crate::{ModState, NO_MEMBER};
 
 const DESCRIPTOR: &str = include_str!("vnet.descriptor.json");
 
-const METHODS: [Method; 31] = [
+const METHODS: [Method; 32] = [
     Method { name: "status", kind: Kind::Read },
     Method { name: "hosts", kind: Kind::Read },
     Method { name: "networks", kind: Kind::Read },
@@ -58,6 +58,7 @@ const METHODS: [Method; 31] = [
     Method { name: "host_replace", kind: Kind::Job },
     Method { name: "network_create", kind: Kind::Action },
     Method { name: "network_delete", kind: Kind::Action },
+    Method { name: "network_encrypt", kind: Kind::Action },
     Method { name: "port_move", kind: Kind::Action },
     Method { name: "port_delete", kind: Kind::Action },
     Method { name: "port_firewall", kind: Kind::Action },
@@ -154,6 +155,7 @@ fn provide(state: &Arc<ModState>, method: &str, params: &[u8], call: &mut Call) 
         "host_remove" => host_remove(state, p, call),
         "network_create" => network_create(state, p, call),
         "network_delete" => network_delete(state, p, call),
+        "network_encrypt" => network_encrypt(state, p, call),
         "port_move" => port_move(state, p, call),
         "port_delete" => port_delete(state, p, call),
         "port_firewall" => port_firewall(state, p, call),
@@ -312,6 +314,7 @@ fn networks(state: &ModState, p: Params<'_>, call: &mut Call) -> Result<Status, 
             w.field_str("gateway", &alloc::format!("{}", Ip(n.gateway())));
             w.field_uint("mtu", u64::from(n.mtu));
             w.field_bool("out", n.out);
+            w.field_bool("encrypt", n.encrypt);
             w.field_uint("ports", ports);
             w.field_uint("free", usable(n).saturating_sub(ports));
             w.end_object();
@@ -543,14 +546,29 @@ fn network_create(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Resul
     let mtu = p.opt_uint("mtu", u64::from(MTU_MIN), u64::from(MTU_MAX))
         .map_err(|e| Refused::invalid(String::from(e.why), e.field))?.unwrap_or(u64::from(MTU_DEFAULT));
     let out = p.opt_bool("out").map_err(|e| Refused::invalid(String::from(e.why), e.field))?.unwrap_or(true);
+    let encrypt = p.opt_bool("encrypt").map_err(|e| Refused::invalid(String::from(e.why), e.field))?.unwrap_or(true);
     finish(p)?;
     let (net, prefix) = ops::parse_subnet(subnet)
         .ok_or_else(|| Refused::invalid(String::from("is a subnet: a.b.c.d/prefix"), "subnet"))?;
-    let vni = ops::network_create(state, name, net, prefix, mtu as u16, out)?;
+    let vni = ops::network_create(state, name, net, prefix, mtu as u16, out, encrypt)?;
     Ok(answer(call, |w| {
         w.begin_object();
         w.field_str("name", name);
         w.field_uint("vni", u64::from(vni));
+        w.end_object();
+    }))
+}
+
+fn network_encrypt(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Result<Status, Refused> {
+    let name = text(&mut p, "name", NAME_MAX)?;
+    let encrypt = p.bool("encrypt").map_err(|e| Refused::invalid(String::from(e.why), e.field))?;
+    finish(p)?;
+    let vni = ops::network_encrypt(state, name, encrypt)?;
+    Ok(answer(call, |w| {
+        w.begin_object();
+        w.field_str("name", name);
+        w.field_uint("vni", vni);
+        w.field_bool("encrypt", encrypt);
         w.end_object();
     }))
 }
@@ -871,6 +889,7 @@ fn table(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Result<Status,
             w.field_str("subnet", &alloc::format!("{}/{}", Ip(n.net), n.prefix));
             w.field_uint("mtu", u64::from(n.mtu));
             w.field_bool("out", n.out);
+            w.field_bool("encrypt", n.encrypt);
             w.end_object();
         }
         w.end_list();

@@ -347,8 +347,10 @@ impl State {
                 self.copy_done(name, *place, *generation, (*chunk, *incarnation))
                     .map(|(chunk, incarnation)| Answer::Chunk { chunk, incarnation })
             }
-            /* The members' are lib.rs's */
-            Command::Init { .. } | Command::Add { .. } | Command::Remove { .. } => Err(Refusal::Malformed),
+            /* The members' and SetEncrypt's are lib.rs's */
+            Command::Init { .. } | Command::Add { .. } | Command::Remove { .. } | Command::SetEncrypt { .. } => {
+                Err(Refusal::Malformed)
+            }
         };
         done.unwrap_or_else(Answer::Refused)
     }

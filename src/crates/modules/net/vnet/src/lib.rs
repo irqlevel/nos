@@ -54,7 +54,7 @@ use member::Vnet;
 
 /// The module's folder unless `dir=` names another.
 pub const DEFAULT_DIR: &str = "/etc/vnet";
-const HELP: &str = "vnet [init | host | create | list | ports | port | ip | fw | ...] - the cluster's VM networks";
+const HELP: &str = "vnet [init | host | create | encrypt | list | ports | port | ip | fw] - VM networks";
 const _: () = assert!(HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it short");
 pub(crate) const NO_MEMBER: &str = "this host is in no vnet -- `vnet init <name>`, or `vnet host add <this host>` on a \
                                     member";

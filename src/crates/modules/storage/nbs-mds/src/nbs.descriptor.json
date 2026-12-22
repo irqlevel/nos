@@ -135,14 +135,26 @@
       "kind": "action",
       "title": {"en": "Make an NBS cluster", "ru": "Создать кластер NBS"},
       "help": {
-        "en": "An NBS cluster of this host alone, its first member; the other hosts of the cluster registry are added to it after.",
-        "ru": "Кластер NBS из одного этого хоста, его первый участник; остальные хосты реестра кластера добавляются в него после."
+        "en": "An NBS cluster of this host alone, its first member; the other hosts of the cluster registry are added to it after. Traffic is encrypted unless encrypt is off (private networks only).",
+        "ru": "Кластер NBS из одного этого хоста, его первый участник; остальные хосты реестра кластера добавляются в него после. Трафик шифруется, если не выключено encrypt (только приватные сети)."
       },
       "params": {
         "name": {
           "type": "string", "required": true, "title": {"en": "Name", "ru": "Имя"},
           "help": {"en": "Lowercase letters, digits and -.", "ru": "Строчные буквы, цифры и -."}
-        }
+        },
+        "encrypt": {"type": "bool", "default": true, "title": {"en": "Encrypt traffic", "ru": "Шифровать трафик"}, "help": {"en": "TLS record encryption on bulk links. Off sends bulk payloads cleartext after each link's pinned-key TLS handshake (control stays TLS) -- private networks only.", "ru": "Шифрование записей TLS на bulk-каналах. Выкл. шлёт данные открытым текстом после TLS-рукопожатия с проверкой ключей (control остаётся в TLS) -- только для приватных сетей."}}
+      }
+    },
+    "set_encrypt": {
+      "kind": "action",
+      "title": {"en": "Traffic encryption", "ru": "Шифрование трафика"},
+      "help": {
+        "en": "Turn traffic encryption on or off for the whole NBS cluster, live. Stored in NBS's Raft state and applied by every member to its local ipcnet's bulk links (cleartext only after a TLS handshake with pinned keys; control link stays TLS). Also affects other bulk traffic sharing those lanes. Private networks only when off.",
+        "ru": "Включает или выключает шифрование трафика всего кластера NBS на лету. Хранится в Raft-состоянии NBS и применяется каждым участником к bulk-каналам локального ipcnet (открытый текст только после TLS-рукопожатия с pinned-ключами; control-канал остаётся в TLS). Действует и на другой bulk-трафик этих каналов. Выкл. -- только для приватных сетей."
+      },
+      "params": {
+        "encrypt": {"type": "bool", "required": true, "default": true, "title": {"en": "Encrypt traffic", "ru": "Шифровать трафик"}}
       }
     },
     "host_add": {

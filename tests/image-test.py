@@ -1308,7 +1308,7 @@ def run(tmp, image):
         except json.JSONDecodeError:
             nbs_status = None
         check("the NBS provider is there too, with no cluster made by the installer",
-              nbs_status == {"member": False, "stopped": None}, nbs_out)
+              nbs_status == {"member": False, "encrypt": True, "stopped": None}, nbs_out)
         rc, out = m.ssh(["dmesg"])
         if has_bundle:
             print("  (the image has /lib/panel/bundle: its api panel create downloads, which this test does not)")

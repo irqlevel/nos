@@ -243,6 +243,20 @@ pub struct Client {
     /// Its handshake is done, as it sees it -- which, in TLS 1.3, is before
     /// the server has judged its key.
     pub up: bool,
+    /// After the handshake, speak plain bytes on the TCP stream instead of
+    /// TLS records (set with a cleartext-negotiated ALPN, for ipcnet's
+    /// cleartext-after-handshake bulk links).
+    pub plain_link: bool,
+    /// On a `plain_link`, rustls has consumed every TLS record of the
+    /// handshake and is past it: from then on `incoming` is the raw
+    /// stream and goes straight to `got`, never back to rustls.
+    raw_started: bool,
+    /// On a `plain_link`, extra raw bytes to send in the very same TCP
+    /// write as the first bytes `talk` produces (e.g. a Ping right after
+    /// `Hello`, with no wait for the peer's `Hello`): set before the
+    /// handshake. Empty by default.
+    pub first_burst_extra: Vec<u8>,
+    first_burst_sent: bool,
     pub lines_sent: usize,
     /// What the server said, decrypted.
     pub got: Vec<u8>,
@@ -264,7 +278,8 @@ impl Client {
         };
         Client { ep, plan, talk: None, conn, fed: 0, incoming: Vec::new(), started: false, up: false, lines_sent: 0,
                  got: Vec::new(), said_bye: false, ending: None, tampered: false, suite_held: false,
-                 at: sched::now() }
+                 plain_link: false, raw_started: false, first_burst_extra: Vec::new(),
+                 first_burst_sent: false, at: sched::now() }
     }
 
     /// A client that says what `talk` says.
@@ -333,6 +348,10 @@ impl Client {
     }
 
     fn turns(&mut self, tcp: &mut Tcp, net: &mut Net) {
+        if self.plain_link && self.up {
+            self.plain_turns(tcp, net);
+            return;
+        }
         let want = self.answers().len();
         /* How much has to have come back before each line is said */
         let before: Vec<usize> = (0..self.plan.lines.len()).map(|k| self.answers_of(k).len()).collect();
@@ -374,7 +393,12 @@ impl Client {
                 Ok(ConnectionState::TransmitTlsData(transmit)) => transmit.done(),
                 Ok(ConnectionState::WriteTraffic(mut writer)) => {
                     self.up = true;
-                    if let Some(talk) = self.talk.as_mut() {
+                    if self.plain_link {
+                        /* Plain framing from here: nothing more is
+                         * encrypted into this socket, and the raw loop
+                         * below says what `talk` has. */
+                        stop = true;
+                    } else if let Some(talk) = self.talk.as_mut() {
                         if let Some(bytes) = talk.next(&self.got) {
                             let mut buf = vec![0u8; bytes.len() + 512];
                             match writer.encrypt(&bytes, &mut buf) {
@@ -455,4 +479,121 @@ impl Client {
             }
         }
     }
+
+    /// The loop once `plain_link` is up: raw TCP bytes from the server into
+    /// `got`, and what `talk` says straight onto the TCP stream -- `Hello`
+    /// and `ipcwire` frames with no TLS record around them. Whatever raw
+    /// bytes `process_tls_records` left in `incoming` at the handshake's end
+    /// are read first, none lost.
+    fn plain_turns(&mut self, tcp: &mut Tcp, net: &mut Net) {
+        if self.ending.is_some() {
+            return;
+        }
+        if !self.raw_started {
+            /* A plain client is `up` before the server has judged its key:
+             * the server may still send an encrypted alert (`0x17` record)
+             * and end, or finish its TLS flight, before it sends raw
+             * `ipcwire` frames. At a TLS record boundary a raw `ipcwire`
+             * frame never starts with `0x17` (`Kind` is 1..=9 and bytes
+             * 1..=3 are zero). Drain complete TLS records through rustls
+             * itself -- honouring its `discard` and its `Err`, as `turns`
+             * does -- until a raw frame header is at the head of what is
+             * left. Only what follows that point is put into `got`, the
+             * raw stream `talk` reads. Outgoing `talk` bytes are sent raw
+             * from the start (`turns` already stopped encrypting on
+             * `plain_link`), so this never waits on the peer's raw `Hello`
+             * before saying our own. */
+            for _ in 0..TURNS {
+                if self.incoming.len() >= 4 && matches!(self.incoming[0], 1..=9)
+                    && self.incoming[1..4] == [0, 0, 0]
+                {
+                    self.raw_started = true;
+                    break;
+                }
+                if self.incoming.first() != Some(&0x17u8) {
+                    if self.incoming.len() >= 4 {
+                        self.ending = Some(Ending::Error(String::from("not a TLS record and not an ipcwire head")));
+                        return;
+                    }
+                    break;
+                }
+                if self.incoming.len() < 5 {
+                    break;
+                }
+                let rlen = 5 + usize::from(u16::from_be_bytes([self.incoming[3], self.incoming[4]]));
+                if self.incoming.len() < rlen {
+                    break;
+                }
+                let head0 = self.incoming[0];
+                let Some(conn) = self.conn.as_mut() else { return };
+                let UnbufferedStatus { mut discard, state } = conn.process_tls_records(&mut self.incoming);
+                match state {
+                    Err(e) => {
+                        self.ending = Some(Ending::Error(format!("{:?}", e)));
+                        return;
+                    }
+                    Ok(ConnectionState::ReadTraffic(mut traffic)) => {
+                        while let Some(r) = traffic.next_record() {
+                            match r {
+                                Ok(record) => {
+                                    discard += record.discard;
+                                    if !record.payload.is_empty() {
+                                        panic!("invariant: a decrypted TLS payload from the server on a cleartext-negotiated bulk link");
+                                    }
+                                }
+                                Err(e) => {
+                                    self.ending = Some(Ending::Error(format!("{:?}", e)));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Ok(ConnectionState::PeerClosed) | Ok(ConnectionState::Closed) => {
+                        self.ending = Some(Ending::Closed);
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+                if discard != 0 {
+                    self.incoming.drain(..discard);
+                }
+                if discard == 0 {
+                    self.ending = Some(Ending::Error(format!("tls record head {:#x} not consumed after the handshake", head0)));
+                    return;
+                }
+            }
+        }
+        if self.raw_started && !self.incoming.is_empty() {
+            self.got.append(&mut self.incoming);
+        }
+        for _ in 0..TURNS {
+            if tcp.eps[self.ep].st == crate::world::tcpm::S::CloseWait {
+                /* The peer's FIN: no more bytes will come on this stream --
+                 * EOF, as `Read::End` is on a link's socket. */
+                self.ending = Some(Ending::Closed);
+                tcp.close(net, self.ep);
+                return;
+            }
+            if !tcp.eps[self.ep].open() || tcp.eps[self.ep].reset.is_some() {
+                self.ending = Some(Ending::Gone);
+                return;
+            }
+            let Some(talk) = self.talk.as_mut() else { return };
+            match talk.next(&self.got) {
+                Some(bytes) => {
+                    if !self.first_burst_sent && !self.first_burst_extra.is_empty() {
+                        let mut both = bytes;
+                        both.extend_from_slice(&self.first_burst_extra);
+                        self.first_burst_sent = true;
+                        Self::raw(tcp, net, self.ep, &both);
+                    } else {
+                        self.first_burst_sent = true;
+                        Self::raw(tcp, net, self.ep, &bytes);
+                    }
+                }
+                None => return,
+            }
+        }
+    }
+
 }

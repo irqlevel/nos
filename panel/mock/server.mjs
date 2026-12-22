@@ -347,7 +347,7 @@ function job(provider, method, steps, say, finish) {
 const vnet = {
   member: true, name: 'lab',
   hosts: [{ host: 'mock-a', member: 4011, vote: 'voter', leader: true, lost: false }],
-  networks: [{ name: 'lan', vni: 1, net: [10, 10, 0, 0], prefix: 24, mtu: 1420, out: true }],
+  networks: [{ name: 'lan', vni: 1, net: [10, 10, 0, 0], prefix: 24, mtu: 1420, out: true, encrypt: true }],
   ports: [{ id: 1, network: 'lan', address: '10.10.0.2', host: 'mock-a', generation: 1, firewall: 'default',
     vm: '11111111-2222-3333-4444-555555555555', nic: 0 }],
   public: [],
@@ -457,6 +457,7 @@ const NBS_NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 const NBS_NO_MEMBER = 'this host is in no NBS cluster -- `nbs init <name>`, or `nbs host add <this host>` on a member';
 const nbs = {
   member: !FRESH,
+  encrypt: true,
   name: FRESH ? null : 'store',
   hosts: cluster.hosts.map((h, i) => ({ host: h.name, member: 4096 + i, vote: 'voter', leader: i === 0 })),
   /* A volume in each state of health NBS says beside the whole one: its
@@ -696,8 +697,8 @@ const reads = {
     clusterMember();
     return { hosts: cluster.hosts, invitations: cluster.invitations, removed: cluster.removed };
   },
-  'nbs.status': () => (!nbs.member ? { member: false } : {
-    member: true, cluster: nbs.name, node: nbs.hosts[0].member, role: 'leader', term: 2, leader: nbs.hosts[0].host,
+  'nbs.status': () => (!nbs.member ? { member: false, encrypt: true } : {
+    member: true, encrypt: nbs.encrypt !== false, cluster: nbs.name, node: nbs.hosts[0].member, role: 'leader', term: 2, leader: nbs.hosts[0].host,
     applied: 70 + nbs.next, members: nbs.hosts.length, volumes: nbs.volumes.length, chunks: nbsTaken(), digest_at: 64,
     digest: crypto.createHash('sha256').update('nbs').digest('hex'), stopped: null,
   }),
@@ -762,7 +763,7 @@ const reads = {
     const gw = [...n.net];
     gw[3] += 1;
     return { name: n.name, vni: n.vni, subnet: quad(n.net) + '/' + n.prefix, gateway: quad(gw), mtu: n.mtu, out: n.out,
-      ports, free: 2 ** (32 - n.prefix) - 3 - ports };
+      encrypt: n.encrypt !== false, ports, free: 2 ** (32 - n.prefix) - 3 - ports };
   }) }),
   'vnet.ports': () => ({ ports: vnet.ports.map((x) => ({ ...x,
     public: (vnet.public.find((a) => a.port === x.id) || {}).address || null })) }),
@@ -788,16 +789,25 @@ const actions = {
     if (!VNET_NAME.test(name)) throw new Refused('invalid', 'not a name: lowercase letters, digits and -, a network\'s up to 26', 'subnet');
     const { net, prefix } = vnetSubnet(need(p, 'subnet'));
     const mtu = p.mtu === undefined ? 1420 : Number(p.mtu);
+    if (p.encrypt !== undefined && typeof p.encrypt !== 'boolean') throw new Refused('invalid', 'encrypt is a boolean', 'encrypt');
     const had = vnet.networks.find((n) => n.name === name);
     if (had) throw new Refused('conflict', 'a network of that name is there already, another');
     const [a0, a1] = vnetSpan({ net, prefix });
     if (vnet.networks.some((n) => { const [b0, b1] = vnetSpan(n); return a0 <= b1 && b0 <= a1; })) {
       throw new Refused('conflict', 'the subnet overlaps another network\'s, or holds a public address');
     }
-    const n = { name, vni: vnet.nextVni, net, prefix, mtu, out: p.out !== false };
+    const n = { name, vni: vnet.nextVni, net, prefix, mtu, out: p.out !== false, encrypt: p.encrypt !== false };
     vnet.nextVni += 1;
     vnet.networks.push(n);
     return { name, vni: n.vni };
+  },
+  'vnet.network_encrypt': (p) => {
+    const name = need(p, 'name');
+    if (typeof p.encrypt !== 'boolean') throw new Refused('invalid', 'encrypt is a boolean', 'encrypt');
+    const n = vnet.networks.find((x) => x.name === name);
+    if (!n) throw new Refused('not_found', 'no network of that name', 'name');
+    n.encrypt = p.encrypt;
+    return { name, vni: n.vni, encrypt: n.encrypt };
   },
   'vnet.network_delete': (p) => {
     const name = need(p, 'name');
@@ -1060,10 +1070,18 @@ const actions = {
     if (!HOST_NAME.test(name)) {
       throw new Refused('invalid', '"' + name + '" is not a cluster\'s name: lowercase letters, digits and -', 'name');
     }
+    if (p.encrypt !== undefined && typeof p.encrypt !== 'boolean') throw new Refused('invalid', 'encrypt is a boolean', 'encrypt');
     nbs.member = true;
     nbs.name = name;
+    nbs.encrypt = p.encrypt !== false;
     nbs.hosts = [{ host: me.name, member: nbs.nextMember++, vote: 'voter', leader: true }];
-    return { cluster: name, id: crypto.randomBytes(16).toString('hex'), host: me.name, member: nbs.hosts[0].member };
+    return { cluster: name, id: crypto.randomBytes(16).toString('hex'), host: me.name, member: nbs.hosts[0].member, encrypt: nbs.encrypt };
+  },
+  'nbs.set_encrypt': (p) => {
+    nbsMember();
+    if (typeof p.encrypt !== 'boolean') throw new Refused('invalid', 'encrypt is a boolean', 'encrypt');
+    nbs.encrypt = p.encrypt;
+    return { encrypt: nbs.encrypt };
   },
   'nbs.host_remove': (p) => {
     nbsMember();

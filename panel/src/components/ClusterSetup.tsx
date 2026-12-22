@@ -13,6 +13,7 @@ export function ClusterSetup({ hosts, locale, w }: { hosts: SetupHost[]; locale:
   const [leaderId, setLeaderId] = useState('');
   const [clusterName, setClusterName] = useState('cluster');
   const [nbsName, setNbsName] = useState('store');
+  const [nbsEncrypt, setNbsEncrypt] = useState(true);
   const [phase, setPhase] = useState<'choose' | 'review' | 'running' | 'done' | 'error'>('choose');
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [devices, setDevices] = useState<Record<string, DeviceChoice>>({});
@@ -75,7 +76,7 @@ export function ClusterSetup({ hosts, locale, w }: { hosts: SetupHost[]; locale:
   }
 
   async function run() {
-    const req = { candidates, leaderId, clusterName, nbsName, devices };
+    const req = { candidates, leaderId, clusterName, nbsName, devices, nbsEncrypt };
     try {
       validateSetup(req);
       if (candidates.some((c) => c.devices.find((d) => d.id === devices[c.host.id]?.id)?.holds) && !wipeApproved) return;
@@ -118,6 +119,10 @@ export function ClusterSetup({ hosts, locale, w }: { hosts: SetupHost[]; locale:
               <input name="nbs_name" value={nbsName} onChange={(e) => setNbsName(e.target.value)} className={input} />
             </label>
           </div>
+          <label className="flex items-center gap-2 text-sm text-fg-soft" title={w.setupNbsEncrypt}>
+            <input type="checkbox" name="nbs_encrypt" checked={nbsEncrypt} onChange={(e) => setNbsEncrypt(e.target.checked)} />
+            {w.setupNbsEncrypt}
+          </label>
           <button type="button" onClick={() => void review()} disabled={busy || selected.length < 3 || !leaderId}
             className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-bg hover:bg-accent-strong disabled:opacity-60">
             {w.setupReview}

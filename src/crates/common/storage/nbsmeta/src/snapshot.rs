@@ -22,8 +22,11 @@ use members::Members;
    NBM5: a cs its state, a set its joiner and its members' last active
    versions (N9); NBM6: the copy-ups pending (N10); NBM7: the next attach
    generation, the cluster's, and the tokens of the sessions that let each
-   volume go (the review of 2026-11) */
-const MAGIC: [u8; 4] = *b"NBM7";
+   volume go (the review of 2026-11); NBM8: traffic encryption on or off */
+const MAGIC: [u8; 4] = *b"NBM8";
+/* NBM7 is NBM8 without the `encrypt` byte right after the magic: read with
+ * encryption on, never written. */
+const OLD_MAGIC: [u8; 4] = *b"NBM7";
 /// Chunks or map entries a record of the stream carries at most.
 const BATCH: usize = 256;
 
@@ -67,6 +70,7 @@ impl FrozenState {
         self.at = match self.at {
             At::Header => {
                 w.fixed(&MAGIC);
+                w.u8(u8::from(s.encrypt));
                 match s.cluster() {
                     Some(c) => {
                         w.u8(1);
@@ -321,10 +325,20 @@ const BAD: RestoreError = RestoreError("not NBS's metadata");
 /// A state read off `r`, as `FrozenState` writes it, every count bounded
 /// before anything is made of it -- not yet held to the rules.
 pub(crate) fn read<S: Source>(r: &mut Stream<S>) -> Result<State, RestoreError> {
-    if r.fixed::<4>().ok_or(BAD)? != MAGIC {
+    let magic = r.fixed::<4>().ok_or(BAD)?;
+    let encrypt = if magic == MAGIC {
+        match r.u8().ok_or(BAD)? {
+            0 => false,
+            1 => true,
+            _ => return Err(BAD),
+        }
+    } else if magic == OLD_MAGIC {
+        true
+    } else {
         return Err(BAD);
-    }
+    };
     let mut s = State::new();
+    s.encrypt = encrypt;
     let cluster = match r.u8().ok_or(BAD)? {
         0 => None,
         1 => {

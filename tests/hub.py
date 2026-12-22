@@ -158,6 +158,11 @@ class Hub:
         self.world_seen = []
         self.world_heard = []
         self.arp_known = {}
+        # Byte patterns watched in frames on the switch (an end-to-end test's
+        # proof that payload crossed hosts encrypted or in the clear):
+        # id -> [needle bytes, count of frames holding it]
+        self.watchers = {}
+        self.next_watch = 1
         self.thread = threading.Thread(target=self.serve, daemon=True)
 
     # -- what a test asks of it --
@@ -312,6 +317,25 @@ class Hub:
             self.arp_known[socket.inet_ntoa(frame[28:32])] = (src, frame[22:28])
         return True
 
+    def watch(self, needle):
+        """Count the frames the switch forwards that contain `needle`:
+        `watched(idx)` reads the count so far, `unwatch(idx)` stops it. For
+        short needles that must not straddle two frames (a TCP segment's
+        payload, one run inside it)."""
+        with self.lock:
+            i = self.next_watch
+            self.next_watch += 1
+            self.watchers[i] = [bytes(needle), 0]
+            return i
+
+    def watched(self, idx):
+        with self.lock:
+            return self.watchers[idx][1]
+
+    def unwatch(self, idx):
+        with self.lock:
+            self.watchers.pop(idx, None)
+
     # -- the switch --
 
     def send_to(self, i, frame):
@@ -351,6 +375,9 @@ class Hub:
             if l.loss and self.rng.randrange(256) < l.loss:
                 l.dropped += 1
                 return
+            for w in self.watchers.values():
+                if w[0] in frame:
+                    w[1] += 1
             delay = l.delay + (self.rng.random() * l.jitter if l.jitter else 0.0)
         if delay <= 0:
             self.send_to(dst, frame)

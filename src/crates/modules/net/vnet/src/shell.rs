@@ -25,7 +25,8 @@ const USAGE: &str = "usage: vnet                                 this host's mem
                      \x20      vnet hosts                          every member: incarnation, vote, the leader\n\
                      \x20      vnet host add|remove|replace <host> a host of the registry made a member, out, back\n\
                      \x20      vnet recover [<name>]               on the last member standing: the one voter\n\
-                     \x20      vnet create <name> <net>/<prefix> [mtu=<n>] [out=no]   a network; .1 its gateway\n\
+                     \x20      vnet create <name> <net>/<prefix> [mtu=<n>] [out=no] [encrypt=no]   a network; .1 its gateway\n\
+                     \x20      vnet encrypt <network> yes|no       seal this network's tunnel packets or send cleartext\n\
                      \x20      vnet delete <name> | vnet list      a network deleted; every network\n\
                      \x20      vnet ports [<network>] | vnet port <id>   the ports; one, and an attach here\n\
                      \x20      vnet port create <network> <uuid> [nic=<n>] [address=<ip>] [firewall=<name>] \
@@ -87,6 +88,13 @@ pub(crate) fn run(state: &Arc<ModState>, args: &str, out: &mut Output) -> Result
         ["recover"] => recover(state, None, out),
         ["recover", name] => recover(state, Some(name), out),
         ["create", name, subnet, rest @ ..] => create(state, name, subnet, rest, out),
+        ["encrypt", name, mode] => {
+            let encrypt = ops::parse_encrypt(mode).ok_or_else(|| alloc::format!("\"{}\" is not yes or no", mode))?;
+            let vni = said(ops::network_encrypt(state, name, encrypt))?;
+            let _ = writeln!(out, "vnet: network {} ({}) encryption {}{}", name, vni, if encrypt { "on" } else { "off" },
+                             if encrypt { "" } else { " -- cleartext on the underlay, only where the underlay is private" });
+            Ok(())
+        }
         ["delete", name] => {
             match said(ops::network_delete(state, name))? {
                 0 => {
@@ -288,17 +296,21 @@ fn create(state: &ModState, name: &str, subnet: &str, rest: &[&str], out: &mut O
         .ok_or_else(|| alloc::format!("\"{}\" is not a subnet: a.b.c.d/prefix", subnet))?;
     let mut mtu = MTU_DEFAULT;
     let mut way_out = true;
+    let mut encrypt = true;
     for w in rest {
         match w.split_once('=') {
             Some(("mtu", n)) => mtu = n.parse().map_err(|_| alloc::format!("\"{}\" is not an MTU", n))?,
             Some(("out", "no")) => way_out = false,
             Some(("out", "yes")) => way_out = true,
+            Some(("encrypt", e)) => encrypt = ops::parse_encrypt(e)
+                .ok_or_else(|| alloc::format!("\"{}\" is not yes or no", e))?,
             _ => return Err(String::from(USAGE)),
         }
     }
-    let vni = said(ops::network_create(state, name, net, prefix, mtu, way_out))?;
-    let _ = writeln!(out, "vnet: network {} ({}), {}/{}, gateway {} on every host, MTU {}{}", name, vni, Ip(net), prefix,
-                     Ip(net + 1), mtu, if way_out { "" } else { ", no way out" });
+    let vni = said(ops::network_create(state, name, net, prefix, mtu, way_out, encrypt))?;
+    let _ = writeln!(out, "vnet: network {} ({}), {}/{}, gateway {} on every host, MTU {}{}{}", name, vni, Ip(net), prefix,
+                     Ip(net + 1), mtu, if way_out { "" } else { ", no way out" },
+                     if encrypt { "" } else { ", encryption off (private underlay only)" });
     Ok(())
 }
 
@@ -306,9 +318,9 @@ fn list(state: &ModState, out: &mut Output) -> Result<(), String> {
     let v = member_view(state)?;
     for n in v.state.networks() {
         let ports = v.state.ports().filter(|p| p.vni == n.vni).count() as u64;
-        let _ = writeln!(out, "  {:<26} {:>5}  {:>15}/{:<2}  mtu {}  {}  ports {}  free {}", n.name, n.vni,
+        let _ = writeln!(out, "  {:<26} {:>5}  {:>15}/{:<2}  mtu {}  {}  ports {}  free {}  {}", n.name, n.vni,
                          alloc::format!("{}", Ip(n.net)), n.prefix, n.mtu, if n.out { "out" } else { "no way out" },
-                         ports, usable(n).saturating_sub(ports));
+                         ports, usable(n).saturating_sub(ports), if n.encrypt { "sealed" } else { "plain" });
     }
     Ok(())
 }

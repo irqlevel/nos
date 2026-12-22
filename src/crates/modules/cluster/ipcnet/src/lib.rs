@@ -10,11 +10,17 @@
 //!     ipcnet add ax41 65.109.93.213 9c1e...  a peer, pinned by its key --
 //!                                           65.109.93.213:39242 one listening
 //!                                           on a port of its own (#99)
+//!     ipcnet bulk-plain yes                  bulk lanes cleartext after each
+//!                                           pinned TLS handshake (`no`: TLS)
 //!     ipcnet start
 //!     ipcnet                                 the peers, and what went between them
 //!
-//! Each pair of hosts has two TCP connections, control and bulk, both TLS
-//! 1.3 with both keys pinned, on one port (39240), on the interface
+//! Each pair of hosts has five TCP connections, control and four bulk lanes:
+//! control always TLS 1.3, the bulk lanes TLS 1.3 too unless `bulk-plain yes`
+//! (or `ipcnet.ctl`'s TAG_BULK_PLAIN, which NBS's mds sets for its cluster's
+//! `encrypt`) -- then cleartext `ipcwire` frames on the TCP stream after a
+//! full TLS 1.3 handshake with both keys pinned, negotiated by their own
+//! ALPN (docs/ipc.md). One port (39240), on the interface
 //! hosts.toml names -- eth0 unless told, and never hv0, so no guest reaches
 //! it -- whose listener answers the peers' addresses alone. The host whose
 //! name sorts first dials. The module is the channel's router: everything
@@ -50,7 +56,7 @@ use files::{Dir, PeerConf};
 use peer::Locked;
 use server::Server;
 
-const HELP: &str = "ipcnet [start | stop | id | init | add | remove] - this host's links to its cluster";
+const HELP: &str = "ipcnet [start | stop | id | init | add | remove | bulk-plain] - links to its cluster";
 const _: () = assert!(HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it short");
 
 const USAGE: &str = "usage: ipcnet                          this host, its peers, and what went between them\n\
@@ -59,6 +65,8 @@ const USAGE: &str = "usage: ipcnet                          this host, its peers
                      \x20      ipcnet id                       this host's key, which every peer pins\n\
                      \x20      ipcnet add <name> <address>[:<port>] <key> [<key>]\n\
                      \x20      ipcnet remove <name>\n\
+                     \x20      ipcnet bulk-plain yes|no        bulk links cleartext after a pinned TLS handshake\n\
+                     \x20                                     (yes|on, no|off; control stays TLS; private links only)\n\
                      \x20      ipcnet start                    serve, as hosts.toml says\n\
                      \x20      ipcnet stop                     every peer lost, every connection closed";
 
@@ -70,6 +78,9 @@ struct State {
     files: Locked<()>,
     /// The control mailbox's task stops at it (control.rs).
     ctl_stop: AtomicBool,
+    /// Whether bulk links dial cleartext after their TLS handshake: kept
+    /// while the module is loaded, also across `ipcnet stop` and `start`.
+    bulk_plain: AtomicBool,
 }
 
 /* Dropped in this order: the control task, stopped and waited out; the
@@ -109,6 +120,7 @@ fn init(params: &kmod::Params, out: &mut Output) -> kcore::error::Result<Box<dyn
         server: Locked::new(None).ok_or(Error::NoMemory)?,
         files: Locked::new(()).ok_or(Error::NoMemory)?,
         ctl_stop: AtomicBool::new(false),
+        bulk_plain: AtomicBool::new(false),
     });
     let st = state.clone();
     let cmd = Command::register("ipcnet", HELP, move |args, out| {
@@ -162,6 +174,20 @@ fn run(state: &State, args: &str, out: &mut Output) -> Result<(), String> {
         },
         ["add", name, ip, keys @ ..] if !keys.is_empty() => add(state, name, ip, keys, out),
         ["remove", name] => remove(state, name, out),
+        ["bulk-plain", mode] => {
+            let plain = match *mode {
+                "yes" | "on" => true,
+                "no" | "off" => false,
+                _ => return Err(String::from(USAGE)),
+            };
+            bulk_plain(state, plain)?;
+            let _ = writeln!(out, "ipcnet: bulk links {} (control stays TLS)", if plain {
+                "cleartext after each pinned TLS handshake"
+            } else {
+                "sealed in TLS records"
+            });
+            Ok(())
+        }
         _ => Err(String::from(USAGE)),
     }
 }
@@ -279,13 +305,26 @@ fn remove(state: &State, name: &str, out: &mut Output) -> Result<(), String> {
     Ok(())
 }
 
+/// The bulk-plain flag made `plain`: remembered for `ipcnet start`, and on
+/// the running server -- which, only when the value changes, ends peers'
+/// sessions so they reconnect in the new mode. Never touches hosts.toml.
+fn bulk_plain(state: &State, plain: bool) -> Result<(), String> {
+    state.bulk_plain.store(plain, Ordering::Release);
+    state.server.with(|s| {
+        if let Some(s) = s.as_ref() {
+            s.set_bulk_plain(plain);
+        }
+    });
+    Ok(())
+}
+
 fn start(state: &State, out: &mut Output) -> Result<(), String> {
     let cfg = config(state)?;
     state.server.with(|s| {
         if s.is_some() {
             return Err(String::from("serving already"));
         }
-        *s = Some(Server::start(&state.dir, cfg)?);
+        *s = Some(Server::start(&state.dir, cfg, state.bulk_plain.load(Ordering::Acquire))?);
         Ok(())
     })?;
     let _ = writeln!(out, "ipcnet: serving");
@@ -304,9 +343,10 @@ fn status(state: &State, out: &mut Output) -> Result<(), String> {
     };
     let now = kcore::time::boot_time_ns();
     let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
-    let _ = writeln!(out, "ipcnet: {} in cluster {}, on {} port {}, key {} -- serving {} s", sh.cfg.name,
+    let _ = writeln!(out, "ipcnet: {} in cluster {}, on {} port {}, key {} -- serving {} s, bulk {}", sh.cfg.name,
                      files::hex(&sh.cfg.cluster), sh.cfg.nic, sh.cfg.port, files::hex(&sh.identity().fingerprint),
-                     now.saturating_sub(sh.started_ns) / 1_000_000_000);
+                     now.saturating_sub(sh.started_ns) / 1_000_000_000,
+                     if sh.bulk_plain.load(Ordering::Acquire) { "plain" } else { "sealed" });
     let peers: Vec<Arc<peer::Peer>> = sh.peers.with(|v| v.clone());
     for p in &peers {
         let (name, said, number, since) = peer::describe(p);
@@ -322,19 +362,19 @@ fn status(state: &State, out: &mut Output) -> Result<(), String> {
             }
         });
         let _ = writeln!(out, "  {:<12} {:<15} {} -- {}; sent {} got {}, bytes {} / {}, bounced {} / {}, refused {}, \
-                               dropped {}, ups {}, losses {}, links {}/{}/{}/{}/{}", name,
+                               dropped {}, ups {}, losses {}, links {}/{}/{}/{}/{}, plain links {}", name,
                          alloc::format!("{}", files::Addr(p.conf.ip, p.conf.port)),
                          if p.dials { "dials" } else { "takes" }, state, get(&c.sent), get(&c.received),
                          get(&c.bytes_out), get(&c.bytes_in), get(&c.bounced_out), get(&c.bounced_in),
                          get(&c.refused), get(&c.dropped), get(&c.ups), get(&c.losses),
                          get(&c.sent_by_link[peer::CONTROL]), get(&c.sent_by_link[peer::BULK]),
                          get(&c.sent_by_link[peer::BULK + 1]), get(&c.sent_by_link[peer::BULK + 2]),
-                         get(&c.sent_by_link[peer::BULK + 3]));
+                         get(&c.sent_by_link[peer::BULK + 3]), p.plain_mask.load(Ordering::Relaxed).count_ones());
     }
     let c = &sh.counters;
     let _ = writeln!(out, "ipcnet: taken {}, busy {}, handshakes refused {} in / {} out, hellos refused {}, frames \
-                           refused {}, routes bad {}, unrouted {}, strays {}", get(&c.accepted), get(&c.busy),
+                           refused {}, routes bad {}, unrouted {}, strays {}, plain fallbacks {}", get(&c.accepted), get(&c.busy),
                      get(&c.refused_in), get(&c.refused_out), get(&c.hello_refused), get(&c.wire_refused),
-                     get(&c.bad_route), get(&c.unrouted), get(&c.stray));
+                     get(&c.bad_route), get(&c.unrouted), get(&c.stray), get(&c.plain_fallback));
     Ok(())
 }

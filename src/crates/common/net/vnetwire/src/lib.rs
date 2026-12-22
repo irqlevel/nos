@@ -22,6 +22,17 @@
 //!   used twice under a key -- the sender's to keep, reserving a counter
 //!   under its lock and sealing outside it (`seal`), and never past the
 //!   counter's last.
+//! - **Cleartext**, for a network whose `encrypt` is off on a private
+//!   underlay: the same 16-byte header with `PLAIN_BIT` (0x80) or'd into the
+//!   kind byte's high bit and the same key number and counter, then the
+//!   packet itself and **no tag** (`seal_plain`, `open_plain`). The packet's
+//!   bytes on the wire are the packet's own; the key number still names the
+//!   sending host's given key and the counter still goes to its window, so
+//!   replay and duplicate delivery are refused as for a sealed datagram.
+//!   Whether a cleartext datagram is *accepted* is the receiver's policy,
+//!   never the bit's: `open` and `seal` never touch a cleartext one and
+//!   `open_plain` never touches a sealed one, and hv's tunnel takes a
+//!   cleartext datagram only for a network its table has unencrypted.
 //! - **Opened** where it lies, the tag checked before a byte is deciphered
 //!   (`open`), and only after a key's window (`Window`) said its counter is
 //!   neither seen nor too old -- 2048 counters back from the newest -- and
@@ -45,6 +56,10 @@ pub const PORT: u16 = 39241;
 pub const HEADER: usize = 16;
 /// The tag's bytes.
 pub const TAG: usize = 16;
+/// Bit of the kind byte on the wire that marks a cleartext datagram: kinds
+/// are 1 to 5, so none of them has it. Not part of `Header`'s fields -- it is
+/// chosen by which pair of functions seals or opens the datagram.
+pub const PLAIN_BIT: u8 = 0x80;
 /// What the tunnel adds to a packet on the underlay: an IPv4 header of 20
 /// bytes, UDP's 8, the header and the tag -- what a cluster network's MTU
 /// is short of the underlay's.
@@ -213,6 +228,58 @@ pub fn open<'a>(aead: &dyn Aead, key: &[u8; KEY], datagram: &'a mut [u8]) -> Res
         return Err(OpenError::Forged);
     }
     Ok((header, &datagram[HEADER..end]))
+}
+
+/// A cleartext datagram's header, if `datagram` begins with one: `PLAIN_BIT`
+/// in its kind byte and a kind there is below it, and at least `HEADER`
+/// bytes in all. Only the first `HEADER` bytes are read.
+#[inline]
+pub fn plain_header(datagram: &[u8]) -> Option<Header> {
+    if datagram.len() < HEADER || datagram[0] & PLAIN_BIT == 0 {
+        return None;
+    }
+    let kind = Kind::of(datagram[0] & !PLAIN_BIT)?;
+    let network = u32::from_be_bytes([0, datagram[1], datagram[2], datagram[3]]);
+    let key = u32::from_be_bytes([datagram[4], datagram[5], datagram[6], datagram[7]]);
+    let mut c = [0u8; 8];
+    c.copy_from_slice(&datagram[8..16]);
+    Some(Header { kind, network, key, counter: u64::from_be_bytes(c) })
+}
+
+/// `packet` as a cleartext datagram under `header` into `out`: its kind with
+/// `PLAIN_BIT` set and its key and counter as given, then the packet's own
+/// bytes, and no tag. Its length `HEADER + packet.len()`, or why not. The
+/// caller keeps `header.counter` unique under `header.key` as for a sealed
+/// datagram, so the receiver's window and host-by-key work the same.
+pub fn seal_plain(header: &Header, packet: &[u8], out: &mut [u8]) -> Result<usize, SealError> {
+    if out.len() < HEADER + packet.len() {
+        return Err(SealError::Room);
+    }
+    header.bytes().ok_or(SealError::Network)?;
+    out[HEADER..HEADER + packet.len()].copy_from_slice(packet);
+    seal_plain_in_place(header, packet.len(), out)
+}
+
+/// `seal_plain` where the packet already lies at `out[HEADER..]`: left where
+/// it is, only the header written. Its length `HEADER + packet_len`, or why
+/// not.
+pub fn seal_plain_in_place(header: &Header, packet_len: usize, out: &mut [u8]) -> Result<usize, SealError> {
+    let len = HEADER + packet_len;
+    if out.len() < len {
+        return Err(SealError::Room);
+    }
+    let mut head = header.bytes().ok_or(SealError::Network)?;
+    head[0] |= PLAIN_BIT;
+    out[..HEADER].copy_from_slice(&head);
+    Ok(len)
+}
+
+/// `datagram` cleartext opened where it lies: its header and the packet --
+/// everything past its header, there being no tag to cut off. `Malformed`
+/// for a sealed datagram or one shorter than a header.
+pub fn open_plain<'a>(datagram: &'a mut [u8]) -> Result<(Header, &'a [u8]), OpenError> {
+    let header = plain_header(datagram).ok_or(OpenError::Malformed)?;
+    Ok((header, &datagram[HEADER..]))
 }
 
 /// Why a datagram was not opened.

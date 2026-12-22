@@ -22,7 +22,7 @@ use kcore::tcp::TcpListener;
 use tls::pinned::{Client, Fingerprint, Suite};
 
 use super::files::{self, Config, Dir, Identity, PeerConf};
-use super::link::{link_main, LinkCtx, Side, ALPN, HANDSHAKE_MS};
+use super::link::{link_main, LinkCtx, Side, ALPN, ALPN_PLAIN, HANDSHAKE_MS, SERVER_ALPN};
 use super::peer::{add, Locked, Peer, BULK, CLASSES, CONTROL};
 
 /// What waits to go out to every host, at most: the router mailbox's own
@@ -72,10 +72,17 @@ pub struct Counters {
     pub bad_route: AtomicU64,
     pub unrouted: AtomicU64,
     pub stray: AtomicU64,
+    /// Bulk lanes dialed cleartext where the peer refused the cleartext ALPN
+    /// and took a sealed TLS one instead.
+    pub plain_fallback: AtomicU64,
 }
 
 pub struct Shared {
     pub stop: AtomicBool,
+    /// Whether new bulk connections this host dials ask for cleartext after
+    /// their TLS handshake (`ALPN_PLAIN`). Control always dials TLS. Set by
+    /// `Server::set_bulk_plain`, changed by restarting sessions.
+    pub bulk_plain: AtomicBool,
     pub cfg: Config,
     pub nic: Nic,
     /// This host's key and certificate: what its server shows and what its
@@ -126,9 +133,11 @@ impl Shared {
     }
 }
 
-/// The TLS server for the peers' keys, showing `identity`.
+/// The TLS server for the peers' keys, showing `identity`, taking both TLS
+/// bulk ALPNs and cleartext-after-handshake bulk ALPNs: each connection's
+/// ALPN says which framing follows its handshake.
 fn tls_server(identity: &Identity, keys: &[Fingerprint]) -> Result<tls::pinned::Server, String> {
-    tls::pinned::Server::with_suites(&identity.cert, &identity.key, keys, &ALPN, &SUITES)
+    tls::pinned::Server::with_suites(&identity.cert, &identity.key, keys, &SERVER_ALPN, &SUITES)
         .map_err(|e| alloc::format!("the TLS server could not be made: {:?}", e))
 }
 
@@ -138,20 +147,23 @@ fn keys_of(peers: &[PeerConf]) -> Vec<Fingerprint> {
 }
 
 /// The TLS clients to dial peer `name` with, by class: pinned to `keys`,
-/// showing `identity`.
-fn make_clients(identity: &Identity, name: &str, keys: &[Fingerprint]) -> Result<[Client; CLASSES], String> {
+/// showing `identity`. `plain` asks for the cleartext-after-handshake bulk
+/// ALPNs (control's is always `ALPN[0]`).
+fn make_clients(identity: &Identity, name: &str, keys: &[Fingerprint], plain: bool) -> Result<[Client; CLASSES], String> {
     let client = |class: usize| {
-        Client::with_suites(&identity.cert, &identity.key, keys, &[ALPN[class]], &SUITES)
+        let alpn = if plain && class != CONTROL { ALPN_PLAIN[class] } else { ALPN[class] };
+        Client::with_suites(&identity.cert, &identity.key, keys, &[alpn], &SUITES)
             .map_err(|e| alloc::format!("{}'s TLS client could not be made: {:?}", name, e))
     };
     Ok([client(CONTROL)?, client(BULK)?, client(BULK + 1)?, client(BULK + 2)?, client(BULK + 3)?])
 }
 
 fn make_peer(identity: &Identity, me: &str, conf: PeerConf) -> Result<Peer, String> {
-    let clients = make_clients(identity, &conf.name, &conf.keys)?;
+    let clients = make_clients(identity, &conf.name, &conf.keys, false)?;
+    let plain_clients = make_clients(identity, &conf.name, &conf.keys, true)?;
     /* Of the two names, the one that sorts first dials */
     let dials = me < conf.name.as_str();
-    Peer::new(conf, dials, clients).ok_or_else(|| String::from("out of memory"))
+    Peer::new(conf, dials, clients, plain_clients).ok_or_else(|| String::from("out of memory"))
 }
 
 /// The server as the module holds it: dropped, it stops -- every peer lost,
@@ -165,7 +177,7 @@ pub struct Server {
 impl Server {
     /// Started as hosts.toml in `dir` says, the host's identity made first
     /// if it has none.
-    pub fn start(dir: &Dir, cfg: Config) -> Result<Box<Server>, String> {
+    pub fn start(dir: &Dir, cfg: Config, bulk_plain: bool) -> Result<Box<Server>, String> {
         let nic = Nic::find(&cfg.nic).ok_or_else(|| alloc::format!("there is no interface {}", cfg.nic))?;
         let (identity, made) = files::identity(dir, &cfg.name)?;
         if made {
@@ -180,6 +192,7 @@ impl Server {
         }
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
+            bulk_plain: AtomicBool::new(bulk_plain),
             nic,
             identity: Locked::new(Arc::new(identity)).ok_or_else(|| String::from("out of memory"))?,
             router,
@@ -247,7 +260,8 @@ impl Server {
         for p in &old {
             if let Some(c) = peers.iter().find(|c| c.same_link(&p.conf)) {
                 let clients = if p.keys() != c.keys {
-                    Some(Arc::new(make_clients(&identity, &c.name, &c.keys)?))
+                    Some((Arc::new(make_clients(&identity, &c.name, &c.keys, false)?),
+                          Arc::new(make_clients(&identity, &c.name, &c.keys, true)?)))
                 } else {
                     None
                 };
@@ -256,9 +270,10 @@ impl Server {
         }
         for (p, keys, clients, only) in kept {
             p.live.with(|l| {
-                if let Some(clients) = clients {
+                if let Some((clients, plain_clients)) = clients {
                     l.keys = keys;
                     l.clients = clients;
+                    l.plain_clients = plain_clients;
                 }
                 l.only = only;
             });
@@ -302,15 +317,50 @@ impl Server {
         let server = Arc::new(tls_server(&id, &keys)?);
         let mut clients = Vec::with_capacity(peers.len());
         for p in &peers {
-            clients.push(Arc::new(make_clients(&id, &p.conf.name, &p.keys())?));
+            clients.push((Arc::new(make_clients(&id, &p.conf.name, &p.keys(), false)?),
+                          Arc::new(make_clients(&id, &p.conf.name, &p.keys(), true)?)));
         }
         let old_id = sh.identity.with(|i| core::mem::replace(i, id));
         let old_server = sh.server.with(|s| core::mem::replace(s, server));
-        for (p, c) in peers.iter().zip(clients) {
-            p.live.with(|l| l.clients = c);
+        for (p, (c, pc)) in peers.iter().zip(clients) {
+            p.live.with(|l| {
+                l.clients = c;
+                l.plain_clients = pc;
+            });
         }
         drop((old_id, old_server));
         Ok(())
+    }
+
+    /// New bulk links this host dials cleartext after their TLS handshake
+    /// (`plain` true) or sealed in TLS records (`false`). Control lanes stay
+    /// TLS records throughout. Where `bulk_plain` actually changes, every
+    /// peer's session up is ended whole (control TCP included) so all five
+    /// lanes come back -- bulk in the new mode, control in TLS -- a few hundred
+    /// milliseconds apart, the old ones' unsent messages bounced as for any
+    /// session loss. Asked again with the value it already has: nothing is
+    /// done, so a service re-asserting its setting never cuts traffic.
+    pub fn set_bulk_plain(&self, plain: bool) {
+        let sh = &self.shared;
+        if sh.bulk_plain.swap(plain, Ordering::AcqRel) == plain {
+            return;
+        }
+        let peers: Vec<Arc<Peer>> = sh.peers.with(|v| v.clone());
+        for p in peers {
+            if p.removed.load(Ordering::Acquire) {
+                continue;
+            }
+            let session = p.st.with(|st| st.session);
+            if session == 0 {
+                continue;
+            }
+            p.lose(&sh.router, session, "bulk links' encryption changed");
+            for o in &p.out {
+                if let Some(w) = o.with(|o| o.waker) {
+                    w.wake();
+                }
+            }
+        }
     }
 }
 

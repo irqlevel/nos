@@ -40,6 +40,8 @@ export interface SetupRequest {
   leaderId: string;
   clusterName: string;
   nbsName: string;
+  /** Encryption of a new NBS cluster's traffic (default on); off only for a private underlay. */
+  nbsEncrypt?: boolean;
   devices: Record<string, DeviceChoice>;
 }
 
@@ -144,7 +146,7 @@ export async function runSetup(req: SetupRequest, step: (text: string) => void):
   }
   if (!leader.nbs.member) {
     step(`nbs.init ${req.nbsName} on ${leader.host.name}`);
-    await ask(leader.host.id, 'nbs', 'init', { name: req.nbsName });
+    await ask(leader.host.id, 'nbs', 'init', { name: req.nbsName, encrypt: req.nbsEncrypt !== false });
   } else {
     step(`NBS ${req.nbsName} already exists on ${leader.host.name}`);
   }

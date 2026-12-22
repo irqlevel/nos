@@ -37,6 +37,14 @@ pub const TAG_KEY_STAGE: u32 = 6;
 /// under the same tag with its fingerprint, or [`TAG_REFUSED`] where none
 /// is staged.
 pub const TAG_KEY_USE: u32 = 7;
+/// Asked with one byte, `0` or `1`: whether this host's NEW bulk links go
+/// without TLS record encryption after their TLS 1.3 handshake with pinned
+/// keys (`nos-ipc-bulk-plain/N` ALPN, then cleartext `ipcwire` frames on the
+/// TCP socket; control always stays TLS). Answered [`TAG_OK`], or
+/// [`TAG_REFUSED`] for another payload. Not written to hosts.toml: a
+/// service (NBS's mds for its cluster's `encrypt`) keeps it set. Changing it
+/// ends sessions up with peers so they reconnect in the new mode.
+pub const TAG_BULK_PLAIN: u32 = 8;
 
 /// Peers a host has at most, as ipcnet takes them.
 pub const PEERS_MAX: usize = 16;

@@ -113,16 +113,42 @@ pub fn uuid_text(u: &[u8; 16]) -> String {
 
 /* ---- networks ---- */
 
+/// `yes`/`no` (or `on`/`off`, as a person says a switch): None for anything
+/// else.
+pub fn parse_encrypt(text: &str) -> Option<bool> {
+    match text {
+        "yes" | "on" => Some(true),
+        "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 /// A network made: its number. Refused where its subnet holds a host's own
-/// address, which applying cannot see.
-pub fn network_create(state: &ModState, name: &str, net: u32, prefix: u8, mtu: u16, out: bool) -> Result<u32, Refused> {
+/// address, which applying cannot see. `encrypt` is on by default everywhere
+/// but a private underlay; where it is off, a second entry turns the made
+/// network's encryption off, and a failure of that second entry is said
+/// with the network left encrypted.
+pub fn network_create(state: &ModState, name: &str, net: u32, prefix: u8, mtu: u16, out: bool, encrypt: bool)
+    -> Result<u32, Refused>
+{
     let hosts = registry::hosts()?;
     if let Some((host, a)) = covered(&hosts, net, prefix) {
         return Err(Refused::Conflict(alloc::format!("{}/{} holds {}, {}'s own address: its VMs and that host would be \
                                                      one address twice", Ip(net), prefix, Ip(a), host)));
     }
     let cmd = Command::NetworkCreate { name: String::from(name), net, prefix, mtu, out };
-    done(ask(state, &cmd)?, "subnet").map(|v| v as u32)
+    let vni = done(ask(state, &cmd)?, "subnet").map(|v| v as u32)?;
+    if !encrypt {
+        network_encrypt(state, name, false).map_err(|e| Refused::Failed(alloc::format!(
+            "network {} ({}) is made and still encrypted, but turning encryption off failed: {} -- `vnet encrypt {} no` \
+             once the group answers", name, vni, e.text(), name)))?;
+    }
+    Ok(vni)
+}
+
+/// A network's tunnel encryption turned on or off: its number.
+pub fn network_encrypt(state: &ModState, name: &str, encrypt: bool) -> Result<u64, Refused> {
+    done(ask(state, &Command::NetworkEncrypt { name: String::from(name), encrypt })?, "name")
 }
 
 /// A network deleted: its number, 0 where it was gone already.

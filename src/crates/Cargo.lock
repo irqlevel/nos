@@ -823,6 +823,7 @@ name = "mod-nbs-mds"
 version = "0.1.0"
 dependencies = [
  "codec",
+ "ipcwire",
  "kcore",
  "kmod",
  "members",

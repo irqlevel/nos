@@ -21,6 +21,7 @@ impl State {
         match command {
             Command::NetworkCreate { name, net, prefix, mtu, out } => self.network_create(name, *net, *prefix, *mtu, *out),
             Command::NetworkDelete { name } => self.network_delete(name),
+            Command::NetworkEncrypt { name, encrypt } => self.network_encrypt(name, *encrypt),
             Command::PortCreate { uuid, nic, network, node, address, firewall } => {
                 self.port_create(uuid, *nic, network, *node, *address, firewall)
             }
@@ -81,9 +82,22 @@ impl State {
         }
         let vni = self.next_vni;
         self.next_vni += 1;
-        let n = Network { name: String::from(name), vni, net, prefix, mtu, out, next: net + 2 };
+        let n = Network { name: String::from(name), vni, net, prefix, mtu, out, encrypt: true, next: net + 2 };
         Arc::make_mut(&mut self.networks).insert(vni, n);
         self.moved();
+        Ok(Answer::Done(u64::from(vni)))
+    }
+
+    /// A network's encryption set. The revision moves only when the flag
+    /// itself does: setting it to what it already is leaves the revision.
+    fn network_encrypt(&mut self, name: &str, encrypt: bool) -> Result<Answer, Refusal> {
+        let vni = self.network(name).map(|n| n.vni).ok_or(Refusal::NoSuchNetwork)?;
+        if self.networks.get(&vni).is_some_and(|n| n.encrypt != encrypt) {
+            if let Some(n) = Arc::make_mut(&mut self.networks).get_mut(&vni) {
+                n.encrypt = encrypt;
+            }
+            self.moved();
+        }
         Ok(Answer::Done(u64::from(vni)))
     }
 

@@ -16,7 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use ipc_buffer::SharedBuffer;
 use ipcwire::Dest;
@@ -147,6 +147,9 @@ pub struct Live {
     /// its class's protocol, pinned to `keys`, and showing this host's own
     /// key: made anew when either changes. A dial takes them as they are.
     pub clients: Arc<[tls::pinned::Client; CLASSES]>,
+    /// The same for cleartext-after-handshake bulk lanes (`ALPN_PLAIN`; index
+    /// 0 holds control's ordinary client and is never dialed).
+    pub plain_clients: Arc<[tls::pinned::Client; CLASSES]>,
     /// The one name of this host's it may reach, by that name alone, while
     /// it is a host invited and not yet joined.
     pub only: Option<String>,
@@ -170,6 +173,10 @@ pub struct Peer {
     /// Taken off hosts.toml: its dialer stops, and nothing more is done of
     /// it.
     pub removed: AtomicBool,
+    /// Bits of the classes whose running connection is cleartext bulk: set
+    /// and cleared under `st` for the session still current, and zeroed by
+    /// `end`. For `ipcnet`.
+    pub plain_mask: AtomicU8,
     pub counts: Counts,
 }
 
@@ -183,8 +190,10 @@ pub enum Refusal {
 }
 
 impl Peer {
-    pub fn new(mut conf: PeerConf, dials: bool, clients: [tls::pinned::Client; CLASSES]) -> Option<Peer> {
-        let live = Live { keys: core::mem::take(&mut conf.keys), clients: Arc::new(clients), only: conf.only.take() };
+    pub fn new(mut conf: PeerConf, dials: bool, clients: [tls::pinned::Client; CLASSES],
+               plain_clients: [tls::pinned::Client; CLASSES]) -> Option<Peer> {
+        let live = Live { keys: core::mem::take(&mut conf.keys), clients: Arc::new(clients),
+                          plain_clients: Arc::new(plain_clients), only: conf.only.take() };
         Some(Peer {
             conf,
             live: Locked::new(live)?,
@@ -196,6 +205,7 @@ impl Peer {
             bulk_bytes: AtomicUsize::new(0),
             number_now: AtomicU16::new(0),
             removed: AtomicBool::new(false),
+            plain_mask: AtomicU8::new(0),
             counts: Counts::default(),
         })
     }
@@ -224,9 +234,10 @@ impl Peer {
         self.live.with(|l| l.keys.clone())
     }
 
-    /// The TLS clients to dial it with, as they are now.
-    pub fn clients(&self) -> Arc<[tls::pinned::Client; CLASSES]> {
-        self.live.with(|l| l.clients.clone())
+    /// The TLS clients to dial it with, as they are now: for TLS-record bulk
+    /// lanes (`plain` false) or cleartext-after-handshake ones (`plain` true).
+    pub fn clients(&self, plain: bool) -> Arc<[tls::pinned::Client; CLASSES]> {
+        self.live.with(|l| if plain { l.plain_clients.clone() } else { l.clients.clone() })
     }
 
     /// A session begun by this host, dialing: only while it has none.
@@ -326,6 +337,7 @@ impl Peer {
         st.attached = [false; CLASSES];
         st.number = 0;
         self.number_now.store(0, Ordering::Release);
+        self.plain_mask.store(0, Ordering::Relaxed);
         st.said = why;
         let monitors = core::mem::take(&mut st.monitors);
         let mut unsent = Vec::new();

@@ -415,11 +415,18 @@ fn nbsmeta_snapshot_rules() -> Result<(), String> {
     if State::decode(&bad).is_ok() {
         return Err(String::from("a snapshot with a removed member taken"));
     }
-    /* The cluster's flag taken away: members of no cluster */
-    let mut bad = good;
-    bad[4] = 0;
+    /* The cluster's flag taken away (byte 4 is NBM8's encrypt flag): members
+     * of no cluster */
+    let mut bad = good.clone();
+    bad[5] = 0;
     if State::decode(&bad).is_ok() {
         return Err(String::from("a snapshot of members with no cluster taken"));
+    }
+    /* An encrypt flag that is not 0 or 1: no state */
+    bad = good;
+    bad[4] = 2;
+    if State::decode(&bad).is_ok() {
+        return Err(String::from("a snapshot with an encryption flag of 2 taken"));
     }
     Ok(())
 }

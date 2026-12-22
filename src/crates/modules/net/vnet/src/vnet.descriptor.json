@@ -241,7 +241,20 @@
       "en": "Its VMs masqueraded by their own host.",
       "ru": "Машины выходят через NAT своего хоста."
      }
-    }
+    },
+    "encrypt": {"type": "bool", "title": {"en": "Encrypt", "ru": "Шифровать"}, "default": true, "help": {"en": "Seal packets between hosts (ChaCha20-Poly1305). Off only on a private underlay.", "ru": "Шифровать пакеты между хостами (ChaCha20-Poly1305). Выкл. только в приватной сети."}}
+   }
+  },
+  "network_encrypt": {
+   "kind": "action",
+   "title": {"en": "Encryption", "ru": "Шифрование"},
+   "help": {
+    "en": "Seal this network's tunnel packets or send them cleartext. Reaches each host within about a second, as its table does; cleartext is accepted only on a network whose own state has encryption off.",
+    "ru": "Шифровать пакеты сети в туннеле или слать открытым текстом. Действует на хосте с обновлением его таблицы (около секунды); открытый текст принимается только для сети, у которой шифрование выключено."
+   },
+   "params": {
+    "name": {"type": "string", "title": {"en": "Network", "ru": "Сеть"}, "required": true},
+    "encrypt": {"type": "bool", "title": {"en": "Encrypt", "ru": "Шифровать"}, "default": true, "required": true}
    }
   },
   "network_delete": {
@@ -831,6 +844,7 @@
       "ru": "Выход в мир"
      }
     },
+    "encrypt": {"type": "bool", "title": {"en": "Encrypt", "ru": "Шифрование"}},
     "ports": {
      "type": "int",
      "title": {
@@ -852,10 +866,15 @@
     "gateway",
     "mtu",
     "out",
+    "encrypt",
     "ports",
     "free"
    ],
    "actions": [
+    {
+     "method": "network_encrypt",
+     "params": {"name": "$name"}
+    },
     {
      "method": "network_delete",
      "params": {

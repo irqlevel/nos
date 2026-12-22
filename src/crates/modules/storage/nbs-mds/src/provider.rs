@@ -11,7 +11,8 @@
 //!   `volume_freeze` (an image), `volume_clone` (of an image or a snapshot)
 //!   -- N10d;
 //! - the cluster itself, as the panel makes and keeps it: `init` (an NBS
-//!   cluster of this host alone), `host_add` and `host_replace` (jobs: the
+//!   cluster of this host alone, `encrypt` on by default), `set_encrypt`
+//!   (traffic encryption on or off, live), `host_add` and `host_replace` (jobs: the
 //!   host's own mds offered the cluster, for as long as it takes to answer),
 //!   `host_remove`; and the chunk servers' devices -- `devices` (every cs's),
 //!   `device_add` (this host's: the device is here), `device_drain` (any
@@ -35,7 +36,7 @@ use crate::{member_view, view, ModState};
 
 const DESCRIPTOR: &str = include_str!("nbs.descriptor.json");
 
-const METHODS: [Method; 19] = [
+const METHODS: [Method; 20] = [
     Method { name: "status", kind: MethodKind::Read },
     Method { name: "hosts", kind: MethodKind::Read },
     Method { name: "cs", kind: MethodKind::Read },
@@ -48,6 +49,7 @@ const METHODS: [Method; 19] = [
     Method { name: "volume_freeze", kind: MethodKind::Action },
     Method { name: "volume_clone", kind: MethodKind::Action },
     Method { name: "init", kind: MethodKind::Action },
+    Method { name: "set_encrypt", kind: MethodKind::Action },
     Method { name: "host_add", kind: MethodKind::Job },
     Method { name: "host_remove", kind: MethodKind::Action },
     Method { name: "host_replace", kind: MethodKind::Job },
@@ -130,6 +132,7 @@ fn provide(state: &Arc<ModState>, method: &str, params: &[u8], call: &mut Call) 
         "volume_freeze" => volume_freeze(state, p, call),
         "volume_clone" => volume_clone(state, p, call),
         "init" => init(state, p, call),
+        "set_encrypt" => set_encrypt(state, p, call),
         "host_add" => host_add(state, p, call),
         "host_remove" => host_remove(state, p, call),
         "host_replace" => host_replace(state, p, call),
@@ -169,19 +172,42 @@ fn init(state: &Arc<ModState>, mut p: Params<'_>, call: &mut Call) -> Status {
         Ok(n) => n,
         Err(e) => return invalid(call, e),
     };
+    let encrypt = match p.opt_bool("encrypt") {
+        Ok(e) => e.unwrap_or(true),
+        Err(e) => return invalid(call, e),
+    };
     if let Err(e) = p.finish() {
         return invalid(call, e);
     }
-    match crate::op_init(state, name) {
+    match crate::op_init(state, name, encrypt) {
         Ok(m) => answer(call, |w| {
             w.begin_object();
             w.field_str("cluster", name);
             w.field_str("id", &codec::hex(&m.cluster));
             w.field_str("host", &m.host);
             w.field_uint("member", m.member);
+            w.field_bool("encrypt", encrypt);
             w.end_object();
         }),
         Err(why) => failed_text(call, why, Some("name")),
+    }
+}
+
+fn set_encrypt(state: &Arc<ModState>, mut p: Params<'_>, call: &mut Call) -> Status {
+    let on = match p.bool("encrypt") {
+        Ok(b) => b,
+        Err(e) => return invalid(call, e),
+    };
+    if let Err(e) = p.finish() {
+        return invalid(call, e);
+    }
+    match crate::op_set_encrypt(state, on) {
+        Ok(()) => answer(call, |w| {
+            w.begin_object();
+            w.field_bool("encrypt", on);
+            w.end_object();
+        }),
+        Err(f) => failed(call, f),
     }
 }
 
@@ -359,6 +385,7 @@ fn status(state: &ModState, p: Params<'_>, call: &mut Call) -> Status {
         return answer(call, |w| {
             w.begin_object();
             w.field_bool("member", false);
+            w.field_bool("encrypt", true);
             w.key("stopped");
             match &held {
                 Some(why) => w.str(why),
@@ -370,6 +397,7 @@ fn status(state: &ModState, p: Params<'_>, call: &mut Call) -> Status {
     answer(call, |w| {
         w.begin_object();
         w.field_bool("member", true);
+        w.field_bool("encrypt", v.state.encrypt());
         w.key("cluster");
         match v.state.cluster() {
             Some(c) => w.str(&c.name),

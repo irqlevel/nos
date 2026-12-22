@@ -4,8 +4,9 @@
 share across its hosts -- each a private subnet of its own, its ports, the
 public addresses routed to the hosts, and the cluster's firewalls -- on
 every host of the cluster, through Raft. hv (`hv.ko`) carries a VM's
-packets on one: through the switch on its own host, through a sealed tunnel
-to a VM of the same network on another host, out to the world masqueraded
+packets on one: through the switch on its own host, through a tunnel to a
+VM of the same network on another host (sealed unless that network's
+`encrypt` is off), out to the world masqueraded
 from its own host or from a public address one to one. The design, the
 decisions behind it and what each stage built are in
 [plans/vnet.md](../plans/vnet.md); this page is how it is used and what it
@@ -16,7 +17,7 @@ does.
                             the switch (host A)    the switch (host B)
  vnet.ko == the bus ==> hv: where each port is,         ^
  (Raft; the registry)        the public addresses       |
-                          hv0      tunnel === UDP 39241, sealed === tunnel
+                          hv0      tunnel === UDP 39241 (sealed unless encrypt=no) === tunnel
                             |     (keys over ipc: hv.tunnel@B)
                  NAT: masquerade | one to one -- eth0 -- the world
 ```
@@ -43,8 +44,25 @@ gateway on every host:
 ```
 $ vnet create lan 10.10.0.0/24 mtu=1400      # 1440 at most: the tunnel adds 60 bytes to a packet
 $ vnet create dev 10.20.0.0/24 out=no        # no way out to the world
-$ vnet list
+$ vnet create open 10.30.0.0/24 out=no encrypt=no   # tunnel encryption off: private underlay only
+$ vnet encrypt dev no                        # or switch a network later, live on every host
+$ vnet encrypt dev yes                       # and back to sealed
+$ vnet list                                  # each network's last word: sealed or plain
 ```
+
+A network's tunnel encryption is **on** by default. `encrypt=no` at `vnet
+create` (or `encrypt=yes|no` with `on`/`off` also taken) makes its tunnel
+datagrams cleartext on the underlay; `vnet encrypt <name> yes|no` changes
+it later, cluster-wide in vnet's Raft state (`NetworkEncrypt`), and each
+host's vnet keeper hands the new unsealed VNI set to its tunnel within
+about a second. On the management bus `network_create` takes `encrypt`
+(boolean, default `true`), `network_encrypt` takes `{name, encrypt}` and
+answers `{name, vni, encrypt}`, and `networks` and `table` rows carry
+`encrypt` (the panel's networks table shows the column and offers the
+row action). The flag is per network: one network can go cleartext while
+others between the same hosts stay sealed. Turning it off is only for an
+underlay you trust not to read or alter frames -- see [Across
+hosts](#across-hosts).
 
 ## A VM on one
 
@@ -105,8 +123,9 @@ taken out or moved from there (the `vnet` provider's `rules`).
 ## Across hosts
 
 A VM reaches a VM of its network on another host as it reaches one on its
-own: the switch carries the packet into the tunnel, sealed into a UDP
-datagram to the other host's address, opened there into the port's inbox
+own: the switch carries the packet into the tunnel and into a UDP
+datagram (sealed unless `encrypt` is off) to the other host's address,
+opened there into the port's inbox
 ([Across hosts: the tunnel](hypervisor.md#across-hosts-the-tunnel)).
 
 - **Where a host is**: the registry's address for it -- its `underlay`
@@ -126,12 +145,46 @@ datagram to the other host's address, opened there into the port's inbox
   address and port the NAT gives it, it is its sealer's. A host's address
   changed in the registry reaches every tunnel with vnet's next table.
 
-- **Sealed** with ChaCha20-Poly1305, each host giving every other the key to
+- **Sealed** by default with ChaCha20-Poly1305, each host giving every other the key to
   seal to it with, over the message channel (`hv.tunnel`), made anew for
   every message, given anew every `rekey=` seconds (3600) and the one
   before kept `keylife=` (120): `insmod /hv.ko rekey=S keylife=S`. A
   counter seen before, a key not given, a tag that does not hold, a packet
   from a port the receiver's table has elsewhere: dropped, counted.
+- **Or cleartext on a private underlay** (`encrypt` off on that network in
+  vnet's table): a cleartext datagram has the same 16-byte header with
+  bit `0x80` or'd into its kind byte and then the IPv4 packet as it is,
+  with **no 16-byte tag** (`vnetwire::seal_plain`/`open_plain`); on the
+  wire the tunnel adds 44 bytes instead of 60, and a network's MTU is
+  still budgeted for 60 so guests' MTU never changes when you switch.
+  - **No confidentiality, and no AEAD tag**: anyone on the underlay can
+    read a cleartext packet, and `encrypt=no` gives no cryptographic
+    forgery protection. What still holds: keys and their numbers are
+    still made and exchanged over `hv.tunnel` as for sealed traffic,
+    the sender's key number and counter are still in the header, the
+    receiver still takes only a key number a peer gave it and a counter
+    that peer's 2048-counter window has not seen (anti-replay and
+    duplicate refusal, `Window`), and the switch's checks on the opened
+    packet are unchanged (from a port its table has on that host and
+    network, to a local port of that network, judged by the incoming
+    firewall). What is gone is proof that a datagram with a fresh
+    counter was not forged by someone on the wire.
+  - **Policy on each side, never the wire bit alone**: a host *sends*
+    cleartext only for a network its own table has `encrypt=false`
+    (echoes are always sealed on every network). A host *accepts* a
+    cleartext datagram only when its own current table also has that
+    network unencrypted and the kind is not an echo; otherwise it drops
+    it (`plain_refused`, `tunnel_drop` reason `Forged`). Sealed datagrams
+    are always accepted, on a sealed or an unsealed network alike.
+    While keepers' tables are a moment apart after a change, cleartext
+    sent to a host that still has the network sealed is refused there
+    and sealed sent to a host that already has it unsealed still gets
+    through; convergence is within about a second of the Raft commit.
+  - **What you see**: `vnet list` ends each line `sealed` or `plain`;
+    `hv tunnel` has a last line `unsealed networks N, datagrams unsealed
+    sent S, received R, refused F`. vnet's state snapshots write `VNM2`
+    (one `encrypt` byte per network after `out`) and still read `VNM1`
+    with every network's `encrypt` true.
 - **TCP segments coalesced on receive** within one NIC batch, only when
   contiguous and valid, for a guest that takes sends whole; a different flow,
   a gap or a bad checksum, and every batch's end, delivers what is pending.
@@ -197,15 +250,34 @@ refused while its VM runs, the alerts of a public address's host -- is in
 - `tests/hv-fuzz.py` (host, in CI): `offload` (a large send's segments
   coalesced and cut back to exactly them), `vnetswitch` (the switch's rules
   for the cluster's networks, held to a model of its own, GRO delivery and
-  fallback among them), `vnetwire` (the datagram -- every one held to the
-  wire built without vnetwire -- its window, the keys' messages), `tunnel`
-  (three hosts' real switches and tunnels over a wire that loses, repeats,
-  damages, reorders and forges, public addresses through the real NAT, ports
-  migrated between them, direct in-place segmentation and sealing);
-  `--mutants`: two hundred and twenty-eight rules taken out -- five of them
-  a migration's network's -- each to be found.
-- `tests/raft-test.py` (host, in CI): vnet's state (`vnetmeta`).
+  fallback among them), `vnetwire` (the sealed datagram -- every one held to
+  the wire built without vnetwire -- its window, the keys' messages),
+  `vnetwireplain` (the cleartext datagram beside it: header and `PLAIN_BIT`
+  byte layout, `seal_plain`/`seal_plain_in_place` to one layout, no tag cut
+  or kept, cross-opens with `open`/`Header::read` refused both ways, room
+  bounds, random bytes and the window), `tunnel` (three hosts' real switches
+  and tunnels over a wire that loses, repeats, damages, reorders and forges,
+  public addresses through the real NAT, ports migrated between them, direct
+  in-place segmentation and sealing, all networks sealed), `tunnelplain`
+  (the same world with `encrypt` toggled per network and applied skewed
+  between hosts: cleartext only on networks the sender's table has unsealed
+  and taken only where the receiver's has, echoes sealed, sealed always
+  accepted, keys/counters/windows as for sealed, forged cleartext tried on
+  both, and an opening pass on a cleartext network that must reach);
+  `--mutants`: two hundred and forty-three rules taken out -- five of them
+  a migration's network's -- each to be found. Of the forty-seven of the tunnel's and its datagram's
+  (seven new on the cleartext paths and `drop_finish`), 46 are caught:
+  `narrow_while_answered` survives `tunnel` on `master` too (checked on
+  `master` sources, 50,000 inputs, exit 0) -- pre-existing.
+- `tests/raft-test.py` (host, in CI): vnet's state (`vnetmeta`), including
+  `NetworkEncrypt` in the target's model and random commands and the
+  `vnetmeta_network_encrypt` scenario (default on, no-op not moving
+  `revision`, refused before init and for a name there is none, `VNM2` and
+  `VNM1` snapshots).
 - `tests/vnet-test.py` (by hand, on `tests/hub.py`): `--phase v1b` the group
   and its state on three hosts, `v2` one host's networks with probes, `v3`
-  the tunnel between three, `v4` public addresses across them
+  the tunnel between three -- also `open` made `encrypt=no`, its inner IPv4
+  addresses seen on the hub's switch while plain and not seen once `vnet
+  encrypt yes` seals it again, and `network_encrypt`/`network_create
+  encrypt=false` over the bus -- `v4` public addresses across them
   ([testing.md](testing.md)).

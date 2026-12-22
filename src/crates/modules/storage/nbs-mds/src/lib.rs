@@ -8,7 +8,8 @@
 //!
 //!     insmod /lib/modules/ipcnet.ko, then cluster.ko: the hosts that trust each other
 //!     insmod /lib/modules/nbs-mds.ko [dir=/nbs/mds] [compact=<bytes>] [out_after=<seconds>] [scrub=<seconds>]
-//!     nbs init <name>            on the first host: an NBS cluster of it alone
+//!     nbs init <name> [encrypt=no]  on the first host: an NBS cluster of it alone (encrypt on by default)
+//!     nbs encrypt yes|no         traffic encryption on or off, cluster-wide and live (private net only for off)
 //!     nbs host add <host>        on a member: <host> -- a host of the registry -- a member
 //!     nbs host remove <host>     on a member: <host>'s member out, for good
 //!     nbs host replace <host>    on a member: a host that lost its state, back as a new member
@@ -63,6 +64,20 @@
 //! and `recover` are raftmember's, as every group whose hosts are offered it
 //! has them (`offered`); the member is raftmember's with NBS's hooks
 //! (member.rs), a task of its own the shell hands its commands to.
+//!
+//! **Traffic encryption** (`State::encrypt`, on unless `nbs init ... encrypt=no`
+//! or `nbs encrypt no` turned it off in the Raft state): NBS's data goes over
+//! ipc as messages with `TAG_BULK`, which ipcnet carries on its bulk TCP
+//! connections. Where `encrypt` is off, a task of this module tells the local
+//! `ipcnet` (`ipcnet.ctl`'s `TAG_BULK_PLAIN`) to run its bulk links without
+//! TLS record encryption -- frames cleartext on the TCP stream after a full
+//! TLS 1.3 handshake with pinned keys still authenticates every peer. Control
+//! links (raft's small messages, monitors, key exchange, mds's non-bulk asks)
+//! stay TLS records. It is asked again every 15 s while set, so an `ipcnet`
+//! module reloaded underneath picks the setting back up, and re-told within
+//! half a second of `encrypt` changing. `ipcnet`'s own bulk links also carry
+//! other bulk messages (large raft entries, `ipc ping ... bulk`) -- on a
+//! private network, off is cluster-wide for what shares those lanes.
 
 extern crate alloc;
 
@@ -79,21 +94,24 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use kcore::cmd::{Command as ShellCommand, Output};
 use kcore::error::Error;
 use kcore::mgmt::Provider;
+use kcore::task::TaskHandle;
 use raft::Role;
 use raftmember::offered::{self, MemberFile, Offered, Starter};
 use raftmember::{Locked, Log, Recovered};
 
 use member::{Mds, View};
 
-const HELP: &str = "nbs [init | host | hosts | recover | devices | cs | volume | volumes | io] - NBS's metadata";
+const HELP: &str = "nbs [init | encrypt | host | hosts | recover | devices | cs | volume | io] - NBS metadata";
 const _: () = assert!(HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it short");
 
 const USAGE: &str = "usage: nbs                          this host's member: incarnation, role, leader, what it applied\n\
-                     \x20      nbs init <name>            an NBS cluster of this host alone, named <name>\n\
+                     \x20      nbs init <name> [encrypt=no]   an NBS cluster of this host alone, named <name>\n\
+                     \x20      nbs encrypt yes|no         traffic encryption on or off, live on every member\n\
                      \x20      nbs hosts                  every member: incarnation, vote, the leader\n\
                      \x20      nbs host add <host>        <host>, a host of the cluster registry, a member: a learner\n\
                      \x20                                 until it holds the log, then a voter while fewer than five vote\n\
@@ -190,6 +208,8 @@ impl Starter<Mds> for ModState {
 struct Nbs {
     cmd: Option<ShellCommand>,
     provider: Option<Provider>,
+    sync_stop: Arc<AtomicBool>,
+    sync: Option<TaskHandle>,
     state: Arc<ModState>,
 }
 
@@ -199,6 +219,8 @@ impl Drop for Nbs {
     fn drop(&mut self) {
         drop(self.provider.take());
         drop(self.cmd.take());
+        self.sync_stop.store(true, Ordering::Release);
+        drop(self.sync.take());
         self.state.group.shut();
     }
 }
@@ -250,10 +272,61 @@ fn init(params: &kmod::Params, out: &mut Output) -> kcore::error::Result<Box<dyn
         }
     })?;
     let provider = provider::register(state.clone()).map_err(|_| Error::Busy)?;
-    Ok(Box::new(Nbs { cmd: Some(cmd), provider: Some(provider), state }))
+    let sync_stop = Arc::new(AtomicBool::new(false));
+    let sync = kcore::task::spawn_with("nbs/linkenc", (state.clone(), sync_stop.clone()), sync_main);
+    let Some(sync) = sync else {
+        drop(provider);
+        drop(cmd);
+        drop(state);
+        return Err(Error::NoMemory);
+    };
+    Ok(Box::new(Nbs { cmd: Some(cmd), provider: Some(provider), sync_stop, sync: Some(sync), state }))
 }
 
 kmod::module!(name: "nbs-mds", init_with_params: init);
+
+/// Tells local `ipcnet` of this host's NBS `encrypt` (`TAG_BULK_PLAIN`), from
+/// the applied state and not the proposing host's wish alone: a member that
+/// has not applied `SetEncrypt` yet still seals, and catches up within half
+/// a second of applying. Off only where this host has a cluster and its
+/// state says unencrypted -- before that, sealed (the safe default).
+/// Re-asserted while unchanged so an `ipcnet` reloaded module is brought
+/// back to it (`Server::set_bulk_plain` does nothing when already there).
+fn sync_main((state, stop): (Arc<ModState>, Arc<AtomicBool>)) {
+    /// Between looks at applied state, and before re-asserting unchanged.
+    const POLL_MS: u64 = 500;
+    const AGAIN_MS: u64 = 15_000;
+    let mut told: Option<bool> = None;
+    let mut again_at = 0u64;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let plain = view(&state).map(|v| v.state.cluster().is_some() && !v.state.encrypt()).unwrap_or(false);
+        let now = kcore::time::boot_time_ns();
+        if told != Some(plain) || now >= again_at {
+            match raftmember::ipcnet::call(ipcwire::control::TAG_BULK_PLAIN, &[u8::from(plain)]) {
+                Ok(_) => {
+                    told = Some(plain);
+                    again_at = now.saturating_add(AGAIN_MS * 1_000_000);
+                }
+                Err(why) => {
+                    told = None;
+                    kcore::flog_limited!(history::NBS, "telling ipcnet of traffic encryption not done: {}", why);
+                    again_at = now.saturating_add(5_000_000_000);
+                }
+            }
+        }
+        /* POLL_MS in slices of 100 ms at most, so `nbs-mds`'s unload joins
+         * this task within a hundred milliseconds. */
+        let mut left = POLL_MS;
+        while left > 0 && !stop.load(Ordering::Acquire) {
+            let slice = left.min(100);
+            kcore::task::sleep_ms(slice);
+            left -= slice;
+        }
+    }
+}
 
 /* ---- the shell ---- */
 
@@ -325,7 +398,21 @@ fn run(state: &Arc<ModState>, args: &str, out: &mut Output) -> Result<(), String
     let words: Vec<&str> = args.split_whitespace().collect();
     match words.as_slice() {
         [] | ["status"] => status(state, out),
-        ["init", name] => init_cluster(state, name, out),
+        ["init", name] => init_cluster(state, name, true, out),
+        ["init", name, opt] => match opt.strip_prefix("encrypt=") {
+            Some(v) => match encrypt_word(v) {
+                Some(e) => init_cluster(state, name, e, out),
+                None => Err(String::from(USAGE)),
+            },
+            None => Err(String::from(USAGE)),
+        },
+        ["encrypt", mode] => {
+            let on = encrypt_word(mode).ok_or_else(|| alloc::format!("\"{}\" is not yes or no", mode))?;
+            op_set_encrypt(state, on).map_err(|f| f.says())?;
+            let _ = writeln!(out, "nbs: traffic encryption {}{}", if on { "on" } else { "off" },
+                             if on { "" } else { " -- bulk links cleartext after TLS handshake" });
+            Ok(())
+        }
         ["hosts"] => hosts(state, out),
         ["host", "add", host] => {
             let id = op_add(state, host, &|| false)?;
@@ -432,11 +519,21 @@ fn run(state: &Arc<ModState>, args: &str, out: &mut Output) -> Result<(), String
     }
 }
 
-fn init_cluster(state: &Arc<ModState>, name: &str, out: &mut Output) -> Result<(), String> {
-    let made = op_init(state, name)?;
-    let _ = writeln!(out, "nbs: NBS cluster {} made ({}), {} its first member ({}) -- `nbs host add` the next", name,
-                     codec::hex(&made.cluster), made.host, made.member);
+fn init_cluster(state: &Arc<ModState>, name: &str, encrypt: bool, out: &mut Output) -> Result<(), String> {
+    let made = op_init(state, name, encrypt)?;
+    let _ = writeln!(out, "nbs: NBS cluster {} made ({}), {} its first member ({}){}, traffic encryption {} -- \
+                           `nbs host add` the next", name, codec::hex(&made.cluster), made.host, made.member,
+                     if encrypt { "" } else { " (private network: bulk links cleartext after TLS handshake)" },
+                     if encrypt { "on" } else { "off" });
     Ok(())
+}
+
+fn encrypt_word(text: &str) -> Option<bool> {
+    match text {
+        "yes" | "on" => Some(true),
+        "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 /// An NBS cluster made of this host alone: its id, this host's name and
@@ -448,10 +545,26 @@ pub(crate) struct Made {
 }
 
 /// An NBS cluster named `name` made of this host alone -- `nbs init` and the
-/// provider's `init`: undone where it does not finish, for an init again.
-pub(crate) fn op_init(state: &Arc<ModState>, name: &str) -> Result<Made, String> {
+/// provider's `init`. With `encrypt` false, `SetEncrypt` is asked right
+/// after `Init`: should that second ask fail, the cluster is made with
+/// encryption still on and the error says so (never silent cleartext).
+pub(crate) fn op_init(state: &Arc<ModState>, name: &str, encrypt: bool) -> Result<Made, String> {
     let made = offered::init(state, name, NO_MEMBER)?;
+    if !encrypt {
+        op_set_encrypt(state, false).map_err(|f| alloc::format!(
+            "NBS cluster {} made and still has traffic encryption on, but turning it off failed: {} -- `nbs encrypt \
+             no` once its group has a leader", name, f.says()))?;
+    }
     Ok(Made { cluster: made.group, host: made.host, member: made.member })
+}
+
+/// Cluster-wide traffic encryption set in the Raft state; every member's
+/// `sync_main` tells its local ipcnet once the entry is applied.
+pub(crate) fn op_set_encrypt(state: &ModState, on: bool) -> Result<(), store::Failure> {
+    match store::ask(state, &nbsmeta::Command::SetEncrypt { on })? {
+        nbsmeta::Answer::Done { .. } => Ok(()),
+        other => Err(store::Failure::Other(alloc::format!("set_encrypt answered {:?}", other))),
+    }
 }
 
 fn role_name(r: Role) -> &'static str {
@@ -481,6 +594,9 @@ fn status(state: &ModState, out: &mut Output) -> Result<(), String> {
                            learners, {} messages refused", name, id, v.node, role_name(v.role), v.term, leader,
                      v.applied, v.state.members().len(), v.membership.voters.len(), v.membership.learners.len(),
                      v.refused);
+    let _ = writeln!(out, "nbs: traffic encryption {}", if v.state.encrypt() { "on" } else {
+        "off (bulk links cleartext after TLS handshake)"
+    });
     /* How far from three the chunks are (N9) */
     let h = nbsmeta::repair::health(&v.state);
     let joins = v.state.sets().iter().filter(|s| s.joiner.is_some()).count();

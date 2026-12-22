@@ -71,6 +71,10 @@ const A_BOX2: u64 = (4 << 32) | 1;
 /// What the classes' connections say they are.
 const ALPN: [&[u8]; 5] = [b"nos-ipc/1", b"nos-ipc-bulk/1", b"nos-ipc-bulk/2", b"nos-ipc-bulk/3",
                           b"nos-ipc-bulk/4"];
+/// Bulk lanes whose bytes after the TLS handshake are cleartext `ipcwire`
+/// frames on TCP, by lane's index less `BULK`.
+const ALPN_PLAIN_BULK: [&[u8]; 4] = [b"nos-ipc-bulk-plain/1", b"nos-ipc-bulk-plain/2", b"nos-ipc-bulk-plain/3",
+                                     b"nos-ipc-bulk-plain/4"];
 const CONTROL: usize = 0;
 const BULK: usize = 1;
 const CLASSES: usize = 1 + ipcwire::BULK_STREAMS as usize;
@@ -303,7 +307,8 @@ impl Speaker {
                     self.frame(&f);
                 }
                 Ok(None) => break,
-                Err(e) => self.broken = Some(format!("the machine said bytes the wire refuses: {:?}", e)),
+                Err(e) => self.broken = Some(format!("the machine said bytes the wire refuses on class {} at {}: {:?}: {:02x?}",
+                                                    self.class, self.consumed, e, &got[self.consumed..(self.consumed + 24).min(got.len())])),
             }
         }
     }
@@ -593,6 +598,82 @@ pub fn ipcnet(r: &mut Input) {
     /* The world's references, each its own: what a bounce is told apart by */
     let mut next_ref = 1u64;
 
+    /* One clean session before random ops whose bulk lanes go cleartext
+     * after their pinned TLS handshakes: `plain links 4` in `ipcnet` and a
+     * Ping answered over cleartext on a perfect wire (on an imperfect wire
+     * it simply joins the other sessions the model tracks). */
+    {
+        session = session.wrapping_add(1);
+        let s0 = session;
+        let mut early_pings: Vec<(usize, u64)> = Vec::new();
+        for class in 0..CLASSES {
+            let use_plain = class != CONTROL;
+            let speaker = Rc::new(RefCell::new(Speaker::new(class, s0, Hello::Right)));
+            port = port.wrapping_add(1).max(41000);
+            let ep = w.peers.tcp.connect(&mut w.net, 60_000 + port as usize, port, ETH0_IP, PORT, r.u32(),
+                                         crate::world::frames::mss(1460), 65535);
+            w.peers.tcp.eps[ep].data = Some(Data::default());
+            let plan = Plan { who: Who::Known, brk: Break::None,
+                              alpn: vec![if use_plain { ALPN_PLAIN_BULK[class - BULK] } else { ALPN[class] }],
+                              lines: Vec::new(), pin: None };
+            let mut client = Client::talking(ep, plan, Box::new(Shared(speaker.clone())));
+            client.plain_link = use_plain;
+            /* On a plain bulk lane a Ping sent in the same TCP write as
+             * Hello can be read by hear_hello together with Hello: the
+             * bytes after Hello belong to the link's loop (requeued into
+             * `Plain.rx` by `Session::requeue`), not a reason to refuse
+             * the session. */
+            if use_plain {
+                let seq = 0x7100_0000_0000_0000u64 | (session & 0xffff) << 8 | class as u64;
+                let mut ping = Vec::new();
+                ipcwire::encode(&Frame::Ping { seq }, &mut ping).expect("a Ping");
+                client.first_burst_extra = ping;
+                early_pings.push((class, seq));
+            }
+            w.peers.links.push(Link1 { client, speaker: speaker.clone() });
+            w.pump();
+            /* One lane's handshake at a time, as the listener's one-a-source
+             * limit has it (and the channel's own dialer does) */
+            let end = sched::now() + 5 * SEC;
+            w.run_until(end, || speaker.borrow().up());
+        }
+        if perfect {
+            let end = sched::now() + 10 * SEC;
+            let smoke_speakers: Vec<_> = w.peers.links.iter().rev().take(CLASSES).map(|l| l.speaker.clone()).collect();
+            w.run_until(end, || a_up().is_some() && smoke_speakers.iter().all(|s| s.borrow().up()));
+            w.run_for(50 * MS);
+            let st = cmd::run("ipcnet");
+            invariant!(a_up().is_some() && st.contains("plain links 4"),
+                       "a clean cleartext bulk session did not come up with plain links 4: {}", st);
+            let end = sched::now() + 2 * SEC;
+            w.run_until(end, || early_pings.iter().all(|(c, seq)| {
+                smoke_speakers.iter().any(|s| {
+                    let b = s.borrow();
+                    b.class == *c && b.ponged.contains(seq)
+                })
+            }));
+            invariant!(early_pings.iter().all(|(c, seq)| smoke_speakers.iter().any(|s| {
+                let b = s.borrow();
+                b.class == *c && b.ponged.contains(seq)
+            })), "a Ping coalesced with Hello on a cleartext bulk lane got no Pong");
+            let l_sp = w.peers.links.iter().rfind(|l| l.speaker.borrow().class == BULK).map(|l| l.speaker.clone());
+            let l_sp = l_sp.expect("a bulk lane of the smoke session");
+            let seq = 0x7000_0000_0000_0000u64 | u64::from(r.u16());
+            {
+                let mut sp = l_sp.borrow_mut();
+                sp.say(&Frame::Ping { seq });
+                sp.pinged.push((seq, sched::now()));
+            }
+            flush(&mut w);
+            let end = sched::now() + 2 * SEC;
+            w.run_until(end, || l_sp.borrow().ponged.contains(&seq));
+            invariant!(l_sp.borrow().ponged.contains(&seq), "a Ping on a cleartext bulk lane got no Pong");
+            reached("ipcnet: bulk links cleartext after a pinned handshake, ping answered");
+        } else {
+            w.run_for(100 * MS);
+        }
+    }
+
     /* Most inputs begin with a session */
     let first = r.u8() < 192;
     let mut first_op = first;
@@ -615,6 +696,9 @@ pub fn ipcnet(r: &mut Input) {
                  * the input says */
                 session = session.wrapping_add(1 + r.below(1000));
                 let who = r.pick(&[Who::Known, Who::Known, Who::Known, Who::Stranger, Who::Impostor]);
+                /* Some sessions' bulk lanes cleartext after their pinned TLS
+                 * handshakes, most still TLS records */
+                let plain_bulk = r.u8() < 96;
                 /* As a host of nos dials: the next connection once the one
                  * before it has said its Hello, the listener taking one
                  * handshake from a source at a time -- and now and then all
@@ -636,14 +720,19 @@ pub fn ipcnet(r: &mut Input) {
                     let ep = w.peers.tcp.connect(&mut w.net, 60_000 + port as usize, port, ETH0_IP, PORT, r.u32(),
                                                  crate::world::frames::mss(1460), 65535);
                     w.peers.tcp.eps[ep].data = Some(Data::default());
-                    let plan = Plan { who, brk: Break::None, alpn: vec![ALPN[class]], lines: Vec::new(), pin: None };
-                    let client = Client::talking(ep, plan, Box::new(Shared(speaker.clone())));
+                    let use_plain = plain_bulk && class != CONTROL;
+                    let plan = Plan { who, brk: Break::None,
+                                      alpn: vec![if use_plain { ALPN_PLAIN_BULK[class - BULK] } else { ALPN[class] }],
+                                      lines: Vec::new(), pin: None };
+                    let mut client = Client::talking(ep, plan, Box::new(Shared(speaker.clone())));
+                    client.plain_link = use_plain;
                     w.peers.links.push(Link1 { client, speaker });
                     w.pump();
                 }
                 silent_since = None;
                 w.run_for(300 * MS);
                 let fresh_up = w.peers.links.iter().rev().take(CLASSES).all(|l| l.speaker.borrow().up());
+
                 if who != Who::Known {
                     invariant!(w.peers.links.iter().rev().take(CLASSES).all(|l| !l.speaker.borrow().up()),
                                "a key not the pinned one let up");
@@ -857,7 +946,7 @@ pub fn ipcnet(r: &mut Input) {
             14 => {
                 /* ipcnet's control mailbox, asked as the cluster's registry
                  * asks it (control.rs) */
-                let kind = r.u8() % 9;
+                let kind = r.u8() % 10;
                 let a = control::Peer { name: String::from("a"), ip: A_IP, port: 0, keys: vec![a_key], only: None };
                 /* A list that lets `a` reach more: the flag down before it is
                  * taken */
@@ -890,6 +979,10 @@ pub fn ipcnet(r: &mut Input) {
                         (control::TAG_PEERS, control::Peers { cluster: CLUSTER, peers: vec![invited] }.encode())
                     }
                     /* A key staged for this host, as `cluster rekey` stages one */
+                    5 => {
+                        let data = if r.u8() % 4 != 0 { vec![u8::from(r.bool())] } else { vec![2u8] };
+                        (control::TAG_BULK_PLAIN, data)
+                    }
                     7 => (control::TAG_KEY_STAGE, Vec::new()),
                     /* `a` pinned by a second key beside its own, as a host moving
                      * to a new one is: kept, its connections with it */
@@ -903,6 +996,11 @@ pub fn ipcnet(r: &mut Input) {
                  * never takes back -- its ups and messages are counted on
                  * the peer, and a peer made anew counts from nothing */
                 let counts_before = a_counts(&cmd::run("ipcnet"));
+                let plain_ask: Option<Option<bool>> = if kind == 5 {
+                    Some(match data.as_slice() { [0] => Some(false), [1] => Some(true), _ => None })
+                } else {
+                    None
+                };
                 let call = App::spawn("ctl", 3, move || {
                     let before = kcore::fs::read("/etc/ipc/hosts.toml", 16384).unwrap_or_default();
                     let mb = Mailbox::new(Limits { messages: 4, bytes: 64 << 10 }).expect("a mailbox");
@@ -926,6 +1024,20 @@ pub fn ipcnet(r: &mut Input) {
                 };
                 let text = String::from_utf8_lossy(&after).into_owned();
                 match kind {
+                    5 => match plain_ask {
+                        Some(Some(on)) => {
+                            let st = cmd::run("ipcnet");
+                            let mode_ok = st.contains("not serving") || st.contains(if on { ", bulk plain" } else { ", bulk sealed" });
+                            invariant!(got == control::TAG_OK && after == before && mode_ok,
+                                       "TAG_BULK_PLAIN for {} answered {} {:?} or status is off: {}", on, got,
+                                       String::from_utf8_lossy(&payload), st);
+                            reached("ipcnet: bulk plain set over its control mailbox");
+                        }
+                        _ => {
+                            invariant!(got == control::TAG_REFUSED && after == before,
+                                       "a bad TAG_BULK_PLAIN payload not refused: {}", got);
+                        }
+                    },
                     0 => {
                         let id = control::Identity::decode(&payload);
                         let want = control::Identity { name: String::from("b"), cluster: CLUSTER, key: b_key,
@@ -1047,6 +1159,16 @@ fn check(w: &World<Wire>, sent: &[Sent], said: &[Msg], silent_since: Option<u64>
      * the kernel may hand the machine's turn to a task -- the sink's -- that
      * waits on that lock to say what it got */
     let up = a_up();
+    {
+        let st = cmd::run("ipcnet");
+        for line in st.lines().filter(|l| l.trim_start().starts_with("a ")) {
+            if let Some(at) = line.rfind("plain links ") {
+                let n: u32 = line[at + "plain links ".len()..].trim().parse().expect("plain links count");
+                invariant!(n <= 4 && (n == 0 || line.contains(" up ")),
+                           "a peer down or past 4 cleartext bulk links: {}", line);
+            }
+        }
+    }
     let s = seen();
     let s = s.as_ref().expect("seen");
     invariant!(s.hidden == 0, "a Host name reached from another host: {} messages", s.hidden);

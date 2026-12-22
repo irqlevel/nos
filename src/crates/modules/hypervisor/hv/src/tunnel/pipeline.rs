@@ -354,14 +354,21 @@ impl Job for Rx {
     fn finish(&mut self, tunnel: &Tunnel, gro: &mut Option<crate::net::GroBatch>) {
         let mut accepted = [false; GROUP];
         let mut count = 0;
+        let mut plain_ok = 0;
         {
             let mut peers = tunnel.peers.lock();
             for (info, ok) in self.opened.iter().zip(&mut accepted) {
                 *ok = Tunnel::admit(&mut peers, info.node, &info.header);
                 count += u64::from(*ok);
+                if *ok && info.plain {
+                    plain_ok += 1;
+                }
             }
         }
         tunnel.counts.received.fetch_add(count, Ordering::Relaxed);
+        if plain_ok != 0 {
+            tunnel.counts.plain_received.fetch_add(plain_ok, Ordering::Relaxed);
+        }
         let mut runs = self.runs.iter().peekable();
         let mut skip = 0;
         for (i, info) in self.opened.drain(..).enumerate() {

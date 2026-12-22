@@ -62,6 +62,11 @@ pub fn main(state: Arc<State>) {
             },
             control::TAG_KEY_STAGE => stage_key(&state).map(|k| (control::TAG_KEY_STAGE, k.to_vec())),
             control::TAG_KEY_USE => use_key(&state).map(|k| (control::TAG_KEY_USE, k.to_vec())),
+            control::TAG_BULK_PLAIN => match m.data.as_slice() {
+                [0] => super::bulk_plain(&state, false).map(|()| (control::TAG_OK, Vec::new())),
+                [1] => super::bulk_plain(&state, true).map(|()| (control::TAG_OK, Vec::new())),
+                _ => Err(String::from("bulk plain is one byte, 0 or 1")),
+            },
             _ => Err(String::from("not a request of ipcnet's")),
         };
         let _ = match answer {
@@ -145,7 +150,7 @@ fn join(state: &State, cluster: &[u8; 16]) -> Result<(), String> {
     let cfg = config(state)?;
     state.server.with(|s| {
         if s.is_none() {
-            *s = Some(Server::start(&state.dir, cfg)?);
+            *s = Some(Server::start(&state.dir, cfg, state.bulk_plain.load(Ordering::Acquire))?);
         }
         Ok(())
     })

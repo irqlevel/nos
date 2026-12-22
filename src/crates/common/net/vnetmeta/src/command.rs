@@ -26,6 +26,10 @@ pub enum Command {
     /// whether its VMs go out to the world.
     NetworkCreate { name: String, net: u32, prefix: u8, mtu: u16, out: bool },
     NetworkDelete { name: String },
+    /// Whether the packets of network `name` between hosts are sealed in
+    /// the tunnel. New networks have it on; `false` is for a private
+    /// underlay only.
+    NetworkEncrypt { name: String, encrypt: bool },
     /// A VM's NIC's port on a network, on the registry's node `node`: at
     /// `address`, or the next one free where it is 0; its firewall by name,
     /// `default` where none is named. Asked again for the same VM and NIC,
@@ -212,6 +216,7 @@ const REMOVE: u8 = 3;
 const DIGEST: u8 = 4;
 const NETWORK_CREATE: u8 = 10;
 const NETWORK_DELETE: u8 = 11;
+const NETWORK_ENCRYPT: u8 = 12;
 const PORT_CREATE: u8 = 20;
 const PORT_MOVE: u8 = 21;
 const PORT_DELETE: u8 = 22;
@@ -322,6 +327,11 @@ impl Command {
                 w.u8(NETWORK_DELETE);
                 w.str(name);
             }
+            Command::NetworkEncrypt { name, encrypt } => {
+                w.u8(NETWORK_ENCRYPT);
+                w.str(name);
+                w.u8(u8::from(*encrypt));
+            }
             Command::PortCreate { uuid, nic, network, node, address, firewall } => {
                 w.u8(PORT_CREATE);
                 w.fixed(uuid);
@@ -407,6 +417,15 @@ impl Command {
                 Command::NetworkCreate { name, net, prefix, mtu, out }
             }
             NETWORK_DELETE => Command::NetworkDelete { name: name(&mut r, NETWORK_NAME_MAX)? },
+            NETWORK_ENCRYPT => {
+                let name = name(&mut r, NETWORK_NAME_MAX)?;
+                let encrypt = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                Command::NetworkEncrypt { name, encrypt }
+            }
             PORT_CREATE => Command::PortCreate { uuid: r.fixed()?, nic: r.u8()?, network: name(&mut r, NETWORK_NAME_MAX)?,
                                                  node: r.u64()?, address: r.u32()?,
                                                  firewall: name(&mut r, firewall::NAME_MAX)? },

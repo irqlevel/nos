@@ -173,7 +173,8 @@ mailbox, `cluster.join`, and the secret proved by an HMAC over both keys.
 As built, ipcnet has no such path: every connection it takes or makes is
 pinned both ways, so no handshake from a key nobody named is ever answered,
 there is no state before authentication for anyone to flood, and the secret
-needs no HMAC -- it only ever goes inside a TLS session bound to both keys.
+needs no HMAC -- it only ever goes on a connection bound to both keys by its
+TLS 1.3 handshake (and on the control lane, inside its TLS records).
 What it costs is one value carried to the inviting member before the
 invitation instead of after: the new host's key. What the first design
 promised still holds: before its join, the host reaches the join and
@@ -243,7 +244,13 @@ asks, and the typed name is the admin's word that they are gone.
   only the first sixteen batches were applied) -- its mailbox
   `cluster.raft` -- a `Cluster` name -- and its messages to
   `cluster.raft@<host>`: appends and a snapshot's pieces on ipcnet's bulk
-  connection whatever their size, so that they keep their order (a small
+  connection whatever their size (bulk lanes are TLS 1.3 records by
+  default, or cleartext after the pinned TLS handshake where this host's
+  `ipcnet` `bulk-plain` / `TAG_BULK_PLAIN` was set -- NBS's `encrypt=no`
+  sets that on NBS members' hosts, so bulk Raft appends and snapshots of
+  other groups on those hosts ride those bulk lanes cleartext too, while
+  control lanes stay TLS always; [ipc.md](ipc.md#between-hosts-ipcnet)),
+  so that they keep their order (a small
   append that overtook a large one was refused, and the window sent again),
   the rest there when over 4 KiB. A message is taken only from the host
   whose node it says it is from: which host sent it is ipcnet's word

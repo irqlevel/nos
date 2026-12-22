@@ -8,7 +8,9 @@
 //! - **Networks**, 256 at most: a name, a number (the VNI, 24 bits, from a
 //!   counter, never given again), a private range's subnet of /16 to /28 --
 //!   apart from every other network's and from hv's own 10.0.100.0/24 -- its
-//!   MTU, 576 to 1440, whether its VMs go out to the world, and where its
+//!   MTU, 576 to 1440, whether its VMs go out to the world, whether its
+//!   packets between hosts are sealed (`encrypt`, on when made, turned off
+//!   by `NetworkEncrypt` for a private underlay), and where its
 //!   next address is looked for from: the next free one round the subnet,
 //!   so that an address let go is not the next one given. Its gateway is
 //!   its first address, on every host.
@@ -139,6 +141,11 @@ pub struct Network {
     pub mtu: u16,
     /// Whether its VMs go out to the world, masqueraded by their own host.
     pub out: bool,
+    /// Whether packets of it between hosts are sealed with ChaCha20-Poly1305
+    /// in the tunnel. Off only where the underlay is private: cleartext is
+    /// then sent for this network alone, and accepted only for one whose
+    /// network says `encrypt: false`.
+    pub encrypt: bool,
     /// Where the next address is looked for from.
     pub next: u32,
 }

@@ -137,7 +137,27 @@ apart.
   lost.
 - **The way out.** `close` sends a close_notify and hands the socket back to
   be closed, after the client's own goodbye, so the server is never the
-  side left in TIME-WAIT; `into_socket` hands it back for a reset. A
+  side left in TIME-WAIT; `into_socket` hands it back for a reset.
+  `into_cleartext(self) -> Result<(S, Vec<u8>), S>` hands the socket back
+  for a session that, its handshake done, speaks its own frames on TCP
+  instead of TLS records (ipcnet's cleartext bulk lanes): the mutual TLS
+  1.3 handshake with pinned keys and ALPN has already run, so the caller
+  uses the negotiated ALPN to know cleartext framing was agreed. It
+  returns the socket and any raw bytes `fill` already read into
+  `incoming` but rustls did not consume (`incoming[..used]`, to be read
+  before the socket again -- none lost), or `Err(sock)` for a reset if
+  ciphertext is still unsent (`pending() != 0`), plaintext is unread, or
+  the session closed or failed, or the leftover could not be allocated --
+  nothing is silently dropped. While `conn.common().is_handshaking()`,
+  `fill` reads **record-exactly** -- first the 5-byte record header, then
+  exactly the `u16` length of body (`Oversize` past `incoming`'s room)
+  -- rather than filling `incoming` to the brim: a TLS 1.3 client
+  finishes its handshake earlier than the server and may immediately
+  write cleartext frames, and reading whole records only keeps those
+  bytes out of rustls' input so `into_cleartext` hands the socket over
+  cleanly. Once the handshake is done `is_handshaking()` is false and
+  `fill` is the ordinary buffer-filling read, so normal TLS sessions pay
+  nothing past the handshake. A
   client's close_notify closes its side alone (TLS 1.3, RFC 8446 6.1):
   `read` answers `End` once what it said before is read, and `write` still
   takes the answer to it -- a client that says goodbye with its last
@@ -163,7 +183,12 @@ Its gates are `net-fuzz.py`'s `tls_server` and `tls_client` targets
 TCP -- against the world's rustls clients and servers; and a build of
 `tls --features pinned` for both kernel targets, since nothing in the
 kernel's own build compiles it (the kernel's build of either arch makes one,
-building api.ko). `pub mod pinned` is the last thing in
+building api.ko). `into_cleartext` and the handshake's record-exact `fill`
+are held by `net-fuzz.py`'s `ipcnet` target (a world client that speaks raw
+`ipcwire` frames after a `nos-ipc-bulk-plain/N` handshake, right and wrong
+keys and Hellos and imperfect wires among its inputs, and a Ping answered
+on a cleartext bulk lane on a perfect one) and by `tests/ipc-test.py`'s
+`bulk-plain` section on real kernels. `pub mod pinned` is the last thing in
 `lib.rs`: with it anywhere above the client, the client's line numbers
 move -- in its debug info and its panics' locations, compiled into the
 network layer that uses it -- and the kernel's image, which has the feature

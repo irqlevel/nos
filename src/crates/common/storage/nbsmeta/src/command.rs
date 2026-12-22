@@ -19,6 +19,12 @@ pub enum Command {
     /// again where it is out already. Its cs, kept by the host's name, stays:
     /// a member replaced keeps its data.
     Remove { host: String },
+    /// Whether traffic of this cluster between hosts goes encrypted. On at
+    /// `Init`; `on: false` is for a private network only, and turns off TLS
+    /// record encryption on ipcnet's bulk links between members (each bulk
+    /// link still handshakes TLS 1.3 with pinned keys first). Never before
+    /// `Init`.
+    SetEncrypt { on: bool },
     /// Device `ident` (`part:...`, `disk:...`, as nos finds it) of `host`'s cs,
     /// `slots` chunks of room: done again where it is that already.
     DeviceAdd { host: String, ident: String, slots: u32 },
@@ -177,6 +183,7 @@ const REATTACH: u8 = 25;
 const REPLICA_DOWN_AT: u8 = 26;
 const DETACH_TOKEN: u8 = 27;
 const DEVICE_FORMATTED: u8 = 28;
+const SET_ENCRYPT: u8 = 29;
 
 const WRITABLE: u8 = 1;
 const FORCE: u8 = 2;
@@ -202,6 +209,10 @@ impl Command {
             Command::Remove { host } => {
                 w.u8(REMOVE);
                 w.str(host);
+            }
+            Command::SetEncrypt { on } => {
+                w.u8(SET_ENCRYPT);
+                w.u8(u8::from(*on));
             }
             Command::DeviceAdd { host, ident, slots } => {
                 w.u8(DEVICE_ADD);
@@ -367,6 +378,14 @@ impl Command {
                 Command::Add { host, member }
             }
             REMOVE => Command::Remove { host: String::from(r.str(ipcwire::HOST_MAX)?) },
+            SET_ENCRYPT => {
+                let on = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                Command::SetEncrypt { on }
+            }
             DEVICE_ADD => {
                 let host = host(&mut r)?;
                 let ident = String::from(r.str(crate::IDENT_MAX)?);
