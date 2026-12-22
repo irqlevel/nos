@@ -179,7 +179,7 @@ pub fn inject(vcpu: u32, pid: u32, kind: InjectKind, vector: u8) {
 }
 
 /// What a halted CPU's loop looked at for the time it sleeps to: its APIC
-/// timer's next edge, the PIT's and the devices' next round -- the first
+/// or synthetic timer's next edge, the PIT's and the devices' next round -- the first
 /// CPU's -- and the end of its run.
 pub struct HaltFor {
     pub timer: Option<u64>,

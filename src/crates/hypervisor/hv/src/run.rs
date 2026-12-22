@@ -3001,11 +3001,20 @@ impl LinuxGuest {
                 continue;
             }
 
+            /* Immediately after an idle HLT the likely next action is a
+             * wait. Stay outside the guest for this one look. A ring
+             * still signals the event, including between the look and
+             * the wait. Every path to an entry must first come back
+             * through prepare and check the mail and devices again. */
+            let sleep_check = gc.activity == Activity::Halted && gc.poll_ns == 0
+                && matches!(gc.step, Step::Ran { .. }) && self.hyperv.is_some();
             /* From here a ring kicks this vCPU out of its guest, or turns its
              * entry back; so what is looked at below -- its mail, the
              * devices -- is what arrived before the ring, and anything later
              * rings it. */
-            kick.prepare();
+            if !sleep_check {
+                kick.prepare();
+            }
             /* What rang since the last look is what the round looks at. And
              * the round left out, the entry made at once, after a write of
              * its TSC deadline or of an IPI to other CPUs -- KVM's fast path
@@ -3018,7 +3027,7 @@ impl LinuxGuest {
              * and the APIC's reload are left for when they have something:
              * each rings it, or is armed for. */
             let rung = bell.take_rung();
-            let mut fast = core::mem::take(&mut gc.fast) && entered_apicv && !rung
+            let mut fast = core::mem::take(&mut gc.fast) && !sleep_check && entered_apicv && !rung
                 && gc.activity == Activity::Running && !shared.mail.has_mail()
                 && shared.flush_request.load(Ordering::Acquire) == shared.flush_ack.load(Ordering::Acquire)
                 && shared.posted.as_ref().is_none_or(|p| !p.outstanding())
@@ -3184,6 +3193,13 @@ impl LinuxGuest {
                 self.ring_extint(me);
             }
 
+            if sleep_check {
+                gc.step = Step::Other;
+                // Mail may have changed the activity (INIT or SIPI).
+                if gc.activity != Activity::Halted {
+                    continue;
+                }
+            }
             match gc.activity {
                 Activity::Asleep | Activity::WaitForSipi => {
                     /* Nothing but another CPU wakes it. Not entering: a ring
@@ -3216,7 +3232,9 @@ impl LinuxGuest {
                 }
                 Activity::Halted => {
                     if !self.wakes(gc, extint) {
-                        kick.cancel();
+                        if !sleep_check {
+                            kick.cancel();
+                        }
                         /* Nothing for it yet. Sleep until the next timer
                          * edge -- the PIT's, for the first CPU, and its own
                          * APIC's or Hyper-V's -- or a ring, and give the CPU to whatever
@@ -3241,7 +3259,8 @@ impl LinuxGuest {
                             let spin = gc.poll_ns != 0 && until - now > gc.poll_ns;
                             if trace::on::<HvHalt>() {
                                 let of = tp::HaltFor {
-                                    timer: gc.lapic.next_timer_ns(), pit: pit_edge, devices: devices_due, deadline,
+                                    timer: sooner(gc.lapic.next_timer_ns(), hyperv_due),
+                                    pit: pit_edge, devices: devices_due, deadline,
                                 };
                                 tp::halt(gc.index, gc.cpu.pid(), now, until, &of, if spin { gc.poll_ns } else { 0 });
                             }
@@ -3302,6 +3321,11 @@ impl LinuxGuest {
                                 gc.poll_ns
                             };
                         }
+                        continue;
+                    }
+                    if sleep_check {
+                        // An interrupt was already ready. Recheck it with
+                        // kicks armed before either injecting or entering.
                         continue;
                     }
                     self.set_activity(gc, Activity::Running);

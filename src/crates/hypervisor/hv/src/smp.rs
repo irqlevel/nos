@@ -95,7 +95,7 @@ impl Doorbell {
         self.polling.store(true, Ordering::SeqCst);
         let end = time::boot_time_ns().saturating_add(ns);
         let rung = loop {
-            if self.rung.swap(false, Ordering::Acquire) {
+            if self.rung.load(Ordering::Acquire) && self.rung.swap(false, Ordering::Acquire) {
                 break true;
             }
             if time::boot_time_ns() >= end {
@@ -311,7 +311,11 @@ impl Mailbox {
     /// taken with it, to be honoured after it. Each word one swap, nothing
     /// to order between two.
     pub fn take(&self) -> Mail {
-        let start = self.start.swap(0, Ordering::AcqRel);
+        let start = if self.start.load(Ordering::Acquire) != 0 {
+            self.start.swap(0, Ordering::AcqRel)
+        } else {
+            0
+        };
         let mut fixed = [0u64; 4];
         let mut level = [0u64; 4];
         for w in 0..4 {
@@ -326,7 +330,7 @@ impl Mailbox {
         Mail {
             fixed,
             level,
-            nmi: self.nmi.swap(false, Ordering::AcqRel),
+            nmi: self.nmi.load(Ordering::Acquire) && self.nmi.swap(false, Ordering::AcqRel),
             init: start & INIT_PENDING != 0,
             sipi: (start & SIPI_PENDING != 0).then_some((start & SIPI_VECTOR) as u8),
         }

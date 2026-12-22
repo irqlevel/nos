@@ -3708,7 +3708,13 @@ than that: a guest that idles until its next tick spins not at all, and one
 whose CPUs wake each other within microseconds -- a pipe between two
 processes, a database's clients and its server -- is caught spinning.
 If the wait ends at a Hyper-V synthetic timer deadline without a
-doorbell ring, the next spin budget is zero even after a short halt. It is
+doorbell ring, the next spin budget is zero even after a short halt.
+On the first pass after a Hyper-V HLT with no spin budget, the vCPU
+stays outside the guest while it checks for work. A doorbell still
+signals the event it waits on. If an interrupt is ready immediately
+or a startup message changed the CPU's state, the loop arms kicks
+and checks again before any entry. An empty mailbox needs only loads
+on this path. The vCPU is
 never spun up to an edge of the guest's own timers: an edge sooner than the
 spin is slept to, so the loop always waits once a halt goes unanswered --
 and a sleep to its own APIC timer's edge ends 10 us short of it, the rest

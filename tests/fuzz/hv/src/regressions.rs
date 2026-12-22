@@ -159,13 +159,34 @@ fn synic() {
 /// Program a direct one-shot for 1 ms after the reference clock's epoch
 /// and halt with no other timer. The 10 ms idle cap must not decide the wake.
 fn halted_timer() {
+    for due_at_halt in [false, true] {
+        halt_once(due_at_halt);
+    }
+
+    let mailbox = crate::smp::Mailbox::new();
+    assert!(mailbox.take().is_empty());
+    mailbox.post_sipi(0x10);
+    mailbox.post_init();
+    mailbox.post_sipi(0x20);
+    mailbox.post_nmi();
+    let mail = mailbox.take();
+    assert!(mail.init && mail.nmi && mail.sipi == Some(0x20));
+    assert!(mailbox.take().is_empty());
+
+    let bell = crate::smp::Doorbell::new(0).unwrap();
+    bell.signal();
+    assert!(bell.poll(1000));
+    assert!(!bell.take_rung());
+}
+
+fn halt_once(due_at_halt: bool) {
     struct Quiet;
     impl Host for Quiet {
         fn output(&self, _: u8) {}
         fn input(&self, _: bool) -> Option<u8> { None }
         fn stop_requested(&self) -> bool { false }
     }
-    struct Program(u8);
+    struct Program(u8, bool);
     impl vm::Guest for Program {
         fn next(&mut self, _: usize, v: &mut vm::Backend, _: &GuestMemory) -> Option<vm::Next> {
             v.take_event();
@@ -184,6 +205,11 @@ fn halted_timer() {
                 4 => (MSR_STIMER0_CONFIG + 1, 10_000),
                 5 => {
                     v.save_mut().rflags |= 1 << 9;
+                    if self.1 {
+                        // Expire inside the last entry. The first look
+                        // after HLT must rearm kicks without sleeping.
+                        time::advance(1_100_000);
+                    }
                     return Some(vm::Next::Exit(Exit::Hlt));
                 }
                 _ => return None,
@@ -206,13 +232,17 @@ fn halted_timer() {
     let bells = Arc::new(Doorbells::new(1).unwrap());
     let (guest, mut cpus) = LinuxGuest::new_hyperv_on(&machine, RAM, false, 1, bells, None).unwrap();
     vm::set_vcpu(0);
-    vm::set_guest(Some(Box::new(Program(0))));
+    vm::set_guest(Some(Box::new(Program(0, due_at_halt))));
     let start = time::peek();
     let counts = guest.run(&mut cpus[0], &machine, start + SECOND, &Quiet);
     vm::set_guest(None);
     assert_eq!(counts.stimer_fast, 2);
     assert_eq!(cpus[0].backend_mut().taken, [vm::Event::Interrupt(0x32)]);
-    assert!((990_000..=1_010_000).contains(&counts.slept_ns), "slept {} ns", counts.slept_ns);
+    if due_at_halt {
+        assert_eq!(counts.sleeps, 0);
+    } else {
+        assert!((990_000..=1_010_000).contains(&counts.slept_ns), "slept {} ns", counts.slept_ns);
+    }
 }
 
 fn timer_writes() {
