@@ -286,7 +286,9 @@ overflow, which is a profiler sample and the one kind of NMI this kernel
 must return from. Anything else panics. On AMD parts a counter interrupt can
 arrive just after the overflow that caused it was already handled, so one
 such NMI per handled sample is swallowed and counted (`lscpu` reports the
-total). arm64 has no NMI — `hal::nmi_ipi_supported()` answers false and the
+total). The [profiler](profiler.md#arming-and-stopping) also checks for
+a pending wrap on AMD at shutdown, with a bounded window for one late
+interrupt. arm64 has no NMI — `hal::nmi_ipi_supported()` answers false and the
 panic path skips remote stack capture.
 
 ## Deferred work: SoftIrq

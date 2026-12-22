@@ -124,13 +124,14 @@ tick stops sampling, so nothing is counted twice.
 `Stop()` clears the flag and waits out any sampler already entered on another
 CPU before the report reads (and a reservoir may replace) its records. Each
 CPU disarms its own counter on its next tick; until then it keeps overflowing
-and `sample()` drops what arrives. An overflow in flight when the counter is
-disarmed is still this profiler's, so
-the "armed" flag is set *before* the counter and cleared *after* it —
-load-bearing on AMD without PerfMonV2, where the overflow is recognised by
-the sign bit of a counter that keeps whatever value it stopped at, and where
-a genuine NMI minutes later would otherwise be read as a sample and
-swallowed instead of panicking.
+and `sample()` drops what arrives. The per-CPU reload value is nonzero
+from just before arming until just after stopping. An AMD NMI can still be
+on its way then. Before PerfMonV2, a clear sign bit in the stopped counter
+shows a pending wrap even on a CPU which never took its first sample. For
+up to three million TSC ticks after stop, that evidence or a previous
+sample can account for one late NMI. The handler counts it without
+rearming. After the first such NMI or the deadline, a stopped counter
+cannot explain another NMI.
 
 ## The report
 

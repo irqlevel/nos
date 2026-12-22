@@ -63,10 +63,6 @@ enum Flavor
 volatile Flavor kind = FlavorNone;
 volatile bool probed;
 
-/* Written by every CPU that arms its counter, always with the same value:
-   the profiler asks for one period and hands it to all of them. */
-u64 saved_period;
-
 /* Intel: architectural perfmon, fixed counter 1. SDM vol 3B, chapter 20. */
 namespace intel
 {
@@ -170,7 +166,7 @@ bool counts_for_real()
     return counts;
 }
 
-bool ack_overflow()
+bool ack_overflow(u64 saved_period)
 {
     if (!(read_msr(GLOBAL_STATUS_MSR) & FIXED_CTR1_GLOBAL_BIT))
         return false;
@@ -354,7 +350,7 @@ bool counts_for_real()
     return counts;
 }
 
-bool ack_overflow()
+bool ack_overflow(u64 saved_period)
 {
     if (v2)
     {
@@ -388,30 +384,40 @@ bool ack_overflow()
 
 }
 
-/* AMD delivers the occasional performance-counter NMI after the overflow that
-   caused it has already been handled -- the interrupt was in flight while the
-   handler was reading the counter. Linux allows one such NMI per handled
-   overflow, and so does this: a credit per CPU, set when a sample is taken
-   and spent by the next NMI that no counter claims. An NMI beyond the credit
-   still reaches the panic, which is what a genuine one has to do.
+/* Only the local tick and its NMI access this state. A nonzero reload
+   means armed. Keep it per CPU, including the period, so starting a profile
+   on another CPU can never race a reload. */
+struct CounterState
+{
+    volatile u64 reload;
+    volatile u64 stopped_at;
+    volatile bool credit;
+};
 
-   Indexed by hardware CPU id, like the profiler's own per-CPU buffers, and
-   written only by its own CPU from its own NMI. */
-volatile u8 spurious_credit[MAX_CPUS];
-
-/* Counted rather than silent: a credit spent after the profiler has stopped
-   is an NMI this kernel swallowed, and `lscpu` says how many. Per CPU, like
-   everything else an NMI writes here, so counting one costs no atomic and
-   loses nothing to a simultaneous NMI on another core. */
+CounterState counters[MAX_CPUS];
 ulong spurious_nmis[MAX_CPUS];
 
-/* Whether this CPU currently has its counter armed. Load-bearing on AMD
-   without PerfMonV2, where an overflow is recognised by the sign bit of a
-   counter that keeps whatever value it stopped at: once the profiler has
-   run, that bit is as likely clear as not, and without this flag the next
-   genuine NMI -- arriving minutes later, from something else entirely --
-   would be read as a sample and swallowed instead of panicking. */
-volatile u8 armed[MAX_CPUS];
+/* Before PerfMonV2, PMC0 keeps its final sign after it stops. A wrap with
+   the interrupt still in flight is evidence even on an idle CPU which
+   took no samples. Limit that evidence to one delivery within roughly
+   one sampling period. A stopped counter can keep the same sign forever. */
+constexpr bool draining(u64 stopped_at, u64 now)
+{
+    return stopped_at != 0 && now - stopped_at < Pmu::DEFAULT_PERIOD;
+}
+
+constexpr bool pending_wrap(bool v2, u64 counter)
+{
+    return !v2 && (counter & amd::COUNTER_SIGN_BIT) == 0;
+}
+
+static_assert(pending_wrap(false, 0));
+static_assert(pending_wrap(false, 17));
+static_assert(!pending_wrap(false, amd::COUNTER_MASK));
+static_assert(!pending_wrap(true, 0));
+static_assert(!draining(0, 1));
+static_assert(draining(1, 2));
+static_assert(!draining(1, 1 + Pmu::DEFAULT_PERIOD));
 
 }
 
@@ -500,15 +506,17 @@ bool Pmu::start(ulong period)
     if (period < MIN_PERIOD)
         period = MIN_PERIOD;
 
-    saved_period = period;
+    CounterState& cpu = counters[index];
 
     /* Armed before the counter is, not after: an overflow landing between the
        two is this profiler's, and the flag is what says so. */
-    armed[index] = 1;
+    cpu.reload = period;
+    cpu.stopped_at = 0;
+    cpu.credit = false;
 
     if (!((kind == FlavorIntel) ? intel::start(period) : amd::start(period)))
     {
-        armed[index] = 0;
+        cpu.reload = 0;
         return false;
     }
 
@@ -522,35 +530,38 @@ void Pmu::stop()
     else if (kind == FlavorAmd)
         amd::stop();
 
-    /* After the counter is off, not before: an overflow in between is still
-       this profiler's, and one that arrives after is a stopped counter's
-       leftover value, which is exactly what the flag exists to disregard. */
     ulong index = hal::get_current_cpu_hw_id();
-    if (index < MAX_CPUS)
-        armed[index] = 0;
+    if (index >= MAX_CPUS)
+        return;
 
-    /* The spurious credit is deliberately left standing across the stop. The
-       in-flight NMI that it exists for can arrive after the counter is
-       disarmed, and swallowing one stray NMI at the end of a profiling run
-       is a better trade than panicking on it. */
+    CounterState& cpu = counters[index];
+    if (kind == FlavorAmd && cpu.reload != 0)
+        cpu.stopped_at = hal::read_cycle_counter();
+    cpu.reload = 0;
+
+    /* An NMI up to the store above could still have rearmed the LVT
+       after stop masked it. No further handler will unmask it now. */
+    Lapic::mask_lvt_perf_counter();
 }
 
 bool Pmu::ack_overflow()
 {
-    /* saved_period is 0 until some CPU has armed the counter. Rearming with it
-       would set the counter one cycle short of its wrap, and the machine
-       would never leave the NMI. */
-    if (kind == FlavorNone || saved_period == 0)
+    if (kind == FlavorNone)
         return false;
 
     ulong index = hal::get_current_cpu_hw_id();
-    if (index >= MAX_CPUS || !armed[index])
+    if (index >= MAX_CPUS)
         return false;
 
-    if (!((kind == FlavorIntel) ? intel::ack_overflow() : amd::ack_overflow()))
+    CounterState& cpu = counters[index];
+    u64 period = cpu.reload;
+    if (period == 0)
         return false;
 
-    spurious_credit[index] = 1;
+    if (!((kind == FlavorIntel) ? intel::ack_overflow(period) : amd::ack_overflow(period)))
+        return false;
+
+    cpu.credit = true;
     return true;
 }
 
@@ -560,15 +571,23 @@ bool Pmu::absorb_spurious_nmi()
         return false;
 
     ulong index = hal::get_current_cpu_hw_id();
-    if (index >= MAX_CPUS || spurious_credit[index] == 0)
+    if (index >= MAX_CPUS)
         return false;
 
-    spurious_credit[index] = 0;
+    CounterState& cpu = counters[index];
+    if (cpu.reload == 0)
+    {
+        if (!draining(cpu.stopped_at, hal::read_cycle_counter()))
+            return false;
+        if (!cpu.credit && !pending_wrap(amd::v2, read_msr(amd::CTR0_MSR)))
+            return false;
+        cpu.stopped_at = 0;
+    }
+    else if (!cpu.credit)
+        return false;
 
-    /* Counted, not traced: Trace takes the dmesg lock, and this runs in an
-       NMI that may have landed on a CPU already holding it. `lscpu` reads
-       the count where printing it is safe. */
-    spurious_nmis[index]++;
+    cpu.credit = false;
+    __atomic_fetch_add(&spurious_nmis[index], 1UL, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -576,7 +595,7 @@ ulong Pmu::spurious_nmi_count()
 {
     ulong total = 0;
     for (ulong i = 0; i < MAX_CPUS; i++)
-        total += spurious_nmis[i];
+        total += __atomic_load_n(&spurious_nmis[i], __ATOMIC_RELAXED);
 
     return total;
 }
