@@ -1,6 +1,6 @@
 ---
 title: "How nos grew to 256 CPUs, 2 TiB of RAM and 25 Gbit/s Ethernet"
-description: "How we moved 512 GiB over TCP in 186 seconds and ran 96 Linux VMs on each of two EPYC servers. And why we initially ran out of room at sixteen."
+description: "How we moved 512 GiB over TCP in 186 seconds and ran 112 Linux VMs per server, each with 4 GiB of RAM. Why did we run out of room at sixteen?"
 date: 2026-12-21
 updated: 2026-12-22
 tags: [hardware, memory, networking, drivers, performance, hypervisor, x86-64]
@@ -16,7 +16,7 @@ We wanted to find out how much of the 25 Gbit/s on the spec sheet for the Mellan
 
 We eventually moved **512 GiB in 186 seconds** between two of these machines. The receiver checked the contents and the sender waited for confirmation. That works out to 23.65 Gbit/s of application data. Along the way we changed how the kernel numbers CPUs and learnt how saving a copy could make TCP send the same data twice.
 
-Then we ran **96 Linux VMs on each of those servers**.
+Then we booted **112 Linux VMs on each server**, with two vCPUs and 4 GiB of RAM apiece.
 
 ## How a machine with 512 GiB ran out of room
 
@@ -26,7 +26,7 @@ We fixed the arithmetic and asked what would happen if we put 2 TiB in the machi
 
 There's another wrinkle. The memory map we get from the firmware has gaps. So the address of the last byte of RAM can be higher than 2 TiB. Our [page tables](/docs/paging) now cover 2.5 TiB of physical addresses, leaving 512 GiB for gaps.
 
-Our two servers have **512 GiB each**. We reserved 400 GiB on each for huge pages. We exercised the 2 TiB boundary in the [memory manager tests](/docs/testing), including a map with a 2 GiB hole. We still have to boot a physical machine with 2 TiB installed.
+Our two servers have **512 GiB each**. We initially reserved 400 GiB on each for huge pages. We exercised the 2 TiB boundary in the [memory manager tests](/docs/testing), including a map with a 2 GiB hole. We still have to boot a physical machine with 2 TiB installed.
 
 ## How CPU 128 got address 1
 
@@ -203,8 +203,26 @@ vm 0: cpu 63,191, disks on cpu 63
 
 Remember how the firmware listed all the even processor addresses before the odd ones? That's why the two threads of a single core have numbers as far apart as 63 and 191. Now, if a guest fits on one core, its disk worker stays there too. On CPU 63 the worker and the guest take turns. Under a heavy write load they'll compete for CPU time. We haven't measured how much that costs yet.
 
-We stopped at **96 VMs running at once on each server**. We started 48 per socket to leave 16 physical cores on each socket free for the host. On each server nos took all 192 GiB of guest RAM from the huge page pool. Every guest got all its memory on the same NUMA node as its CPUs.
+That got us to **96 Linux VMs per server**, 48 on each socket. Each guest had 2 GiB of RAM. We shut them all down and checked the allocator. All 400 GiB of huge pages were free again on both machines.
 
-How could we tell whether 192 lines saying `running` meant we actually had 192 responsive Linux systems? We gave all the guests a job to start at the same time. In each VM two processes computed checksums while we read back 8 MiB tagged with that guest's port number from its disk and pinged the host. All 384 checksums matched. Every guest read back its own data and got a ping reply. In every guest, `/proc/interrupts` showed both the disk and the network card had delivered interrupts during the test.
+## What it took to run 112 VMs with 4 GiB each
 
-We finished where this story began, with the memory allocator. We shut down every VM and checked the huge page pool one last time. On both servers all 400 GiB were free again.
+We wanted to try the original 4 GiB guests again. We had 32 physical cores to spare on each host. What if we gave half of those to another 16 VMs?
+
+We needed 448 GiB of guest RAM per host. On paper that left 64 GiB for nos. The catch was that the allocator had already spent a few GiB keeping track of every page in the machine. Then it wanted to keep another 64 GiB free when it built the huge page pool. Even if we asked for 448 GiB, we'd come up a few GiB short.
+
+For this run we added a boot option, `hugekeep`, to set how much ordinary memory to leave free at that point. We kept the usual reserve for a running kernel. Here's what we booted with on both servers.
+
+```
+hugepages=456G hugekeep=48G
+```
+
+Why 456 GiB? The pool is split in proportion to the free memory on each NUMA node. One socket got about 226 GiB and the other got 230. Each needed 224 GiB for its 56 guests. Those extra 8 GiB gave us room for the uneven split. Every guest got all its memory on the same socket as its two vCPUs.
+
+We now had **224 lines saying `running`** across two consoles. How many of those Linux kernels would actually answer?
+
+We gave all the guests a job to start at the same time. In each VM two processes computed checksums while the guest read back 8 MiB tagged with its port number from disk and pinged the host. All 448 checksums matched. Every guest read its own data and got a reply. In every VM, `/proc/interrupts` showed that both the disk and the network card had delivered interrupts.
+
+We left them running. Each server still had 16 physical cores free, eight per socket, and about 49 GiB of ordinary memory available. **112 is the most we've run on one host so far.** These were small Alpine Linux systems booting into BusyBox. They spent most of their time waiting for us to give them something to do.
+
+So we measured the wait, too. Over two minutes, the 224 vCPU threads on each host used about 150 milliseconds of CPU time per second between them. That's roughly 1.34 milliseconds per idle VM per second. It includes the work Linux does inside the guest and the time nos spends handling its exits on those threads. The host also spent time on interrupts and polling the network cards.
