@@ -613,6 +613,7 @@ pub fn register_all() {
         ("mount", "mount <ramfs|ext2|ext4> ... - mount filesystem", mount),
         ("umount", "umount <path> - unmount filesystem", umount),
         ("mounts", "mounts - list mount points", mounts),
+        ("imgstat", "imgstat - held disk images, block maps and asynchronous requests", crate::image::stats),
         ("df", "df [path...] - each filesystem's size, used and free, or the one a path is on", df),
         ("ls", "ls [path] - list directory (default /)", ls),
         ("find", "find [path...] [expression] - files and directories under a path, by name, type, size", crate::find::find),

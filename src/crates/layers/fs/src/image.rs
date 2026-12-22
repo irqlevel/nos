@@ -162,165 +162,49 @@ const AHEAD_MAX: u64 = 64;
 const ZERO_CHUNK: usize = 16 * 1024;
 static ZEROS: [u8; ZERO_CHUNK] = [0; ZERO_CHUNK];
 
-/// Blocks of the file's that follow one another on the device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Run {
-    /// Its first block, in the file
-    first: u64,
-    len: u64,
-    /// Where its first block begins on the device
-    sector: u64,
-    /// An unwritten extent's: the file's, reading as zeros until made
-    /// written -- a chunk given ahead of the guest's writes (`grow`).
-    unwritten: bool,
-}
-
-/// Where the file's blocks are on the device, as the image holds it: the
-/// runs of blocks the file has, sorted and apart -- a hole is what no run
-/// covers. Taken from the filesystem when the image is opened, a window at a
-/// time (`Vfs::map_runs`), and changed by nothing but the image's own writes
-/// into holes and its punches, the blocks each touched taken again from the
-/// filesystem after it: the hold keeps everyone else off the file, and a
-/// filesystem moves no file's blocks. So a batch is resolved here, with no
-/// lock taken, where it was asked of the VFS under its mount's -- and a
-/// guest's disk waits for no other guest's on the same filesystem, nor for
-/// nos's own files there. A map that cannot be taken, or taken again, is
-/// dropped, and the image asks the VFS for every batch as it did.
-struct Map {
-    runs: Vec<Run>,
-    /// The device's sectors in a block
-    per_block: u64,
-}
+mod runs;
+use runs::{Map, Run};
 
 impl Map {
-    /// The map of the `blocks` blocks of the file `handle` holds, or None:
-    /// an I/O error, or no memory for it.
+    /// Build the complete map in bounded replies. The image's hold keeps
+    /// the mapping stable between calls, so each releases the mount lock.
     fn load(vfs: &Vfs, handle: Handle, blocks: u64, per_block: u64) -> Option<Map> {
-        let mut map = Map { runs: Vec::new(), per_block };
+        let mut map = Map::new(per_block);
         map.retake(vfs, handle, 0, blocks).then_some(map)
     }
 
-    /// The first run that ends past block `b`.
-    fn index(&self, b: u64) -> usize {
-        self.runs.partition_point(|r| r.first + r.len <= b)
-    }
-
-    /// The first block of `from..to` that no run covers -- a hole -- or None
-    /// where the file has every one of them.
-    fn first_hole(&self, from: u64, to: u64) -> Option<u64> {
-        let mut b = from;
-        let mut i = self.index(b);
-        while b < to {
-            match self.runs.get(i) {
-                Some(r) if r.first <= b => {
-                    b = r.first + r.len;
-                    i += 1;
-                }
-                _ => return Some(b),
-            }
-        }
-        None
-    }
-
-    /// Where each of `out.len()` blocks from `first` begins on the device,
-    /// 0 for a hole, and whether it is an unwritten extent's, into
-    /// `unwritten` beside it.
-    fn fill(&self, first: u64, out: &mut [u64], unwritten: &mut [bool]) {
-        let mut i = self.index(first);
-        for (k, (slot, flag)) in out.iter_mut().zip(unwritten.iter_mut()).enumerate() {
-            let b = first + k as u64;
-            while self.runs.get(i).is_some_and(|r| r.first + r.len <= b) {
-                i += 1;
-            }
-            (*slot, *flag) = match self.runs.get(i) {
-                Some(r) if r.first <= b => (r.sector + (b - r.first) * self.per_block, r.unwritten),
-                _ => (0, false),
-            };
-        }
-    }
-
-    /// Block `b` the first of a run, where a run has it in its middle:
-    /// false when there is no memory for the second half.
-    fn split(&mut self, b: u64) -> bool {
-        let i = self.index(b);
-        let Some(r) = self.runs.get(i).copied() else { return true };
-        if r.first >= b {
-            return true;
-        }
-        if self.runs.try_reserve(1).is_err() {
-            return false;
-        }
-        let left = b - r.first;
-        self.runs[i].len = left;
-        self.runs.insert(i + 1, Run { first: b, len: r.len - left, sector: r.sector + left * self.per_block, ..r });
-        true
-    }
-
-    /// The runs at `i - 1` and `i` made one, where the second carries on
-    /// where the first ends, in the file and on the device.
-    fn join(&mut self, i: usize) {
-        if i == 0 || i >= self.runs.len() {
-            return;
-        }
-        let (a, b) = (self.runs[i - 1], self.runs[i]);
-        if a.first + a.len == b.first && a.sector + a.len * self.per_block == b.sector && a.unwritten == b.unwritten {
-            self.runs[i - 1].len += b.len;
-            self.runs.remove(i);
-        }
-    }
-
-    /// Blocks `first..first + count` taken again from the filesystem: what
-    /// the map had of them dropped, and what the filesystem says of them now
-    /// put in their place, a window at a time. false -- and the map no
-    /// longer to be trusted -- on an I/O error, runs that do not add up to
-    /// what was asked, or no memory.
+    /// The changed blocks, after a growth, punch or conversion. Never
+    /// trust a partial map on allocation failure, I/O error or a reply
+    /// that does not cover exactly the prefix it claims.
     fn retake(&mut self, vfs: &Vfs, handle: Handle, first: u64, count: u64) -> bool {
         let Some(end) = first.checked_add(count) else { return false };
-        if !self.split(first) || !self.split(end) {
+        if !self.erase(first, end) {
             return false;
         }
-        let (from, to) = (self.index(first), self.index(end));
-        self.runs.drain(from..to);
-        let mut at_run = from;
         let mut got = Vec::new();
         let mut at = first;
         while at < end {
             let n = (end - at).min(MAP_WINDOW);
             got.clear();
-            if !vfs.map_runs(handle, at, n, &mut got) {
+            let Some(covered) = vfs.map_runs(handle, at, n, &mut got) else { return false };
+            if covered == 0 || covered > n {
                 return false;
             }
-            let mut b = at;
+            let limit = at + covered;
             for &MapRun { sector, len, unwritten } in &got {
-                if len == 0 || len > at + n - b {
-                    klog!(0, "image: the filesystem's map of {} blocks from {} does not add up", n, at);
+                if len == 0 || len > limit - at {
                     return false;
                 }
-                if sector != 0 {
-                    let carries_on = at_run > 0 && {
-                        let prev = self.runs[at_run - 1];
-                        prev.first + prev.len == b && prev.sector + prev.len * self.per_block == sector
-                            && prev.unwritten == unwritten
-                    };
-                    if carries_on {
-                        self.runs[at_run - 1].len += len;
-                    } else {
-                        if self.runs.try_reserve(1).is_err() {
-                            return false;
-                        }
-                        self.runs.insert(at_run, Run { first: b, len, sector, unwritten });
-                        at_run += 1;
-                    }
+                if sector != 0 && !self.add(Run { first: at, len, sector, unwritten }) {
+                    return false;
                 }
-                b += len;
+                at += len;
             }
-            if b != at + n {
-                klog!(0, "image: the filesystem's map of {} blocks from {} does not add up", n, at);
+            if at != limit {
                 return false;
             }
-            at += n;
         }
-        self.join(at_run);
+        self.finish(end);
         true
     }
 }
@@ -459,6 +343,11 @@ struct Direct {
     stretches: Vec<Stretch>,
     /// The file's map as the image holds it; None once it could not be taken.
     map: Option<Map>,
+    /// Batch lookups and refreshes on this image's single serving task.
+    map_hits: u64,
+    map_misses: u64,
+    map_refreshes: u64,
+    map_losses: u64,
     /// What a write into a hole grows the file by, and a discard gives back
     /// whole, in blocks: `CHUNK_BYTES`, unless told otherwise.
     chunk: u64,
@@ -607,7 +496,8 @@ impl core::fmt::Display for Spread {
 /// names, a read's holes and unwritten blocks zeros. Those go to the device
 /// straight from the buffer, with no copy and no lock, as many at once as
 /// the guest has out, and each comes back as it is done. Anything else -- a
-/// write into a hole, a partial block, a flush, a discard, any of the
+/// write into a hole, a partial block outside a single initialized
+/// extent or unaligned to sectors, a flush, a discard, any of the
 /// image's other calls -- waits for everything in flight first (`drain`),
 /// and is served by the synchronous path as before: so nothing the image
 /// changes of its map, its file or its pending conversions moves under I/O
@@ -625,6 +515,8 @@ struct Flights {
     /// Requests served by the device's asynchronous path, and the others.
     fast: u64,
     slow: u64,
+    partial: u64,
+    peak: usize,
     /// How long they took: an asynchronous one from its start until its
     /// last command was done, the others the call; and how long the image
     /// waited for its I/O before anything else (`drain`).
@@ -708,7 +600,9 @@ impl Image {
                 direct.grows = write && vfs.allocates(handle);
                 let per_block = block as u64 / direct.disk.sector_size();
                 direct.map = Map::load(vfs, handle, image.size.div_ceil(block as u64), per_block);
-                if direct.map.is_none() {
+                if let Some(map) = &direct.map {
+                    klog!(0, "image: {}: held {} runs", core::str::from_utf8(path).unwrap_or("(non-UTF8)"), map.len());
+                } else {
                     klog!(1, "image: {}: no map of its own -- every batch asks the VFS",
                            core::str::from_utf8(path).unwrap_or("(a path that is not UTF-8)"));
                 }
@@ -809,7 +703,7 @@ impl Image {
         }
         let Some(Direct { map: Some(map), block, .. }) = self.direct.as_ref() else { return true };
         match Map::load(vfs, handle, size.div_ceil(*block as u64), map.per_block) {
-            Some(now) if now.runs == map.runs => true,
+            Some(now) if now.runs().eq(map.runs()) => true,
             Some(_) => {
                 klog!(0, "image: its map is not its filesystem's");
                 false
@@ -1292,7 +1186,8 @@ impl Image {
             }
             slots.push(Flight { unwritten, ..Flight::default() });
         }
-        self.flights = Some(Flights { queue, slots, done, commands, fast: 0, slow: 0, fast_took: Spread::new(),
+        self.flights = Some(Flights { queue, slots, done, commands, fast: 0, slow: 0, partial: 0, peak: 0,
+                                      fast_took: Spread::new(),
                                       slow_took: Spread::new(), drained: Spread::new() });
         true
     }
@@ -1435,10 +1330,13 @@ impl Image {
         let fl = self.flights.as_mut()?;
         let max = fl.queue.asynchronous()?;
         let block = direct.block;
-        if direct.map.is_none() || offset % block as u64 != 0 || len % block != 0 {
+        let skip = (offset % block as u64) as usize;
+        let partial = skip != 0 || len % block != 0;
+        let sector_bytes = direct.disk.sector_size() as usize;
+        if direct.map.is_none() || (partial && (skip % sector_bytes != 0 || len % sector_bytes != 0 || len > max)) {
             return None;
         }
-        let (first, n) = (offset / block as u64, len / block);
+        let (first, n) = (offset / block as u64, len.checked_add(skip)?.div_ceil(block));
         if n > direct.sectors.len() || !direct.resolve(vfs, handle, first, 0, n) {
             return None;
         }
@@ -1452,7 +1350,20 @@ impl Image {
          * not written since, zeros in the buffer and no command at all. */
         let per_block = block as u64 / direct.disk.sector_size();
         fl.commands.clear();
-        {
+        if partial {
+            /* The device can transfer the sectors themselves, without
+             * draining unrelated requests for a read/modify/write. A
+             * partial first write must never expose an unwritten block.
+             * One contiguous command keeps the queue's buffer aligned. */
+            fl.queue.bytes(k)?;
+            let sector = direct.sectors[0];
+            if sector == 0 || direct.unwritten[..n].contains(&true)
+                || direct.sectors[..n].iter().enumerate().any(|(i, &s)| s != sector + i as u64 * per_block)
+            {
+                return None;
+            }
+            fl.commands.push((0, len, sector + (skip / sector_bytes) as u64));
+        } else {
             let bytes = fl.queue.bytes(k)?;
             let mut b = 0;
             while b < n {
@@ -1504,7 +1415,10 @@ impl Image {
             let (at, len, sector) = fl.commands[i];
             loop {
                 match fl.queue.start(k, at, len, sector, write) {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        fl.peak = fl.peak.max(fl.queue.in_flight());
+                        break;
+                    }
                     Err(SubmitError::Busy) if i == 0 && fl.queue.in_flight() == 0 => {
                         /* Full of someone else's commands, none of the
                          * image's own to wait for: this one by the
@@ -1543,6 +1457,7 @@ impl Image {
             }
         }
         fl.fast += 1;
+        fl.partial += u64::from(partial);
         Some(Started::InFlight)
     }
 
@@ -1670,6 +1585,8 @@ impl Drop for Image {
             Some(d) => {
                 klog!(0, "image: {} let go of -- {} batches read and {} written off the VFS's lock, {} written \
                            through it; {}", path, d.read_off, d.written_off, d.written_through, MapSays(d.map.as_ref()));
+                klog!(0, "image: {}: {} map hits, {} VFS lookups, {} refreshes, {} maps dropped",
+                       path, d.map_hits, d.map_misses, d.map_refreshes, d.map_losses);
                 klog!(0, "image: {}: {} blocks given ahead of writes, {} chunks refused, {} blocks given back, {} \
                            made written", path, d.allocated, d.refused, d.punched, d.made_written);
                 klog!(0, "image: {}: {} growths, {} us on average and {} us at most; {} conversions, {} us on \
@@ -1701,7 +1618,7 @@ struct MapSays<'a>(Option<&'a Map>);
 impl core::fmt::Display for MapSays<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.0 {
-            Some(map) => write!(f, "its map {} runs", map.runs.len()),
+            Some(map) => write!(f, "its map {} runs", map.len()),
             None => f.write_str("no map of its own"),
         }
     }
@@ -1740,6 +1657,7 @@ impl Direct {
         fresh.resize(batch.pages(), false);
         let chunk = (CHUNK_BYTES / block as u64).max(1);
         Some(Direct { disk, block, batch, sectors, unwritten, fresh, pieces, stretches, map: None, chunk,
+                      map_hits: 0, map_misses: 0, map_refreshes: 0, map_losses: 0,
                       grown_to: u64::MAX, span: 0, stream_at: u64::MAX, stream_run: 0, stream_misses: 0,
                       ahead_to: 0, ahead_span: 0, ahead: None, ahead_off: false, aheads: 0,
                       ahead_blocks: 0, ahead_waits: Timed::default(), needs_fs_sync: false, read_off: 0, written_off: 0,
@@ -1758,6 +1676,7 @@ impl Direct {
         let fresh = &mut self.fresh[slot..slot + n];
         match &self.map {
             Some(map) => {
+                self.map_hits += 1;
                 map.fill(first, out, unwritten);
                 for (k, (f, &u)) in fresh.iter_mut().zip(unwritten.iter()).enumerate() {
                     *f = u && !self.pending.contains(first + k as u64);
@@ -1765,6 +1684,7 @@ impl Direct {
                 true
             }
             None => {
+                self.map_misses += 1;
                 unwritten.fill(false);
                 fresh.fill(false);
                 vfs.map(handle, first, out)
@@ -1831,7 +1751,9 @@ impl Direct {
     /// the map dropped where they cannot be.
     fn retake(&mut self, vfs: &Vfs, handle: Handle, first: u64, count: u64) {
         if let Some(map) = self.map.as_mut() {
+            self.map_refreshes += 1;
             if !map.retake(vfs, handle, first, count) {
+                self.map_losses += 1;
                 klog!(0, "image: its map of blocks {}..+{} cannot be taken again: every batch asks the VFS from \
                            here on", first, count);
                 self.map = None;
@@ -2149,6 +2071,41 @@ struct Slot {
 }
 
 static IMAGES: OnceBox<Vec<Mutex<Slot>>> = OnceBox::new();
+
+/// Per-image counters. Snapshot one image under its own mutex, then
+/// release it before the shell may wait for a remote reader.
+pub(crate) fn stats(args: &str, out: &mut kcore::cmd::Output) {
+    use core::fmt::Write;
+    if !args.trim().is_empty() {
+        let _ = writeln!(out, "usage: imgstat");
+        return;
+    }
+    let _ = writeln!(out, "runs hits vfs refresh lost fast slow partial peak path");
+    let Some(table) = images() else { return };
+    let mut name = Vec::new();
+    for slot in table {
+        let (runs, hits, vfs, refresh, lost, fast, slow, partial, peak) = {
+            let guard = slot.lock();
+            let Some(img) = &guard.image else { continue };
+            let Some(d) = &img.direct else { continue };
+            name.clear();
+            if name.try_reserve(img.path.len()).is_err() {
+                return;
+            }
+            name.extend_from_slice(&img.path);
+            let (fast, slow, partial, peak) = img.flights.as_ref()
+                .map_or((0, 0, 0, 0), |fl| (fl.fast, fl.slow, fl.partial, fl.peak));
+            (d.map.as_ref().map(Map::len), d.map_hits, d.map_misses, d.map_refreshes, d.map_losses,
+             fast, slow, partial, peak)
+        };
+        match runs {
+            Some(count) => { let _ = write!(out, "{}", count); }
+            None => { let _ = write!(out, "-"); }
+        }
+        let _ = writeln!(out, " {} {} {} {} {} {} {} {} {}", hits, vfs, refresh, lost, fast, slow, partial, peak,
+                         core::str::from_utf8(&name).unwrap_or("(non-UTF8)"));
+    }
+}
 
 fn images() -> Option<&'static [Mutex<Slot>]> {
     let table = IMAGES.get_or_try_init(|| {

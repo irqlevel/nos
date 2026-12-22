@@ -224,6 +224,17 @@ CLONE = [
     "hv clone c1 cb bulk",
     "sha256 /vms/cb/disk.raw",
     "hv delete cb",
+    "hv clone c1 cb also=cc",
+    "hv clone c1 cb bulk also=c1",
+    "hv clone c1 cb bulk also=cc also=cd also=ce also=cf",
+    "hv clone c1 cb bulk also=cc port=2",
+    "sha256 /vms/cb/disk.raw",
+    "sha256 /vms/cc/disk.raw",
+    "cat /vms/cb/vm.toml",
+    "cat /vms/cc/vm.toml",
+    "hv delete cb",
+    "hv delete cc",
+    "imgstat",
 ]
 
 
@@ -735,6 +746,19 @@ def clone_checks(out, grown):
     pt.check("a bulk clone refuses an existing VM without changing its disk",
              "is there already" in out[22] and grown in out[23], out[22] + out[23])
     pt.check("the bulk clone can be removed after the copy", "hv: cb deleted" in out[24], out[24])
+    pt.check("additional destinations require bulk and the batch is bounded",
+             all("hv clone <from>" in out[i] for i in (25, 27)), out[25] + out[27])
+    pt.check("a rejected second destination leaves the first name free",
+             "a name of its own" in out[26] and "/vms/cb/vm.toml written" in out[28]
+             and "/vms/cc/vm.toml written" in out[28], out[26] + out[28])
+    pt.check("both queued bulk copies match the original", grown in out[29] and grown in out[30],
+             out[29] + out[30])
+    uuids = re.findall(r'uuid = "([0-9a-f-]{36})"', out[31] + out[32])
+    pt.check("each destination has its own identity and port", len(set(uuids)) == 2
+             and "port = 2" in out[31] and "port = 0" in out[32], out[31] + out[32])
+    pt.check("both clones delete cleanly and release their images", "hv: cb deleted" in out[33]
+             and "hv: cc deleted" in out[34] and "hits vfs refresh" in out[35] and "/vms/" not in out[35],
+             out[33] + out[34] + out[35])
 
     def said(pattern):
         return re.search(r"(?m)^\S+Z " + pattern, log) is not None
@@ -807,7 +831,7 @@ def rootfs(tmp, arch, rc=None, library=None):
             f.write("# tests/hv-test.py\n" + "\n".join(rc) + "\n")
 
     image = os.path.join(tmp, "root.img")
-    subprocess.run([os.path.join(ROOT, "scripts", "mkrootfs.sh"), image, "64", rootdir, "1024"],
+    subprocess.run([os.path.join(ROOT, "scripts", "mkrootfs.sh"), image, "80", rootdir, "1024"],
                    cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
     return image, digest
 
@@ -1133,29 +1157,25 @@ def decode_disk(dump):
     whole = [q for q in d["requests"] if q["complete"] is not None]
     pt.check("decoded: hvboot's two reads, each paired through every hand-off, nothing left over",
              len(whole) == 2 and len(d["requests"]) == 2 and d["stray"] == 0, str(d["requests"]))
-    pt.check("each stretch of it in order: to its task, served at once, back",
-             all(q["submit"] <= q["start"] <= q["done"] <= q["complete"] and q["how"] == "at_once" and q["ok"] == 1
-                 and q["op"] == "read" for q in whole), str(whole))
-    pt.check("and the image's synchronous path -- the MBR's read, at least -- and ext4's commits read",
-             1 <= len(d["syncs"]) <= 2 and len(d["commits"]) >= 1,
+    pt.check("the MBR goes to the device asynchronously, the hole completes in place",
+             all(q["submit"] <= q["start"] <= q["done"] <= q["complete"] and q["ok"] == 1
+                 and q["op"] == "read" for q in whole)
+             and sorted((q["offset"], q["how"]) for q in whole) == [(0, "async"), (1024, "at_once")], str(whole))
+    pt.check("no synchronous drain for a sector-sized MBR, ext4's commits read",
+             not d["syncs"] and len(d["commits"]) >= 1,
              "%d syncs, %d commits" % (len(d["syncs"]), len(d["commits"])))
     slices = [e for e in chrome_of(dump) if e.get("ph") == "X" and e.get("cat") == "disk"]
-    pt.check("and in Chrome's trace format: a slice each request on its disk's track, its stretches with it",
-             len(slices) == 2 and all(e["args"].get("how") == "at_once" and e["dur"] > 0 for e in slices),
-             str(slices))
+    pt.check("Chrome's two disk slices keep both completion paths",
+             sorted(e["args"].get("how") for e in slices) == ["async", "at_once"]
+             and all(e["dur"] > 0 for e in slices), str(slices))
 
 
 def disk_checks(on, boot, shown):
     """A guest disk's requests, traced: hvboot's reads of /disk.raw -- a
     disk of an MBR's signature and nothing else, which it reads its sectors
     of and gives up on -- each taken off the ring, picked up by the disk's
-    task, served by the image then and there, done and given back, in that
-    order, slot by slot: the MBR's 512 bytes through its filesystem (no
-    block of the image's is that short: `image_sync`), and a read the
-    image's blocks line up for, of a hole, by its fast path with zeros and
-    no command at all -- the root's disk is virtio-blk, which has the
-    asynchronous path that fast path needs (N12a); and a file written,
-    ext4's transactions committed."""
+    task and completed in order. The initialized 512-byte MBR goes as a
+    single device command. The hole is filled from zeros without I/O."""
     pt.check("trace on blk disk fs turns the disk path's events on", re.search(r"\b9 events on", on) is not None,
              on)
     pt.check("hvboot, given /disk.raw, reads it and finds nothing to boot",
@@ -1167,34 +1187,22 @@ def disk_checks(on, boot, shown):
              and submits[0].get("offset") == 0 and submits[0].get("len") == 512, shown)
     # Each request, slot by slot, through every stage in order: no stage of
     # it before the one before, every stage of it there, done well.
-    order = ["blk_submit", "disk_start", "image_sync", "disk_done", "blk_complete"]
+    order = ["blk_submit", "disk_start", "bio_submit", "bio_done", "disk_done", "blk_complete"]
     fast = ["blk_submit", "disk_start", "disk_done", "blk_complete"]
-    seen = []
-    whole = True
-    for e, f in recs:
-        if e not in order:
-            continue
-        if e == "blk_submit":
-            seen.append([e])
-        elif seen:
-            seen[-1].append(e)
-    for stages in seen:
-        whole = whole and stages in (order, fast)
-    pt.check("each one picked up by the disk's task, served by the image then and there -- through its filesystem or "
-             "by its fast path -- done and given back, in order",
-             whole and len(seen) == len(submits) and seen != [] and seen[0] == order, shown)
+    seen = [e for e, f in recs if e in order or e == "image_sync"]
+    pt.check("the MBR goes through the device and the hole needs no submission", seen == order + fast, shown)
+    bios = [f for e, f in recs if e == "bio_submit"]
+    completed = [f for e, f in recs if e == "bio_done"]
+    pt.check("one sector read with its own successful completion",
+             len(bios) == len(completed) == 1 and bios[0]["count"] == 1 and bios[0]["write"] == 0
+             and completed[0]["ok"] == 1 and completed[0]["refused"] == 0
+             and all(bios[0][k] == completed[0][k] for k in ("entry", "buffer")), shown)
     vcpu = {f.get("pid") for f in submits}
     task = {f.get("pid") for e, f in recs if e in ("disk_start", "disk_done", "image_sync")}
     pt.check("the disk's records its own task's, not the vCPU's", len(task) == 1 and not (task & vcpu), shown)
     done = [f for e, f in recs if e == "disk_done"]
-    pt.check("disk_done: every one served at once, and well",
-             done != [] and all(f.get("how") == "at_once" and f.get("ok") == 1 for f in done), shown)
-    syncs = [f for e, f in recs if e == "image_sync"]
-    by_path = [(f.get("offset"), f.get("len")) for f, stages in zip(submits, seen) if stages == order]
-    pt.check("image_sync: the MBR's read through the filesystem, and each such read's offset and length the "
-             "request's, its time said",
-             [(f.get("offset"), f.get("len")) for f in syncs] == by_path and by_path[:1] == [(0, 512)]
-             and all(f.get("write") == 0 and f.get("ok") == 1 and f.get("ns", 0) > 0 for f in syncs), shown)
+    pt.check("disk_done: one asynchronous request, then the zero-filled read",
+             [(f.get("how"), f.get("ok")) for f in done] == [("async", 1), ("at_once", 1)], shown)
     completes = [f for e, f in recs if e == "blk_complete"]
     pt.check("blk_complete: each given back well, from the slot it went out in",
              [(f.get("slot"), f.get("offset")) for f in completes] == [(f.get("slot"), f.get("offset")) for f in submits]

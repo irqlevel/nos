@@ -949,19 +949,23 @@ impl Ext4 {
     /// node on the way held to its checksum, for each leaf rather than each
     /// extent -- a guest's disk image is taken again whole at times, in
     /// thousands of extents.
-    pub fn map_runs(&mut self, file: NodeId, first: u64, count: u64, out: &mut Vec<MapRun>) -> bool {
+    pub fn map_runs(&mut self, file: NodeId, first: u64, count: u64, out: &mut Vec<MapRun>) -> Option<u64> {
         if !self.overlay.is_empty() {
-            return false;
+            return None;
         }
-        let Some(ino) = self.file_ino(file) else { return false };
-        let Some(raw) = self.inode(ino) else { return false };
+        let Some(ino) = self.file_ino(file) else { return None };
+        let Some(raw) = self.inode(ino) else { return None };
         let sectors = (self.io.bs / self.io.sector_size) as u64;
-        let Some(end) = first.checked_add(count) else { return false };
+        let Some(end) = first.checked_add(count) else { return None };
+        /* Bound the caller's scratch vector as well as time spent
+         * holding the mount lock. A long hole still costs one run. */
+        const RUNS_PER_REPLY: usize = 2048;
+        let base = out.len();
         let mut l = first;
         let mut leaf = Vec::new();
         while l < end {
             leaf.clear();
-            let Some(reached) = self.leaf_runs(ino, &raw, l, end, &mut leaf) else { return false };
+            let Some(reached) = self.leaf_runs(ino, &raw, l, end, &mut leaf) else { return None };
             for &(m, unwritten) in &leaf {
                 let (sector, run, unwritten) = match m {
                     Map::Blocks { block, run } => (block * sectors, run, unwritten),
@@ -971,7 +975,7 @@ impl Ext4 {
                  * hole past the last extent reaches as far as a u64. */
                 let n = run.max(1).min(end - l);
                 if out.try_reserve(1).is_err() {
-                    return false;
+                    return None;
                 }
                 out.push(MapRun { sector, len: n, unwritten });
                 l += n;
@@ -981,10 +985,13 @@ impl Ext4 {
             }
             if l != reached.min(end) {
                 klog!(0, "ext4: inode {}'s runs from block {} do not reach where its leaf says they end", ino, l);
-                return false;
+                return None;
+            }
+            if out.len() - base >= RUNS_PER_REPLY {
+                break;
             }
         }
-        true
+        Some(l - first)
     }
 }
 
@@ -1115,7 +1122,7 @@ impl FileSystem for Ext4 {
         Ext4::map_blocks(self, file, first, out)
     }
 
-    fn map_runs(&mut self, file: NodeId, first: u64, count: u64, out: &mut Vec<MapRun>) -> bool {
+    fn map_runs(&mut self, file: NodeId, first: u64, count: u64, out: &mut Vec<MapRun>) -> Option<u64> {
         Ext4::map_runs(self, file, first, count, out)
     }
 

@@ -589,7 +589,7 @@ the device by its queue's `entry` and `buffer`.
 |---|---|
 | `blk_submit` | the request taken off the ring and handed to the backend (`Blk::start`), by the vCPU whose notify it was -- or the first CPU's round: its `op` (read, write, flush, discard, write_zeroes), `offset` and `len` |
 | `disk_start` | picked up by the disk's task (`serve`), before it goes to the image |
-| `image_sync` | served by the image then and there, through its filesystem, after what it had in flight (`Image::start`'s synchronous path): a write into a hole, a request its blocks do not line up for; its `ns`, the drain included -- what a first write costs |
+| `image_sync` | Time in ns on the synchronous path of `Image::start`, including the drain. A write into a hole or a partial first write into unwritten blocks uses this path. A sector-aligned part of initialized blocks can go through `bio_submit` when it fits one contiguous command. |
 | `bio_submit` | a command of the image's handed to the device (`Queue::start`), before the device can have it: its `sector`, `count` and the queue's commands `in_flight` with it |
 | `bio_done` | that command's completion, from the device's interrupt (`on_done`), on the CPU that took it -- or, `refused`, its submit's refusal, so that every `bio_submit` has its one `bio_done` |
 | `image_note` | the blocks written over unwritten extents, made written in the filesystem at last (`make_written`): `from`, `blocks`, `ns` |

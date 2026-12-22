@@ -36,6 +36,7 @@ pub fn boot() {
     set_trace_sink(disklog_line);
     block::init();
     fs::init();
+    crate::runmap::check();
 }
 
 /// Every line the tracer makes, to the disk log -- NUL-terminated, as the

@@ -136,18 +136,23 @@ mutex it would wait behind every other guest's disk on that filesystem and
 behind nos's own files there. So it is opened as an image
 (`fs::image::Image`, `kcore::fs::Image` for a module): the file is **held**
 (`OPEN_HOLD`), and the image takes the file's map from the filesystem once,
-as it opens -- runs of blocks one after another on the device, a hole one
-run however long (`Vfs::map_runs`, the filesystem's `map_runs`: ext4 walks
-its extents, each held to the blocks a file may own) -- and holds it
-(`image::Map`). Every read and write after that is resolved there, with no
-lock taken, and goes to the device straight, through a buffer of its own,
+as it opens. The filesystem returns a bounded prefix of the requested
+range through `Vfs::map_runs`. Ext4 checks ownership as it walks the
+extents. Between replies the mount lock is free. The image checks that
+the runs cover exactly the promised prefix and keeps the allocated runs
+in sorted leaves of up to 256 entries each (`image::Map`). Gaps are
+holes. A lookup searches the leaves and then the first matching leaf,
+and walks forward for the rest of the batch. Growth, punching and
+conversion replace only the changed range. A read or overwrite of
+mapped data bypasses the mount lock and goes straight to the device,
 in batches the driver has in flight together (`Disk::read_pieces`,
 `write_pieces`). A filesystem that gives no such map -- ext2, whose default
 `map_runs` refuses -- has its images ask `Vfs::map` (`map_blocks`) for every
 batch, under the lock, as they all once did.
 
-An ext4 image can also fall back to `map_blocks` if its map does not
-fit in memory. For each run in a batch, ext4 checks the extent tree
+An ext4 image drops the entire map and falls back to `map_blocks` if
+an update fails, its map exceeds 4096 leaves or an allocation fails.
+For each run in a batch, ext4 checks the extent tree
 and ownership once, then fills the sector numbers up to the end of
 that run or the batch. Holes and unwritten extents give zeros. This
 avoids checksumming the same leaf for every block of a long extent.
@@ -162,7 +167,7 @@ writing cannot be held, and one held for writing cannot be held again; any
 number may hold one to read while nobody writes it. Only its image lets go
 of it: the VFS handle under it is closed by the image's going, and refused
 to the file ABI's close, which a word guessed or kept too long could
-otherwise reach. A part of a block -- a guest's sector in a block of 4 KiB
+otherwise reach. On the synchronous path a part of a block -- a guest's sector in a block of 4 KiB
 -- is read, changed and written back whole, which an image may do because
 its calls come one at a time and nobody else writes the file. A filesystem
 that keeps no blocks of its own on a device (`data_block_size` 0: ramfs)
@@ -269,7 +274,11 @@ ID): runs of blocks one after another on the device a command each, as
 many requests with the device at once as the guest has out, each given
 back when its commands are -- not with the slowest of a batch -- and what a
 write wrote over unwritten extents noted when it is done, not before.
-Anything else -- a write into a hole, a part of a block, a flush, a
+The queue can also submit a sector-aligned part of a block directly
+when the entire request fits one device command over contiguous,
+initialized blocks. A first partial write into an unwritten extent
+still goes through the synchronous path to keep untouched bytes zero.
+Anything else -- a write into a hole, a flush, a
 discard, a disk with no asynchronous path, any of the image's other calls
 -- first waits for everything in flight (`drain`) and is served by the
 synchronous path below: so nothing the image changes of its map, its file

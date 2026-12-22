@@ -2818,6 +2818,11 @@ What it found on its first day, each fixed:
 
 ### `fs-fuzz.py` -- everything a disk hands the kernel, fuzzed
 
+The image map regression (`tests/fuzz/fs/src/runmap.rs`) starts with
+49,152 separate runs and checks 6,000 range changes against an array
+of sectors and unwritten flags. This exercises leaf splits and joins,
+holes and conversions beyond the size of one kernel heap allocation.
+
 What is on a disk is whoever wrote it's to choose -- a disk that came with
 the machine, an image somebody made, a filesystem another kernel left half
 written -- and a device says itself how many sectors it has and how big
@@ -3792,6 +3797,11 @@ c's own address and nothing answering for the address; `rmmod hv` on all
 three; nothing panicked.
 
 ### `hv-test.py` -- the extension turned on and off again, and guests under it
+
+On x86 the disk checks include two bulk destinations in a single
+clone, their identities and contents, and rejection of a name collision.
+The trace of a 512-byte MBR read must show a device submission and
+completion without a synchronous drain. A read of a hole needs neither.
 
 The [hypervisor](hypervisor.md) is a module, and the one piece of state it
 takes does not belong to it: `EFER.SVME` and `MSR_VM_HSAVE_PA` on AMD,
@@ -5823,7 +5833,8 @@ guest's went through -- the image's holes filled, its blocks written over,
 given back -- must pass `e2fsck` as nos left it, stopped rather than
 unmounted; and the image, taken back out of it with `debugfs`, must pass
 `e2fsck` too and hold what the guest wrote. It needs a
-guest kernel with PCI, legacy virtio-pci, virtio-blk and ext4 built in.
+guest kernel with PCI, legacy virtio-pci, virtio-blk and ext4 available
+when the shell starts.
 `--nvme-root` puts nos's root on an NVMe disk instead of virtio-blk: each
 driver takes ext2's batches of blocks its own way, and NVMe's is the one the
 AX41 runs. Both have the asynchronous path (virtio-blk since N12a, once its

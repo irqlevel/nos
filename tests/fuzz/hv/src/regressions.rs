@@ -191,6 +191,12 @@ fn halted_timer() {
             v.regs_mut().rcx = u64::from(msr);
             v.regs_mut().rdx = 0;
             v.save_mut().rax = value;
+            if msr >= MSR_STIMER0_CONFIG {
+                // Force the scripted backend to offer both timer writes.
+                while !crate::cpu::fast_turn(value, v.save().rip) {
+                    v.save_mut().rip += 1;
+                }
+            }
             Some(vm::Next::Exit(Exit::Msr { write: true }))
         }
     }
@@ -204,13 +210,39 @@ fn halted_timer() {
     let start = time::peek();
     let counts = guest.run(&mut cpus[0], &machine, start + SECOND, &Quiet);
     vm::set_guest(None);
+    assert_eq!(counts.stimer_fast, 2);
     assert_eq!(cpus[0].backend_mut().taken, [vm::Event::Interrupt(0x32)]);
     assert!((990_000..=1_010_000).contains(&counts.slept_ns), "slept {} ns", counts.slept_ns);
 }
 
+fn timer_writes() {
+    let mut vp = Vp::default();
+    let cfg = MSR_STIMER0_CONFIG;
+    let count = cfg + 1;
+    let direct = 1 | (0x32 << 4) | (1 << 12);
+    assert_eq!(vp.fast_timer(cfg, 1 | (1 << 12), 10), None);
+    assert_eq!(vp.read(cfg), Some(0));
+    assert_eq!(vp.fast_timer(cfg, direct, 10), Some(None));
+    assert_eq!(vp.fast_timer(count, 100, 10), Some(Some(100)));
+    assert_eq!(vp.fast_timer(count, 20, 20), None);
+    assert_eq!(vp.read(count), Some(100));
+    assert_eq!(vp.fast_timer(cfg, direct | 2, 20), None);
+    assert_eq!(vp.read(cfg), Some(direct));
+    assert_eq!(vp.fast_timer(cfg + 2, direct, 100), None);
+    assert_eq!(vp.read(cfg + 2), Some(0));
+    assert_eq!(vp.fast_timer(count, 0, 100), None);
+    assert_eq!(vp.read(count), Some(100));
+    let mut msg = Vp::default();
+    assert_eq!(msg.fast_timer(cfg, 8 | (3 << 16), 10), Some(None));
+    assert_eq!(msg.fast_timer(count, 200, 10), Some(Some(200)));
+    assert_eq!(msg.fast_timer(count, 0, 11), Some(None));
+    assert_eq!(msg.read(cfg), Some(8 | (3 << 16)));
+}
+
 pub fn check(only: &[String]) {
     for (target, run) in [("pit", pit_clock as fn()), ("pm", pm_clock), ("lapic", apic_clock),
-                          ("vmstate", waiting_ap), ("hyperv", synic), ("platform", halted_timer),
+                          ("vmstate", waiting_ap), ("hyperv", synic), ("hyperv", timer_writes),
+                          ("platform", halted_timer),
                           ("place", crate::placemodel::dense_host), ("switch", crate::guestnet::full_switch)] {
         if only.is_empty() || only.iter().any(|t| t == target) {
             run();

@@ -228,6 +228,11 @@ impl Vp {
             }
             _ => {}
         }
+        self.write_timer(msr, value, now)
+    }
+
+    /// Only per-VP state, shared with the interrupt-off path.
+    fn write_timer(&mut self, msr: u32, value: u64, now: u64) -> Option<bool> {
         if !(MSR_STIMER0_CONFIG..=MSR_STIMER3_COUNT).contains(&msr) {
             return None;
         }
@@ -260,6 +265,39 @@ impl Vp {
             value
         });
         Some(true)
+    }
+
+    /// A one-shot timer write the world switch can answer without
+    /// polling devices or touching guest memory. Return its new edge in
+    /// reference ticks (None if disarmed). The outer None leaves the
+    /// write to the ordinary path, with all state as it was.
+    pub(crate) fn fast_timer(&mut self, msr: u32, value: u64, now: u64) -> Option<Option<u64>> {
+        if !(MSR_STIMER0_CONFIG..=MSR_STIMER3_COUNT).contains(&msr) {
+            return None;
+        }
+        // A message blocked on its slot or an interrupt already due
+        // needs the normal poll, even when writing a different timer.
+        if self.timers.iter().any(|t| t.config & STIMER_ENABLE != 0 && t.count != 0
+            && t.expires.is_none_or(|edge| edge <= now))
+        {
+            return None;
+        }
+        let i = ((msr - MSR_STIMER0_CONFIG) / 2) as usize;
+        let old = self.timers[i];
+        if !self.write_timer(msr, value, now)? {
+            return None;
+        }
+        let t = &mut self.timers[i];
+        if t.config & STIMER_ENABLE == 0 || t.count == 0 {
+            return Some(None);
+        }
+        if t.config & STIMER_PERIODIC != 0 || t.count <= now {
+            *t = old;
+            return None;
+        }
+        // poll would arm a newly enabled one-shot at its absolute count.
+        t.expires = Some(t.count);
+        Some(t.expires)
     }
 
     pub fn save(&self, now: u64) -> vmstate::HypervVp {

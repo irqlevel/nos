@@ -33,6 +33,7 @@ mod common;
 mod image;
 mod machine;
 mod model;
+mod runmap;
 mod targets;
 
 pub use common::input::{self, Input};

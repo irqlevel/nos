@@ -187,19 +187,12 @@ pub trait FileSystem: Send {
         false
     }
 
-    /// Where `count` blocks of `file` from block `first` are on the device,
-    /// as runs in their order, appended to `out`: each the first sector of
-    /// blocks that follow one another on the device -- or 0 for a hole --
-    /// how many, and whether they are unwritten (`MapRun`), the runs' blocks
-    /// `count` in all, every one inside the file. What a disk's image takes its map from, once (`image`),
-    /// rather than ask `map_blocks` for every batch: so a hole is to be one
-    /// run however long, and an answer as long as what the file has, not
-    /// as what it covers. Nothing is allocated or changed on the device.
-    /// false as `map_blocks` is, when `out` cannot grow -- and from a
-    /// filesystem that cannot answer so, the default, whose images ask for
-    /// every batch.
-    fn map_runs(&mut self, _file: NodeId, _first: u64, _count: u64, _out: &mut Vec<MapRun>) -> bool {
-        false
+    /// Map a prefix of up to `count` blocks starting at `first`. Append
+    /// ordered runs covering exactly the returned number of blocks,
+    /// including holes and unwritten extents. A nonempty request must
+    /// make progress. None on failure or for an unsupported filesystem.
+    fn map_runs(&mut self, _file: NodeId, _first: u64, _count: u64, _out: &mut Vec<MapRun>) -> Option<u64> {
+        None
     }
 
     /// Give back the blocks of `count` blocks of `file` from block `first`,
@@ -1590,34 +1583,34 @@ impl Vfs {
         }
     }
 
-    /// `map`, as runs (`FileSystem::map_runs`): where `count` blocks of the
+    /// `map`, as runs (`FileSystem::map_runs`): where up to `count` blocks of the
     /// file `handle` holds, from block `first`, are on its device, appended
     /// to `out` as `(sector, blocks)` -- 0 for a hole. Held files only, and
     /// only blocks inside them, as `map`.
-    pub fn map_runs(&self, handle: Handle, first: u64, count: u64, out: &mut Vec<MapRun>) -> bool {
-        let Some(mut guard) = self.lock_handle(handle) else { return false };
+    pub fn map_runs(&self, handle: Handle, first: u64, count: u64, out: &mut Vec<MapRun>) -> Option<u64> {
+        let mut guard = self.lock_handle(handle)?;
         let slot = &mut *guard;
 
         let (node, flags) = match slot.files.get(handle) {
             Some(file) => (file.node, file.flags),
-            None => return false,
+            None => return None,
         };
         if flags & OPEN_HOLD == 0 {
             klog!(0, "vfs: only a file held as a disk's image is mapped");
-            return false;
+            return None;
         }
-        let Some(mount) = slot.mount.as_mut() else { return false };
+        let mount = slot.mount.as_mut()?;
         let size = match mount.fs.tree().get(node) {
             Some(found) => found.size as u64,
-            None => return false,
+            None => return None,
         };
         let block = mount.fs.data_block_size() as u64;
         if block == 0 {
-            return false;
+            return None;
         }
         match first.checked_add(count) {
             Some(end) if end <= size.div_ceil(block) => mount.fs.map_runs(node, first, count, out),
-            _ => false,
+            _ => None,
         }
     }
 

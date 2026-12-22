@@ -272,7 +272,10 @@ struct FastMsr<'a> {
     counts: &'a mut Counts,
     kick: &'a hvarch::x86::svm::Kick,
     /// The CPU's deadlines but its APIC timer's (`GuestCpu::other_due`)
-    other_due: Option<u64>,
+    other_due: &'a mut Option<u64>,
+    vp: &'a mut hyperv::Vp,
+    /// One CONFIG/COUNT pair before returning to the full loop.
+    timer_writes: u8,
     /// The deadline its host timer is armed for (`GuestCpu::asked`)
     asked: &'a mut Option<u64>,
     /// How long its halts have lately been ending within
@@ -291,6 +294,8 @@ impl hvarch::x86::fast::FastExit for FastMsr<'_> {
             self.ipi(value, true)
         } else if msr == lapic::MSR_TSC_DEADLINE && crate::policy::tsc_deadline() {
             self.tsc_deadline(value)
+        } else if (hyperv::MSR_STIMER0_CONFIG..=hyperv::MSR_STIMER3_COUNT).contains(&msr) {
+            self.stimer(msr, value)
         } else {
             false
         };
@@ -378,8 +383,32 @@ impl FastMsr<'_> {
     /// (`Kick::entering`), for the round to take.
     fn tsc_deadline(&mut self, value: u64) -> bool {
         self.lapic.set_tsc_deadline(value, tsc_ns(value, self.guest.tsc_offset.load(Ordering::Relaxed)));
-        *self.asked = sooner(self.lapic.next_timer_ns(), self.other_due);
+        *self.asked = sooner(self.lapic.next_timer_ns(), *self.other_due);
         self.kick.arm_at(*self.asked);
+        true
+    }
+
+    /// Keep the earlier deadline even when cancelling or postponing
+    /// this timer. It may also belong to a device or another timer.
+    /// An early wake only polls again. Never defer a previously armed
+    /// edge, including across another fast WRMSR before the next round.
+    fn stimer(&mut self, msr: u32, value: u64) -> bool {
+        let Some(hv) = &self.guest.hyperv else { return false };
+        if self.timer_writes >= 2 {
+            return false;
+        }
+        let now = time::boot_time_ns();
+        let tsc = time::cycle_counter().wrapping_add(self.guest.tsc_offset.load(Ordering::Relaxed));
+        let reference = hv.reference_time(tsc);
+        let Some(edge) = self.vp.fast_timer(msr, value, reference) else { return false };
+        if let Some(at) = edge {
+            let due = now.saturating_add(at.saturating_sub(reference).saturating_mul(100));
+            *self.other_due = sooner(*self.other_due, Some(due));
+            *self.asked = sooner(*self.asked, Some(due));
+            self.kick.arm_at(*self.asked);
+        }
+        self.timer_writes += 1;
+        self.counts.stimer_fast += 1;
         true
     }
 }
@@ -582,6 +611,8 @@ pub struct Counts {
     /// guest entered again from there (`FastMsr`): exits counted among
     /// `exits`, none of them seen by the loop.
     pub answered: u64,
+    /// Synthetic timer writes among the MSRs answered in the world switch.
+    pub stimer_fast: u64,
     /// HLTs ended there too, by an interrupt posted for the CPU while the
     /// world switch's loop waited for one (`FastMsr::hlt`): among `exits`
     /// and `hlt`, none of them a halt of the loop's.
@@ -741,6 +772,7 @@ impl Counts {
         self.overslept_max = self.overslept_max.max(o.overslept_max);
         self.fast += o.fast;
         self.answered += o.answered;
+        self.stimer_fast += o.stimer_fast;
         self.hlt_answered += o.hlt_answered;
         self.polls += o.polls;
         self.polled += o.polled;
@@ -3260,7 +3292,9 @@ impl LinuxGuest {
                             }
                             let halt = time::boot_time_ns().saturating_sub(now);
                             tp::wake(gc.index, gc.cpu.pid(), how, halt, over);
-                            gc.poll_ns = if halt > POLL_MAX_NS {
+                            // A short synthetic timer expiry is not evidence
+                            // that a ring from another CPU is imminent.
+                            gc.poll_ns = if halt > POLL_MAX_NS || (!rung && hyperv_due == Some(until)) {
                                 0
                             } else if halt > gc.poll_ns {
                                 gc.poll_ns.saturating_mul(2).clamp(POLL_FIRST_NS, POLL_MAX_NS)
@@ -3329,9 +3363,10 @@ impl LinuxGuest {
                  * the world switch's own loop where they can be (`FastMsr`):
                  * the entry after each made then and there. */
                 let pid = gc.cpu.pid();
-                let GuestCpu { index, cpu, lapic, counts, other_due, asked, poll_ns, .. } = &mut *gc;
+                let GuestCpu { index, cpu, lapic, counts, other_due, asked, poll_ns, hyperv, .. } = &mut *gc;
                 let mut fast = FastMsr {
-                    guest: self, me: *index, pid, lapic, counts, kick, other_due: *other_due, asked, poll_ns: *poll_ns,
+                    guest: self, me: *index, pid, lapic, counts, kick, other_due, asked, vp: hyperv, poll_ns: *poll_ns,
+                    timer_writes: 0,
                 };
                 cpu.enter(&self.memory, machine, Some(kick), Some(&mut fast))
             };

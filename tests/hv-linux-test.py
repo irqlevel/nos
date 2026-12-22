@@ -1093,13 +1093,21 @@ def disk(args):
         pt.check("remounted, what the guest wrote reads back", "nos-wrote-this" in out(14), out(14))
         pt.check("so does the size of the big one", "41943040" in out(15), out(15))
         pt.check(*interrupt_check(args, out(17), "req"))
-        # Its disk's task on its own core -- the other thread of its vCPU's
-        # -- or, its CPUs filling that core, on the core no guest has.
-        own_disk = (r"vm 0  running  cpu (3  disks on cpu 2|2  disks on cpu 3|1  disks on cpu 0|0  disks on cpu 1)  "
-                    if args.cpus == 1 else
-                    r"vm 0  running  cpus ([23],[23]  disks on cpu [01]|[01],[01]  disks on cpu [23])  ")
-        pt.check("its disk is served on a thread of a core of its own", re.search(own_disk, out(18)) is not None,
-                 out(18)[-300:])
+        # NOS_SMP has two SMT pairs. A guest on one core keeps its worker
+        # there even when both threads are taken (place::own_disk).
+        placed = re.search(r"vm 0  running  cpus? ([0-3](?:,[0-3])*)  disks on cpu ([0-3])  ", out(18))
+        own_disk = False
+        if placed:
+            cpus = list(map(int, placed[1].split(",")))
+            disk_cpu = int(placed[2])
+            if len(cpus) == len(set(cpus)) == args.cpus:
+                if len(cpus) == 1:
+                    own_disk = disk_cpu == (cpus[0] ^ 1)
+                elif len(cpus) == 2:
+                    own_disk = cpus[1] == (cpus[0] ^ 1) and disk_cpu == cpus[1]
+                else:
+                    own_disk = disk_cpu not in cpus if len(cpus) == 3 else disk_cpu == cpus[-1]
+        pt.check("its disk is served on a thread of a core of its own", own_disk, out(18)[-300:])
         same = output_of(secs, parallel[6], 0) or ""
         pt.check("four files written side by side read back side by side, every one the same",
                  re.search(r"(?m)^4\s*$", same) is not None and "nos-same-42" in same, same[-600:])

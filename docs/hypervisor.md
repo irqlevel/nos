@@ -3706,7 +3706,9 @@ schedule. The spin starts at none, doubles from 10 us after every halt that
 was short and outlasted it, up to 200 us, and is dropped after a halt longer
 than that: a guest that idles until its next tick spins not at all, and one
 whose CPUs wake each other within microseconds -- a pipe between two
-processes, a database's clients and its server -- is caught spinning. It is
+processes, a database's clients and its server -- is caught spinning.
+If the wait ends at a Hyper-V synthetic timer deadline without a
+doorbell ring, the next spin budget is zero even after a short halt. It is
 never spun up to an edge of the guest's own timers: an edge sooner than the
 spin is slept to, so the loop always waits once a halt goes unanswered --
 and a sleep to its own APIC timer's edge ends 10 us short of it, the rest
@@ -4076,7 +4078,7 @@ chunk the image shares and the other still the image's
 
 ### Cloned, deleted, changed
 
-`hv clone <from> <to> [port=N] [bulk]` (`modules/hypervisor/hv/src/clone.rs`) copies a VM's
+`hv clone <from> <to> [port=N] [bulk [also=<name> ...]]` (`modules/hypervisor/hv/src/clone.rs`) copies a VM's
 folder into a new one: a VM of the same machine, its disks as they are now,
 that boots as a machine of its own.
 
@@ -4110,6 +4112,14 @@ hv: /vms/noble2/vm.toml written -- hv start noble2 boots it, cloud-init given a 
   disks at the cost of extra space. The reported rate counts bytes
   scanned. Both modes produce independent, synced disks. The kernel and
   initrd still use the sparse copy, as does the host API.
+- **Several bulk copies** (`hv clone noble a bulk also=b also=c`)
+  share one pass over the source. Up to four destinations each get
+  their own queue of four 256 KiB buffers. A slow destination holds
+  up the next read once its queue fills. The space check covers every
+  destination. Each VM gets its own UUID and, if networked, its own
+  port. An explicit `port=N` applies to the first one. All names stay
+  reserved until the copies finish. A failed or cancelled copy drains
+  outstanding writes and rolls back all the new folders.
 - **Its seed** is made anew: a new instance-id and its own name in the
   meta-data, and the source's user-data, which `hv create` keeps in the
   folder -- so that cloud-init runs for it as for a new machine: its own
@@ -5474,6 +5484,13 @@ waits until it enables SynIC again. A masked or polled SINT receives
 the message once without an interrupt. Direct
 timers work independently of SynIC. Both modes contribute to the host
 `Kick` deadline while running and to the wake-up time of a halted vCPU.
+The world switch can handle up to two synthetic timer MSR writes
+before the next full round. It can disarm a timer or arm a future
+one-shot using only the VP's state. It preserves any earlier host
+deadline, so postponing a timer can cause an extra poll. Periodic
+arming, an expiry pending delivery and invalid values go through the
+full round. The stop report counts fast timer writes among the MSR
+exits answered in the world switch. Each still costs a hardware exit.
 The `hyperv` and `policy` fuzz targets cover this contract, and the Windows
 boot exercises its reference clock and message-mode timer.
 
