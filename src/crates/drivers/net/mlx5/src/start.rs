@@ -29,6 +29,7 @@ pub(super) fn open(dev: PciDevice, slot: usize, rss: bool, multi_tx: bool, deep:
     let eth::Eth { mac, tx, rx, events, .. } = data;
     let link = events.link;
     let port: &'static Port = Box::leak(Box::new(Port {
+        notify: crate::irq::Notify::new(&rx, &events.diag),
         lanes: rx.len(),
         tx_lanes: tx.len(),
         spread: AtomicBool::new(false),

@@ -1398,15 +1398,28 @@ It also checks the PPCNT and queue counter layouts and that the read
 commands leave the clear bits unset.
 A simulated port also checks that a failed poller start tears down the
 data path before the HCA and never publishes a NIC, and that a refused
-registration quiesces the port.
+registration quiesces the port. The idle tests exercise the RX arm sequence
+through wrap, wire byte order, TX retirement, a signal just before sleep,
+MSI-X setup failure and two functions sharing a NUMA worker.
+
 The hardware gate uses the two physical functions on a ConnectX-6 Lx
 (`15b3:101f`). Check each permanent MAC and link, ARP to the gateway,
 a remote SSH command over static IPv4 and a reboot to the original OS.
-By default the driver polls one receive and one send queue per port. For a sustained
-test, run `netload` in sink mode between two private ports. Compare the
-receiver's packet count to the sender's, and check `netpool` after traffic
-stops. Each receive queue starts with 1024 posted frames. Transmit frames should
-return to the pool even when the last send empties the software queue.
+With [adaptive polling](numa.md#idle-polling-on-connectx-6-lx), check
+`irq=1` and a nonzero vector. After ARP resolution, send spaced pings to
+the idle private port. Check that `interrupts` and `cq_events` advance
+and that a burst can be drained with fewer interrupts than packets.
+The timeout alone could deliver a ping even with an unusable interrupt.
+Compare the same workload with `irq=off` and `irq=on`, allowing any
+previously armed CQ to fire once. Check idle CPU time with two `ps`
+snapshots and compare the summed runtime of the mlx5 and softirq tasks.
+`top` can omit tasks on large machines.
+
+For a sustained test, run `netload` in sink mode between two private
+ports. Compare the receiver's packet count to the sender's, and check
+`netpool` after traffic stops. Use the actual posted depth from
+`mlx5stat`. Transmit frames should return to the pool even when the
+last send empties the software queue.
 Read `mlx5stat <index>` on both hosts before and after each run. Match the
 PCI address to the private port. The CQ, RQ and SQ node numbers describe
 the rings at boot. The initial receive frame count samples the posted

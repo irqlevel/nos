@@ -94,6 +94,7 @@ pub struct Tx {
 mod send;
 
 pub struct Rx {
+    uar: Arc<PhysMapping>,
     lane: usize,
     last_empty_ns: u64,
     made_cq: bool,
@@ -110,7 +111,19 @@ pub struct Rx {
     broken: bool,
 }
 
+impl Tx {
+    pub fn flush_and_notify(&mut self, queue: &mut net::TxQueue<'_>, port: &crate::Port) {
+        let prev = self.pc;
+        self.flush(queue, port);
+        if self.pc != prev {
+            port.notify.posted(self.lane);
+        }
+    }
+}
+
 impl Rx {
+    pub fn cq_number(&self) -> u32 { self.cq.num }
+
     fn prepare(&mut self, lkey: u32) {
         for slot in 0..self.frames.len() {
             let w = self.rq_buf.slice(slot * RQ_STRIDE, RQ_STRIDE);
@@ -149,8 +162,23 @@ impl Rx {
             if self.broken || taken < RX_BUDGET { break; }
         }
         queue.deliver(&mut batch);
-        // Resample after a burst. An empty pass falls back to the timer.
-        if total >= 8 && !self.broken {
+        if self.broken { return; }
+        if port.notify.lane(self.lane).parked.load(core::sync::atomic::Ordering::Acquire) {
+            if total != 0 {
+                port.notify.posted(self.lane);
+            } else if let Some(word) = port.notify.arm[self.lane].claim(self.cq.cc) {
+                // PRM 7.12.2: notify on any completion. Publish the arm
+                // record before the atomic two-dword UAR doorbell.
+                self.dbr.set_be32(DBR_RX_CQ + 4, word);
+                dma_wmb();
+                self.uar.region().write64(0x20, crate::idle::cq_doorbell(word, self.cq.num));
+                port.notify.arms.fetch_add(1, Relaxed);
+                if self.ready(0) {
+                    kcore::softirq::raise(net::device::RX_TYPES[self.lane]);
+                }
+            }
+        }
+        if total >= 8 {
             kcore::softirq::raise(net::device::RX_TYPES[self.lane]);
         }
     }
@@ -296,7 +324,9 @@ impl Events {
         Ok(())
     }
 
-    pub fn poll(&mut self, h: &mut Hca, pci: &mut PciIo) {
+    pub fn poll(&mut self, h: &mut Hca, pci: &mut PciIo, irq: Option<&crate::irq::Notify>) {
+        // Link setup also drains this EQ, before PCI interrupts exist.
+        let fired = irq.is_some_and(|n| n.eq_pending.swap(false, core::sync::atomic::Ordering::Acquire));
         let mut pages = false;
         let mut port = false;
         let first = self.eq.cc;
@@ -307,6 +337,9 @@ impl Events {
             }
             dma_rmb();
             match u32::from(e.u8(1)) {
+                // Completion EQE, CQN at byte 0x38. Other events are
+                // never interpreted as CQ sequence acknowledgements.
+                0 => if let Some(n) = irq { n.complete(e.be32(0x38) & 0x00ff_ffff); },
                 EV_PAGE_REQUEST => pages = true,
                 EV_PORT_CHANGE => port = true,
                 EV_CQ_ERROR => alarm!("mlx5: CQ {:#x} syndrome {:#x}", e.be32(0x20) & 0x00ff_ffff, e.u8(0x2b)),
@@ -314,10 +347,13 @@ impl Events {
             }
             self.eq.cc = self.eq.cc.wrapping_add(1);
         }
-        if first != self.eq.cc {
+        let arm = irq.is_some_and(|n| n.vector().is_some());
+        if first != self.eq.cc || (arm && fired) {
             let v = (self.eq.num << 24) | (self.eq.cc & 0x00ff_ffff);
             dma_wmb();
-            if pci.mem_write32(BAR, h.uar_off + UAR_EQ_UPDATE, v.to_be()).is_err() {
+            let off = if arm { 0x40 } else { UAR_EQ_UPDATE };
+            if pci.mem_write32(BAR, h.uar_off + off, v.to_be()).is_err() {
+                if let Some(n) = irq { n.enabled.store(false, core::sync::atomic::Ordering::Release); }
                 alarm!("mlx5: EQ doorbell failed");
             }
         }
@@ -516,7 +552,7 @@ fn open_once(h: &mut Hca, pci: &mut PciIo, request_rss: bool, multi_tx: bool, de
     rx.try_reserve_exact(buffers.len()).map_err(|_| Failed)?;
     for (lane, b) in buffers.into_iter().enumerate() {
         rx.push(Rx {
-            dbr: b.dbr, cq: Ring::new(b.cq, log), rq_buf: b.rq_buf, frames: b.frames, tails: b.tails,
+            uar: uar.clone(), dbr: b.dbr, cq: Ring::new(b.cq, log), rq_buf: b.rq_buf, frames: b.frames, tails: b.tails,
             rqn: 0, pc: 0, mac: [0; 6], broken: false, diag: diag.clone(),
             lane, last_empty_ns: 0, made_cq: false, made_rq: false,
         });
@@ -543,7 +579,7 @@ fn open_once(h: &mut Hca, pci: &mut PciIo, request_rss: bool, multi_tx: bool, de
             break;
         }
         crate::stall(core::time::Duration::from_millis(100));
-        e.events.poll(h, pci);
+        e.events.poll(h, pci, None);
     }
     Ok(e)
 }
@@ -656,7 +692,7 @@ fn bring_up(e: &mut Eth, h: &mut Hca, pci: &mut PciIo) -> Result<(), Failed> {
     }
 
     // EQ (datapath.md 9): every EQE owned by the hardware, page requests
-    // and port changes mapped, never armed.
+    // and port changes mapped. MSI-X entry zero, armed by the control task.
     for n in 0..1u32 << LOG_EQ {
         e.events.eq.entry(n).set_u8(0x3f, 1);
     }

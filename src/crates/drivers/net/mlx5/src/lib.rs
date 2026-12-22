@@ -1,4 +1,4 @@
-//! ConnectX-6 Lx Ethernet, one or four polled queues per direction.
+//! ConnectX-6 Lx Ethernet, one or four queues per direction.
 //! Command layouts and device setup adapted from stormnic-mlx5 e532a3a.
 //! See LICENSE and NOTICE here for its MIT terms and PRM references.
 //! Section numbers and spec paths in this crate refer to that revision.
@@ -25,6 +25,8 @@ mod cmderr;
 mod dma;
 mod eth;
 mod hca;
+mod idle;
+mod irq;
 mod layout;
 mod pci;
 mod policy;
@@ -49,6 +51,7 @@ struct Control {
 
 struct Port {
     control: TryLock<Control>,
+    notify: irq::Notify,
     lanes: usize,
     tx_lanes: usize,
     spread: AtomicBool,
@@ -109,11 +112,8 @@ fn poll_local(port: &'static Port) {
     port.poll(true);
 }
 
-fn poll_lane((port, mask): (&'static Port, usize)) {
-    while !task::stopping() && !port.stopped.load(Ordering::Acquire) {
-        softirq::raise_mask(mask);
-        task::sleep(POLL);
-    }
+fn poll_lane((port, mask, lane): (&'static Port, usize, usize)) {
+    port.run_lane(lane, mask, true);
 }
 
 impl Port {
@@ -149,7 +149,7 @@ impl Port {
             }
             let name = ["", "mlx5/rss1", "mlx5/rss2", "mlx5/rss3"][lane];
             let bits = peers.clone().fold(0, |mask, (p, _)| mask | p.lane_mask(lane));
-            if let Some(worker) = task::spawn_on_with(name, group, (self, bits), poll_lane) {
+            if let Some(worker) = task::spawn_on_with(name, group, (self, bits, lane), poll_lane) {
                 worker.detach();
             } else {
                 alarm!("mlx5: shared poll for lane {lane}");
@@ -166,20 +166,58 @@ impl Port {
         } else {
             extra
         };
+        // A missing worker shares lane zero's periodic pass.
+        self.run_lane(0, mask, extra == 0);
+    }
+
+    fn run_lane(&self, lane: usize, mask: usize, dedicated: bool) {
+        let peers = PORTS.get().expect("published ports").iter().flatten()
+            .filter(|(p, _)| p.rx_node == self.rx_node);
+        let worker = &self.notify.workers[lane];
+        let mut poll = idle::Poll::default();
         while !task::stopping() && !self.stopped.load(Ordering::Acquire) {
-            if mask != 0 {
-                softirq::raise_mask(mask);
+            let mut can_park = dedicated;
+            if lane == 0 {
+                if let Some(mut control) = self.control.try_lock() {
+                    let Control { hca, pci, events } = &mut *control;
+                    events.poll(hca, pci, Some(&self.notify));
+                } else {
+                    can_park = false;
+                }
             }
-            if let Some(mut control) = self.control.try_lock() {
-                let Control { hca, pci, events } = &mut *control;
-                events.poll(hca, pci);
+            if mask == 0 {
+                // A second function on this node only services its EQ.
+                if can_park && self.notify.vector().is_some() {
+                    worker.wait(true);
+                } else {
+                    task::sleep(Duration::from_millis(1));
+                }
+                continue;
             }
-            task::sleep(if mask != 0 { POLL } else { Duration::from_millis(1) });
+
+            let mut progress = 0u64;
+            let mut pending = false;
+            for (p, _) in peers.clone() {
+                if lane >= p.lanes.max(p.tx_lanes) { continue; }
+                can_park &= p.notify.enabled.load(Ordering::Acquire);
+                let tx = &p.sent[lane];
+                let posted = tx.frames.load(Ordering::Relaxed);
+                pending |= posted != tx.completions.load(Ordering::Relaxed);
+                let received = p.notify.rx.lanes[lane].frames.load(Ordering::Relaxed);
+                progress = progress.wrapping_add(posted).wrapping_add(received);
+            }
+            let park = poll.parked(can_park, progress, pending);
+            // Publish before the last pass. Its RX owner arms under the
+            // queue lock and checks ownership again before going quiet.
+            worker.parked.store(park, Ordering::Release);
+            softirq::raise_mask(mask);
+            worker.wait(park);
         }
     }
 
     fn quiesce(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.notify.stop();
         if let Some(mut control) = self.control.try_lock() {
             let Control { hca, pci, .. } = &mut *control;
             hca::quiesce(hca, pci);
@@ -216,7 +254,7 @@ impl net::NetDriver for Port {
 
     fn flush_tx(&'static self, tx: &mut eth::Tx, queue: &mut net::TxQueue<'_>) {
         if !self.stopped.load(Ordering::Acquire) {
-            tx.flush(queue, self);
+            tx.flush_and_notify(queue, self);
         }
     }
 
@@ -295,7 +333,16 @@ pub fn finish() {
     let active = ports.iter().any(Option::is_some);
     assert!(PORTS.set(ports).is_ok());
     if active {
-        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [profile=auto/off|rss=on/off/ports/source/service|depth=N|burst=...|txq=...|csum=...|tso=...]", stats::show) {
+        let ports = PORTS.get().expect("published ports");
+        for (port, _) in ports.iter().flatten() {
+            let leader = ports.iter().flatten().find(|(p, _)| p.rx_node == port.rx_node)
+                .expect("node includes this port").0;
+            match port.notify.attach(port, leader) {
+                Some(vector) => say!("mlx5: MSI-X vector {vector}, adaptive polling on node {}", port.rx_node),
+                None => alarm!("mlx5: no completion interrupt, keeping periodic polling"),
+            }
+        }
+        match kcore::cmd::Command::register("mlx5stat", "mlx5stat <index> [irq=on/off|profile=auto/off|rss=on/off/ports/source/service|depth=N|burst=...|txq=...|csum=...|tso=...]", stats::show) {
             Ok(cmd) => assert!(STATS.set(cmd).is_ok()),
             Err(_) => alarm!("mlx5: cannot register mlx5stat"),
         }

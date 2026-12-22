@@ -1,5 +1,53 @@
 # ConnectX-6 Lx on two EPYC hosts
 
+## Idle RX and the VM workload, 2026-12-22
+
+Both servers ran the same kernel with MSI-X support and 112 Alpine Linux
+guests per host. Each guest used two threads of a dedicated core and 4 GiB
+of local huge pages. The test switched the shared workers on the NIC's node
+between periodic polling (`mlx5stat 1 irq=off`) and [adaptive polling](../docs/numa.md#idle-polling-on-connectx-6-lx)
+(`mlx5stat 1 irq=on`). Both functions on these hosts share a node and have
+four lanes. No guest was running a benchmark during these measurements.
+
+Each sample spans five 10-second `cpufreq` windows. The figures below
+are milliseconds of scheduled CPU time per second from `ps` snapshots
+around those windows (about 55 seconds total), summed across the host.
+They include all softirq workers. They exclude short-lived SSH command
+tasks and time the kernel charges to idle threads. Hardware busy time
+has a different denominator and the shell truncates it to 0.1 percentage
+points on each logical CPU. The 256-entry `top` snapshot misses tasks.
+
+| Host and mode | mlx5 | softirq | vCPUs | All non-idle tasks | mlx5 switches/s |
+|---|---:|---:|---:|---:|---:|
+| A, periodic | 85.34 | 181.24 | 150.18 | 418.82 | 31,332 |
+| A, adaptive | 2.27 | 3.05 | 150.68 | 158.07 | 613 |
+| B, periodic | 85.54 | 180.85 | 150.44 | 418.89 | 31,328 |
+| B, adaptive | 2.25 | 2.98 | 151.04 | 158.33 | 601 |
+
+Five spaced pings to each private port added five interrupts. A separate
+five-second UDP run at 20,000 packets/s in each direction delivered all
+100,000 datagrams per direction with two interrupts on each receiver.
+The pool returned to 32,768 frames in flight across the two four-queue
+ports on each host. Neither host reported lost frames.
+
+For TCP, each host sent four 8 GiB streams over eth1 to the other host,
+once per mode. The receiver verified the contents and the sender received
+confirmation. A separate four-stream test checked an offset-dependent
+pattern. Rates use the receiver's first start through its last completion.
+
+| Direction | Periodic (Gbit/s) | Adaptive (Gbit/s) |
+|---|---:|---:|
+| A to B | 8.80 | 8.94 |
+| B to A | 8.95 | 8.84 |
+
+There is a separate issue to investigate with guests running. The virtual
+switch enables NAT from hv0 to eth0. `Device::local_tcp` checks the global
+`nat::active()` before grouping packets, even on eth1. Both hosts reported
+`gro=2` and `ack_batch=1` but zero GRO and ACK batching runs. Check whether
+interfaces outside the NAT pair can safely retain grouping, including
+during a change of NAT ownership. Repeat the comparison with the same
+guests. The 23.6 Gbit/s runs below used a different configuration.
+
 ## Where to look next
 
 **Start at the data receiver.** With receive views enabled, a pure ACK

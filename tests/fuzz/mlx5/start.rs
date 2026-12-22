@@ -130,7 +130,14 @@ fn poll_slot(slot: usize) {
 }
 
 struct Control { hca: hca::Hca, pci: pci::PciIo, events: eth::Events }
-struct Port { control: sync::TryLock<Control>, dev: pci::PciDevice, stopped: AtomicBool, rx_node: usize, lanes: usize,
+mod irq {
+    pub struct Notify;
+    impl Notify {
+        pub fn new(_: &[u8], _: &crate::eth::Diag) -> Self { Self }
+    }
+}
+
+struct Port { notify: irq::Notify, control: sync::TryLock<Control>, dev: pci::PciDevice, stopped: AtomicBool, rx_node: usize, lanes: usize,
     tx_lanes: usize, spread: AtomicBool, sent: [usize; 4],
     tso: std::sync::atomic::AtomicUsize,
     bulk: std::sync::atomic::AtomicUsize,
@@ -149,6 +156,8 @@ fn register_queues(name: &str, mac: u8, port: &'static Port, tx: Vec<u8>, rx: Ve
     assert_eq!(tx, if port.tx_lanes == 4 { vec![2,4,6,8] } else { vec![2] });
     assert!(!port.spread.load(Ordering::Relaxed));
     assert_eq!(port.sent, [0; 4]);
+    let irq::Notify = port.notify;
+    assert_eq!(port.bulk.load(Ordering::Relaxed), 0);
     assert_eq!(port.lanes, 1);
     assert!(!port.tx_checksum.load(Ordering::Relaxed) && !port.rx_checksum.load(Ordering::Relaxed));
     assert_eq!(port.tx_offloaded.load(Ordering::Relaxed), 0);

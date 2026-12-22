@@ -99,11 +99,12 @@ pub(crate) fn autostart(port: &crate::Port, nic: net::Nic) {
 
 pub fn show(args: &str, out: &mut Output) {
     let mut args = args.split_whitespace();
-    let usage = "usage: mlx5stat <function index> [profile=auto|off|depth=1024|2048|4096|burst=on|off|rss=on|off|ports|source|service|txq=on|off|csum=off|tx|rx|both|tso=off|on|2|bulk]";
+    let usage = "usage: mlx5stat <function index> [irq=on|off|profile=auto|off|depth=1024|2048|4096|burst=on|off|rss=on|off|ports|source|service|txq=on|off|csum=off|tx|rx|both|tso=off|on|2|bulk]";
     let Some(slot) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
         let _ = writeln!(out, "{usage}");
         return;
     };
+    let mut irq = None;
     let mut tune = None;
     let mut depth = None;
     let mut burst = None;
@@ -122,6 +123,10 @@ pub fn show(args: &str, out: &mut Output) {
             None
         }
         (None, None) => None,
+        (Some(arg @ ("irq=on" | "irq=off")), None) => {
+            irq = Some(arg == "irq=on");
+            None
+        }
         (Some(arg @ ("profile=auto" | "profile=off")), None) => {
             tune = Some(arg == "profile=auto");
             None
@@ -155,6 +160,13 @@ pub fn show(args: &str, out: &mut Output) {
         let _ = writeln!(out, "mlx5stat: no function {slot}");
         return;
     };
+    if let Some(enable) = irq {
+        if enable && port.notify.vector().is_none() {
+            let _ = writeln!(out, "mlx5stat: no MSI-X vector, keeping periodic polling");
+            return;
+        }
+        port.notify.enabled.store(enable, core::sync::atomic::Ordering::Release);
+    }
     let Some(mut control) = port.control.try_lock() else {
         let _ = writeln!(out, "mlx5stat: busy");
         return;
@@ -252,6 +264,12 @@ pub fn show(args: &str, out: &mut Output) {
     let _ = writeln!(out, "interface={} pci_node={} poll_node={}",
         core::str::from_utf8(nic.name()).unwrap_or("?"),
         crate::node(slot).map_or(-1, |n| n as i32), nic.poll_node().map_or(-1, |n| n as i32));
+    let n = &port.notify;
+    let _ = writeln!(out, "irq={} vector={} interrupts={} cq_arms={} cq_events={} parked={:#x} idle_waits={}",
+        usize::from(n.enabled.load(Relaxed)), n.vector().unwrap_or(0), n.interrupts.load(Relaxed),
+        n.arms.load(Relaxed), n.completions.load(Relaxed),
+        (0..port.lanes.max(port.tx_lanes)).fold(0usize, |m, i| m | (usize::from(n.lane(i).parked.load(Relaxed)) << i)),
+        (0..port.lanes.max(port.tx_lanes)).map(|i| n.lane(i).sleeps.load(Relaxed)).sum::<u64>());
     let _ = writeln!(out, "rx_cqe={} batches={} budget_hits={} no_frame={} rejected={} last_cpu={}",
         s.lanes.iter().map(|l| l.frames.load(Relaxed)).sum::<u64>(),
         s.lanes.iter().map(|l| l.passes.load(Relaxed)).sum::<u64>(),

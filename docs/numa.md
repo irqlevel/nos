@@ -438,6 +438,32 @@ When extra queues are available the pollers prefer separate L3 groups
 on their node. A single set handles all ports there, covering the union
 of RX and TX lanes, including final completions after senders stop.
 
+### Idle polling on ConnectX-6 Lx
+
+Each mlx5 function uses entry zero of its MSI-X table for its event queue
+(EQ). The interrupt wakes the function's control task. The task drains
+the EQ, identifies the receive completion queue (CQ) and wakes the
+corresponding RX/TX worker on its DMA node. Firmware page requests and
+link changes stay on the control task. The CPU taking MSI-X can be on
+another node without moving packet processing there.
+
+While frames are moving, workers poll every 125 µs and a receive burst
+can request another pass immediately. After 16 quiet samples with no
+outstanding sends, a worker requests one last pass and sleeps. The RX
+owner arms its empty CQ for the next completion and checks for a packet
+again. A send wakes a parked worker so it can retire the last TX descriptor
+even if the peer never replies. A 10 ms timeout covers a missed wakeup.
+If MSI-X setup fails, the affected lanes keep polling.
+
+`mlx5stat 0` shows the function's policy (`irq`), its vector, interrupts,
+arms and completion events. `parked` is a bit mask of the node's idle
+workers for this port. `idle_waits` counts entries into timed waits.
+These last two reflect shared workers. Avoid adding their counts across
+ports. To compare with continuous polling on a node, run
+`mlx5stat 0 irq=off` on a port with all the shared lanes. Restore the
+automatic behavior with `mlx5stat 0 irq=on`. The control EQ still handles
+firmware events and any outstanding notifications during the comparison.
+
 ### TCP retransmission storage
 
 `net tcp eth1 save=copy` is the default. The sender saves the first
