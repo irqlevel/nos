@@ -21,7 +21,13 @@
 
 use kcore::consts::NS_PER_SEC;
 
+use crate::devices::ioapic::{self, IoApic, Pins};
 use crate::timer::TimerStart;
+
+/// CloudHv's single Generic Event Device. Above every ISA interrupt
+/// and distinct from the PCI functions' INTx routes.
+pub const BUTTON_GSI: usize = 16;
+const _: () = assert!(BUTTON_GSI < ioapic::PINS);
 
 /// Where the registers are: the event block (status, then enable), the
 /// control register, and the timer -- a chipset's PMBASE block, laid out as
@@ -106,8 +112,8 @@ pub struct Pm {
     carries_seen: u64,
     /// Times the SCI was delivered -- by the 8259 or the IO-APIC, the run
     /// loop counting -- and the power button pressed, and whether
-    /// the guest's OS ever wrote the event enables -- took the ACPI it was
-    /// given, which starts by disabling every event -- for a report.
+    /// the guest's OS ever wrote the event enables or armed the GED's
+    /// interrupt for a press, for a report.
     pub scis: u64,
     pub presses: u32,
     pub used: bool,
@@ -177,13 +183,21 @@ impl Pm {
         pending != 0
     }
 
-    /// The power button pressed: its status set, as the chipset latches it
-    /// whatever the enable. Whether the guest will hear of it -- its OS has
-    /// enabled the event, and so takes an SCI for it.
-    pub fn press_power_button(&mut self) -> bool {
+    /// Whether the guest has enabled the button and which interrupt to
+    /// send now. The fixed button raises the SCI through its status bit.
+    /// CloudHv has no PM1 block. Pulse its GED once per press, leaving
+    /// the line low even if the guest reprograms it as level triggered.
+    pub fn press_power_button(&mut self, io: Option<&mut IoApic>) -> (bool, Pins) {
         self.presses = self.presses.saturating_add(1);
+        if self.cloudhv {
+            let Some(io) = io.filter(|io| io.route(BUTTON_GSI).is_some()) else { return (false, 0) };
+            let pins = io.edge(BUTTON_GSI);
+            io.set_line(BUTTON_GSI, false);
+            self.used |= pins != 0;
+            return (pins != 0, pins);
+        }
         self.status |= PWRBTN;
-        self.enable & PWRBTN != 0
+        (self.enable & PWRBTN != 0, 0)
     }
 
     /// A read of `size` bytes (1, 2 or 4) from `port`, at `now`: the bytes

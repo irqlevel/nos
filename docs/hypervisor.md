@@ -4580,6 +4580,12 @@ button and evdev.)
   Q35 keeps PM1 status at `0x600` and does not take that write as power-off.
   This is what Windows accepts from its CloudHv firmware path; presenting
   that path with a legacy FADT led to bugcheck `0xA5(0x11, 0x3)`.
+- **CloudHv's power button** is a control method device (`PNP0C0C`).
+  Machines with an IO-APIC get a Generic Event Device (`ACPI0013`)
+  with one dedicated edge interrupt on GSI 16. Its `_EVT` method
+  sends `Notify (\_SB.PWRB, 0x80)`. The firmware guest can now hear
+  `hv stop` without enabling any PM1 events. The guest still decides
+  what to do on a press. It shuts down by writing S5 to sleep control.
 - **The firmware console is described too.** An SPCR revision 2 names the
   16550 at COM1 (`0x3F8`), IRQ/GSI 4, 115200 8N1 and VT-UTF8; the DSDT also
   gives COM1 a PNP0501 device with those I/O and IRQ resources. Legacy Q35's
@@ -4645,11 +4651,13 @@ RTC and timer where they
 always are), GPEs, and any sleep state but S5. A guest of one CPU gets no
 MADT: it has no APIC.
 
-**`hv stop` asks first.** It presses the guest's power button -- sets the
-fixed button's status, and raises the SCI if the guest's OS has enabled the
-event -- and gives the guest `secs` (30 unless told) to turn itself off; one
-that does ends `the guest powered itself off, S5 by its ACPI PM1 control
-register`. A kernel hears the button as a key, KEY_POWER on its input
+**`hv stop` asks first.** It presses the guest's power button and gives
+the guest `secs` (30 by default) to turn itself off. On CloudHv each
+press pulses the GED interrupt if the guest has unmasked its route.
+On Q35 it sets the fixed button's status and raises the SCI if the OS
+has enabled the event. A clean power-off reports `S5 by its ACPI sleep
+control register` on CloudHv and `S5 by its ACPI PM1 control register`
+on Q35. A Linux kernel hears the button as a key, KEY_POWER on its input
 device, and what answers it is userspace's: systemd-logind shuts a
 distribution down, BusyBox's `acpid` runs `/etc/acpi/PWRF/00000080`. What
 answers it may decline a press, and forget it: logind refuses one while a

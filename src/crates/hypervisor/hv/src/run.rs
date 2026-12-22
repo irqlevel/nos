@@ -3086,14 +3086,17 @@ impl LinuxGuest {
             if me == 0 {
                 let mut p = self.platform.lock();
                 feed_console(&mut p, host);
+                let mut pins = 0;
                 /* The power button, when it has been pressed: its status
-                 * latched, and whoever pressed it told whether the guest
+                 * latched or its GED pulsed, and the caller told whether the guest
                  * will hear of it. Then the SCI's line as the PM registers
                  * have it -- raised again if the guest ended its interrupt
                  * with an event still set, as a level is, and raised when
                  * the timer's carry is due. */
                 if host.power_button() {
-                    let heard = p.pm.press_power_button();
+                    let Platform { pm, ioapic, .. } = &mut *p;
+                    let (heard, button) = pm.press_power_button(ioapic.as_mut());
+                    pins |= button;
                     host.power_button_heard(heard);
                 }
                 sync_sci(&mut p, now);
@@ -3102,7 +3105,6 @@ impl LinuxGuest {
                  * taken: an IRQ0 still requested or in service would swallow
                  * the next, and a tick the guest never saw is time it never
                  * counts (`Pit::ch0_fire`). */
-                let mut pins = 0;
                 if !timer_busy(&p, &gc.lapic) && p.pit.ch0_fire() {
                     p.pic.raise(0);
                     if let Some(io) = p.ioapic.as_mut() {

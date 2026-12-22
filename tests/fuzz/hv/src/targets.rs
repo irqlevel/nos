@@ -384,8 +384,26 @@ fn pm(r: &mut Input) {
     invariant!(p.read(SLEEP_CONTROL, 1, now) == 0 && p.read(SLEEP_STATUS, 1, now) == 0,
                "the reduced sleep registers begin nonzero");
     invariant!(p.write(SLEEP_CONTROL, 1, 0x34, now), "CloudHv's firmware S5 was not taken");
+    /* No driver listening, then a driver armed on the GSI the AML
+     * advertises. Neither the SCI nor a PM1 event is involved. */
+    let mut io = IoApic::new(1);
+    invariant!(p.press_power_button(None) == (false, 0), "GED heard without an IO-APIC");
+    invariant!(p.press_power_button(Some(&mut io)) == (false, 0), "masked GED heard the button");
+    io.mmio_write(0, 4, 0x10 + 16 * 2);
+    io.mmio_write(0x10, 4, 0x51);
+    for _ in 0..2 {
+        let (heard, pins) = p.press_power_button(Some(&mut io));
+        invariant!(heard && pins == 1 << 16 && !p.sci(now), "GED did not pulse its pin alone");
+        invariant!(io.send(16, &mut |m| !m.level && m.ipi.vector == 0x51), "wrong GED interrupt");
+        invariant!(io.eoi(0x51) == 0 && io.untaken() == 0, "GED left its interrupt asserted");
+    }
+    io.mmio_write(0x10, 4, 0x10051);
+    invariant!(p.press_power_button(Some(&mut io)) == (false, 0), "remasked GED heard the button");
     let mut legacy = Pm::new(now);
     invariant!(!legacy.write(SLEEP_CONTROL, 1, 0x34, now), "legacy PM1 status became CloudHv sleep control");
+    legacy.write(0x602, 2, 1 << 8, now);
+    invariant!(legacy.press_power_button(Some(&mut io)) == (true, 0) && legacy.sci(now),
+               "the fixed power button lost its SCI");
     let mut p = Pm::new(now);
     while let Some(op) = r.op(6) {
         /* A port of the block's, as `Pm::owns` has them dispatched. */
@@ -402,7 +420,7 @@ fn pm(r: &mut Input) {
                 p.sci(now);
             }
             _ => {
-                p.press_power_button();
+                p.press_power_button(None);
             }
         }
     }
@@ -2983,6 +3001,13 @@ fn acpi(r: &mut Input) {
         let flags = u32::from_le_bytes(tables[fadt + 112..fadt + 116].try_into().unwrap());
         const HW_REDUCED: u32 = 1 << 20;
         invariant!((flags & HW_REDUCED != 0) == cloudhv, "hardware-reduced flags {:#x} for CloudHv {}", flags, cloudhv);
+        invariant!((flags & (1 << 4) != 0) == cloudhv, "wrong FADT power button kind");
+        let ged = cloudhv && m.apic && m.ioapic.is_some();
+        for bytes in [&b"PWRB\x08_HID\x0c\x41\xd0\x0c\x0c"[..], b"GED0\x08_HID\x0dACPI0013\0",
+                      b"\x89\x06\0\x03\x01\x10\0\0\0\x79\0", b"_EVT\x09\x86\\._SB_PWRB\x0a\x80"] {
+            invariant!(tables.windows(bytes.len()).filter(|w| *w == bytes).count() == usize::from(ged),
+                       "wrong power button AML for GED {}: {:?}", ged, bytes);
+        }
         if cloudhv {
             invariant!((0..n.saturating_sub(4)).step_by(16).all(|a| &tables[a..a + 4] != b"FACS"),
                        "a hardware-reduced machine has a FACS");

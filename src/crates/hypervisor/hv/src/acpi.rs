@@ -141,7 +141,10 @@ const BOOT_NO_VGA: u16 = 1 << 2;
 const FLAG_WBINVD: u32 = 1 << 0;
 /// C1, HLT, on every CPU.
 const FLAG_PROC_C1: u32 = 1 << 2;
-/// No fixed sleep button. (The power button is fixed: its bit, 4, is clear.)
+/// No fixed power button. A hardware-reduced machine uses a control
+/// method button delivered through a Generic Event Device.
+const FLAG_PWR_BUTTON: u32 = 1 << 4;
+/// No fixed sleep button.
 const FLAG_SLP_BUTTON: u32 = 1 << 5;
 /// RTC wake status is not in the fixed registers.
 const FLAG_FIX_RTC: u32 = 1 << 6;
@@ -215,6 +218,11 @@ const STRING_PREFIX: u8 = 0x0D;
 const SCOPE_OP: u8 = 0x10;
 const BUFFER_OP: u8 = 0x11;
 const PACKAGE_OP: u8 = 0x12;
+const METHOD_OP: u8 = 0x14;
+const NOTIFY_OP: u8 = 0x86;
+const DUAL_NAME_PREFIX: u8 = 0x2E;
+const METHOD_SERIALIZED: u8 = 1 << 3;
+const BUTTON_PRESSED: u64 = 0x80;
 const EXT_OP_PREFIX: u8 = 0x5B;
 const DEVICE_OP: u8 = 0x82;
 const ROOT_CHAR: u8 = b'\\';
@@ -232,6 +240,7 @@ const EISA_PNP0A05: u32 = 0x050A_D041;
 const EISA_PNP0A03: u32 = 0x030A_D041;
 const EISA_PNP0C02: u32 = 0x020C_D041;
 const EISA_PNP0501: u32 = 0x0105_D041;
+const EISA_PNP0C0C: u32 = 0x0C0C_D041;
 /// A fixed range of 32-bit memory, read-write (ACPI 6.5, 6.4.3.4): what the
 /// motherboard's `_CRS` reserves ECAM by -- with the end, its bytes.
 const MEMORY32_FIXED_TAG: u8 = 0x86;
@@ -256,6 +265,11 @@ const IO_PORT_TAG: u8 = 0x47;
 const IO_DECODE_16: u8 = 1;
 /// A two-byte IRQ mask, with no optional trigger/polarity byte.
 const IRQ_NO_FLAGS_TAG: u8 = 0x22;
+/// One extended interrupt with its GSI, followed by the end tag.
+const EXT_INTERRUPT_TAG: u8 = 0x89;
+const EXT_INTERRUPT_BYTES: u16 = 6;
+const IRQ_CONSUMER_EDGE_HIGH: u8 = 0x03;
+const GED_CRS_BYTES: u64 = 3 + EXT_INTERRUPT_BYTES as u64 + 2;
 const WORD_SPACE_TAG: u8 = 0x88;
 const WORD_SPACE_BYTES: u16 = 13;
 const DWORD_SPACE_TAG: u8 = 0x87;
@@ -590,7 +604,7 @@ fn write_fadt(o: &mut Out, m: &Machine, facs: Option<u64>, dsdt: u64) {
     o.u8(rtc::CENTURY);
     o.u16(BOOT_LEGACY_DEVICES | BOOT_NO_VGA);
     o.u8(0); // reserved
-    o.u32(FADT_FLAGS | if reduced { FLAG_HW_REDUCED } else { 0 });
+    o.u32(FADT_FLAGS | if reduced { FLAG_HW_REDUCED | FLAG_PWR_BUTTON } else { 0 });
     gas_io(o, 1, ACCESS_BYTE, RESET_CONTROL);
     o.u8(RESET_VALUE);
     o.u16(0); // ARM boot architecture
@@ -880,6 +894,9 @@ fn write_dsdt(o: &mut Out, m: &Machine) {
         o.u8(0);
         close(o, buffer);
         close(o, serial);
+        if m.apic && m.ioapic.is_some() {
+            write_power_button(o);
+        }
     }
 
     if m.apic {
@@ -887,6 +904,50 @@ fn write_dsdt(o: &mut Out, m: &Machine) {
     }
     close(o, scope);
     seal(o, start);
+}
+
+/// The hardware-reduced machine has no PM1 event block. Give its
+/// control method power button one dedicated edge interrupt via a GED
+/// (ACPI 6.5, 5.6.9 and 9.4). There is only one possible source of
+/// _EVT, so it needs no status register or acknowledgement from AML.
+fn write_power_button(o: &mut Out) {
+    o.u8(EXT_OP_PREFIX);
+    let button = open(o, DEVICE_OP);
+    o.put(b"PWRB");
+    name(o, b"_HID");
+    int(o, u64::from(EISA_PNP0C0C));
+    close(o, button);
+
+    o.u8(EXT_OP_PREFIX);
+    let ged = open(o, DEVICE_OP);
+    o.put(b"GED0");
+    name(o, b"_HID");
+    o.u8(STRING_PREFIX);
+    o.put(b"ACPI0013\0");
+    name(o, b"_UID");
+    int(o, 0);
+    name(o, b"_CRS");
+    let buffer = open(o, BUFFER_OP);
+    int(o, GED_CRS_BYTES);
+    o.u8(EXT_INTERRUPT_TAG);
+    o.u16(EXT_INTERRUPT_BYTES);
+    o.u8(IRQ_CONSUMER_EDGE_HIGH);
+    o.u8(1);
+    o.u32(pm::BUTTON_GSI as u32);
+    o.u8(END_TAG);
+    o.u8(0);
+    close(o, buffer);
+
+    let method = open(o, METHOD_OP);
+    o.put(b"_EVT");
+    o.u8(METHOD_SERIALIZED | 1); // Arg0 is the GSI.
+    o.u8(NOTIFY_OP);
+    o.u8(ROOT_CHAR);
+    o.u8(DUAL_NAME_PREFIX);
+    o.put(b"_SB_PWRB");
+    int(o, BUTTON_PRESSED);
+    close(o, method);
+    close(o, ged);
 }
 
 /// The processors the MADT lists, as ACPI devices for an OS that enumerates
