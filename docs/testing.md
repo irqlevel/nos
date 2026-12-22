@@ -2124,6 +2124,11 @@ exits: the 8259 initialised, the APIC turned on or moved between its modes,
 an IO-APIC pin routed, MSI-X turned on and its table filled, a virtio queue
 set up and given requests, another CPU started by INIT and start-up IPIs.
 
+For a mergeable virtio-net receive the model records every used-index
+store, including on mapped rings. The first store a polling guest could
+observe must already publish every buffer named by the packet header.
+`virtq_merge_publish` tests this by publishing each entry separately.
+
 A finding is a panic -- an index out of range, an overflow -- or a broken
 invariant: an interrupt injected into a guest that cannot take one, or over
 an event already on its way in; an exception's vector from the APIC; a disk
@@ -3732,6 +3737,14 @@ that address refused, `hv delete` deleting the port with the folder, and
 probes -- they go on, a new one is refused -- and loaded again; the probes
 deleted with their ports; `rmmod hv`; nothing panicked. It needs
 `nos-test.iso` with the UDP shell, as V0b does.
+
+Run `python3 tests/vnet-test.py --phase v3 --tcg --workers` to give
+eight CPUs to host `a`. It must start tunnel workers and complete batches in
+both directions with no receive overrun. Hosts `b` and `c` use inline delivery.
+The hv-fuzz crate's unit tests force reverse completion across ring wrap
+and a duplicate in flight. They also fill all 64 whole-send slots twice,
+checking that virtio-net takes ownership of each buffer and the switch
+can reuse the slot.
 
 Its phase for V3, the tunnel: three x86-64 nos on the hub, each with
 ipcnet.ko, cluster.ko, vnet.ko and hv.ko loaded `rekey=8 keylife=4` -- its

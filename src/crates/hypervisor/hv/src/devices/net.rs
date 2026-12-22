@@ -74,6 +74,12 @@ pub trait Backend: Send {
     fn recv_with(&mut self, buf: &mut [u8]) -> Option<(usize, Rx)> {
         self.recv(buf).map(|len| (len, Rx::Done))
     }
+    /// As `recv_with`, with room for the device header at the front.
+    /// The backend may exchange this allocation for another of the same
+    /// size. The payload must begin at `HDR_MRG` in either case.
+    fn recv_buffer(&mut self, buf: &mut Vec<u8>) -> Option<(usize, Rx)> {
+        self.recv_with(&mut buf[HDR_MRG..])
+    }
     /// What the guest's driver takes (`Takes`): until it says so again, a
     /// backend hands it nothing else.
     fn takes(&mut self, _takes: Takes) {}
@@ -207,7 +213,7 @@ const _: () = assert!(virtio::DEVICE_CONFIG_MSIX as usize + CFG_BYTES <= BAR_SIZ
 /// -- how many buffers a frame was spread over -- once the driver takes
 /// mergeable buffers.
 const HDR: usize = TxHeader::LEN;
-const HDR_MRG: usize = HDR + 2;
+pub const HDR_MRG: usize = HDR + 2;
 /// The most buffers a frame is spread over: a whole send of 64 KiB in the
 /// 1,500-odd bytes Linux posts at the least, with room. A frame they would
 /// not hold is dropped rather than wait for good.
@@ -800,7 +806,7 @@ impl Net {
         for _ in 0..PASS {
             let (len, rx) = match self.held {
                 Some(h) => h,
-                None => match self.backend.recv_with(&mut self.rx_buf[HDR_MRG..]) {
+                None => match self.backend.recv_buffer(&mut self.rx_buf) {
                     Some((len, Rx::Done)) if (MIN_FRAME..=MAX_FRAME).contains(&len) => (len, Rx::Done),
                     Some((len, Rx::Partial(p))) if (MIN_FRAME..=MAX_FRAME).contains(&len) => {
                         if takes.partial {

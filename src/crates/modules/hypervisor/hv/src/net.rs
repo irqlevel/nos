@@ -91,6 +91,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use firewall::{self as fw, Dir, Flows, Rules, Why, RULES_MAX};
+use hv::nic::HDR_MRG;
 use hv::offload::{self, Partial, Rx, Takes, Tcp4};
 
 use kcore::consts::NS_PER_SEC;
@@ -140,12 +141,13 @@ const FRAME: usize = hv::nic::MAX_FRAME;
 /// Sends of TCP up to 64 KiB an inbox holds whole at once, for a guest
 /// whose NIC takes them so (`Backend::takes_whole`), in room of their own
 /// taken with the inbox's: one more waits as frames, cut.
-const WHOLE_SENDS: usize = 8;
+const HOST_SENDS: usize = 8;
+/// A VNET port receives several whole sends together as workers drain.
+const WHOLE_SENDS: usize = 64;
 const SEND: usize = offload::MAX_SEND;
 /// An inbox entry that is a frame and not a whole send.
 const NOT_WHOLE: u8 = u8::MAX;
-/// Every room for a whole send, a bit each.
-const ALL_SENDS: u8 = ((1u16 << WHOLE_SENDS) - 1) as u8;
+const _: () = assert!(HOST_SENDS <= WHOLE_SENDS && WHOLE_SENDS <= u64::BITS as usize);
 /// What a port may send to every port at once, and how many a second after:
 /// ARP and DHCP's few, with room to spare.
 pub const FLOOD_BURST: u64 = 64;
@@ -460,15 +462,11 @@ pub trait Carrier: Send + Sync {
     /// The IPv4 `packet` of network `vni` carried to the port at `to` on its
     /// host: whether it went. A guest's CPU's context: nothing may wait.
     fn carry(&self, vni: u32, to: u32, packet: &[u8]) -> bool;
-    /// A send of TCP over IPv4 cut and carried to `to`, with `judge` applied
-    /// to each frame as the ordinary path does. A carrier may gather the
+    /// TCP over IPv4 to `to`, already judged as a whole. A carrier may gather the
     /// frames for one submit; the default carries each on its own.
-    fn carry_tcp4(&self, vni: u32, to: u32, frame: &[u8], layout: Tcp4, judge: &mut dyn FnMut(&[u8]) -> bool) {
+    fn carry_tcp4(&self, vni: u32, to: u32, frame: &[u8], layout: Tcp4) {
         let mut seg = [0u8; offload::MAX_FRAME];
         offload::segment_tcp4(frame, layout, &mut seg, &mut |f| {
-            if !judge(f) {
-                return;
-            }
             let end = (netwire::ETH_HDR_LEN + usize::from(netwire::ip::total_len(&f[netwire::ETH_HDR_LEN..])))
                 .min(f.len());
             self.carry(vni, to, &f[netwire::ETH_HDR_LEN..end]);
@@ -589,6 +587,44 @@ pub trait Wake: Send + Sync {
     fn wake_up(&self);
 }
 
+/// A large receive buffer, allocated only for a claimed port. Keep
+/// its metadata out of the contiguous table of all switch ports.
+struct WholeSend {
+    data: Vec<u8>,
+    len: usize,
+    layout: Option<Tcp4>,
+}
+
+enum Destination<'a> {
+    Slice(&'a mut [u8]),
+    Device(&'a mut Vec<u8>),
+}
+
+impl Destination<'_> {
+    fn payload(&mut self) -> &mut [u8] {
+        match self {
+            Self::Slice(buf) => buf,
+            Self::Device(buf) => &mut buf[HDR_MRG..],
+        }
+    }
+
+    fn whole(&mut self, send: &mut WholeSend) -> Option<(usize, Rx)> {
+        let len = send.len;
+        let layout = send.layout?;
+        if let Self::Device(buf) = self {
+            if buf.len() == send.data.len() {
+                // Both buffers have the same headroom. The device owns the
+                // received bytes even if the driver has no descriptors yet.
+                core::mem::swap(*buf, &mut send.data);
+                return Some((len, Rx::Whole(layout)));
+            }
+        }
+        let dst = self.payload().get_mut(..len)?;
+        dst.copy_from_slice(&send.data[HDR_MRG..HDR_MRG + len]);
+        Some((len, Rx::Whole(layout)))
+    }
+}
+
 /// What waits for one guest's NIC.
 struct Inbox {
     /// The VM on the port, or a probe; None while it is free.
@@ -605,23 +641,19 @@ struct Inbox {
     head: usize,
     count: usize,
     /// Which entries are whole sends -- their room, or `NOT_WHOLE` -- and
-    /// the room for them: `WHOLE_SENDS` of `SEND` bytes, taken with the
-    /// frames' and apart, the heap having no half megabyte in one piece to
-    /// give; their lengths, how each is to be cut, and which are free, a bit
-    /// each.
+    /// up to `WHOLE_SENDS` buffers of `SEND` bytes apiece. The free
+    /// mask only names buffers that were allocated when claiming the port.
     whole: [u8; INBOX_FRAMES],
     /// A frame's checksum left to finish, where its guest's NIC takes them
     /// so.
     partial: [Option<Partial>; INBOX_FRAMES],
-    sends: Vec<Vec<u8>>,
-    send_lens: [usize; WHOLE_SENDS],
-    layouts: [Option<Tcp4>; WHOLE_SENDS],
-    free_sends: u8,
+    sends: Vec<WholeSend>,
+    free_sends: u64,
 }
 
 impl Inbox {
     fn whole_room(&self) -> bool {
-        self.count < INBOX_FRAMES && self.free_sends != 0 && self.sends.len() >= WHOLE_SENDS
+        self.count < INBOX_FRAMES && self.free_sends != 0
     }
 
     /// Empty, every room for a whole send free.
@@ -630,8 +662,7 @@ impl Inbox {
         self.count = 0;
         self.whole = [NOT_WHOLE; INBOX_FRAMES];
         self.partial = [None; INBOX_FRAMES];
-        self.layouts = [None; WHOLE_SENDS];
-        self.free_sends = ALL_SENDS;
+        self.free_sends = ((1u128 << self.sends.len()) - 1) as u64;
     }
 
     /// The entry at the head taken off, its room for a whole send freed.
@@ -639,7 +670,7 @@ impl Inbox {
         let w = usize::from(self.whole[self.head]);
         if w < WHOLE_SENDS {
             self.free_sends |= 1 << w;
-            self.layouts[w] = None;
+            self.sends[w].layout = None;
         }
         self.whole[self.head] = NOT_WHOLE;
         self.partial[self.head] = None;
@@ -1287,6 +1318,12 @@ impl Ports {
     /// cluster network's, every one of which has an address of its own.
     fn port_by_ip(&self, addr: u32) -> Option<usize> {
         self.ports.iter().position(|p| is_vnet(p.group.load(Ordering::Acquire)) && p.ip.load(Ordering::Relaxed) == addr)
+    }
+
+    /// The same destination check for a prepared TCP run and for
+    /// individual packets. A port's claim is checked again on delivery.
+    fn tunnel_destination(&self, to: u32, group: u32) -> Option<usize> {
+        self.port_by_ip(to).filter(|&q| self.group(q) == group)
     }
 
     /// Whether `addr` is on one of the cluster's networks -- by vnet's
@@ -2012,9 +2049,10 @@ impl Ports {
         }
         let w = inbox.free_sends.trailing_zeros() as usize;
         inbox.free_sends &= !(1 << w);
-        inbox.sends[w][..frame.len()].copy_from_slice(frame);
-        inbox.send_lens[w] = frame.len();
-        inbox.layouts[w] = Some(layout);
+        let send = &mut inbox.sends[w];
+        send.data[HDR_MRG..HDR_MRG + frame.len()].copy_from_slice(frame);
+        send.len = frame.len();
+        send.layout = Some(layout);
         let slot = (inbox.head + inbox.count) % INBOX_FRAMES;
         inbox.whole[slot] = w as u8;
         inbox.partial[slot] = None;
@@ -2136,8 +2174,9 @@ impl Ports {
                         span.set_id(netwire::trace_id(frame));
                     }
                     let allowed = self.judged(from, Dir::Out, frame, true).is_some();
-                    let mut judge = move |_: &[u8]| allowed;
-                    c.carry_tcp4(vni, to, frame, layout, &mut judge);
+                    if allowed {
+                        c.carry_tcp4(vni, to, frame, layout);
+                    }
                     return;
                 }
             }
@@ -2342,7 +2381,7 @@ impl Ports {
     /// whole, and how it is to be cut, if `buf` has the room; one it has
     /// not is dropped, counted. A checksum left to finish is finished first,
     /// over the whole frame, for a caller that takes none partial (`finish`).
-    fn take(&self, port: usize, buf: &mut [u8], finish: bool) -> Option<(usize, Rx)> {
+    fn take(&self, port: usize, mut buf: Destination<'_>, finish: bool) -> Option<(usize, Rx)> {
         let p = self.ports.get(port)?;
         if p.waiting.load(Ordering::Acquire) == 0 {
             return None;
@@ -2352,15 +2391,11 @@ impl Ports {
             let slot = inbox.head;
             let w = usize::from(inbox.whole[slot]);
             let got = if w < WHOLE_SENDS {
-                let len = inbox.send_lens[w];
-                let layout = inbox.layouts[w];
-                if len <= buf.len() {
-                    buf[..len].copy_from_slice(&inbox.sends[w][..len]);
-                    layout.map(|t| (len, Rx::Whole(t)))
-                } else {
+                let got = buf.whole(&mut inbox.sends[w]);
+                if got.is_none() {
                     p.dropped.fetch_add(1, Ordering::Relaxed);
-                    None
                 }
+                got
             } else {
                 let whole_len = usize::from(inbox.lens[slot]);
                 let mut rx = inbox.partial[slot].map_or(Rx::Done, Rx::Partial);
@@ -2368,6 +2403,7 @@ impl Ports {
                     partial.complete(&mut inbox.frames[slot][..whole_len]);
                     rx = Rx::Done;
                 }
+                let buf = buf.payload();
                 let len = whole_len.min(buf.len());
                 buf[..len].copy_from_slice(&inbox.frames[slot][..len]);
                 Some((len, rx))
@@ -2423,11 +2459,15 @@ impl hv::nic::Backend for PortBackend {
     /// no room in `buf` and is dropped, which none is put in for a NIC that
     /// has not said it takes them.
     fn recv(&mut self, buf: &mut [u8]) -> Option<usize> {
-        self.ports.take(self.port, buf, true).map(|(len, _)| len)
+        self.ports.take(self.port, Destination::Slice(buf), true).map(|(len, _)| len)
     }
 
     fn recv_with(&mut self, buf: &mut [u8]) -> Option<(usize, Rx)> {
-        self.ports.take(self.port, buf, false)
+        self.ports.take(self.port, Destination::Slice(buf), false)
+    }
+
+    fn recv_buffer(&mut self, buf: &mut Vec<u8>) -> Option<(usize, Rx)> {
+        self.ports.take(self.port, Destination::Device(buf), false)
     }
 
     fn takes(&mut self, takes: Takes) {
@@ -2550,8 +2590,7 @@ impl Switch {
                 inbox: IrqSpinLock::new(Inbox {
                     owner: None, claim: 0, frames: Vec::new(), lens: [0; INBOX_FRAMES], head: 0, count: 0,
                     whole: [NOT_WHOLE; INBOX_FRAMES], partial: [None; INBOX_FRAMES], sends: Vec::new(),
-                    send_lens: [0; WHOLE_SENDS],
-                    layouts: [None; WHOLE_SENDS], free_sends: ALL_SENDS,
+                    free_sends: 0,
                 }),
                 waiting: AtomicUsize::new(0),
                 dropped: AtomicU64::new(0),
@@ -3071,6 +3110,27 @@ impl Switch {
         gro.flush(&self.ports);
     }
 
+    /// A worker has joined verified, consecutive TCP segments. Only
+    /// accept the run as a whole for a current local destination with
+    /// space for it. False asks the caller to use the original packets.
+    pub(crate) fn from_tunnel_whole(&self, vni: u32, frame: &[u8], layout: Tcp4) -> bool {
+        if vni == 0 || vni > VNI_MASK || frame.len() < layout.headers() {
+            return false;
+        }
+        let to = netwire::ip::dst(&frame[netwire::ETH_HDR_LEN..]);
+        let ports = &self.ports;
+        let group = VNET | vni;
+        if ports.moved_to(vni, to).is_some() {
+            return false;
+        }
+        let Some(q) = ports.tunnel_destination(to, group) else { return false };
+        if !ports.may_deliver_whole(q) {
+            return false;
+        }
+        let Some(claim) = ports.judged(q, Dir::In, frame, true) else { return true };
+        ports.deliver_whole(q, frame, layout, For { group: Some(group), ip: Some(to), claim: Some(claim) })
+    }
+
     fn from_tunnel_impl(&self, vni: u32, packet: &[u8], mut gro: Option<&mut GroBatch>) -> bool {
         use netwire::{eth, ip, ETH_HDR_LEN, ETH_TYPE_IP, IP_HDR_LEN};
         if packet.len() < IP_HDR_LEN || vni == 0 || vni > VNI_MASK {
@@ -3092,7 +3152,7 @@ impl Switch {
             }
             return true;
         }
-        let Some(q) = ports.port_by_ip(to).filter(|&q| ports.group(q) == group) else { return false };
+        let Some(q) = ports.tunnel_destination(to, group) else { return false };
         let len = ETH_HDR_LEN + packet.len();
         if len > FRAME {
             return false;
@@ -3198,12 +3258,13 @@ impl Switch {
         -> Result<bool, &'static str>
     {
         let Some(p) = self.ports.ports.get(i) else { return Ok(false) };
-        let roomless = {
+        let slots = if who.is_some() { WHOLE_SENDS } else { HOST_SENDS };
+        let (roomless, resize) = {
             let inbox = p.inbox.lock();
             if inbox.owner.is_some() {
                 return Ok(false);
             }
-            inbox.frames.is_empty()
+            (inbox.frames.is_empty(), inbox.sends.len() != slots)
         };
         let flowless = p.fw.lock().flows.is_none();
         let mut room = Vec::new();
@@ -3211,12 +3272,14 @@ impl Switch {
         if roomless {
             room.try_reserve_exact(INBOX_FRAMES).map_err(|_| "out of memory for its port's inbox")?;
             room.resize(INBOX_FRAMES, [0u8; FRAME]);
-            sends.try_reserve_exact(WHOLE_SENDS).map_err(|_| "out of memory for its port's inbox")?;
-            for _ in 0..WHOLE_SENDS {
+        }
+        if resize {
+            sends.try_reserve_exact(slots).map_err(|_| "out of memory for its port's inbox")?;
+            for _ in 0..slots {
                 let mut send = Vec::new();
-                send.try_reserve_exact(SEND).map_err(|_| "out of memory for its port's inbox")?;
-                send.resize(SEND, 0);
-                sends.push(send);
+                send.try_reserve_exact(HDR_MRG + SEND).map_err(|_| "out of memory for its port's inbox")?;
+                send.resize(HDR_MRG + SEND, 0);
+                sends.push(WholeSend { data: send, len: 0, layout: None });
             }
         }
         let seed = flow_seed();
@@ -3227,9 +3290,13 @@ impl Switch {
         let mut inbox = p.inbox.lock();
         /* Taken, or given its room, by another start meanwhile: the room
          * taken here goes after the lock, and the port is not this VM's. */
-        if inbox.owner.is_none() && !(inbox.frames.is_empty() && room.is_empty()) {
+        if inbox.owner.is_none() && !(inbox.frames.is_empty() && room.is_empty())
+            && (inbox.sends.len() == slots || sends.len() == slots)
+        {
             if inbox.frames.is_empty() {
                 core::mem::swap(&mut inbox.frames, &mut room);
+            }
+            if inbox.sends.len() != slots {
                 core::mem::swap(&mut inbox.sends, &mut sends);
             }
             /* An Arc clone under the lock: a count going up, nothing

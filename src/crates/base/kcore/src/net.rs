@@ -592,29 +592,41 @@ impl<const N: usize> TxBatch<N> {
     /// order for the caller to offer again.
     #[inline]
     pub fn send_some(&mut self, nic: &Nic) -> (usize, usize) {
-        let count = self.len;
+        self.send_prefix(nic, self.len)
+    }
+
+    #[inline]
+    fn send_prefix(&mut self, nic: &Nic, count: usize) -> (usize, usize) {
         let answer = unsafe { nic.transmit_some_raw(&self.frames[..count]) };
         assert!(answer.queued <= answer.taken && answer.taken <= count);
-        self.frames.copy_within(answer.taken..count, 0);
-        self.len = count - answer.taken;
+        // The unoffered suffix stays behind any refused frames.
+        self.frames.copy_within(answer.taken..self.len, 0);
+        self.len -= answer.taken;
         (answer.taken, answer.queued)
     }
 
-    /// `send_some`, timed as `send_with_id` times `send`.
+    /// Submit only the prefix within the caller's budget. A deferred
+    /// batch may have been built while more room was available.
     #[inline]
-    pub fn send_some_with_id(&mut self, nic: &Nic, id: u64, bytes: u32) -> (usize, usize) {
-        if self.is_empty() {
+    pub fn send_some_with_id(&mut self, nic: &Nic, id: u64, bytes: u32, limit: usize) -> (usize, usize) {
+        let count = self.len.min(limit);
+        if count == 0 {
             return (0, 0);
         }
+        let bytes = if count == self.len { bytes } else { self.prefix_bytes(count) };
         let _span = crate::trace::VnetIoSpan::new(crate::trace::VnetIoStage::NicTx, id, bytes,
-            u16::try_from(self.len).unwrap_or(u16::MAX), 0, 0);
-        self.send_some(nic)
+            u16::try_from(count).unwrap_or(u16::MAX), 0, 0);
+        self.send_prefix(nic, count)
     }
 
     /// Bytes in the frames still held.
     #[inline]
     pub fn bytes(&self) -> u32 {
-        self.frames[..self.len].iter().fold(0u32, |total, &handle| {
+        self.prefix_bytes(self.len)
+    }
+
+    fn prefix_bytes(&self, count: usize) -> u32 {
+        self.frames[..count].iter().fold(0u32, |total, &handle| {
             let len = unsafe { net::kernel_netframe_len(handle) };
             total.saturating_add(u32::try_from(len).unwrap_or(u32::MAX))
         })

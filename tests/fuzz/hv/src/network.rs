@@ -259,7 +259,7 @@ pub mod net {
     /// hv's switch, and what it carries by, as `tunnel.rs` names them:
     /// `crate::net` is the switch in the module, and `kcore::net` here --
     /// one path for the two.
-    pub(crate) use crate::switch::{Carrier, GroBatch, Switch};
+    pub(crate) use crate::switch::{vnet_mac, Carrier, GroBatch, Switch};
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]
@@ -652,8 +652,11 @@ pub mod net {
             self.frames = left;
             (taken, queued)
         }
-        pub fn send_some_with_id(&mut self, nic: &Nic, _id: u64, _bytes: u32) -> (usize, usize) {
-            self.send_some(nic)
+        pub fn send_some_with_id(&mut self, nic: &Nic, _id: u64, _bytes: u32, limit: usize) -> (usize, usize) {
+            let suffix = self.frames.split_off(limit.min(self.frames.len()));
+            let result = self.send_some(nic);
+            self.frames.extend(suffix);
+            result
         }
         pub fn bytes(&self) -> u32 {
             self.frames.iter().fold(0u32, |total, frame| total.saturating_add(frame.len() as u32))

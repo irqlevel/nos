@@ -78,7 +78,7 @@ pub static HV: () = ();
 /* ---- what the sources reach of the kernel and of hvarch ---- */
 
 mod kernel;
-pub use kernel::{cmd, consts, dma, random, sync, task, time, trace};
+pub use kernel::{cmd, consts, dma, numa, random, sync, task, time, trace};
 /// The kernel's events, as kcore declares them for its sites: the payloads
 /// hv's sites build, held by `trace`'s emit to their descriptions.
 #[path = "../../../../src/crates/base/kcore/src/trace/events.rs"]

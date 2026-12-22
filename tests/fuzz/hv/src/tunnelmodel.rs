@@ -834,7 +834,7 @@ impl World {
         ipc::set_current(h);
         invariant!(tunnel.elsewhere(vni, to).is_some(), "the model's remote port {:#x} is not elsewhere", to);
         invariant!(crate::net::Carrier::tx_ready(tunnel.as_ref()), "a fresh TCP send is not accepted");
-        crate::net::Carrier::carry_tcp4(tunnel.as_ref(), vni, to, &frame, layout, &mut |_| true);
+        crate::net::Carrier::carry_tcp4(tunnel.as_ref(), vni, to, &frame, layout);
         let mut frames = underlay::take_sent(self.hosts[h].nic);
         if limited {
             if let Some(u) = underlay::get(self.hosts[h].nic) {
@@ -849,6 +849,18 @@ impl World {
             invariant!(!crate::net::Carrier::tx_ready(tunnel.as_ref()), "a held TCP burst still lets the next guest send in");
             invariant!(underlay::take_sent(self.hosts[h].nic).is_empty(), "a retry with no room sent a held frame");
             if let Some(u) = underlay::get(self.hosts[h].nic) {
+                u.room.store(256, std::sync::atomic::Ordering::Relaxed);
+            }
+            // The long 256-byte-MSS burst needs two turns. The first
+            // refill offers only 224 slots to the tunnel. Reclaim those
+            // completions before trying to send the remaining suffix.
+            if expected.len() - frames.len() > 224 {
+                invariant!(!crate::net::Carrier::tx_ready(tunnel.as_ref()), "the stack lost its reserved slots");
+                let u = underlay::get(self.hosts[h].nic).unwrap();
+                invariant!(u.room.load(std::sync::atomic::Ordering::Relaxed) == 32,
+                           "a partial retry did not preserve the stack's headroom");
+                invariant!(tunnel.held() == expected.len() - frames.len() - 224,
+                           "a partial retry lost its remaining frames");
                 u.room.store(256, std::sync::atomic::Ordering::Relaxed);
             }
             let drained = (0..40).any(|_| crate::net::Carrier::tx_ready(tunnel.as_ref()));
@@ -1444,5 +1456,107 @@ pub fn tunnel_target(r: &mut Input) {
         ipc::set_current(h);
         w.hosts[h].tunnel.close();
         drop(w.hosts[h].sw.carrier(None));
+    }
+}
+
+#[test]
+fn workers_reverse_completion() {
+    crate::time::reset();
+    crate::random::reset();
+    crate::network::reset();
+    underlay::reset();
+    let mut w = World::new(&mut Input::new(&[255; 128]));
+    w.warm();
+    w.collect_all();
+    let tx = w.hosts[0].tunnel.clone();
+    let rx = w.hosts[1].tunnel.clone();
+    tx.model_workers();
+    rx.model_workers();
+    let listen = underlay::listener(w.hosts[1].nic, w.layout.port(1)).unwrap();
+    let mut ctx = RxContext::for_the_target();
+    for _ in 0..4 {
+        let mut ids = Vec::new();
+        for size in 1..=12 {
+            ids.push(w.guest_send(0, PORTS[1].1, size));
+        }
+        assert_eq!(tx.model_finish(), (12, 0));
+        let frames = underlay::take_sent(w.hosts[0].nic);
+        assert_eq!(frames.len(), 12);
+        w.put_on_wire(0, frames.clone());
+        ipc::set_current(1);
+        for batch in frames.chunks(3) {
+            for frame in batch {
+                listen.on_frame(Lent::lend(frame), &mut ctx);
+            }
+            listen.on_batch_end(&mut ctx);
+        }
+        // Repeat a datagram while its first copy is still queued.
+        listen.on_frame(Lent::lend(&frames[0]), &mut ctx);
+        listen.on_batch_end(&mut ctx);
+        assert_eq!(rx.model_finish(), (0, 5));
+        let mut buf = vec![0u8; 2048];
+        for id in ids {
+            let (n, _) = w.slots[1].as_mut().unwrap().2.recv_with(&mut buf).unwrap();
+            let at = ETH + IP + UDP + MARK.len();
+            assert_eq!(u64::from_be_bytes(buf[at..at + 8].try_into().unwrap()), id);
+            w.check(1, 1, &buf[..n], Some(0));
+        }
+        assert!(w.slots[1].as_mut().unwrap().2.recv_with(&mut buf).is_none());
+    }
+    let mut packet = crate::offloadmodel::build(&mut Input::new(&[5; 128]), 6, 20, 20, 20_000, 0x0800, 0x4000, 0x18, true);
+    let src = PORTS[0].1;
+    let dst = PORTS[1].1;
+    packet[..6].copy_from_slice(&mac_for(dst));
+    packet[6..12].copy_from_slice(&mac_for(src));
+    packet[ETH + 12..ETH + 16].copy_from_slice(&src.to_be_bytes());
+    packet[ETH + 16..ETH + 20].copy_from_slice(&dst.to_be_bytes());
+    let layout = crate::offload::check_tcp4(&packet, 1360).unwrap();
+    let expected = crate::offloadmodel::cut(&packet, 1360).unwrap();
+    for whole in [true, false] {
+        let backend = &mut w.slots[1].as_mut().unwrap().2;
+        backend.takes(crate::offload::Takes { partial: whole, whole });
+        ipc::set_current(0);
+        crate::net::Carrier::carry_tcp4(tx.as_ref(), 1, dst, &packet, layout);
+        assert_eq!(tx.model_finish(), (1, 0));
+        let frames = underlay::take_sent(w.hosts[0].nic);
+        assert_eq!(frames.len(), expected.len());
+        ipc::set_current(1);
+        for f in &frames {
+            listen.on_frame(Lent::lend(f), &mut ctx);
+        }
+        listen.on_batch_end(&mut ctx);
+        assert_eq!(rx.model_finish(), (0, 1));
+        let mut buf = vec![0; 65549];
+        if whole {
+            let (n, kind) = backend.recv_with(&mut buf).unwrap();
+            assert!(matches!(kind, crate::offload::Rx::Whole(_)));
+            assert_eq!(crate::offloadmodel::cut(&buf[..n], 1360).unwrap(), expected);
+        } else {
+            for f in &expected {
+                let (n, _) = backend.recv_with(&mut buf).unwrap();
+                assert_eq!(&buf[..n], f);
+            }
+        }
+        assert!(backend.recv_with(&mut buf).is_none());
+    }
+    // Fill the top bit of the port's mask. The next send must fall
+    // back to individual frames. Draining restores every slot.
+    let backend = &mut w.slots[1].as_mut().unwrap().2;
+    backend.takes(crate::offload::Takes { partial: true, whole: true });
+    let hdr = crate::nic::HDR_MRG;
+    let mut buf = vec![0; hdr + crate::offload::MAX_SEND];
+    for _ in 0..2 {
+        for _ in 0..64 {
+            assert!(w.hosts[1].sw.from_tunnel_whole(1, &packet, layout));
+        }
+        assert!(!w.hosts[1].sw.from_tunnel_whole(1, &packet, layout));
+        for _ in 0..64 {
+            let before = buf.as_ptr();
+            let (n, kind) = backend.recv_buffer(&mut buf).unwrap();
+            assert_ne!(before, buf.as_ptr());
+            assert!(matches!(kind, crate::offload::Rx::Whole(_)));
+            assert_eq!(&buf[hdr..hdr + n], packet);
+        }
+        assert!(backend.recv_with(&mut buf).is_none());
     }
 }

@@ -696,7 +696,14 @@ stages that handle it; no packet bytes are recorded. The stages are:
 - `platform_io`, `platform_poll`: the whole I/O access, including the wait
   for the VM's platform lock, and the devices' round on the first vCPU.
 
-Nested stages include one another: `tunnel_tx` includes `seal`, and
+With tunnel workers, `tx_notify` covers the handoff. The workers record
+`tunnel_tx` and `seal`, and the ordered sender records `nic_tx`. On receive,
+`nic_rx` covers the listener handing off frames. The workers record `open`.
+Whole runs prepared by the workers bypass the inline `tunnel_rx` and
+`switch_rx` spans. Compare per-stage costs within one CPU, since batches
+can overlap on different CPUs.
+
+On the inline path nested stages include one another: `tunnel_tx` includes `seal`, and
 `tx_notify` includes the rest of the send. `nic_tx` is one record when a
 batch is handed over, not a record inside every `tunnel_tx`; a remote TCP
 burst's `switch_tx` covers its tunnel sends and the batch. A batched

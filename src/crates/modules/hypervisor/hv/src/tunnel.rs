@@ -27,18 +27,15 @@
 //!   instance, a number had before not taken again. A host's new instance
 //!   has every key to it and from it dropped; a key is given anew every
 //!   `rekey` seconds, the one before it kept to open by for `keylife`.
-//! - **Sending** is in the context of what sends -- a guest's CPU: the key
-//!   and a counter taken under the hosts' lock, the frame built and sealed
-//!   outside it, from the pool, into that CPU's batch. A full NIC leaves the
-//!   remainder there and holds the guest's next descriptor until it drains;
-//!   the stack's headroom stays untouched (`Nic::tx_room`). The next hop's
-//!   MAC is had beforehand, by the tunnel's task, which nothing waits for.
-//! - **Receiving** is a UDP listener on the uplink, in the receive soft IRQ:
-//!   under a key this host gave another that is known, with a counter its
-//!   window has not seen; then the frame is kept and
-//!   opened where it lies, outside the lock, the tag checked before a byte
-//!   is deciphered, and the window moved after -- once, should two CPUs
-//!   have opened it.
+//! - **Sending** reserves a peer and a counter range under the hosts'
+//!   lock. With workers, the caller copies a whole TCP send into one job.
+//!   The workers segment and seal it outside the VM lock. One consumer
+//!   submits ready batches in order. With no workers the sending CPU's
+//!   batch holds the frames. Both paths preserve the stack's headroom.
+//! - **Receiving** retains frames from the uplink's UDP listener. With
+//!   workers each group is authenticated in parallel and delivered in
+//!   order. Otherwise the soft IRQ does both. Only an authenticated
+//!   packet can advance the receive window, exactly once.
 //! - **A public address** routed to one host and on a port of another's
 //!   (plans/vnet.md V4): the world's packet NAT made the port's comes out
 //!   of `hv0` here, in its sink -- where nothing may wait -- and is queued
@@ -64,6 +61,11 @@
 //! their own, each a switch and a tunnel, over a wire that loses, repeats,
 //! damages, reorders and forges, their keys' messages lost and their tunnels
 //! started anew.
+
+#[path = "tunnel/ordered.rs"]
+mod ordered;
+#[path = "tunnel/pipeline.rs"]
+mod pipeline;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -255,6 +257,10 @@ struct Counts {
 
 /// The tunnel: the hosts and their keys, the ports elsewhere, the uplink.
 pub struct Tunnel {
+    /// The first authenticated receive supplies the locality hint. Only the
+    /// tunnel task spawns workers and owns their join handles.
+    rx_cpu: AtomicU32,
+    pipeline: IrqSpinLock<Option<Arc<pipeline::Pair>>>,
     /// This load of hv's: what another host's keys are held to.
     instance: u64,
     peers: IrqSpinLock<Vec<Peer>>,
@@ -435,9 +441,9 @@ impl SendBatch {
         if self.room == 0 && !self.frames.is_empty() {
             return;
         }
-        let count = self.frames.len();
+        let count = self.frames.len().min(self.room);
         if count != 0 {
-            let (taken, queued) = self.frames.send_some_with_id(&nic, self.id, self.bytes);
+            let (taken, queued) = self.frames.send_some_with_id(&nic, self.id, self.bytes, count);
             counts.sent.fetch_add(queued as u64, Ordering::Relaxed);
             counts.no_room.fetch_add((count - taken) as u64, Ordering::Relaxed);
             self.bytes = self.frames.bytes();
@@ -541,6 +547,7 @@ impl Tunnel {
             }
         }
         let tunnel = Arc::new(Tunnel {
+            rx_cpu: AtomicU32::new(u32::MAX), pipeline: IrqSpinLock::new(None),
             instance, peers: IrqSpinLock::new(peers), remote: IrqSpinLock::new(Vec::new()),
             node: AtomicU64::new(0), me: AtomicU32::new(0), port: AtomicU16::new(PORT), nic: IrqSpinLock::new(None),
             out, generation: AtomicU64::new(1), switch, aead,
@@ -690,7 +697,6 @@ impl Tunnel {
         self.with_batch(|batch, _| batch.frames.len()).expect("a tunnel send batch is not reentered")
     }
 
-    /// `packet`, an IPv4 packet of network `vni` from a port here, to the
     /// Whether a guest's next send can be taken without dropping any of it:
     /// the previous one on this CPU has drained, so the bounded batch is free.
     fn uplink_ready(&self) -> bool {
@@ -698,6 +704,9 @@ impl Tunnel {
         let generation = self.generation.load(Ordering::Acquire);
         let (ready, _) = self.with_batch(|batch, _| {
             batch.room = nic.tx_room().saturating_sub(STACK_ROOM);
+            if batch.frames.is_empty() && batch.nic.is_some_and(|old| old.is(&nic)) {
+                return (true, false);
+            }
             batch.prepare(&nic, &self.counts, generation);
             batch.flush(&self.counts, generation);
             let stale = batch.take_stale(&self.counts);
@@ -706,7 +715,7 @@ impl Tunnel {
         ready
     }
 
-    /// port at its destination on another host -- or what it came to.
+    /// An IPv4 packet of network `vni` to a port on another host.
     /// A guest's CPU's context: nothing waits, nothing is held across the
     /// seal or the transmit.
     pub fn send_packet(&self, kind: Kind, vni: u32, to: u32, packet: &[u8]) -> Sent {
@@ -756,10 +765,17 @@ impl Tunnel {
                 return false;
             }
         };
-        let mut accept = |_: &[u8]| true;
+        if hold && kind == Kind::PortToPort {
+            let pipeline = self.pipeline.lock().clone();
+            if let Some(p) = pipeline {
+                if p.send(peer, self.generation.load(Ordering::Acquire), vni, packet, None, 1) {
+                    return true;
+                }
+            }
+        }
         let generation = self.generation.load(Ordering::Acquire);
         let (built, stale) = self.with_batch(|batch, _| {
-            let built = self.send_to_gather(peer, 0, kind, vni, OutPacket::Ip(packet), &mut accept, batch, generation);
+            let built = self.send_to_gather(peer, 0, kind, vni, OutPacket::Ip(packet), batch, generation);
             if hold {
                 batch.finish(&self.counts, generation);
             } else {
@@ -771,11 +787,11 @@ impl Tunnel {
     }
 
     /// `packet` made a frame of `batch`, which its caller hands over with the
-    /// rest. A TCP segment is built in that frame and judged there, before it
+    /// rest. A TCP segment already judged as part of its send
     /// is sealed. False leaves it out; a failure of the NIC itself is counted
     /// when the batch goes, as for a frame sent on its own.
     fn send_to_gather(&self, peer: SendPeer, index: usize, kind: Kind, vni: u32, packet: OutPacket<'_>,
-                      judge: &mut dyn FnMut(&[u8]) -> bool, batch: &mut SendBatch, generation: u64) -> bool {
+                      batch: &mut SendBatch, generation: u64) -> bool {
         let Some(ip_len) = packet.ip_len() else { return false };
         let mut span = VnetIoSpan::new(VnetIoStage::TunnelTx, 0,
             u32::try_from(ip_len).unwrap_or(u32::MAX), 1, 0, 0);
@@ -814,9 +830,6 @@ impl Tunnel {
             self.counts.no_room.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if matches!(packet, OutPacket::Tcp4 { .. }) && !judge(&buf[built_at..built_end]) {
-            return false;
-        }
         let header = Header { kind, network: vni, key: number, counter };
         let sealed = {
             let _span = VnetIoSpan::new(VnetIoStage::Seal, id,
@@ -848,59 +861,75 @@ impl Tunnel {
 
     /* ---- receiving ---- */
 
-    /// A datagram to the tunnel's port, `frame` -- its Ethernet header
-    /// first -- held to what the table lets through and opened: the
-    /// receive soft IRQ's.
-    fn receive(&self, frame: Lent<'_>, mut gro: Option<&mut crate::net::GroBatch>) {
+    fn receive(&self, frame: Lent<'_>, gro: Option<&mut crate::net::GroBatch>) {
         let mut span = VnetIoSpan::new(VnetIoStage::TunnelRx, 0,
             u32::try_from(frame.bytes().len()).unwrap_or(u32::MAX), 1, 0, 0);
-        /* What the frame says, read before it is kept */
-        let (from, from_port, payload_at, len, header) = {
-            let Some(udp) = netwire::udp::parse(frame.bytes()) else { return };
-            if udp.dst_port != self.port.load(Ordering::Relaxed) {
-                return;
+        let mut frame = frame.retain();
+        let Some(env) = self.envelope(&frame) else { return };
+        let found = Self::lookup(&self.peers.lock(), &env);
+        if let Some(info) = self.authenticate(&mut frame, env, found) {
+            if span.active() {
+                span.set_id(netwire::trace_id(&frame.data()[info.packet.clone()]));
             }
-            let Some(header) = Header::read(udp.payload) else {
-                self.counts.stale.fetch_add(1, Ordering::Relaxed);
-                dropped(udp.src_ip, udp.src_port, None, TunnelWhy::Malformed);
-                return;
-            };
-            (udp.src_ip, udp.src_port, udp.payload_at, udp.payload.len(), header)
+            if self.rx_cpu.load(Ordering::Relaxed) == u32::MAX {
+                self.rx_cpu.store(kcore::cpu::id(), Ordering::Release);
+            }
+            self.deliver(&frame, info, gro);
+        }
+    }
+
+    /// The frame stays exclusively owned until delivery. A failed open
+    /// never reaches the ordered receiver.
+    fn envelope(&self, frame: &NetFrame) -> Option<Envelope> {
+        let udp = netwire::udp::parse(frame.data())?;
+        if udp.dst_port != self.port.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Some(header) = Header::read(udp.payload) else {
+            self.counts.stale.fetch_add(1, Ordering::Relaxed);
+            dropped(udp.src_ip, udp.src_port, None, TunnelWhy::Malformed);
+            return None;
         };
+        Some(Envelope { from: udp.src_ip, from_port: udp.src_port, payload_at: udp.payload_at,
+                        len: udp.payload.len(), header })
+    }
+
+    fn lookup(peers: &[Peer], env: &Envelope) -> Lookup {
+        let (header, from) = (env.header, env.from);
         /* The host it is from: the one this host gave the key of that
          * number -- whatever address and port a NAT on the way gave it --
          * and the key, where its window has not seen the counter, copied
          * out. A number no key has: from a host whose keys are gone, where
          * the address is a host's, else from nobody known */
-        let found = {
-            let peers = self.peers.lock();
-            match peers.iter().find_map(|p| p.given.iter().flatten().find(|g| g.number == header.key).map(|g| (p, g))) {
-                Some((p, g)) => Ok((p.node, p.addr, p.port, g.window.fresh(header.counter).then_some(g.key))),
-                None => Err(peers.iter().any(|p| p.addr == from)),
-            }
-        };
+        match peers.iter().find_map(|p| p.given.iter().flatten().find(|g| g.number == header.key).map(|g| (p, g))) {
+            Some((p, g)) => Ok((p.node, p.addr, p.port, g.window.fresh(header.counter).then_some(g.key))),
+            None => Err(peers.iter().any(|p| p.addr == from)),
+        }
+    }
+
+    fn authenticate(&self, frame: &mut NetFrame, env: Envelope, found: Lookup) -> Option<Opened> {
+        let Envelope { from, from_port, payload_at, len, header } = env;
         let (node, addr, port, key) = match found {
             Err(false) => {
                 self.counts.unknown.fetch_add(1, Ordering::Relaxed);
                 dropped(from, from_port, Some(&header), TunnelWhy::Unknown);
-                return;
+                return None;
             }
             Err(true) => {
                 self.counts.no_key.fetch_add(1, Ordering::Relaxed);
                 dropped(from, from_port, Some(&header), TunnelWhy::NoKey);
-                return;
+                return None;
             }
             Ok((_, addr, port, None)) => {
                 self.counts.replayed.fetch_add(1, Ordering::Relaxed);
                 dropped(addr, port, Some(&header), TunnelWhy::Replayed);
-                return;
+                return None;
             }
             Ok((node, addr, port, Some(key))) => (node, addr, port, key),
         };
         /* Kept, and opened where it lies */
-        let mut kept = frame.retain();
-        let data = kept.data_mut();
-        let Some(datagram) = data.get_mut(payload_at..payload_at + len) else { return };
+        let data = frame.data_mut();
+        let Some(datagram) = data.get_mut(payload_at..payload_at + len) else { return None };
         let opened = {
             let _span = VnetIoSpan::new(VnetIoStage::Open, 0,
                 u32::try_from(datagram.len()).unwrap_or(u32::MAX), 1, 0, 0);
@@ -909,30 +938,43 @@ impl Tunnel {
         let Ok((header, packet)) = opened else {
             self.counts.forged.fetch_add(1, Ordering::Relaxed);
             dropped(addr, port, Some(&header), TunnelWhy::Forged);
-            return;
+            return None;
         };
-        if span.active() {
-            span.set_id(netwire::trace_id(packet));
-        }
-        /* The window moved -- once: another CPU may have opened it too */
-        let first = {
-            let mut peers = self.peers.lock();
-            match peers.iter_mut().find(|p| p.node == node)
-                .and_then(|p| p.given.iter_mut().flatten().find(|g| g.number == header.key))
-            {
-                Some(g) if g.window.fresh(header.counter) => {
-                    g.window.take(header.counter);
-                    true
-                }
-                _ => false,
+        let start = payload_at + HEADER;
+        Some(Opened { node, addr, port, header, packet: start..start + packet.len() })
+    }
+
+    /// Recheck under the peer lock in delivery order. The worker may
+    /// have authenticated a duplicate, or the peer may have left since.
+    fn admit(peers: &mut [Peer], node: u64, header: &Header) -> bool {
+        match peers.iter_mut().find(|p| p.node == node)
+            .and_then(|p| p.given.iter_mut().flatten().find(|g| g.number == header.key))
+        {
+            Some(g) if g.window.fresh(header.counter) => {
+                g.window.take(header.counter);
+                true
             }
-        };
-        if !first {
-            self.counts.replayed.fetch_add(1, Ordering::Relaxed);
-            dropped(addr, port, Some(&header), TunnelWhy::Replayed);
+            _ => false,
+        }
+    }
+
+    fn duplicate(&self, info: &Opened) {
+        self.counts.replayed.fetch_add(1, Ordering::Relaxed);
+        dropped(info.addr, info.port, Some(&info.header), TunnelWhy::Replayed);
+    }
+
+    fn deliver(&self, frame: &NetFrame, info: Opened, gro: Option<&mut crate::net::GroBatch>) {
+        if !Self::admit(&mut self.peers.lock(), info.node, &info.header) {
+            self.duplicate(&info);
             return;
         }
         self.counts.received.fetch_add(1, Ordering::Relaxed);
+        self.accepted(frame.data(), info, gro);
+    }
+
+    fn accepted(&self, data: &[u8], info: Opened, mut gro: Option<&mut crate::net::GroBatch>) {
+        let Opened { node, addr, port, header, packet } = info;
+        let packet = &data[packet];
         if header.kind != Kind::PortToPort {
             if let Some(g) = gro.as_deref_mut() {
                 self.switch.finish_tunnel_batch(g);
@@ -1266,6 +1308,8 @@ impl Tunnel {
     /// host told so, and the listener and the mailbox let go of.
     pub fn run(tunnel: Arc<Tunnel>) {
         tunnel.open_mailbox();
+        let mut crew = None;
+        let mut tried = false;
         let mut clock = Clock::default();
         while !kcore::task::stopping() {
             /* The mailbox is the task's alone: held as it waits */
@@ -1283,8 +1327,20 @@ impl Tunnel {
             }
             tunnel.drain_in();
             tunnel.tick(now, &mut clock);
+            let cpu = tunnel.rx_cpu.load(Ordering::Acquire);
+            if !tried && cpu != u32::MAX && kcore::cpu::count() >= 8 {
+                tried = true;
+                crew = pipeline::Crew::start(&tunnel, cpu);
+                if crew.is_none() {
+                    kcore::klog!(0, "hv: serving tunnel inline, no room for workers on the receive node");
+                }
+            }
         }
+        let pair = tunnel.pipeline.lock().take();
+        drop(crew);
         tunnel.close();
+        // Keep the pool alive until no listener can own a partial group.
+        drop(pair);
     }
 
     /// The mailbox the keys come in by, made and named: the task's first
@@ -1415,6 +1471,10 @@ impl Tunnel {
             let _ = writeln!(out, "  the world's packets carried to ports elsewhere {}; their packets into hv0 {}, past \
                                    their share {}", served_in, served_out, over);
         }
+        let pipeline = self.pipeline.lock().clone();
+        if let Some(p) = pipeline {
+            p.report(out);
+        }
         let c = &self.counts;
         let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let _ = writeln!(out, "  sent {}, received {}; not sent: no key {}, no room {}, no hop {}; not taken: unknown {}, \
@@ -1424,22 +1484,46 @@ impl Tunnel {
     }
 }
 
+struct Envelope {
+    from: u32,
+    from_port: u16,
+    payload_at: usize,
+    len: usize,
+    header: Header,
+}
+
+type Lookup = Result<(u64, u32, u16, Option<[u8; KEY]>), bool>;
+
+struct Opened {
+    node: u64,
+    addr: u32,
+    port: u16,
+    header: Header,
+    packet: core::ops::Range<usize>,
+}
+
 /// The tunnel's listener on the uplink, with coalescing room made once for
 /// each receive lane. A lane that could not get it uses the ordinary path.
 struct Receiver {
+    pending: RxOwned<Option<pipeline::Pending>>,
     tunnel: Arc<Tunnel>,
     gro: RxOwned<Option<crate::net::GroBatch>>,
 }
 
 impl Receiver {
     fn new(tunnel: Arc<Tunnel>) -> Receiver {
-        Receiver { tunnel, gro: RxOwned::from_fn(crate::net::GroBatch::new) }
+        Receiver { tunnel, pending: RxOwned::from_fn(|| None), gro: RxOwned::from_fn(crate::net::GroBatch::new) }
     }
 }
 
 impl UdpHandler for Receiver {
     fn on_frame(&self, frame: Lent<'_>, rx: &mut RxContext) {
         let tunnel = &self.tunnel;
+        let pipeline = tunnel.pipeline.lock().clone();
+        if let Some(p) = pipeline {
+            p.receive(self.pending.get(rx), frame);
+            return;
+        }
         match self.gro.get(rx).as_mut() {
             Some(gro) => tunnel.receive(frame, Some(gro)),
             None => tunnel.receive(frame, None),
@@ -1447,6 +1531,7 @@ impl UdpHandler for Receiver {
     }
 
     fn on_batch_end(&self, rx: &mut RxContext) {
+        pipeline::submit(self.pending.get(rx));
         if let Some(gro) = self.gro.get(rx).as_mut() {
             self.tunnel.switch.finish_tunnel_batch(gro);
         }
@@ -1461,15 +1546,15 @@ impl crate::net::Carrier for Tunnel {
     }
 
     fn tx_ready(&self) -> bool {
-        self.uplink_ready()
+        let pipeline = self.pipeline.lock().clone();
+        pipeline.is_none_or(|p| p.room()) && self.uplink_ready()
     }
 
     fn carry(&self, vni: u32, to: u32, packet: &[u8]) -> bool {
         self.send_packet(Kind::PortToPort, vni, to, packet) == Sent::Sent
     }
 
-    fn carry_tcp4(&self, vni: u32, to: u32, frame: &[u8], layout: hv::offload::Tcp4,
-                  judge: &mut dyn FnMut(&[u8]) -> bool) {
+    fn carry_tcp4(&self, vni: u32, to: u32, frame: &[u8], layout: hv::offload::Tcp4) {
         let Some(node) = self.elsewhere(vni, to) else { return };
         let Some(nic) = *self.nic.lock() else {
             self.counts.no_hop.fetch_add(1, Ordering::Relaxed);
@@ -1493,11 +1578,17 @@ impl crate::net::Carrier for Tunnel {
                 return;
             }
         };
+        let pipeline = self.pipeline.lock().clone();
+        if let Some(p) = pipeline {
+            if p.send(peer, self.generation.load(Ordering::Acquire), vni, frame, Some(layout), count) {
+                return;
+            }
+        }
         for index in 0..count {
             let packet = OutPacket::Tcp4 { frame, layout, index };
             let generation = self.generation.load(Ordering::Acquire);
             let stale = self.with_batch(|batch, _| {
-                self.send_to_gather(peer, index, Kind::PortToPort, vni, packet, judge, batch, generation);
+                self.send_to_gather(peer, index, Kind::PortToPort, vni, packet, batch, generation);
                 batch.take_stale(&self.counts)
             }).expect("a tunnel send batch is not reentered");
             if stale {

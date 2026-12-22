@@ -2657,20 +2657,28 @@ neither -- is handed whole frames, finished and cut on the way out of the
 switch, as before. The device tells the switch what its driver takes when
 it says so; a frame put in before a driver took other features is the
 device's to finish, and a send its driver no longer takes whole, to drop.
-A port keeps room for eight sends of 64 KiB beside its frames, taken when
-it is claimed.
+A port reserves space for eight sends of 64 KiB when claimed, or 64 on
+a cluster network to absorb bursts of completed batches. The switch
+allocates the buffers and their metadata when claiming the port. The
+buffers include room for the virtio header. For a whole TCP send the
+device exchanges its empty receive buffer for the filled one, avoiding a
+copy under the inbox lock. If the guest runs out of descriptors, the
+device can hold that buffer while the switch refills its slot.
+For a mergeable receive the driver sees the used index move once, after
+all buffers named by the first buffer have been filled and all their used
+entries written.
+This also holds for a driver polling concurrently with the device.
 
 Across hosts, a large send is still cut into the network's MTU on the wire.
 Each segment is built directly in its output `NetFrame` and sealed there,
-without a temporary segmentation buffer. On receive, one preallocated GRO
-buffer per lane joins valid, contiguous TCP segments of one flow within one
-NIC batch: same headers, consecutive sequence numbers and IP IDs, FIN or PSH
-ending the batch's coalescing, and every batch flushed at its end. A guest
-that takes sends whole gets the joined send, judged by its firewall once;
-everyone else, and a guest with no whole-send room, gets the original
-segments back, byte for byte, each judged as it was on the ordinary path. A
-joined send the firewall refuses is not cut and counted a second time.
-Nothing is allocated or held past the batch on the packet path.
+without a temporary segmentation buffer. On receive, preallocated GRO
+storage per job or inline receive lane joins valid, contiguous TCP segments
+of one flow within a batch. The headers must match and sequence numbers
+and IP IDs must be consecutive. FIN or PSH ends a run, and the end of the
+batch flushes the last run. For a guest that accepts a whole send and has
+space for it, the firewall judges the run once. Otherwise each original
+segment goes through the ordinary checks. A firewall refusal ends processing
+for the whole run. No allocation is needed in the packet path.
 
 `nooffload` on `hv boot` or `hv start` offers the device without any of
 them. On the EX44 two guests of two CPUs, one serving a file of 100 MB five
@@ -3335,11 +3343,32 @@ Ethernet | IPv4, DF | UDP 39241 -> 39241 | kind 1, network 3, key 4, counter 8 |
   each segment is then built directly in its output frame and sealed there.
   Frames go to the NIC in batches, one transmit lock and doorbell for a chunk
   rather than a segment, bounded by the room left after the stack's headroom.
-  Each CPU's batch has handles for even the most fragmented send. What a full
-  NIC has not taken stays there, in order; the guest's next descriptor is not
-  read or copied until the batch has drained, with a retry after 1 ms rather
-  than a spin or a dropped frame. A service packet with no guest to bring
-  that CPU back uses the old drop-on-full behavior rather than being held.
+  Once an authenticated packet identifies the receiving CPU, the tunnel
+  task tries to start workers on its NUMA node. A node with at least eight
+  online CPUs gets up to eight workers and one ordered consumer per direction.
+  The workers poll for up to 50 microseconds after each job and then
+  sleep until signalled or their wait times out. The node stays fixed for
+  the lifetime of the pool. Smaller nodes and a host short of resources
+  keep the inline path.
+- **Tunnel workers** take a copy of the complete outgoing buffer while the
+  guest still owns its descriptors. The VM's device lock can then be
+  released while workers segment and seal independent sends. There are 24
+  reusable transmit jobs and 80 receive jobs. A send of more than 64
+  segments uses the original per-CPU batch. When the queue is nearly full
+  the guest retries later.
+  The consumer keeps frames refused by the NIC and retries after 1 ms.
+  On receive the UDP listener retains groups of up to 32 frames. Workers
+  look up their peers together, authenticate each datagram in place and
+  prepare candidate TCP runs. They return the NIC frames to the pool while
+  retaining the original packets in the job's scratch buffer. The consumer
+  rechecks the replay window in submission order, including when a later
+  group finished first. Only a run whose members all passed can go to the
+  switch whole. Otherwise the accepted original segments take the usual
+  path. The UDP endpoints and wire format stay the same.
+  `hv tunnel` shows worker count, node, completed and submitted batches, and
+  `rx full` for datagrams discarded when no receive job was available.
+  A service packet with no guest to bring that CPU back is dropped when
+  the NIC cannot take it.
   `sent` and `no_room` count what the NIC
   actually took and refused on submission. An uplink changed in the middle
   flushes the old one's batch first, with what it cannot take dropped and

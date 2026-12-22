@@ -945,9 +945,12 @@ class Three:
     def boot(self, i):
         log = os.path.join(self.tmp, "serial-%s-%s-%d.log" % (self.phase, V3_HOSTS[i], len(self.logs)))
         self.logs.append(log)
-        self.procs[i] = subprocess.Popen(ipct.qemu("x86_64", self.accel, self.images[i], log, self.hub, i,
-                                                   self.args.iso), cwd=ROOT,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cmd = ipct.qemu("x86_64", self.accel, self.images[i], log, self.hub, i, self.args.iso)
+        # One host with enough CPUs for the tunnel workers, two on the
+        # inline path. Both directions use the same datagrams.
+        if self.args.workers and self.phase == "v3" and i == 0:
+            cmd[cmd.index("-smp") + 1] = "8"
+        self.procs[i] = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return log
 
     def kill(self, i):
@@ -1044,6 +1047,9 @@ def phase_v3(args, tmp):
             pt.check("%s's tunnel has a key to %s and the hop to each" % (V3_HOSTS[i], " and ".join(others)),
                      ipct.wait_for(lambda: keyed(sh[i], others), 90, 1), sh[i].run("hv tunnel"))
 
+        if args.workers:
+            need("a has tunnel workers", ipct.wait_for(lambda: "workers " in a.run("hv tunnel"), 30, 1))
+
         # -- across hosts, through the tunnel --
         pt.check("pa on a reaches pb on b", ipct.wait_for(lambda: answered(a, "pa", PB, 1, 3), 30, 1))
         run = ping(a, "pa", PB)
@@ -1057,6 +1063,11 @@ def phase_v3(args, tmp):
         run = ping(a, "pa", QC, secs=3)
         pt.check("pa does not reach qc on dev: the networks are apart across hosts too",
                  run is not None and run[1] == 0, run)
+        if args.workers:
+            text = a.run("hv tunnel")
+            batches = re.search(r"tx batches (\d+)/\d+, rx batches (\d+)/\d+, rx full (\d+)", text)
+            pt.check("a completed queued sends and receives without overrun",
+                     batches is not None and min(int(batches[i]) for i in (1, 2)) > 0 and batches[3] == "0", text)
         counts = tunnel_counts(a)
         pt.check("hv tunnel on a counts datagrams sent and taken, none forged",
                  counts is not None and counts[0] > 0 and counts[1] > 0 and counts[2] == 0, a.run("hv tunnel"))
@@ -1263,6 +1274,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--phase", choices=("v0a", "v0b", "v1b", "v2", "v3", "v4", "all"), default="all")
     ap.add_argument("--arch", choices=("aarch64", "x86_64"), default="aarch64", help="V1b's")
+    ap.add_argument("--workers", action="store_true", help="V3: eight CPUs on a to exercise tunnel workers")
     ap.add_argument("--tcg", action="store_true", help="TCG even where KVM is")
     ap.add_argument("--deadline", type=int, default=900, help="seconds for /etc/rc to run to its end")
     ap.add_argument("--iso", default=os.path.join(ROOT, "nos-test.iso"),

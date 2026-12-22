@@ -48,9 +48,25 @@ pub mod random {
     }
 }
 
+pub mod numa {
+    pub fn cpu_node(_: u32) -> usize { 0 }
+    pub fn node_cpus(_: usize) -> crate::cpu::CpuSet { crate::cpu::online_mask() }
+}
+
 /// A kernel task as the tunnel's body reaches it: never run here -- the
 /// target drives its steps itself -- so asked to stop at once.
 pub mod task {
+    // The model drives one CPU and owns the order of every packet.
+    pub struct TaskHandle;
+    impl TaskHandle {
+        pub fn request_stop(&self) {}
+    }
+    pub fn spawn_on_with<C: Send + 'static>(
+        _: &str, _: crate::cpu::CpuSet, _: C, _: fn(C),
+    ) -> Option<TaskHandle> {
+        panic!("one simulated CPU cannot start a tunnel pool")
+    }
+
     pub fn stopping() -> bool {
         true
     }
