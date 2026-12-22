@@ -249,6 +249,7 @@ pub struct Net {
     backend: Box<dyn Backend>,
     mac: [u8; 6],
     segs: Vec<Seg>,
+    single: Vec<(u16, Seg)>,
     /// A send, header included: a frame, or up to 64 KiB of TCP.
     tx_buf: Vec<u8>,
     /// The header and the frame behind it -- or a send carried whole --
@@ -300,6 +301,8 @@ impl Net {
         }
         let mut segs = Vec::new();
         segs.try_reserve_exact(usize::from(QUEUE_SIZE)).map_err(|_| Error::NoMemory)?;
+        let mut single = Vec::new();
+        single.try_reserve_exact(usize::from(MAX_MERGE)).map_err(|_| Error::NoMemory)?;
         let mut tx_buf = Vec::new();
         tx_buf.try_reserve_exact(HDR_MRG + offload::MAX_SEND).map_err(|_| Error::NoMemory)?;
         tx_buf.resize(HDR_MRG + offload::MAX_SEND, 0);
@@ -311,6 +314,7 @@ impl Net {
             backend,
             mac,
             segs,
+            single,
             tx_buf,
             rx_buf,
             held: None,
@@ -899,22 +903,36 @@ impl Net {
         -> core::result::Result<Taken, Broken>
     {
         let q = self.transport.live(queue).ok_or(Broken::Index)?;
-        let chains = match q.room_ahead(mem, total as u64, MAX_MERGE, segs)? {
-            Room::Enough(n) => n,
+        let (chains, taken) = match q.room_ahead(mem, total as u64, MAX_MERGE, segs, &mut self.single)? {
+            Room::Taken(n) => (n, true),
+            Room::Enough(n) => (n, false),
             Room::Wait => return Ok(Taken::Wait),
             Room::Never => return Ok(Taken::Dropped),
         };
         self.rx_buf[start + HDR..start + HDR_MRG].copy_from_slice(&chains.to_le_bytes());
+        let mut used = [(0u16, 0u32); MAX_MERGE as usize];
+        let entries = &mut used[..usize::from(chains)];
         let mut done = 0usize;
-        for _ in 0..chains {
-            let q = self.transport.live(queue).ok_or(Broken::Index)?;
-            /* The chains looked at a moment ago: a driver that took them
-             * back meanwhile, from another CPU, has a frame cut short. */
-            let Some(head) = q.pop(mem, segs)? else { break };
-            let written = write_chain(mem, segs, &self.rx_buf[start + done..start + total]);
+        for (i, slot) in entries.iter_mut().enumerate() {
+            let (head, buffers) = if taken {
+                let (head, seg) = &self.single[i];
+                (*head, core::slice::from_ref(seg))
+            } else {
+                // If the driver changed its chains after room_ahead, never
+                // publish a prefix whose header promises more.
+                let head = q.pop(mem, segs)?.ok_or(Broken::Index)?;
+                (head, segs.as_slice())
+            };
+            let written = write_chain(mem, buffers, &self.rx_buf[start + done..start + total]);
             done += written;
-            self.transport.live(queue).ok_or(Broken::Index)?.push(mem, head, written as u32)?;
+            *slot = (head, written as u32);
         }
+        if done != total {
+            for (_, len) in entries.iter_mut() {
+                *len = 0;
+            }
+        }
+        q.push_batch(mem, entries)?;
         Ok(if done == total { Taken::In } else { Taken::Dropped })
     }
 

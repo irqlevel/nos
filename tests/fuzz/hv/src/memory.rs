@@ -107,6 +107,9 @@ struct Shared {
     pages: Mutex<Pages>,
     racer: Mutex<Option<Racer>>,
     late: Mutex<Option<LatePost>>,
+    // The driver's view of every used index store, including any
+    // intermediate value overwritten before its next poll.
+    used: Mutex<Vec<(u64, std::collections::VecDeque<u16>)>>,
 }
 
 /// The real one's `hvarch::x86::svm::Nested`: what an entry names its
@@ -204,7 +207,8 @@ impl GuestMemory {
             log: crate::dirty::Log::new(),
             table: Mutex::new(Protected::default()),
             id: AtomicU64::new(1),
-            shared: Arc::new(Shared { pages: Mutex::new(Pages::default()), racer: Mutex::new(None), late: Mutex::new(None) }),
+            shared: Arc::new(Shared { pages: Mutex::new(Pages::default()), racer: Mutex::new(None),
+                                      late: Mutex::new(None), used: Mutex::new(Vec::new()) }),
             absent: Mutex::new(Vec::new()),
             devices: Mutex::new(Vec::new()),
             msix: Mutex::new(Vec::new()),
@@ -333,11 +337,21 @@ impl Mapping {
     }
 
     pub fn store_u16(&self, offset: usize, value: u16) -> bool {
-        self.store::<u16>(offset, value)
+        let stored = self.store::<u16>(offset, value);
+        if stored {
+            self.shared.note_used(self.base + offset as u64, value);
+        }
+        stored
     }
 }
 
 impl Shared {
+    fn note_used(&self, gpa: u64, value: u16) {
+        if let Some((_, stores)) = self.used.lock().unwrap().iter_mut().find(|(at, _)| *at == gpa) {
+            stores.push_back(value);
+        }
+    }
+
     fn read(&self, gpa: u64, buf: &mut [u8]) {
         self.read_unraced(gpa, buf);
         self.race_after_read(gpa, buf.len());
@@ -612,7 +626,17 @@ impl GuestMemory {
         if gpa % 2 != 0 {
             return Err(Error::BadAddress);
         }
-        self.write(gpa, &value.to_le_bytes())
+        self.write(gpa, &value.to_le_bytes())?;
+        self.shared.note_used(gpa, value);
+        Ok(())
+    }
+
+    pub fn watch_used(&self, words: impl Iterator<Item = u64>) {
+        *self.shared.used.lock().unwrap() = words.map(|addr| (addr, Default::default())).collect();
+    }
+
+    pub fn next_used_store(&self, gpa: u64) -> Option<u16> {
+        self.shared.used.lock().unwrap().iter_mut().find(|(at, _)| *at == gpa)?.1.pop_front()
     }
 
     /// The real one's movable mapping, over the model's nested RAM ranges.

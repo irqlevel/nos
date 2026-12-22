@@ -147,10 +147,12 @@ impl Seg {
     }
 }
 
-/// What the driver has made available for a frame (`Queue::room_ahead`):
-/// enough, in so many chains; not yet; or not in as many as it may take.
+/// What the driver has made available for a mergeable receive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Room {
+    /// All chains were single writable buffers, already taken into scratch.
+    Taken(u16),
+    /// Space is available. The caller must pop the individual chains.
     Enough(u16),
     Wait,
     Never,
@@ -323,20 +325,33 @@ impl Queue {
         Ok(waiting)
     }
 
-    /// Whether the chains made available, from the next one on and `most`
-    /// of them at most, have writable buffers enough for `need` bytes, with
-    /// nothing taken: for a frame spread over as many as it needs (mergeable
-    /// receive buffers), which goes in whole, waits for more, or -- `most`
-    /// of them falling short -- never goes. `most` bounds the walk too, which
-    /// a guest's chains of no room would otherwise make the whole ring's at
-    /// every look. `segs` is scratch.
-    pub fn room_ahead(&mut self, mem: &GuestMemory, need: u64, most: u16, segs: &mut Vec<Seg>) -> Result<Room, Broken> {
+    /// Look ahead at most `most` chains. Save single writable buffers as
+    /// we go, so the common case can use the checked descriptors without
+    /// reading the guest ring twice. Only consume those chains if we have
+    /// the entire packet's worth. For arbitrary scatter lists the bounded
+    /// second walk remains necessary.
+    pub fn room_ahead(&mut self, mem: &GuestMemory, need: u64, most: u16, segs: &mut Vec<Seg>,
+                      single: &mut Vec<(u16, Seg)>) -> Result<Room, Broken> {
+        single.clear();
         let waiting = self.waiting(mem)?;
         let mut room = 0u64;
         for k in 0..waiting.min(most) {
-            self.chain(mem, self.next_avail.wrapping_add(k), segs)?;
-            room += segs.iter().filter(|s| s.write).map(|s| u64::from(s.len)).sum::<u64>();
+            let head = self.chain(mem, self.next_avail.wrapping_add(k), segs)?;
+            if let [s] = segs.as_slice() {
+                if s.write {
+                    room += u64::from(s.len);
+                    if single.len() == usize::from(k) && single.len() < single.capacity() {
+                        single.push((head, *s));
+                    }
+                }
+            } else {
+                room += segs.iter().filter(|s| s.write).map(|s| u64::from(s.len)).sum::<u64>();
+            }
             if room >= need {
+                if single.len() == usize::from(k + 1) {
+                    self.next_avail = self.next_avail.wrapping_add(k + 1);
+                    return Ok(Room::Taken(k + 1));
+                }
                 return Ok(Room::Enough(k + 1));
             }
         }
@@ -437,15 +452,28 @@ impl Queue {
     /// store of the whole word, with release order, after the element, which
     /// the driver reads on another CPU while it runs.
     pub fn push(&mut self, mem: &GuestMemory, head: u16, len: u32) -> Result<(), Broken> {
+        self.push_batch(mem, &[(head, len)])
+    }
+
+    /// The driver can be polling the ring on another CPU. For a mergeable
+    /// receive, the first buffer names the number of used entries it must
+    /// consume immediately. Publish all of them with one release store.
+    pub(super) fn push_batch(&mut self, mem: &GuestMemory, completed: &[(u16, u32)]) -> Result<(), Broken> {
+        if completed.len() > usize::from(self.size) {
+            return Err(Broken::Overrun);
+        }
         let used = self.used_at();
-        let elem = used + 4 + USED_ELEM_SIZE * usize::from(self.next_used % self.size);
-        let next = self.next_used.wrapping_add(1);
         let rings = self.rings(mem);
-        rings.put_u32(elem, u32::from(head))?;
-        rings.put_u32(elem + 4, len)?;
-        let published = rings.put_word(used + 2, next);
+        let mut next = self.next_used;
+        for &(head, len) in completed {
+            let elem = used + 4 + USED_ELEM_SIZE * usize::from(next % self.size);
+            rings.put_u32(elem, u32::from(head))?;
+            rings.put_u32(elem + 4, len)?;
+            next = next.wrapping_add(1);
+        }
+        rings.put_word(used + 2, next)?;
         self.next_used = next;
-        published
+        Ok(())
     }
 
     /// Whether the driver wants an interrupt for what was given back since

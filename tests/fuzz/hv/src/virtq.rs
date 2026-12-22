@@ -919,6 +919,9 @@ impl NetWorld {
         }
         let n = self.rings.len() / 2;
         self.rings = (0..2 * n).map(|q| Ring::new(ring_pfn(q) * PAGE, ring_bufs(q), self.event)).collect();
+        if self.merged {
+            self.mem.watch_used(self.rings.iter().step_by(2).map(|ring| ring.used() + 2));
+        }
         self.ctrl = self.ctrl_q.map(|q| (q, Ring::new(ring_pfn(q) * PAGE, ring_bufs(q), self.event)));
         self.active = 1;
         self.napi_rx = vec![false; n];
@@ -1267,6 +1270,10 @@ impl NetWorld {
                     invariant!(self.rings[q].get_buf(&self.mem).is_some(),
                                "a frame's header says {} buffers, fewer were used", n);
                 }
+                let published = self.mem.next_used_store(self.rings[q].used() + 2);
+                invariant!(published == Some(self.rings[q].last_used),
+                           "a polling driver saw used index {:?} before the last of {} buffers at {}",
+                           published, n, self.rings[q].last_used);
             }
             got += 1;
             self.received += 1;
