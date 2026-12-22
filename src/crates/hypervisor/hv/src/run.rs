@@ -1411,7 +1411,7 @@ impl LinuxGuest {
     pub fn new_hyperv_on(machine: &Machine, mem_bytes: u64, huge: bool, cpus: u32, doorbells: Arc<Doorbells>,
                          node: Option<usize>) -> Result<(Self, Vec<GuestCpu>)>
     {
-        let (mut guest, cpus) = Self::build(machine, mem_bytes, huge, cpus, doorbells, true, true, linux::HOLE_RAM_END,
+        let (mut guest, mut cpus) = Self::build(machine, mem_bytes, huge, cpus, doorbells, true, true, linux::HOLE_RAM_END,
                                             node, HostBridge::CloudHv)?;
         let hz = time::cycle_counter_hz().ok_or(Error::NotImplemented)?;
         let epoch = time::cycle_counter().wrapping_add(guest.tsc_offset());
@@ -1419,6 +1419,9 @@ impl LinuxGuest {
         guest.memory.prepare_overlay(OverlaySlot::Hypercall, interface.code())?;
         guest.memory.prepare_overlay(OverlaySlot::ReferenceTsc, interface.reference_page())?;
         guest.hyperv = Some(interface);
+        for cpu in &mut cpus {
+            cpu.hyperv.enable_synic();
+        }
         Ok((guest, cpus))
     }
 

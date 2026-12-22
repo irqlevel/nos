@@ -991,8 +991,13 @@ fn lapic_target(r: &mut Input) {
                            "Hyper-V EOI did not end an edge interrupt");
                 invariant!(matches!(a.hyperv_write(MSR_APIC_EOI, 1 << 32, now), Some(Err(_))),
                            "Hyper-V EOI accepted reserved bits");
-                let remote = u64::from((id + 1) & 0xFF) << 56 | 0x40;
-                invariant!(a.fixed_hyperv_ipi(remote, id).is_some_and(|ipi| ipi.vector == 0x40),
+                let target = id + 1;
+                let dest = u64::from(target) << if x2apic { 32 } else { 56 };
+                let init = a.hyperv_write(MSR_APIC_ICR, dest | 0x4500, now);
+                invariant!(matches!(init, Some(Ok(Wrote::Ipi(ipi))) if matches!(ipi.destination,
+                           lapic::Destination::Physical(to) if to == target)), "Hyper-V INIT went to the wrong CPU");
+                invariant!(a.fixed_hyperv_ipi(dest | 0x40, id).is_some_and(|ipi| ipi.vector == 0x40
+                           && matches!(ipi.destination, lapic::Destination::Physical(to) if to == target)),
                            "Hyper-V remote fixed IPI not accepted by the fast path");
                 invariant!(a.hyperv_read(0x4000_0074).is_none() && a.hyperv_write(0x4000_0074, 0, now).is_none(),
                            "an unknown Hyper-V MSR claimed by the APIC");

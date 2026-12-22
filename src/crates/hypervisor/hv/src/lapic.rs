@@ -1045,7 +1045,7 @@ impl Lapic {
         let result = match msr {
             crate::hyperv::MSR_APIC_EOI if value >> 32 == 0 => self.write_register(REG_EOI, value as u32, now, true),
             crate::hyperv::MSR_APIC_ICR => {
-                self.write_icr(value, true).map(|ipi| ipi.map_or(Wrote::Done, Wrote::Ipi))
+                self.write_icr(value, !self.x2apic()).map(|ipi| ipi.map_or(Wrote::Done, Wrote::Ipi))
             }
             crate::hyperv::MSR_APIC_TPR if value >> 8 == 0 => self.write_register(REG_TPR, value as u32, now, false),
             crate::hyperv::MSR_APIC_EOI | crate::hyperv::MSR_APIC_TPR => Err(Refused),
@@ -1134,15 +1134,16 @@ impl Lapic {
         self.fixed_ipi_mode(value, me, false)
     }
 
-    /// Hyper-V's synthetic ICR, in xAPIC format in either APIC mode, for the
+    /// Hyper-V's synthetic ICR, in the sender's current APIC mode, for the
     /// same remote fixed-IPI fast path as [`fixed_ipi`](Self::fixed_ipi).
     pub fn fixed_hyperv_ipi(&mut self, value: u64, me: u32) -> Option<Ipi> {
         self.fixed_ipi_mode(value, me, true)
     }
 
     fn fixed_ipi_mode(&mut self, value: u64, me: u32, hyperv: bool) -> Option<Ipi> {
+        let xapic = hyperv && !self.x2apic();
         if if hyperv { !self.enabled() } else { !self.x2apic() }
-            || !hyperv && value & ICR_RESERVED != 0
+            || !xapic && value & ICR_RESERVED != 0
             || (value & ICR_VECTOR) < 16
         {
             return None;
@@ -1153,7 +1154,7 @@ impl Lapic {
         /* Of a write past the checks above, `write_icr` does nothing but
          * keep it in the ICR: put back, nothing of it is left. */
         let before = self.icr;
-        let ipi = self.write_icr(value, hyperv).ok().flatten()?;
+        let ipi = self.write_icr(value, xapic).ok().flatten()?;
         if ipi.reaches(me, self.addressing(), me) {
             self.icr = before;
             return None;

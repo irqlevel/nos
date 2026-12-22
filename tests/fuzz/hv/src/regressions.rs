@@ -127,6 +127,10 @@ fn synic() {
         let mem = GuestMemory::with_size(0x10000);
         let mut apic = Lapic::new(0, true, false);
         let mut vp = Vp::default();
+        assert_eq!(vp.read(MSR_SCONTROL), Some(0));
+        vp.enable_synic();
+        assert_eq!(vp.read(MSR_SCONTROL), Some(1));
+        assert_eq!(vp.write(MSR_SCONTROL, 0, 0, &mem), Some(true));
         let message = || {
             let mut word = [0; 4];
             mem.read(SLOT, &mut word).unwrap();
@@ -151,6 +155,7 @@ fn synic() {
     }
 }
 
+/// Check SynIC on entry to CloudHv, before any guest write to SCONTROL.
 /// Program a direct one-shot for 1 ms after the reference clock's epoch
 /// and halt with no other timer. The 10 ms idle cap must not decide the wake.
 fn halted_timer() {
@@ -166,10 +171,18 @@ fn halted_timer() {
             v.take_event();
             self.0 += 1;
             let (msr, value) = match self.0 {
-                1 => (0x80F, 0x1FF),
-                2 => (MSR_STIMER0_CONFIG, 1 | (0x32 << 4) | (1 << 12)),
-                3 => (MSR_STIMER0_CONFIG + 1, 10_000),
-                4 => {
+                1 => {
+                    v.regs_mut().rcx = u64::from(MSR_SCONTROL);
+                    v.save_mut().rax = 0;
+                    return Some(vm::Next::Exit(Exit::Msr { write: false }));
+                }
+                2 => {
+                    assert_eq!((v.regs().rdx, v.save().rax), (0, 1));
+                    (0x80F, 0x1FF)
+                }
+                3 => (MSR_STIMER0_CONFIG, 1 | (0x32 << 4) | (1 << 12)),
+                4 => (MSR_STIMER0_CONFIG + 1, 10_000),
+                5 => {
                     v.save_mut().rflags |= 1 << 9;
                     return Some(vm::Next::Exit(Exit::Hlt));
                 }

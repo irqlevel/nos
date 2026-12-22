@@ -115,6 +115,13 @@ impl Default for Vp {
 }
 
 impl Vp {
+    /// State handed to CloudHv at boot. Windows programs its first
+    /// message timer before it writes SCONTROL. Leave the SINTs masked
+    /// until the guest configures them. A later guest disable still holds.
+    pub fn enable_synic(&mut self) {
+        self.scontrol = 1;
+    }
+
     fn valid(config: u64) -> bool {
         config & STIMER_ENABLE == 0 || config & STIMER_DIRECT == 0 || (config & STIMER_VECTOR) >> 4 >= 16
     }

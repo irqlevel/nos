@@ -701,8 +701,10 @@ const MSRS: &[(u32, Of, Kind)] = &[
     (0x3A, Of::Intel, Kind::ReadOnly(1)),                // FEATURE_CONTROL: locked, no VMX/SGX
     (0x1A0, Of::Intel, Kind::MiscEnable),
     (0x10A, Of::Every, Kind::ArchCapabilities),
+    (0xC001_0010, Of::Amd, Kind::ReadOnly(0)),          // SYSCFG
     (0xC001_0015, Of::Amd, Kind::Fixed(1 << 24)),        // HWCR: TscFreqSel
     (0xC001_001F, Of::Amd, Kind::Fixed(1 << 46)),        // NB_CFG: CF8's extended configuration
+    (0xC001_0114, Of::Amd, Kind::ReadOnly(0x18)),        // VM_CR: SVM disabled and locked
     (0xC001_1029, Of::Amd, Kind::Fixed(1 << 1)),         // DE_CFG: LFENCE serializing
     (0xC000_0103, Of::Rdtscp, Kind::TscAux),
     (0x48, Of::SpecCtrl, Kind::SpecCtrl),
@@ -1020,6 +1022,10 @@ pub fn policy_target(r: &mut Input) {
     for &(msr, _, _) in MSRS {
         check_rdmsr(&save, &own, msr);
     }
+    /* A guest cannot unlock VM_CR or even write back its value. */
+    check_wrmsr(&mut save, &mut own, 0xC001_0114, 0);
+    check_wrmsr(&mut save, &mut own, 0xC001_0114, 0x18);
+    check_wrmsr(&mut save, &mut own, 0xC001_0010, 0);
     /* Variable bases and masks have no address bits below bit 12. */
     check_wrmsr(&mut save, &mut own, 0x200, 1 << 8);
     check_wrmsr(&mut save, &mut own, 0x201, 1);

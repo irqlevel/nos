@@ -502,6 +502,10 @@ pub mod x86 {
     pub mod svm {
         pub use crate::cpu::vmcb;
 
+        pub const MSR_VM_CR: u32 = 0xC001_0114;
+        pub const VM_CR_LOCK: u64 = 1 << 3;
+        pub const VM_CR_SVMDIS: u64 = 1 << 4;
+
         #[repr(C)]
         #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
         pub struct GuestRegs {

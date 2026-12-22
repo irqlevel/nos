@@ -1620,8 +1620,11 @@ here:
   without asking: Intel's platform ID and MISC_ENABLE, its fast strings as
   the host has them; ARCH_CAPABILITIES where leaf 7 offers it, read-only;
   AMD's HWCR, DE_CFG and NB_CFG, with the bits a Linux
-  on AMD checks set as the hardware has them. Every other MSR is a #GP,
-  read or written -- what a guest's `rdmsr_safe` probes are ready for, and
+  on AMD checks set as the hardware has them. Windows Server 2025 reads
+  AMD's VM_CR early in boot even when CPUID hides SVM. On AMD hosts it
+  reads as 0x18 (SVMDIS and LOCK) and SYSCFG as zero, both read-only.
+  Every other MSR is a #GP, read or written -- what a guest's
+  `rdmsr_safe` probes are ready for, and
   a line in the VM's report. One a guest's user can reach is refused on
   purpose: DEBUGCTL, whose BTF `ptrace`'s block-step sets -- Linux says so
   once ("unchecked MSR access error") and steps by instruction instead,
@@ -5418,8 +5421,10 @@ recommends remote TLB flushes and synthetic cluster IPIs. Without APICv it
 also recommends the APIC MSRs and VP-assist EOI. With APICv those are not
 recommended and AutoEOI is deprecated, the same contract as QEMU's `hv-avic`.
 If a guest configures AutoEOI anyway, APICv is disabled for as long as that
-configuration needs host injection. Hyper-V starts with x2APIC enabled; the
-MADT describes the processors and their NMI with ACPI's 16-byte type-9 and
+configuration needs host injection. The synthetic ICR uses the sender's
+APIC mode for both INIT and fixed IPIs. The destination occupies bits
+63:32 in x2APIC mode and 63:56 in xAPIC mode. Hyper-V starts with x2APIC
+enabled. The MADT describes the processors and their NMI with ACPI's 16-byte type-9 and
 12-byte type-10 entries respectively.
 
 `HvFlushVirtualAddressSpace` (0x0002), `HvFlushVirtualAddressList` (0x0003)
@@ -5441,12 +5446,21 @@ TSC value and scale/offset, and the TSC and local APIC frequencies. Each vCPU
 has SynIC SCONTROL/SVERSION, SIEFP/SIMP, EOM, SIRBP and SINT0-15, plus four
 synthetic timers. A timer can request a direct local-APIC vector or a
 40-byte `HVMSG_TIMER_EXPIRED` message (type `0x80000010`, 24-byte payload)
-on its SINT. Message delivery waits for SCONTROL to enable SynIC. A masked
-or polled SINT receives the message once without an interrupt. Direct
+on its SINT. CloudHv starts with SynIC enabled on each Hyper-V VP and all
+SINTs masked. Windows Server 2025 sets up its first message timer on SINT3
+before writing SCONTROL. If the guest clears SCONTROL, message delivery
+waits until it enables SynIC again. A masked or polled SINT receives
+the message once without an interrupt. Direct
 timers work independently of SynIC. Both modes contribute to the host
 `Kick` deadline while running and to the wake-up time of a halted vCPU.
 The `hyperv` and `policy` fuzz targets cover this contract, and the Windows
 boot exercises its reference clock and message-mode timer.
+
+On both EPYC hosts, Windows Server 2025 (build 26100) reaches SAC with
+two vCPUs and 4096 MiB. The console's `id` command reports the Windows
+build and the VM's UUID, and `i` reports the address leased to its port.
+Check both after a boot. A guest stuck during early initialization also
+appears as `running` in `hv list`.
 
 Windows Server 2022 Standard Core then reaches `SAC>` on the EX44 in about
 1.65 seconds; its CMD channel accepts a login, viostor runs the system disk,

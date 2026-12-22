@@ -46,7 +46,7 @@
 
 use hvarch::x86::{self, cpu, fp, spec};
 use hvarch::x86::svm::vmcb::Save;
-use hvarch::x86::svm::GuestRegs;
+use hvarch::x86::svm::{GuestRegs, MSR_VM_CR, VM_CR_LOCK, VM_CR_SVMDIS};
 
 use crate::place::Shape;
 
@@ -1299,6 +1299,7 @@ const MISC_ENABLE_PEBS_UNAVAILABLE: u64 = 1 << 12;
 /// and NB_CFG's extended configuration through CF8, which Linux turns on for
 /// family 10h and later, with no fallback for a fault: on, and no function
 /// here has a register for it to reach (`devices::pci`).
+const MSR_AMD_SYSCFG: u32 = 0xC001_0010;
 const MSR_AMD_HWCR: u32 = 0xC001_0015;
 const HWCR_TSC_FREQ_SEL: u64 = 1 << 24;
 const MSR_AMD_NB_CFG: u32 = 0xC001_001F;
@@ -1355,6 +1356,11 @@ fn constant(msr: u32) -> Option<Constant> {
         MSR_MISC_ENABLE if vendor == Vendor::Intel => Constant::Fixed(
             if cpu::fast_strings() { MISC_ENABLE_FAST_STRING } else { 0 }
                 | MISC_ENABLE_BTS_UNAVAILABLE | MISC_ENABLE_PEBS_UNAVAILABLE),
+        /* Windows Server 2025 reads VM_CR even with SVM absent from
+         * CPUID. The guest has no nested SVM and cannot enable it. */
+        MSR_VM_CR if vendor == Vendor::Amd => Constant::ReadOnly(VM_CR_LOCK | VM_CR_SVMDIS),
+        /* No AMD memory encryption or extended MTRR controls in this machine. */
+        MSR_AMD_SYSCFG if vendor == Vendor::Amd => Constant::ReadOnly(0),
         MSR_AMD_HWCR if vendor == Vendor::Amd => Constant::Fixed(HWCR_TSC_FREQ_SEL),
         MSR_AMD_NB_CFG if vendor == Vendor::Amd => Constant::Fixed(NB_CFG_CF8_EXT_CFG),
         MSR_AMD_DE_CFG if vendor == Vendor::Amd => Constant::Fixed(DE_CFG_LFENCE_SERIALIZE),
