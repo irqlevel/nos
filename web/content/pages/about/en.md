@@ -1,11 +1,12 @@
 ---
 title: "What is nos"
 description: "A hypervisor that runs on bare metal, on a kernel of its own in Rust and C++20. What it is made of, what it can do, where it runs and how it is tested."
+updated: 2026-12-22
 ---
 
 nos is a hypervisor that you install straight onto a server. Under it is a kernel of its own, written in Rust, C++20 and a little assembly, with no libc, no STL and no C++ exceptions or RTTI. It has its own scheduler and memory manager, network stack, storage and filesystems, and it runs virtual machines on Intel VT-x and AMD-V. Several servers with nos can work as a cluster. VM disks are kept as copies on different servers, VMs on different servers can share one network, and a running VM can move from one server to another.
 
-nos runs on x86-64 and arm64. On x86-64 it boots through GRUB from BIOS or UEFI. arm64 runs in QEMU, and virtual machines run on x86-64 only, for now. Examples of machines we have tested range from a Dell laptop to a dual-socket AMD EPYC server.
+nos runs on x86-64 and arm64. On x86-64 it boots through GRUB from BIOS or UEFI. arm64 runs in QEMU, and virtual machines run on x86-64 only, for now. Examples of machines we have tested range from a Dell laptop to a pair of dual-socket AMD EPYC servers.
 
 ## The goal: safety
 
@@ -53,7 +54,7 @@ The details are in [Rust in the kernel](/docs/rust) and [Project layout](/docs/p
 The full list is in [Features](/docs/features). In short:
 
 - Two architectures behind one HAL. x86-64 boots from an ISO or a disk, under BIOS or UEFI. arm64 runs on QEMU `virt` with a GICv3 interrupt controller, whose ITS delivers PCIe MSIs.
-- On x86-64 nos supports up to 256 logical CPUs. We tested all 256 on a server with two EPYC 7713 processors. Each CPU has its own run queue, with an EEVDF scheduler, preemption and load balancing. On a NUMA server the kernel keeps a task's memory, the pages it zeroes and a guest's memory on the node of the CPUs that use them.
+- On x86-64 nos supports up to 256 logical CPUs. We brought up all 256 on each of two Yandex Y4N hosts. Each CPU has its own run queue, with an EEVDF scheduler, preemption and load balancing. On a NUMA server the kernel keeps a task's memory, the pages it zeroes and a guest's memory on the node of the CPUs that use them.
 - The kernel uses four-level paging and supports up to [2 TiB of host RAM](/docs/paging). The kernel image is W^X, and nothing mapped at run time is executable.
 - Storage: an asynchronous block layer over NVMe, SATA (AHCI with NCQ, and IDE mode), virtio-blk and virtio-scsi, with MBR and GPT partitions, and a VFS with read-write ext4 and ext2, ramfs and procfs. The root filesystem can be chosen by device, label or UUID.
 - Networking: ARP, IPv4, ICMP, UDP, TCP with SACK, DHCP, DNS, NAT, and an HTTPS client (TLS 1.3 and 1.2 through rustls, with certificates checked against the Mozilla roots). Drivers for virtio-net, Realtek RTL8168 and RTL8125, Intel 82576, I210, I350 and 82574L, and Mellanox ConnectX-3 and ConnectX-6 Lx.
@@ -77,7 +78,7 @@ The full list is in [Features](/docs/features). In short:
 | Supermicro X11SSD-F | A Xeon E3-1230 v6 (Kaby Lake), UEFI, SATA behind the chipset's AHCI, Intel I350, a network with no DHCP | The `ahci` driver with NCQ, and the I350 in `igb` |
 | MSI PRO B760M-P (Hertz) | A Core i3-14100 (Raptor Lake), UEFI, a Realtek RTL8168H, an NVIDIA RTX A2000, no BMC | GPU passthrough: VT-d with interrupt remapping, and the card in a guest running NVIDIA's own driver. The first real chip `r8168` ran on |
 | Supermicro X10DRi (Newton) | Two Xeon E5-2670 v3 (Haswell-EP), 48 CPUs, 256 GiB in two NUMA nodes | NUMA: memory by node, and a guest's memory on its CPUs' node |
-| Yandex Y4N | Two AMD EPYC 7713 processors, 256 logical CPUs, 512 GiB of RAM, ConnectX-6 Lx | [CPU numbering, x2APIC and 23.64 Gbit/s over TCP](/blog/epyc-256-cpus-25-gigabit) |
+| Two Yandex Y4N servers | Each has two AMD EPYC 7713 processors, 128 cores, 256 threads, 512 GiB of RAM and a ConnectX-6 Lx | [23.64 Gbit/s over TCP and 112 Linux VMs per host](/blog/epyc-256-cpus-25-gigabit). [Windows Server 2025 on AMD-V](/docs/real-hardware#linux-and-windows-server-on-both-hosts) |
 
 The two Hetzner servers have neither a serial port nor IPMI. So on the AX41, the network driver we were bringing up was also the only channel the kernel had for saying anything. Its I210 latched 10 Mb/s in the MAC while the PHY ran at 1000, and the card received nothing, even though the link, the receiver, the queue and the descriptors all looked healthy ([the hunt](/blog/i210-ten-megabits)). [Real hardware](/docs/real-hardware) describes each machine in detail.
 

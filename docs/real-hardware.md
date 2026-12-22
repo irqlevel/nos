@@ -629,9 +629,21 @@ its descriptors filled, but no interrupt came.
 
 ## Yandex Y4N with two EPYC 7713 processors
 
-The Y4MB-GA1-MZB2-EX0 board has 512 GiB of RAM, two NUMA nodes, two
-Intel NVMe disks, an ASPEED BMC and a two-port ConnectX-6 Lx. Ubuntu's
-GRUB boots nos once from the second disk, keeping both EFI partitions.
+The two Yandex Y4N servers have the same configuration. The figures
+below are **per host**.
+
+| Component | Configuration |
+| --- | --- |
+| Processors | Two AMD EPYC 7713, each with 64 cores and two threads per core |
+| CPU topology | 128 physical cores, 256 logical CPUs, AMD-V with nested paging |
+| Memory | 512 GiB across two NUMA nodes, 256 GiB per socket |
+| Board and management | Y4MB-GA1-MZB2-EX0, UEFI, ASPEED BMC |
+| Storage | Two Intel SSDPF2KX076T1 NVMe drives, each exposing 6.4 TB to nos |
+| Network | Dual-port Mellanox ConnectX-6 Lx, one public port and one private 25 Gbit/s link to the other host |
+
+### Booting all 256 logical CPUs
+
+Ubuntu's GRUB boots nos once from the second disk, keeping both EFI partitions.
 Use `serial=com2` for the same UART that GRUB and Linux use (115200 8N1)
 and `trace=vga` to see the log over the BMC's video console.
 
@@ -684,3 +696,42 @@ from 18 to 477 per 384 GiB. A separate 512 GiB transfer with views took
 185.983 s at 23.65 Gbit/s. Neither test interface reported TCP timeouts
 or hardware discards. See the [run log and follow-up experiments](https://github.com/irqlevel/nos/blob/master/plans/mlx5.md)
 for the optional settings, measurement windows and ACK timings.
+
+### Linux and Windows Server on both hosts
+
+Each VM gets the two hardware threads of one physical core and 4 GiB
+of memory on the same socket. We used `hv cores own` and split the VMs
+evenly between `node=0` and `node=1`. Both hosts booted with these
+parameters for the VM tests.
+
+```
+hugepages=456G hugekeep=48G
+```
+
+**Linux.** We started 112 Alpine guests per host, 224 across the pair.
+Each socket supplied 224 GiB to 56 guests. The 456 GiB pool leaves
+room for the uneven split between nodes. With all guests running,
+`numa` showed the following on each host.
+
+| NUMA node | Pool (MiB) | Guest memory (MiB) | Free (MiB) | Cores left for the host |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 231,520 | 229,376 | 2,144 | 8 |
+| 1 | 235,424 | 229,376 | 6,048 | 8 |
+
+At a common start time each guest ran two checksum workers over
+256 MiB each, read back 8 MiB tagged with its own port number from
+its virtio disk, and pinged the host. All 448 checksums matched.
+Every guest returned its own data and received a ping reply.
+
+**Windows Server 2025.** We used the same CPU and memory placement
+in a separate run. Each VM booted a prepared UEFI image from its own
+64 GiB sparse disk on local ext4. The qcow2 conversion initially wrote
+14,963 MiB per disk. CloudHv and the [Hyper-V interface](hypervisor.md#hyper-v-for-a-firmware-guest)
+brought Windows to its Special Administration Console (SAC) on both hosts.
+
+A VM can appear as `running` in `hv list` while Windows is stuck in
+early boot. We asked SAC for `id` and `i` in each guest and checked
+the product and build (Windows Server, 26100), the computer GUID
+against the VM's UUID, and the DHCP address against its switch port.
+We also checked the disk's read, write and error counters through
+`mgmt call vm disk_io`.

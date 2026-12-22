@@ -51,8 +51,8 @@ export const docsManifest: Record<string, DocInfo> = {
         group: "start",
         title: { en: "Real hardware", ru: "Реальное железо" },
         description: {
-            en: "The machines nos runs on: a Dell laptop and six servers, two of them with two sockets, and what was different about each.",
-            ru: "Машины, на которых работает nos: ноутбук Dell и шесть серверов, два из них двухсокетные, и чем каждая отличалась.",
+            en: "From a Dell laptop to two AMD EPYC servers running 256 logical CPUs each. Boot notes, 25 Gbit/s networking and Linux and Windows Server guests.",
+            ru: "От ноутбука Dell до двух серверов AMD EPYC по 256 логических процессоров. Загрузка nos, сеть 25 Гбит/с и ВМ с Linux и Windows Server.",
         },
     },
     debug: {
