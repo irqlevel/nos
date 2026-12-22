@@ -72,7 +72,7 @@ struct Expected
     bool ubsan_warn = false;
     bool ubsan_set = false;
     /* hugepages=: a share in percent, or bytes -- the last one said */
-    ulong huge_percent = 0, huge_bytes = 0;
+    ulong huge_percent = 0, huge_bytes = 0, huge_keep = 0;
     /* tracepoints=: the list, as said last, cut to what the field holds */
     std::string tracepoints;
     std::string kept;
@@ -313,14 +313,21 @@ void take(Expected& e, const std::string& token)
         if (number(value, n) && n > 0 && n <= 1024)
             e.tail_kb = n;
     }
-    else if (key == "hugepages")
+    else if (key == "hugepages" || key == "hugekeep")
     {
         /* A number and what it is: % of RAM, G or M of it; at most 100%,
            2048 GiB, and a value shorter than 16 */
         if (value.size() < 2 || value.size() >= 16 || !number(value.substr(0, value.size() - 1), n) || n == 0)
             return;
         const char unit = value.back();
-        if (unit == '%' && n <= 100)
+        if (key == "hugekeep")
+        {
+            if ((unit == 'G' || unit == 'g') && n <= 2048)
+                e.huge_keep = n << 30;
+            if ((unit == 'M' || unit == 'm') && n <= 2048 * 1024)
+                e.huge_keep = n << 20;
+        }
+        else if (unit == '%' && n <= 100)
         {
             e.huge_percent = n;
             e.huge_bytes = 0;
@@ -443,7 +450,7 @@ Expected read(const std::string& line)
 
 const char* const WORDS[] = {"trace", "panic", "its", "usb", "rc", "hwrng", "hwp", "ucode", "idle", "wxprobe", "smp",
                              "maxcpus", "serial", "x2apic", "console", "dhcp", "udpshell", "netconsole", "rxpoll", "ubsan", "netframes", "netnode", "mlx5", "mlx5rss", "mlx5tx", "mlx5rx",
-                             "nctail", "loglevel", "root", "fstest", "disklog", "dns", "hugepages", "tracepoints",
+                             "nctail", "loglevel", "root", "fstest", "disklog", "dns", "hugepages", "hugekeep", "tracepoints",
                              "zerofree", "memsites", "guestpci", "splitlock", "ip", "gw"};
 
 const char* const HUGE_VALUES[] = {"50%", "100%", "101%", "0%", "1%", "32G", "512G", "513G", "2048G", "2049G", "2097152M", "2097153M", "0G", "512M", "524288M",
@@ -481,7 +488,7 @@ std::string value(fuzz::Input& in, const std::string& key)
             ip = in.pick(BAD_IPS);
         return ip + (in.chance(16) ? "" : ":") + std::to_string(in.below(70000));
     }
-    if (key == "hugepages")
+    if (key == "hugepages" || key == "hugekeep")
     {
         if (in.chance(128))
             return in.pick(HUGE_VALUES);
@@ -664,6 +671,10 @@ void run(fuzz::Input& in)
         /* Keep the remainder when splitting the total into hundredths. */
         const ulong want = e.huge_percent != 0 ?
             (total / 100) * e.huge_percent + (total % 100) * e.huge_percent / 100 : e.huge_bytes;
+        INVARIANT(p.get_huge_keep_bytes() == e.huge_keep, "hugekeep= kept %lu bytes, expected %lu",
+            p.get_huge_keep_bytes(), e.huge_keep);
+        if (e.huge_keep)
+            fuzz::reached("hugekeep= a size");
         INVARIANT(p.get_huge_pool_bytes(total) == want, "hugepages= asks %lu bytes of %lu, not %lu",
             p.get_huge_pool_bytes(total), total, want);
         if (want != 0)

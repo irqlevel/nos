@@ -390,7 +390,7 @@ public:
        memory than the machine had free took the last page, and the next
        allocation anywhere that may not fail -- a plain `new`, a Rust Box --
        panicked the host under every other guest. kernel_frame_alloc keeps
-       it free; reserve_huge_pool keeps twice it, the kernel's own boot being
+       it free; reserve_huge_pool normally keeps twice it, the kernel's own boot being
        still to come out of what it leaves. */
     static const ulong KERNEL_RESERVE_MIN_BYTES = 64 * consts::MB;
     static const ulong KERNEL_RESERVE_FRACTION = 16;
@@ -412,8 +412,8 @@ public:
        reserve_huge_pool: once, at boot, with the bytes hugepages= asks for.
        Takes whole free blocks, the highest first -- low memory is what the
        kernel and a device that addresses 32 bits want -- as many as that is,
-       and never so many that fewer than twice get_kernel_reserve_pages pages
-       are left free. How many blocks it took. reserve_huge_pool_keeping is the
+       leaving huge_pool_keep_pages free. Returns the number of blocks
+       taken. reserve_huge_pool_keeping is the
        same with the pages to leave free said: what the page table fuzzer's
        machine of a few MiB calls it with.
 
@@ -434,7 +434,8 @@ public:
        how many of them are free. */
     static const ulong HUGE_FRAME_PAGES = 512;
     static const ulong HUGE_FRAME_SIZE = HUGE_FRAME_PAGES * consts::PAGE_SIZE;
-    ulong reserve_huge_pool(ulong bytes);
+    static ulong huge_pool_keep_pages(ulong reserve_pages, ulong keep_bytes);
+    ulong reserve_huge_pool(ulong bytes, ulong keep_bytes);
     ulong reserve_huge_pool_keeping(ulong bytes, ulong keep_pages);
     ulong alloc_huge_frame();
     void free_huge_frame(ulong phy_addr);

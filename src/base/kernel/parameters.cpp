@@ -63,6 +63,7 @@ Parameters::Parameters()
     , mlx5_rx_(~0UL)
     , huge_pool_percent_(0)
     , huge_pool_bytes_(0)
+    , huge_keep_bytes_(0)
     , zero_free_md_(ZeroFreeOn)
     , heap_check_(false)
     , mem_sites_(false)
@@ -337,9 +338,14 @@ ulong Parameters::get_huge_pool_bytes(ulong total_bytes)
     return huge_pool_bytes_;
 }
 
-/* "50%", "32G", "512M": a share of RAM or a size, into huge_pool_percent_ or
-   huge_pool_bytes_. False, and neither set, for anything else. */
-bool Parameters::parse_huge_pool(const char* value)
+ulong Parameters::get_huge_keep_bytes()
+{
+    return huge_keep_bytes_;
+}
+
+/* Only hugepages= accepts a share. A malformed repeat keeps the last
+   valid value of the parameter. */
+static bool parse_huge_size(const char* value, ulong& bytes, ulong* percent)
 {
     const size_t len = stdlib::str_len(value);
     if (len < 2 || len >= HUGE_POOL_VALUE_MAX)
@@ -354,24 +360,26 @@ bool Parameters::parse_huge_pool(const char* value)
     switch (value[len - 1])
     {
     case '%':
-        if (n > HUGE_POOL_PERCENT_MAX)
+        if (!percent || n > HUGE_POOL_PERCENT_MAX)
             return false;
-        huge_pool_percent_ = n;
-        huge_pool_bytes_ = 0;
+        *percent = n;
+        bytes = 0;
         return true;
     case 'G':
     case 'g':
         if (n > HUGE_POOL_MAX_GIB)
             return false;
-        huge_pool_bytes_ = n * consts::GB;
-        huge_pool_percent_ = 0;
+        bytes = n * consts::GB;
+        if (percent)
+            *percent = 0;
         return true;
     case 'M':
     case 'm':
         if (n > HUGE_POOL_MAX_GIB * consts::GB / consts::MB)
             return false;
-        huge_pool_bytes_ = n * consts::MB;
-        huge_pool_percent_ = 0;
+        bytes = n * consts::MB;
+        if (percent)
+            *percent = 0;
         return true;
     default:
         return false;
@@ -832,8 +840,13 @@ bool Parameters::parse_parameter(const char *cmdline, size_t start, size_t end)
     }
     else if (stdlib::str_cmp(key, "hugepages") == 0)
     {
-        if (!parse_huge_pool(value))
+        if (!parse_huge_size(value, huge_pool_bytes_, &huge_pool_percent_))
             klog(0, "Invalid hugepages %s: a share of RAM (50%%) or a size (32G, 512M)", value);
+    }
+    else if (stdlib::str_cmp(key, "hugekeep") == 0)
+    {
+        if (!parse_huge_size(value, huge_keep_bytes_, nullptr))
+            klog(0, "Invalid hugekeep %s: a size (48G, 512M)", value);
     }
     else if (stdlib::str_cmp(key, "nctail") == 0)
     {

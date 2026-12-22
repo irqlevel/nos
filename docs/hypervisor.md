@@ -748,10 +748,13 @@ guest's memory is frames taken a page at a time, as it always was, each a
 4 KiB entry of the nested table. With one, the kernel reserves the huge
 pool at boot -- 2 MiB blocks, physically contiguous and aligned, taken off
 the free list right after it is built, before anything has fragmented it,
-the highest first, and never so many that less than twice the kernel's
-reserve is left (`PageTable::reserve_huge_pool`, [Kernel
-parameters](kernel-parameters.md#memory)) -- and every guest's memory is
-the pool's: a block every 2 MiB (`kcore::frame::HugeFrame`, a `Run` of
+the highest first. By default it leaves twice the kernel's reserve free.
+On a 512 GiB host, `hugepages=456G hugekeep=48G` can leave room for 112
+guests of 4 GiB each and 8 GiB of spare blocks. Check `numa` after boot
+to confirm each node has at least 224 GiB in its pool for 56 local guests
+(`PageTable::reserve_huge_pool`, [Kernel parameters](kernel-parameters.md#memory)).
+
+With a pool, every guest takes one block per 2 MiB (`kcore::frame::HugeFrame`, a `Run` of
 them), zeroed ahead or when it is handed out, and mapped with one entry of the level
 above the last -- PS in AMD's nested table, bit 7 in Intel's EPT, where the
 CPU says its walk takes them (`IA32_VMX_EPT_VPID_CAP` bit 16;

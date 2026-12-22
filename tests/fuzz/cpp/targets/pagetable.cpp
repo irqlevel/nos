@@ -1307,6 +1307,16 @@ void map_mmio(fuzz::Input& in)
    highest first, leaving keep pages free. */
 void reserve_pool(fuzz::Input& in)
 {
+    /* Check real host sizes without allocating a host-sized model. */
+    constexpr ulong gib = 1UL << 30;
+    constexpr ulong gib_pages = gib / PAGE_BYTES;
+    const auto kept = PageTable::huge_pool_keep_pages;
+    INVARIANT(kept(32 * gib_pages, 0) == 64 * gib_pages, "default reserve on 512 GiB");
+    INVARIANT(kept(32 * gib_pages, 48 * gib) == 48 * gib_pages, "explicit reserve on 512 GiB");
+    INVARIANT(kept(32 * gib_pages, gib) == 48 * gib_pages, "undersized hugekeep on 512 GiB");
+    INVARIANT(kept(32 * gib_pages, 80 * gib) == 80 * gib_pages, "increased reserve on 512 GiB");
+    INVARIANT(kept(gib_pages / 16, gib / 1024) == gib_pages / 8, "small host minimum");
+
     const ulong keep = in.below(machine.pages);
     const ulong want = in.chance(8) ? in.value32() : in.below(4) + in.chance(192);
     const ulong before = tested_pt().free_pages_count_;

@@ -1415,9 +1415,22 @@ bool PageTable::huge_block_free(ulong block)
     return true;
 }
 
-ulong PageTable::reserve_huge_pool(ulong bytes)
+ulong PageTable::huge_pool_keep_pages(ulong reserve_pages, ulong keep_bytes)
 {
-    return reserve_huge_pool_keeping(bytes, 2 * get_kernel_reserve_pages());
+    if (!keep_bytes)
+        return 2 * reserve_pages;
+
+    /* Boot still has to allocate its own pages. Even with hugekeep=,
+       leave the runtime reserve plus at least half as much for boot,
+       and preserve the original minimum on small machines. */
+    const ulong floor = stdlib::max(2 * (KERNEL_RESERVE_MIN_BYTES / consts::PAGE_SIZE),
+        reserve_pages + (reserve_pages + 1) / 2);
+    return stdlib::max(floor, keep_bytes / consts::PAGE_SIZE);
+}
+
+ulong PageTable::reserve_huge_pool(ulong bytes, ulong keep_bytes)
+{
+    return reserve_huge_pool_keeping(bytes, huge_pool_keep_pages(get_kernel_reserve_pages(), keep_bytes));
 }
 
 ulong PageTable::reserve_huge_pool_keeping(ulong bytes, ulong keep_pages)

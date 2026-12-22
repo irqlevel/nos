@@ -165,6 +165,8 @@ public:
        What is asked past what the machine can spare is cut down to it, and
        the boot says so. The bytes for a machine of total_bytes of RAM. */
     ulong get_huge_pool_bytes(ulong total_bytes);
+    /* hugekeep=NG | NM. Zero leaves boot's default reserve in force. */
+    ulong get_huge_keep_bytes();
 
     /* zerofree=on|off|verify -- the zeroing of free pages
        (mm/page_zeroer.h): on, the default, tasks of the lowest priority
@@ -314,6 +316,7 @@ private:
     /* hugepages=: a share of RAM in percent, or bytes -- one of the two. */
     ulong huge_pool_percent_;
     ulong huge_pool_bytes_;
+    ulong huge_keep_bytes_;
     ZeroFreeMode zero_free_md_;
     bool heap_check_;
     bool mem_sites_;
@@ -327,7 +330,6 @@ private:
     bool parsed_;
 
     static bool parse_uuid(const char* text, u8* out);
-    bool parse_huge_pool(const char* value);
     bool parse_guest_pci(const char* value);
 };
 }

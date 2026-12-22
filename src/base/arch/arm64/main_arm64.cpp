@@ -688,7 +688,9 @@ extern "C" void main_arm64(void* dtb)
 
     /* The huge pool (hugepages=), now: the free list will never again be as
        whole as it is before the kernel's own allocations begin. */
-    pt.reserve_huge_pool(Parameters::get_instance().get_huge_pool_bytes(pt.get_total_pages_count() * consts::PAGE_SIZE));
+    auto& pool_params = Parameters::get_instance();
+    pt.reserve_huge_pool(pool_params.get_huge_pool_bytes(pt.get_total_pages_count() * consts::PAGE_SIZE),
+        pool_params.get_huge_keep_bytes());
     /* And mapped, for the copies into and out of guests' memory (PageTable::map_huge_pool_window) */
     pt.map_huge_pool_window();
     /* zerofree=verify (as in kernel/main.cpp) */

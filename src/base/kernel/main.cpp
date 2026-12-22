@@ -1314,8 +1314,9 @@ __attribute__((noinline)) void main2(grub::MultiBootInfoHeader *mb_info)
     {
         auto& pages = mm::PageTable::get_instance();
         pages.spread_free_pages();
-        pages.reserve_huge_pool(
-            Parameters::get_instance().get_huge_pool_bytes(pages.get_total_pages_count() * consts::PAGE_SIZE));
+        auto& params = Parameters::get_instance();
+        pages.reserve_huge_pool(params.get_huge_pool_bytes(pages.get_total_pages_count() * consts::PAGE_SIZE),
+            params.get_huge_keep_bytes());
         pages.map_huge_pool_window();
     }
 
