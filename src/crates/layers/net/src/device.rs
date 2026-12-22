@@ -1216,9 +1216,9 @@ impl Device {
         while let Some(frame) = batch.pop() {
             seen += 1;
             seen_bytes += frame.len();
-            // Only look ahead through consecutive local TCP packets. NAT
-            // can consume a packet or forward it, so it always goes through
-            // ordinary dispatch. Never hold a TCP lock across a callback.
+            // Test every candidate, including lookahead. Both sides of
+            // NAT need ordinary dispatch even for a local destination.
+            // Never hold a TCP lock across a callback.
             if limit > 1 && !batch.is_empty() && self.local_tcp(frame.bytes()) {
                 let (count, extra) = if interval == 0 {
                     self.tcp_batch::<{ crate::tcp::RX_GROUP }>(frame, &mut batch, 0, rx.lane)
@@ -1274,7 +1274,7 @@ impl Device {
     fn local_tcp(&self, data: &[u8]) -> bool {
         data.len() >= ETH_HDR_LEN + IP_HDR_LEN && eth::ether_type(data) == ETH_TYPE_IP
             && ip::protocol(&data[ETH_HDR_LEN..]) == IP_PROTO_TCP
-            && !crate::nat::active() && self.for_this_machine(data)
+            && !crate::nat::active_on(self) && self.for_this_machine(data)
     }
 
     fn dispatch_one(

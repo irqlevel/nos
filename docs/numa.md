@@ -198,6 +198,14 @@ Use `batch=on` and `local=on` separately to restore the defaults.
 
 ### TCP receive coalescing
 
+The two interfaces participating in NAT use ordinary per-packet dispatch.
+A packet addressed to the host can still be a reply that NAT must forward
+to a guest. Unrelated interfaces can group local TCP data and ACKs as
+usual. For example, when guests use `hv0` and an uplink on `eth0`, a
+private transfer between hosts on `eth1` can still use GRO. The receive
+path reads the two device slots together for each candidate packet, so
+a change of uplink takes effect on existing connections as well.
+
 `net gro <nic>` shows one interface's cumulative GRO counters. The
 default is `pair` on auto-tuned mlx5 and `off` elsewhere. With `tcpstat batch=on`, the device can hand up to
 64 adjacent frames to TCP. The maximum combined payload of each run

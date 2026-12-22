@@ -828,6 +828,13 @@ after all of it the connection table has to be back where it started,
 because a leak of one slot per connection is invisible until the
 sixty-fourth.
 
+The `tcp_stream` host test keeps one connection on eth0 open while
+the simulated NAT pair changes. It checks all four bursts byte for byte
+and requires the GRO run count to grow with NAT on two other interfaces
+and with NAT disabled. It must stay unchanged when eth0 is the inner
+or outer interface. The `nat` target of `hv-fuzz.py` checks membership
+against the two devices that actually forward the frames.
+
 The `tcp_stream` host test also checks the cumulative ACK sequence,
 receive-window exhaustion and reopening, stream and ring wraps,
 changed peer windows, checksum rejection, reordering and FIN during

@@ -40,13 +40,52 @@ pattern. Rates use the receiver's first start through its last completion.
 | A to B | 8.80 | 8.94 |
 | B to A | 8.95 | 8.84 |
 
-There is a separate issue to investigate with guests running. The virtual
-switch enables NAT from hv0 to eth0. `Device::local_tcp` checks the global
-`nat::active()` before grouping packets, even on eth1. Both hosts reported
-`gro=2` and `ack_batch=1` but zero GRO and ACK batching runs. Check whether
-interfaces outside the NAT pair can safely retain grouping, including
-during a change of NAT ownership. Repeat the comparison with the same
-guests. The 23.6 Gbit/s runs below used a different configuration.
+## TCP grouping with the guest switch active, 2026-12-22
+
+The virtual switch enabled NAT from hv0 to eth0. At `ab123c42`,
+`Device::local_tcp` consulted a global NAT flag, which also ruled out
+grouping on eth1. Both hosts reported `gro=2` and `ack_batch=1` on
+eth1, but their `gro_runs` and `ack_groups` stayed at zero. `ack_runs`
+is a separate counter for fast retirement, which was off throughout.
+
+The fix publishes the two NAT device slots together. Local traffic on a
+third interface stays eligible for TCP grouping. During the rolling
+update we kept 112 guests running on each host for both directions of
+the test, with only host A updated. Each transfer used four connections
+carrying 2 GiB apiece on eth1.
+
+| Direction | Receiver GRO runs | Sender ACK groups | Gbit/s |
+|---|---:|---:|---:|
+| A to B | 0 | 236,853 | 8.83 |
+| B to A | 294,354 | 0 | 23.59 |
+
+When A received the data, GRO covered 8,586,213,800 of 8,589,934,592
+bytes. With only the sender updated, ACK grouping alone left the rate
+near the starting point.
+
+With both hosts updated, all 224 guests still running, and NAT active in
+both directions between hv0 and eth0, we repeated the private eth1 test.
+The two earlier adaptive runs used the same guest count, four connections,
+8 GiB per connection and the same defaults (`gro=2`, `ack_batch=1`,
+`ack_fast=0`, `cpu=auto`, RSS by tuple). No tuning between tests.
+
+| Direction | Before, Gbit/s | After, Gbit/s |
+|---|---:|---:|
+| A to B | 8.937 | 23.645, 23.630 |
+| B to A | 8.844 | 23.646, 23.645 |
+
+The mean rose from 8.89 to 23.64 Gbit/s. GRO covered 99.954% of 128 GiB.
+All four transfers passed receiver verification and sender confirmation,
+with no new checksum failures, RX rejections, hardware errors or discards.
+Separate 256 MiB transfers checked the offset-dependent pattern each way.
+These are host TCP measurements. Guests were idle.
+
+We also sent ICMP through NAT from one guest per server to the other
+host's public interface. One first packet encountered an empty gateway
+ARP entry (`no next hop` increased by one). With the gateway resolved,
+all six probes in each direction got replies and created NAT mappings.
+The 23.6 Gbit/s measurements from 21 December below used a different
+configuration.
 
 ## Where to look next
 

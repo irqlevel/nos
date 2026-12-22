@@ -2669,6 +2669,7 @@ pub fn nat_target(r: &mut Input) {
         network::arp_learn(gw, GW_MAC);
     }
     let nat = crate::abi::nat().expect("NAT");
+    invariant!(!nat::active_on(&HV0) && !nat::active_on(&ETH0), "NAT pair survived reset");
     let on = nat.enable(&HV0, None);
     let Ok(outer) = on else {
         NO_NAT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2677,6 +2678,8 @@ pub fn nat_target(r: &mut Input) {
     };
     invariant!(core::ptr::eq(outer, &ETH0), "NAT out through {:?}", core::str::from_utf8(outer.name()));
     invariant!(matches!(nat.enable(&HV0, None), Err(nat::NatError::Busy)), "NAT on twice");
+    invariant!(nat::active_on(&HV0) && nat::active_on(&ETH0), "NAT lost a device");
+    invariant!(!nat::active_on(&crate::device::SPARE), "unrelated NIC excluded from TCP batching");
     let mut m = NatModel::default();
     /* Now and then the host lets the guests through to a kept network, as
      * a test machine does its own -- by the shell command a person types. */

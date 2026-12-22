@@ -68,7 +68,7 @@
 
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 use kcore::cmd::Output;
 use kcore::consts::NS_PER_SEC;
@@ -524,9 +524,6 @@ pub struct Nat {
     allowed: SpinLock<Allowed>,
 }
 
-/* The two devices while NAT is on, for the receive path's one look at every
- * packet -- `Device::handle`s, 0 while it is off. Stored under the lock, with
- * the table they go with. */
 // Shared by both rule tables and never reset by disable().
 static NEXT_RULE: AtomicU64 = AtomicU64::new(1);
 
@@ -535,8 +532,32 @@ fn next_rule() -> Result<u64, MapError> {
         .map_err(|_| MapError::Full)
 }
 
-static INNER: AtomicUsize = AtomicUsize::new(0);
-static OUTER: AtomicUsize = AtomicUsize::new(0);
+// Publish the two stable device slots together under the NAT lock. A
+// receive pass racing a change of uplink must never combine the inner
+// slot of one pair with the outer of another. Zero means off, since the
+// two slots must differ. Handles across the module ABI stay unchanged.
+const _: () = assert!(crate::device::MAX_DEVICES <= 256);
+static PAIR: AtomicU16 = AtomicU16::new(0);
+
+enum Side {
+    Inner { outer: usize },
+    Outer,
+}
+
+#[inline]
+fn side(dev: &Device) -> Option<Side> {
+    let pair = PAIR.load(Ordering::Acquire);
+    if pair == 0 { return None; }
+    let [inner, outer] = pair.to_ne_bytes();
+    let slot = dev.slot();
+    if slot == usize::from(inner) {
+        Some(Side::Inner { outer: usize::from(outer) })
+    } else if slot == usize::from(outer) {
+        Some(Side::Outer)
+    } else {
+        None
+    }
+}
 
 /// What NAT has done since the kernel started.
 pub struct Counters {
@@ -745,8 +766,8 @@ impl Nat {
                         insides_n: 0 });
         ONES.store(0, Ordering::Release);
         INSIDES.store(0, Ordering::Release);
-        OUTER.store(outer.handle(), Ordering::Release);
-        INNER.store(inner.handle(), Ordering::Release);
+        let pair = u16::from_ne_bytes([inner.slot() as u8, outer.slot() as u8]);
+        PAIR.store(pair, Ordering::Release);
         drop(on);
         klog!(0, "nat: on, {} out through {} ({})", name(inner), name(outer), Ipv4(outer.ip()));
         /* Where the guests' first packets go -- the gateway, and the DNS
@@ -772,8 +793,7 @@ impl Nat {
             let mut on = self.on.lock();
             match on.as_ref() {
                 Some(o) if core::ptr::eq(o.inner, inner) => {
-                    INNER.store(0, Ordering::Release);
-                    OUTER.store(0, Ordering::Release);
+                    PAIR.store(0, Ordering::Release);
                     ONES.store(0, Ordering::Release);
                     INSIDES.store(0, Ordering::Release);
                     on.take()
@@ -976,7 +996,7 @@ const MIN_MTU: u16 = 68;
 /// public address mapped one to one there. The receive path's question, so
 /// cheap where nothing is mapped.
 pub(crate) fn answers_for(dev: &Device, addr: u32) -> bool {
-    if ONES.load(Ordering::Acquire) == 0 || dev.handle() != OUTER.load(Ordering::Acquire) {
+    if ONES.load(Ordering::Acquire) == 0 || !matches!(side(dev), Some(Side::Outer)) {
         return false;
     }
     crate::abi::nat().is_some_and(|nat| nat.one_for(addr).is_some())
@@ -1051,8 +1071,8 @@ impl core::fmt::Display for Net {
 }
 
 #[inline]
-pub(crate) fn active() -> bool {
-    INNER.load(Ordering::Acquire) != 0
+pub(crate) fn active_on(dev: &Device) -> bool {
+    side(dev).is_some()
 }
 
 /// What the receive path of `dev` asks of every IPv4 frame before the
@@ -1060,17 +1080,10 @@ pub(crate) fn active() -> bool {
 /// for good -- and the stack is not to look at it.
 #[inline]
 pub fn intercept(dev: &'static Device, frame: &[u8]) -> bool {
-    let inner = INNER.load(Ordering::Acquire);
-    if inner == 0 {
-        return false;
-    }
-    let handle = dev.handle();
-    if handle == inner {
-        outbound(dev, frame)
-    } else if handle == OUTER.load(Ordering::Acquire) {
-        inbound(dev, frame)
-    } else {
-        false
+    match side(dev) {
+        Some(Side::Inner { outer }) => DEVICES.at(outer).is_some_and(|uplink| outbound(dev, uplink, frame)),
+        Some(Side::Outer) => inbound(dev, frame),
+        None => false,
     }
 }
 
@@ -1126,9 +1139,8 @@ fn routable(outer: &Device, dst: u32) -> bool {
 /// which would answer it as if it were the host it is for. False for what is
 /// the stack's own -- whatever is not from a guest, or is for the guests'
 /// subnet or for this machine.
-fn outbound(inner: &'static Device, frame: &[u8]) -> bool {
+fn outbound(inner: &'static Device, outer: &'static Device, frame: &[u8]) -> bool {
     let Some(p) = parse(frame) else { return false };
-    let Some(outer) = DEVICES.by_handle(OUTER.load(Ordering::Acquire)) else { return false };
     let Some(nat) = crate::abi::nat() else { return false };
     /* One to one first, and the networks behind the inner device: what a
      * guest on one is answered from is its gateway there. */

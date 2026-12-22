@@ -67,6 +67,9 @@ pub mod device {
         pub fn handle(&self) -> usize {
             self as *const Device as usize
         }
+        pub fn slot(&self) -> usize {
+            DEVICES.devices.iter().position(|&dev| core::ptr::eq(dev, self)).unwrap()
+        }
         pub fn as_nic(&'static self) -> crate::nic::Nic {
             crate::nic::Nic { dev: self }
         }
@@ -93,13 +96,18 @@ pub mod device {
     pub static ETH0: Device = Device::new(b"eth0");
     pub static SPARE: Device = Device::new(b"eth1");
 
+    pub const MAX_DEVICES: usize = 3;
     pub struct DeviceTable {
-        devices: [&'static Device; 3],
+        devices: [&'static Device; MAX_DEVICES],
     }
 
     pub static DEVICES: DeviceTable = DeviceTable { devices: [&HV0, &ETH0, &SPARE] };
 
     impl DeviceTable {
+        pub fn at(&'static self, index: usize) -> Option<&'static Device> {
+            self.devices.get(index).copied()
+        }
+
         /// As the stack's: the first device with an address and a gateway,
         /// `not` aside.
         pub fn uplink(&'static self, not: &Device) -> Option<&'static Device> {

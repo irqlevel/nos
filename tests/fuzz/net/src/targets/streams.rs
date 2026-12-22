@@ -190,7 +190,71 @@ pub fn stream(_: &mut Input) {
     cumulative_acks(&mut w, dev);
     saved_groups(&mut w, dev);
     send_lanes(&mut w, dev);
+    nat_grouping(&mut w, dev);
     super::audit();
+}
+
+// Keep a TCP connection open while the device is outside NAT, then
+// the uplink, then the inside device, then independent again. All
+// four bursts must arrive intact. Only the independent ones may group.
+fn nat_grouping(w: &mut World<Client>, dev: net::Nic) {
+    use crate::machine::cmd;
+    let uplink = net::register("eth1", [2,0,0,0,1,1], &nic::DRIVERS[1], (), ()).unwrap();
+    let guests = net::register("hv0", [2,0,0,0,2,1], &nic::DRIVERS[2], (), ()).unwrap();
+    uplink.set_ip(0xc000_0202);
+    uplink.set_mask(MASK);
+    uplink.set_gw(0xc000_0201);
+    guests.set_ip(0xc0a8_0101);
+    guests.set_mask(MASK);
+    let hv0 = kcore::net::Nic::find("hv0").unwrap();
+    let eth0 = kcore::net::Nic::find("eth0").unwrap();
+    let runs = || -> usize {
+        cmd::run("net gro eth0").split_whitespace().find_map(|s| s.strip_prefix("gro_runs=")).unwrap().parse().unwrap()
+    };
+    cmd::run("net gro eth0 pair");
+    let port = 31994;
+    let mut seq = 101;
+    let listener = TCP.listen_with(&dev, PORT, 1, net::tcp::Buffers::Bulk).unwrap();
+    let ack = syn(w, port, seq);
+    receive(w, port, seq, ack, ACK, &[]);
+    let conn = TCP.accept(listener, 1).unwrap();
+    w.pump();
+
+    for step in 0..4 {
+        dev.set_gw(if step == 0 { 0 } else { GW_IP });
+        let nat = match step {
+            0 | 1 => Some(hv0.nat().unwrap()),
+            2 => Some(eth0.nat().unwrap()),
+            _ => None,
+        };
+        if let Some(pair) = &nat {
+            assert_eq!(pair.outer().ip(), if step == 1 { ETH0_IP } else { uplink.ip() });
+        }
+        let before = runs();
+        for i in 0..8 {
+            let bytes = frames::tcp(IP, ETH0_IP, port, PORT, seq, ack, ACK | seg::PSH, 65535, &[],
+                                    &[step * 8 + i; 512], Sum::Right);
+            w.net.inject(frames::ipv4(ETH0_MAC, MAC, &Ip::new(IP, ETH0_IP, IP_PROTO_TCP), &bytes));
+            seq += 512;
+        }
+        w.pump();
+        assert_eq!(runs() > before, step == 0 || step == 3, "GRO at NAT step {step}");
+        let mut bytes = [0; 4096];
+        let mut used = 0;
+        while used < bytes.len() {
+            let n = TCP.recv(conn, &mut bytes[used..], 1);
+            assert!(n > 0 && n as usize <= bytes.len() - used);
+            used += n as usize;
+        }
+        for (i, chunk) in bytes.chunks_exact(512).enumerate() {
+            assert_eq!(chunk, &[step * 8 + i as u8; 512]);
+        }
+        drop(nat);
+    }
+    TCP.abort(conn);
+    TCP.close(listener);
+    w.run_for(SEC);
+    cmd::run("net gro eth0 off");
 }
 
 // Inspect the armed deadline as well as output on the wire. The host
