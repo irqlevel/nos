@@ -172,9 +172,11 @@ hv image <name> <file|http(s)://image>
                                    an image of NBS's made of a cloud's image, qcow2 or raw,
                                    downloaded first where it is a URL: poured onto a volume
                                    of its disk's size, then frozen -- read-only for good
-hv clone <from> <to> [port=N]      a vm's folder copied into a new one: its disks with their
+hv clone <from> <to> [port=N] [bulk]
+                                   a vm's folder copied into a new one: its disks with their
                                    holes left out, a new UUID, a port of its own if it had
                                    one, no forwards, and cloud-init's seed made anew
+                                   bulk scans the full disk and may reserve space ahead
 hv delete <name> [keep-disks] [force]
                                    a stopped vm's folder taken away, all of it or all but its
                                    disks; force for one whose vm.toml says protected

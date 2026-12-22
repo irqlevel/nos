@@ -912,13 +912,32 @@ impl Ext4 {
         let Some(ino) = self.file_ino(file) else { return false };
         let Some(raw) = self.inode(ino) else { return false };
         let sectors = (self.io.bs / self.io.sector_size) as u64;
-        for (k, slot) in out.iter_mut().enumerate() {
-            let Some(l) = first.checked_add(k as u64) else { return false };
-            *slot = match self.map(ino, &raw, l) {
-                Some(Map::Blocks { block, .. }) => block * sectors,
-                Some(Map::Hole { .. }) => 0,
-                None => return false,
+        /* map checks the whole run, including its limit at the next
+         * extent leaf. Walking the tree again for each block used to
+         * checksum the same nodes 512 times in a single image batch. */
+        if first.checked_add(out.len() as u64).is_none() {
+            return false;
+        }
+        let mut done = 0;
+        while done < out.len() {
+            let Some(mapped) = self.map(ino, &raw, first + done as u64) else { return false };
+            let run = match mapped {
+                Map::Blocks { run, .. } | Map::Hole { run } => run,
             };
+            let n = run.min((out.len() - done) as u64) as usize;
+            if n == 0 {
+                return false;
+            }
+            let slots = &mut out[done..done + n];
+            match mapped {
+                Map::Hole { .. } => slots.fill(0),
+                Map::Blocks { block, .. } => {
+                    for (k, slot) in slots.iter_mut().enumerate() {
+                        *slot = (block + k as u64) * sectors;
+                    }
+                }
+            }
+            done += n;
         }
         true
     }

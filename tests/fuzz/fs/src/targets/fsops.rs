@@ -1073,6 +1073,27 @@ impl Fs {
     fn image_map_held(&mut self, i: usize) {
         let Some(image) = self.images.get_mut(i) else { return };
         let ok = image.map_is_the_filesystems();
+        /* Even an image with its own map must be able to fall back to
+         * map_blocks. Compare a batch with single lookups, including
+         * holes and the unwritten runs a growing image has. */
+        if self.strict && self.allocates {
+            let handle = image.handle();
+            if let Some((_, block, _)) = self.vfs.geometry(handle) {
+                let count = image.size().div_ceil(block as u64);
+                let first = count.saturating_sub(32);
+                let mut batch = vec![0; (count - first) as usize];
+                if self.vfs.map(handle, first, &mut batch) {
+                    for (k, sector) in batch.iter().enumerate() {
+                        let at = first + k as u64;
+                        let mut one = [0];
+                        if self.vfs.map(handle, at, &mut one) {
+                            invariant!(*sector == one[0], "block {} mapped to {} in a batch and {} alone", at,
+                                       sector, one[0]);
+                        }
+                    }
+                }
+            }
+        }
         let (aheads, waits) = image.grown_ahead();
         if aheads > 0 {
             reached("an image grown ahead of its writes by its own task");

@@ -1895,7 +1895,7 @@ fn clone(state: &State, mut p: Params, call: &mut Call) -> Status {
     }
     let cloned = {
         let mut job = Job::new(call, &state.unloading);
-        crate::clone::clone(&state.vms_root, &state.vms, from, to, port, &mut job)
+        crate::clone::clone(&state.vms_root, &state.vms, from, to, port, false, &mut job)
     };
     match cloned {
         Ok(c) => answer(call, |w| {

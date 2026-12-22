@@ -1,4 +1,4 @@
-//! `hv clone <from> <to> [port=N]`, and the host API's clone: a VM's folder
+//! `hv clone <from> <to> [port=N] [bulk]`, and the host API's clone: a VM's folder
 //! copied into a new one -- a VM of the same machine, its disks as they are
 //! now, that boots as a machine of its own:
 //!
@@ -8,7 +8,8 @@
 //!   written -- a disk of 20 GiB with 2 GiB on it costs 2 GiB, its copy
 //!   too. A read-only disk outside the folder -- an installer's ISO -- is
 //!   shared by its path; a written one is refused, since two VMs writing
-//!   one disk wreck it;
+//!   one disk wreck it. With `bulk` the disks are scanned in order and
+//!   written as guest images, which can reserve unwritten blocks too;
 //! - its kernel and initrd copied when they are in the folder, and its
 //!   cloud-init seed made anew: a new instance-id and its own name in the
 //!   meta-data, the user-data the source was given (`hv create` keeps it in
@@ -32,7 +33,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use kcore::consts::NS_PER_SEC;
-use kcore::fs::{File, Image};
+use kcore::fs::{File, Image, Open};
 
 use crate::cloud::{self, Made, Rate};
 use crate::config::Config;
@@ -42,7 +43,7 @@ use crate::store::{self, Folder};
 use crate::vms::Vms;
 use crate::work::{self, Work};
 
-pub const USAGE: &str = "hv clone <from> <to> [port=N]";
+pub const USAGE: &str = "hv clone <from> <to> [port=N] [bulk]";
 /// What a disk is read in, and what of a piece is written at a time: the
 /// blocks that are not zeros. A quarter of a MiB, half what the kernel's
 /// heap gives in one block (its pages are at most 128 together).
@@ -66,8 +67,9 @@ struct Copy {
     to: String,
     image: Image,
     size: u64,
-    /// What its filesystem keeps of it on the device: what is read.
+    /// Bytes to scan. For a bulk copy this includes the holes.
     data: u64,
+    scan: Scan,
 }
 
 /// What a clone came to.
@@ -75,14 +77,14 @@ pub struct Cloned {
     /// Its vm.toml.
     pub file: String,
     /// Each file copied: its path in the clone's folder, its size and how
-    /// much of it was written -- the rest holes.
+    /// much of it was written. A bulk copy can also reserve unwritten blocks.
     pub copied: Vec<(String, u64, u64)>,
     pub port: Option<u32>,
     /// Its seed was made anew.
     pub seed: bool,
 }
 
-/// `hv clone <from> <to> [port=N]`.
+/// `hv clone <from> <to> [port=N] [bulk]`.
 pub fn command(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
     let mut words = args.split_ascii_whitespace();
     let (Some(from), Some(to)) = (words.next(), words.next()) else {
@@ -90,7 +92,12 @@ pub fn command(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
         return;
     };
     let mut port = None;
+    let mut bulk = false;
     for word in words {
+        if word == "bulk" && !bulk {
+            bulk = true;
+            continue;
+        }
         match word.strip_prefix("port=").map(str::parse::<u32>) {
             Some(Ok(p)) if port.is_none() => port = Some(p),
             _ => {
@@ -99,11 +106,12 @@ pub fn command(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
             }
         }
     }
-    match clone(root, vms, from, to, port, work) {
+    match clone(root, vms, from, to, port, bulk, work) {
         Ok(c) => {
             for (path, size, written) in &c.copied {
-                let _ = writeln!(work, "hv: {}: {} MiB written of {} MiB, the rest holes", path,
-                                 written.div_ceil(MIB), size.div_ceil(MIB));
+                let rest = if bulk { "zeros skipped, space may be reserved" } else { "the rest holes" };
+                let _ = writeln!(work, "hv: {}: {} MiB written of {} MiB, {}", path,
+                                 written.div_ceil(MIB), size.div_ceil(MIB), rest);
             }
             let _ = write!(work, "hv: {} written -- hv start {} boots it", c.file, to);
             if let Some(p) = c.port {
@@ -123,28 +131,49 @@ fn in_folder<'a>(folder: &Folder, path: &'a str) -> Option<&'a str> {
     path.strip_prefix(folder.path.as_str())?.strip_prefix('/').filter(|rest| !rest.is_empty())
 }
 
-/// What of the image is data: its runs, as its filesystem has them.
-fn data_of(image: &Image, path: &str, work: &dyn Work) -> Result<u64, String> {
-    let size = image.size().map_err(|e| alloc::format!("{}: {}", path, e))?;
+/// Keep the data ranges from the space check while the image holds
+/// the file stable. On a fragmented disk or under memory pressure fall
+/// back to walking the map twice. The bound is 64 KiB per source.
+enum Scan {
+    Ranges(Vec<(u64, u64)>),
+    Walk,
+    Bulk,
+}
+
+fn plan(image: &Image, path: &str, size: u64, work: &dyn Work) -> Result<(u64, Scan), String> {
+    const MAX_RANGES: usize = 4096;
     let (mut at, mut data) = (0u64, 0u64);
+    let mut scan = Scan::Ranges(Vec::new());
     while at < size {
         if work.cancelled() {
             return Err(String::from(work::STOPPED));
         }
         let (start, end) = image.extent(at).map_err(|e| alloc::format!("{}: {}", path, e))?;
+        at = end;
+        if start == end {
+            continue;
+        }
         data += end - start;
-        at = end.max(start);
+        if let Scan::Ranges(ranges) = &mut scan {
+            if let Some(last) = ranges.last_mut().filter(|last| last.1 == start) {
+                last.1 = end;
+            } else if ranges.len() < MAX_RANGES && ranges.try_reserve(1).is_ok() {
+                ranges.push((start, end));
+            } else {
+                scan = Scan::Walk;
+            }
+        }
     }
-    Ok(data)
+    Ok((data, scan))
 }
 
 /// The VM `from`'s folder under `root` cloned into a new one, `to`, at
 /// `port` of the switch when asked: what it came to, or why not. Its lines,
 /// its progress and whether to stop are `work`'s; what it came to is the
 /// hypervisor's log's too, a shell's or the host API's.
-pub fn clone(root: &str, vms: &Vms, from: &str, to: &str, port: Option<u32>, work: &mut dyn Work)
+pub fn clone(root: &str, vms: &Vms, from: &str, to: &str, port: Option<u32>, bulk: bool, work: &mut dyn Work)
              -> Result<Cloned, String> {
-    let cloned = copy(root, vms, from, to, port, work);
+    let cloned = copy(root, vms, from, to, port, bulk, work);
     match &cloned {
         Ok(c) => {
             let written: u64 = c.copied.iter().map(|&(_, _, written)| written).sum();
@@ -156,7 +185,7 @@ pub fn clone(root: &str, vms: &Vms, from: &str, to: &str, port: Option<u32>, wor
     cloned
 }
 
-fn copy(root: &str, vms: &Vms, from: &str, to: &str, port: Option<u32>, work: &mut dyn Work)
+fn copy(root: &str, vms: &Vms, from: &str, to: &str, port: Option<u32>, bulk: bool, work: &mut dyn Work)
         -> Result<Cloned, String> {
     let oom = || String::from("out of memory");
     let source = store::folder_of(root, from)?;
@@ -190,7 +219,7 @@ fn copy(root: &str, vms: &Vms, from: &str, to: &str, port: Option<u32>, work: &m
     let mut c: Config = was.clone();
     let mut copies: Vec<Copy> = Vec::new();
     let mut seed = false;
-    let mut copy = |path: &str, what: &str| -> Result<String, String> {
+    let mut copy = |path: &str, what: &str, bulk: bool| -> Result<String, String> {
         let name = in_folder(&source, path)
             .ok_or_else(|| alloc::format!("its {} {} is outside its folder", what, path))?;
         if name.contains('/') {
@@ -200,16 +229,16 @@ fn copy(root: &str, vms: &Vms, from: &str, to: &str, port: Option<u32>, work: &m
         let image = Image::open(path, false)
             .map_err(|_| alloc::format!("{} could not be held to read -- a guest writes it?", path))?;
         let size = image.size().map_err(|e| alloc::format!("{}: {}", path, e))?;
-        let data = data_of(&image, path, work)?;
+        let (data, scan) = if bulk { (size, Scan::Bulk) } else { plan(&image, path, size, work)? };
         let to_path = store::join(&target.path, name).ok_or_else(oom)?;
-        copies.push(Copy { from: String::from(path), to: to_path, image, size, data });
+        copies.push(Copy { from: String::from(path), to: to_path, image, size, data, scan });
         Ok(String::from(name))
     };
     if in_folder(&source, &o.kernel).is_some() {
-        c.options.kernel = copy(&o.kernel, "kernel")?;
+        c.options.kernel = copy(&o.kernel, "kernel", false)?;
     }
     if let Some(initrd) = o.initrd.as_deref().filter(|i| in_folder(&source, i).is_some()) {
-        c.options.initrd = Some(copy(initrd, "initrd")?);
+        c.options.initrd = Some(copy(initrd, "initrd", false)?);
     }
     for (i, (path, ro)) in o.disks.iter().enumerate() {
         match in_folder(&source, path) {
@@ -217,7 +246,7 @@ fn copy(root: &str, vms: &Vms, from: &str, to: &str, port: Option<u32>, work: &m
                 c.options.disks[i].0 = String::from(cloud::SEED);
                 seed = true;
             }
-            Some(_) => c.options.disks[i].0 = copy(path, "disk")?,
+            Some(_) => c.options.disks[i].0 = copy(path, "disk", bulk)?,
             None if *ro => {}
             None => {
                 return Err(alloc::format!("its disk {} is outside its folder, and written: two vms writing one disk \
@@ -266,12 +295,13 @@ fn copy(root: &str, vms: &Vms, from: &str, to: &str, port: Option<u32>, work: &m
     };
 
     /* Room for it all, asked for before anything is written. */
-    let data: u64 = copies.iter().map(|c| c.data).sum();
+    let data = copies.iter().try_fold(0u64, |sum, c| sum.checked_add(c.data))
+        .ok_or_else(|| String::from("the disks are too large to copy together"))?;
     let small = seed_image.as_ref().map_or(0, Vec::len) + user.as_ref().map_or(0, String::len) + config.len();
-    let need = data + small as u64;
+    let need = data.saturating_add(small as u64);
     match kcore::fs::space(&target.path) {
         Ok(space) => {
-            let want = need + need / SLACK_SHARE + SLACK_MIN;
+            let want = need.saturating_add(need / SLACK_SHARE + SLACK_MIN);
             if space.free_bytes < want {
                 return Err(alloc::format!("{} MiB to copy, and {} MiB free where it goes", want.div_ceil(MIB),
                                           space.free_bytes / MIB));
@@ -326,11 +356,14 @@ impl Fill<'_> {
         let started = kcore::time::boot_time_ns();
         let mut progress = Progress { done: 0, total: self.data, started, reported: started };
         for each in self.copies {
-            let _ = writeln!(work, "hv: {} -- {} MiB, {} MiB of it data -- into {}", each.from,
-                             each.size.div_ceil(MIB), each.data.div_ceil(MIB), each.to);
-            kcore::fs::create(&each.to, &[]).map_err(|e| alloc::format!("{} could not be made -- {}", each.to, e))?;
-            made.files.push(each.to.clone());
-            let written = copy_file(each, &mut buf, &mut progress, work)?;
+            if matches!(each.scan, Scan::Bulk) {
+                let _ = writeln!(work, "hv: {} -- bulk copy of {} MiB into {}", each.from, each.size.div_ceil(MIB),
+                                 each.to);
+            } else {
+                let _ = writeln!(work, "hv: {} -- {} MiB, {} MiB of it data -- into {}", each.from,
+                                 each.size.div_ceil(MIB), each.data.div_ceil(MIB), each.to);
+            }
+            let written = copy_file(each, &mut buf, &mut progress, made, work)?;
             copied.push((each.to.clone(), each.size, written));
         }
         if let Some(u) = self.user {
@@ -362,8 +395,8 @@ pub fn copy_raw(from: &str, to: &str, made: &mut Made, work: &mut dyn Work) -> R
     let image = Image::open(from, false)
         .map_err(|_| alloc::format!("{} could not be held to read -- a guest writes it?", from))?;
     let size = image.size().map_err(|e| alloc::format!("{}: {}", from, e))?;
-    let data = data_of(&image, from, work)?;
-    let each = Copy { from: String::from(from), to: String::from(to), image, size, data };
+    let (data, scan) = plan(&image, from, size, work)?;
+    let each = Copy { from: String::from(from), to: String::from(to), image, size, data, scan };
     let mut buf = Vec::new();
     buf.try_reserve_exact(CHUNK).map_err(|_| String::from("out of memory"))?;
     buf.resize(CHUNK, 0);
@@ -371,9 +404,7 @@ pub fn copy_raw(from: &str, to: &str, made: &mut Made, work: &mut dyn Work) -> R
     let mut progress = Progress { done: 0, total: data, started, reported: started };
     let _ = writeln!(work, "hv: {} -- {} MiB, {} MiB of it data -- into {}", from, size.div_ceil(MIB),
                      data.div_ceil(MIB), to);
-    kcore::fs::create(to, &[]).map_err(|e| alloc::format!("{} could not be made -- {}", to, e))?;
-    made.files.push(each.to.clone());
-    copy_file(&each, &mut buf, &mut progress, work)?;
+    copy_file(&each, &mut buf, &mut progress, made, work)?;
     Ok(size)
 }
 
@@ -386,18 +417,91 @@ struct Progress {
     reported: u64,
 }
 
-/// One file copied into its new place, grown to its size with a hole first:
-/// its data read a piece at a time, and of each piece the blocks that are
-/// not zeros written. How much was written; synced before it returns.
-fn copy_file(each: &Copy, buf: &mut [u8], progress: &mut Progress, work: &mut dyn Work) -> Result<u64, String> {
-    let dst = File::open(&each.to, true).map_err(|e| alloc::format!("{}: {}", each.to, e))?;
-    dst.set_len(each.size).map_err(|e| alloc::format!("{}: {} bytes do not fit there -- {}", each.to, each.size, e))?;
+/// A bulk copy reads through the filesystem's run reader. Its source
+/// image stays held against writers. Write through a disk image so ext4
+/// allocates runs of unwritten blocks and submits the data off the mount
+/// lock. Pin the destination name while switching from its sizing handle
+/// to the image and check both identities before the first write.
+enum Transfer<'a> {
+    Sparse(&'a Image, File),
+    Bulk(File, Image),
+}
+
+impl<'a> Transfer<'a> {
+    fn open(each: &'a Copy, made: &mut Made) -> Result<Self, String> {
+        let how = Open { write: true, create: true, exclusive: true, truncate: false };
+        let dst = File::open_with(&each.to, how)
+            .map_err(|e| alloc::format!("{} could not be made -- {}", each.to, e))?;
+        made.files.push(each.to.clone());
+        dst.set_len(each.size)
+            .map_err(|e| alloc::format!("{}: {} bytes do not fit there -- {}", each.to, each.size, e))?;
+        if !matches!(each.scan, Scan::Bulk) {
+            return Ok(Self::Sparse(&each.image, dst));
+        }
+        let src = File::open_with(&each.from, Open::default()).map_err(|e| alloc::format!("{}: {}", each.from, e))?;
+        let pin = File::open_with(&each.to, Open::default()).map_err(|e| alloc::format!("{}: {}", each.to, e))?;
+        let id = dst.identity().ok_or_else(|| alloc::format!("{}: no file identity", each.to))?;
+        if pin.identity() != Some(id) || src.identity().is_none() || src.identity() != each.image.identity() {
+            return Err(String::from("a file changed while opening it for a bulk copy"));
+        }
+        drop(dst);
+        let image = Image::open(&each.to, true).map_err(|e| alloc::format!("{}: {}", each.to, e))?;
+        if image.identity() != Some(id) || image.size().ok() != Some(each.size) {
+            return Err(alloc::format!("{} changed while opening it for a bulk copy", each.to));
+        }
+        Ok(Self::Bulk(src, image))
+    }
+
+    fn read(&self, pos: u64, buf: &mut [u8]) -> kcore::error::Result<()> {
+        match self {
+            Self::Sparse(src, _) => src.read_at(pos, buf),
+            Self::Bulk(src, _) => match src.read_at(pos, buf)? {
+                n if n == buf.len() => Ok(()),
+                _ => Err(kcore::error::Error::IoError),
+            },
+        }
+    }
+
+    fn write(&self, pos: u64, buf: &[u8]) -> kcore::error::Result<()> {
+        match self {
+            Self::Sparse(_, dst) => dst.write_at(pos, buf),
+            Self::Bulk(_, dst) => dst.write_at(pos, buf),
+        }
+    }
+
+    fn sync(&self) -> kcore::error::Result<()> {
+        match self {
+            Self::Sparse(_, dst) => dst.sync(),
+            Self::Bulk(_, dst) => dst.sync(),
+        }
+    }
+}
+
+fn copy_file(each: &Copy, buf: &mut [u8], progress: &mut Progress, made: &mut Made,
+             work: &mut dyn Work) -> Result<u64, String> {
+    let transfer = Transfer::open(each, made)?;
     let write_err = |e: kcore::error::Error| alloc::format!("{}: writing it failed -- {} (is the filesystem full?)",
                                                             each.to, e);
     let mut written = 0u64;
+    /* A sparse clone saves each 4 KiB hole. A bulk clone keeps a whole
+     * piece if any of it is data. Small gaps then cost no extra extents
+     * in the destination or runs in a guest's in-memory block map. */
+    let block = if matches!(each.scan, Scan::Bulk) { CHUNK } else { BLOCK };
     let mut at = 0u64;
+    let mut index = 0;
     while at < each.size {
-        let (start, end) = each.image.extent(at).map_err(|e| alloc::format!("{}: {}", each.from, e))?;
+        if work.cancelled() {
+            return Err(String::from(work::STOPPED));
+        }
+        let (start, end) = match &each.scan {
+            Scan::Bulk => (at, each.size),
+            Scan::Ranges(ranges) => {
+                let Some(&range) = ranges.get(index) else { break };
+                index += 1;
+                range
+            }
+            Scan::Walk => each.image.extent(at).map_err(|e| alloc::format!("{}: {}", each.from, e))?,
+        };
         let mut pos = start;
         while pos < end {
             if work.cancelled() {
@@ -405,20 +509,20 @@ fn copy_file(each: &Copy, buf: &mut [u8], progress: &mut Progress, work: &mut dy
             }
             let n = usize::try_from(end - pos).map_or(buf.len(), |n| n.min(buf.len()));
             let piece = &mut buf[..n];
-            each.image.read_at(pos, piece).map_err(|e| alloc::format!("{}: reading it failed -- {}", each.from, e))?;
+            transfer.read(pos, piece).map_err(|e| alloc::format!("{}: reading it failed -- {}", each.from, e))?;
             /* The blocks that are not zeros, in runs, each run one write. */
             let mut k = 0;
             while k < n {
-                let end_of = |k: usize| (k + BLOCK).min(n);
-                if piece[k..end_of(k)].iter().all(|&b| b == 0) {
+                let end_of = |k: usize| (k + block).min(n);
+                if diskimage::zeros(&piece[k..end_of(k)]) {
                     k = end_of(k);
                     continue;
                 }
                 let mut run = end_of(k);
-                while run < n && !piece[run..end_of(run)].iter().all(|&b| b == 0) {
+                while run < n && !diskimage::zeros(&piece[run..end_of(run)]) {
                     run = end_of(run);
                 }
-                dst.write_at(pos + k as u64, &piece[k..run]).map_err(write_err)?;
+                transfer.write(pos + k as u64, &piece[k..run]).map_err(write_err)?;
                 written += (run - k) as u64;
                 k = run;
             }
@@ -429,12 +533,13 @@ fn copy_file(each: &Copy, buf: &mut [u8], progress: &mut Progress, work: &mut dy
             if now.saturating_sub(progress.reported) >= REPORT_NS {
                 progress.reported = now;
                 let ns = now.saturating_sub(progress.started);
-                let _ = writeln!(work, "hv: {} of {} MiB copied, {} s, {}", progress.done / MIB,
-                                 progress.total.div_ceil(MIB), ns / NS_PER_SEC, Rate::of(progress.done, ns));
+                let action = if matches!(each.scan, Scan::Bulk) { "scanned" } else { "copied" };
+                let _ = writeln!(work, "hv: {} of {} MiB {}, {} s, {}", progress.done / MIB,
+                                 progress.total.div_ceil(MIB), action, ns / NS_PER_SEC, Rate::of(progress.done, ns));
             }
         }
         at = end.max(start);
     }
-    dst.sync().map_err(|e| alloc::format!("{}: syncing it failed -- {}", each.to, e))?;
+    transfer.sync().map_err(|e| alloc::format!("{}: syncing it failed -- {}", each.to, e))?;
     Ok(written)
 }

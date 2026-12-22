@@ -4076,7 +4076,7 @@ chunk the image shares and the other still the image's
 
 ### Cloned, deleted, changed
 
-`hv clone <from> <to> [port=N]` (`modules/hypervisor/hv/src/clone.rs`) copies a VM's
+`hv clone <from> <to> [port=N] [bulk]` (`modules/hypervisor/hv/src/clone.rs`) copies a VM's
 folder into a new one: a VM of the same machine, its disks as they are now,
 that boots as a machine of its own.
 
@@ -4087,9 +4087,9 @@ hv: /vms/noble2/disk.raw: 2190 MiB written of 20480 MiB, the rest holes
 hv: /vms/noble2/vm.toml written -- hv start noble2 boots it, cloud-init given a seed of its own
 ```
 
-- **Its disks** in the folder are copied with their holes left out: only
+- **Its disks** in the folder are copied with their holes left out by default. Only
   what the source's filesystem keeps on the device is read -- the image's
-  extents (`kcore::fs::Image::extent`, over ext2's block map) -- and of that
+  extents (`kcore::fs::Image::extent`) -- and of that
   only the blocks that are not zeros are written, into a file grown to the
   disk's size with a hole first. A read-only disk outside the folder -- an
   installer's ISO -- is shared by its path; a written one is refused, as two
@@ -4097,6 +4097,19 @@ hv: /vms/noble2/vm.toml written -- hv start noble2 boots it, cloud-init given a 
   they are copied (`kcore::fs::Image`), so nothing writes them meanwhile --
   and the room the copy takes is asked of the filesystem first
   (`kcore::fs::space`), with a sixty-fourth and a MiB to spare.
+  The copy reuses up to 4096 data ranges per file from that space check.
+  If a file needs more ranges or the cache cannot grow, the copy walks
+  the file's map again.
+- **Bulk disk copies** (`hv clone noble noble2 bulk`) scan each local disk
+  in order, holes included. The space check uses the full logical disk
+  size plus the same margin. Each 256 KiB piece containing any data is
+  written in full, including small gaps that would fragment the copy.
+  Pieces filled with zeros are skipped. On ext4 the
+  image writer can reserve unwritten blocks ahead and send data to the
+  device outside the mount lock. This can save time on large fragmented
+  disks at the cost of extra space. The reported rate counts bytes
+  scanned. Both modes produce independent, synced disks. The kernel and
+  initrd still use the sparse copy, as does the host API.
 - **Its seed** is made anew: a new instance-id and its own name in the
   meta-data, and the source's user-data, which `hv create` keeps in the
   folder -- so that cloud-init runs for it as for a new machine: its own

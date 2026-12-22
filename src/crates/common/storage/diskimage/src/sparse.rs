@@ -83,7 +83,7 @@ impl<'a, D: Sink> Sparse<'a, D> {
 }
 
 /// Whether every byte is 0: a word at a time.
-fn zeros(bytes: &[u8]) -> bool {
+pub fn zeros(bytes: &[u8]) -> bool {
     let mut words = bytes.chunks_exact(8);
     words.by_ref().all(|w| u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) == 0)
         && words.remainder().iter().all(|&b| b == 0)

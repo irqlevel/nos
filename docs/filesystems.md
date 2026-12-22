@@ -146,6 +146,12 @@ in batches the driver has in flight together (`Disk::read_pieces`,
 `map_runs` refuses -- has its images ask `Vfs::map` (`map_blocks`) for every
 batch, under the lock, as they all once did.
 
+An ext4 image can also fall back to `map_blocks` if its map does not
+fit in memory. For each run in a batch, ext4 checks the extent tree
+and ownership once, then fills the sector numbers up to the end of
+that run or the batch. Holes and unwritten extents give zeros. This
+avoids checksumming the same leaf for every block of a long extent.
+
 The hold is what makes that safe: while it lasts nothing else may write the
 file -- open it for writing, appending or truncating, cut it by its path,
 `write_file` it, grow it through a handle -- and, open, it cannot be

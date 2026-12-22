@@ -34,6 +34,7 @@ pub mod qcow2;
 mod sparse;
 
 pub use detect::{detect, Format};
+pub use sparse::zeros;
 
 /// The most this reads, or writes, or holds of anything at once: a piece of
 /// a table, of a cluster, of output on its way.

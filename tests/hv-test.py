@@ -218,6 +218,12 @@ CLONE = [
     # clone and delete above, and every refusal of one (docs/logs.md)
     "logs sync",
     "cat /logs/hv.log",
+    "hv clone c1 cb bulk bulk",
+    "hv clone c1 cb bulk port=2",
+    "sha256 /vms/cb/disk.raw",
+    "hv clone c1 cb bulk",
+    "sha256 /vms/cb/disk.raw",
+    "hv delete cb",
 ]
 
 
@@ -721,6 +727,14 @@ def clone_checks(out, grown):
     pt.check("which is no vm's: hv vms lists c1 alone", "c1  not running" in out[16] and "c2" not in out[16],
              out[16])
     log = out[18]
+    pt.check("bulk is accepted only once", "hv clone <from>" in out[19], out[19])
+    pt.check("a bulk disk copy with its own port",
+             "bulk copy of 16 MiB" in out[20] and "/vms/cb/vm.toml written" in out[20]
+             and "(port 2)" in out[20], out[20])
+    pt.check("the bulk disk including its holes matches the original", grown in out[21], out[21])
+    pt.check("a bulk clone refuses an existing VM without changing its disk",
+             "is there already" in out[22] and grown in out[23], out[22] + out[23])
+    pt.check("the bulk clone can be removed after the copy", "hv: cb deleted" in out[24], out[24])
 
     def said(pattern):
         return re.search(r"(?m)^\S+Z " + pattern, log) is not None
