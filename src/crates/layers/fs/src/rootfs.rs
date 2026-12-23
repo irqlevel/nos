@@ -37,7 +37,7 @@ const FSTEST_SIZE: usize = 300 * 1024;
 fn find_root(mode: &Root, value: &[u8], uuid: &[u8; 16]) -> Option<Disk> {
     if let Root::Device = mode {
         let name = core::str::from_utf8(value).ok()?;
-        return Disk::open(name);
+        return Disk::open(name).filter(|disk| disk.kind() != block::raid::KIND);
     }
 
     let mut found: Option<Disk> = None;
@@ -47,6 +47,7 @@ fn find_root(mode: &Root, value: &[u8], uuid: &[u8; 16]) -> Option<Disk> {
             None => continue,
         };
 
+        if dev.kind() == block::raid::KIND { continue; }
         let mut id = ext2::Identity { uuid: [0; 16], label: [0; 17] };
         if !ext2::probe(&dev, &mut id) {
             continue;
@@ -98,7 +99,7 @@ fn mount_root_on(dev: &Disk, read_only: bool) -> bool {
 
 /// No root on disk: a ramfs on /, and the first of the ext family found
 /// read-only on /boot.
-fn mount_fallback_layout() {
+fn mount_fallback_layout(probe_boot: bool) {
     let vfs = match crate::vfs_instance() {
         Some(vfs) => vfs,
         None => return,
@@ -110,6 +111,7 @@ fn mount_fallback_layout() {
     }
     klog!(0, "MountRootFs: mounted ramfs on / (rw)");
 
+    if !probe_boot { return; }
     vfs.create(b"/boot", true);
 
     for index in 0..block::count() {
@@ -117,6 +119,7 @@ fn mount_fallback_layout() {
             Some(dev) => dev,
             None => continue,
         };
+        if dev.kind() == block::raid::KIND { continue; }
         let mut id = ext2::Identity { uuid: [0; 16], label: [0; 17] };
         if !ext2::probe(&dev, &mut id) {
             continue;
@@ -146,6 +149,23 @@ fn mount_procfs() {
     }
 }
 
+// A local ESP can contain an old kernel after a disk replacement or
+// interrupted update. Check through ext4's read-only journal view before
+// replay, restoring the seed or loading modules from the system image.
+fn generation_matches(boot: &block::raid::Boot) -> bool {
+    use crate::vfs::{Open, OPEN_READ};
+    let Some(vfs) = crate::vfs_instance() else { return false };
+    if extfs::driver_for(&boot.disk) != Some(extfs::Driver::Ext4)
+        || extfs::mount_at("/", &boot.disk, true).0 != 1 {
+        return false;
+    }
+    let valid = Open::new(vfs, b"/boot/raid-generation", OPEN_READ).is_some_and(|file| {
+        let mut buf = [0; 16];
+        file.size() == buf.len() && file.read(&mut buf) == Some(buf.len()) && buf == boot.generation
+    });
+    vfs.unmount(b"/") && valid
+}
+
 /// Mount what the kernel boots with. Called once, from C++, after the block
 /// devices are registered.
 #[no_mangle]
@@ -158,9 +178,30 @@ pub extern "C" fn rust_mount_root_fs() {
     }
 
     let value = &value[..len];
+    let array = match block::raid::boot() {
+        Ok(array) => array,
+        Err(reason) => {
+            klog!(0, "raid: {} - root refused", reason);
+            mount_fallback_layout(false);
+            mount_procfs();
+            return;
+        }
+    };
     let mut mounted = false;
     match find_root(&mode, value, &uuid) {
-        Some(dev) => mounted = mount_root_on(&dev, procinfo::root_read_only()),
+        Some(dev) => {
+            let ro = procinfo::root_read_only();
+            if let Some(boot) = &array {
+                if matches!(mode, Root::Uuid) && dev == boot.disk && generation_matches(boot) {
+                    if !ro { block::raid::enable_writes(); }
+                    mounted = mount_root_on(&dev, ro);
+                } else {
+                    klog!(0, "raid: wrong root or boot generation - use rescue");
+                }
+            } else {
+                mounted = mount_root_on(&dev, ro);
+            }
+        }
         None => {
             if !matches!(mode, Root::Auto) {
                 klog!(0, "MountRootFs: root {} not found",
@@ -170,7 +211,7 @@ pub extern "C" fn rust_mount_root_fs() {
     }
 
     if !mounted {
-        mount_fallback_layout();
+        mount_fallback_layout(array.is_none());
     }
 
     mount_procfs();

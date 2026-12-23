@@ -96,6 +96,7 @@ pub extern "C" fn kernel_vfs_unmount_all() {
     if let Some(vfs) = vfs_instance() {
         vfs.unmount_all();
     }
+    block::raid::shutdown();
 }
 
 /* ---- files ----

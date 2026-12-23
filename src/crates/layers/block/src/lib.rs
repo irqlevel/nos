@@ -20,6 +20,7 @@ mod part;
 mod devq;
 mod provider;
 pub mod queue;
+pub mod raid;
 mod selftest;
 mod shell;
 mod table;
@@ -104,7 +105,7 @@ pub extern "C" fn rust_partitions_probe() {
 
         match remember(disk) {
             Seen::Already => continue,
-            Seen::NoRoom => break,
+            Seen::NoRoom => { raid::incomplete(); break; }
             Seen::New => probe_disk(disk),
         }
     }
@@ -120,6 +121,7 @@ pub fn init() {
         klog!(0, "block: no memory for the claim table -- writes will be refused");
     }
 
+    register("raid", "raid status - boot array and member state", raid::status);
     register("disks", "disks - list block devices", table::dump);
     register("partitions", "partitions <disk> - show the partition table (MBR or GPT)", dump);
     register("diskread", "diskread <disk> <sector> - read sector", shell::diskread);
@@ -172,16 +174,18 @@ fn read_sector(disk: &Disk, lba: u64, buf: &mut [u8]) -> bool {
 fn probe_disk(disk: Disk) {
     let sector_size = disk.sector_size() as usize;
     if sector_size < MBR_SIZE || sector_size > PAGE_SIZE {
+        raid::incomplete();
         return;
     }
 
     /* The driver DMAs into this, so it is a DmaBuffer and not a Vec. */
     let mut buf = match DmaBuffer::new(1) {
         Some(buf) => buf,
-        None => return,
+        None => { raid::incomplete(); return; }
     };
 
     if !read_sector(&disk, 0, &mut buf.as_mut_slice()[..sector_size]) {
+        raid::incomplete();
         return;
     }
 
@@ -211,6 +215,7 @@ fn probe_disk(disk: Disk) {
 
         let id = PartId::Mbr { signature, number: i as u32 + 1, kind: entry.part_type };
         if !add_partition(disk, entry.start as u64, entry.size as u64, i as u32, &id) {
+            raid::incomplete();
             break;
         }
     }
@@ -219,37 +224,41 @@ fn probe_disk(disk: Disk) {
 fn probe_gpt(disk: Disk, sector_size: usize) {
     let mut buf = match DmaBuffer::new(1) {
         Some(buf) => buf,
-        None => return,
+        None => { raid::incomplete(); return; }
     };
 
     if !read_sector(&disk, 1, &mut buf.as_mut_slice()[..sector_size]) {
+        raid::incomplete();
         return;
     }
 
     let header = match gpt_header(&buf.as_slice()[..sector_size], sector_size) {
         Some(header) => header,
-        None => return,
+        None => { raid::incomplete(); return; }
     };
 
     if !header.crc_ok {
         klog!(0, "part: GPT header checksum mismatch, disk left alone");
+        raid::incomplete();
         return;
     }
 
     let per_sector = sector_size / header.entry_size;
     if per_sector == 0 {
+        raid::incomplete();
         return;
     }
 
     let entries = core::cmp::min(header.entries, GPT_MAX_SLOTS);
     if header.entries > GPT_MAX_SLOTS {
+        raid::incomplete();
         klog!(0, "part: {}: its GPT has {} slots, of which the first {} are looked at", disk.name(),
             header.entries, GPT_MAX_SLOTS);
     }
 
     let mut ebuf = match DmaBuffer::new(1) {
         Some(buf) => buf,
-        None => return,
+        None => { raid::incomplete(); return; }
     };
 
     for i in 0..entries as usize {
@@ -262,9 +271,10 @@ fn probe_gpt(disk: Disk, sector_size: usize) {
              * end does. */
             let lba = match header.entry_lba.checked_add((i / per_sector) as u64) {
                 Some(lba) => lba,
-                None => break,
+                None => { raid::incomplete(); break; }
             };
             if !read_sector(&disk, lba, &mut ebuf.as_mut_slice()[..sector_size]) {
+                raid::incomplete();
                 break;
             }
         }
@@ -279,7 +289,7 @@ fn probe_gpt(disk: Disk, sector_size: usize) {
 
         let (first, count) = match gpt_extent(entry) {
             Some(extent) => extent,
-            None => continue,
+            None => { raid::incomplete(); continue; }
         };
 
         let mut kind = [0u8; GPT_GUID_LEN];
@@ -287,6 +297,7 @@ fn probe_gpt(disk: Disk, sector_size: usize) {
         kind.copy_from_slice(&entry[..GPT_GUID_LEN]);
         unique.copy_from_slice(&entry[GPT_GUID_LEN..2 * GPT_GUID_LEN]);
         if !add_partition(disk, first, count, i as u32, &PartId::Gpt { unique, kind }) {
+            raid::incomplete();
             break;
         }
     }
@@ -296,6 +307,7 @@ fn probe_gpt(disk: Disk, sector_size: usize) {
 /// stop looking at this disk: there is no room for another anywhere.
 fn add_partition(disk: Disk, start: u64, count: u64, index: u32, id: &PartId) -> bool {
     if start == 0 {
+        raid::incomplete();
         /* Would alias the partition table itself. */
         klog!(0, "part: partition {} starts at LBA 0, skipped", index + 1);
         return true;
@@ -307,6 +319,7 @@ fn add_partition(disk: Disk, start: u64, count: u64, index: u32, id: &PartId) ->
     match start.checked_add(count) {
         Some(end) if end <= disk.sectors() => {}
         _ => {
+            raid::incomplete();
             klog!(0, "part: partition {} is not inside the disk, skipped", index + 1);
             return true;
         }
@@ -318,6 +331,7 @@ fn add_partition(disk: Disk, start: u64, count: u64, index: u32, id: &PartId) ->
     let len = match partition_name(disk_name.as_bytes(), index + 1, &mut name) {
         Some(len) => len,
         None => {
+            raid::incomplete();
             klog!(0, "part: partition {} of {} has no name that fits, skipped", index + 1, disk_name);
             return true;
         }

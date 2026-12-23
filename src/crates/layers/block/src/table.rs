@@ -852,6 +852,13 @@ fn overlap(a: usize, b: usize) -> bool {
     }
 }
 
+// A Linux RAID partition stays reserved even with damaged metadata or
+// without an assembled array. The RAID driver alone writes it directly.
+fn raid_member(handle: usize) -> Option<Holder> {
+    (0..count()).map(at).any(|h| kind(h) == crate::raid::KIND && overlap(handle, h))
+        .then(|| Holder::of(c"a Linux RAID member"))
+}
+
 /// Claim a device against mounts, the disk log and other writers, naming
 /// the holder a refusal reports: the claim, for `release` -- or who stands
 /// in its way.
@@ -859,6 +866,8 @@ pub(crate) fn claim(handle: usize, holder: Holder, owner: Owner) -> Result<usize
     if handle == 0 || device(handle).is_none() {
         return Err(Holder::of(NO_DEVICE));
     }
+
+    if let Some(reserved) = raid_member(handle) { return Err(reserved); }
 
     let mut claims = match CLAIMS.get() {
         Some(claims) => claims.lock(),
@@ -914,6 +923,7 @@ fn release_owned_by(name: &[u8]) -> usize {
 /// claim of it would be refused for -- if anyone: asked under the claims'
 /// lock, and nothing taken, so that a look gets in nobody's way.
 pub(crate) fn in_the_way(handle: usize) -> Option<Holder> {
+    if let Some(reserved) = raid_member(handle) { return Some(reserved); }
     let claims = CLAIMS.get()?.lock();
     claims.entries.iter().find(|e| e.claim != 0 && overlap(e.device, handle)).map(|e| e.holder)
 }
@@ -921,6 +931,7 @@ pub(crate) fn in_the_way(handle: usize) -> Option<Holder> {
 /// Who holds a claim on the device itself -- not on one it overlaps -- if
 /// anyone: copied under the claims' lock.
 pub(crate) fn holder(handle: usize) -> Option<Holder> {
+    if kind(handle) == crate::raid::KIND { return raid_member(handle); }
     let claims = CLAIMS.get()?.lock();
     claims.entries.iter().find(|e| e.claim != 0 && e.device == handle).map(|e| e.holder)
 }

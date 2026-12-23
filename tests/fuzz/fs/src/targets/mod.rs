@@ -15,6 +15,7 @@ mod fsops;
 mod limiter;
 mod logs;
 mod part;
+mod raid;
 mod rootfs;
 mod shell;
 mod vfs;
@@ -46,6 +47,7 @@ macro_rules! audited {
 }
 
 pub static ALL: &[Target] = &[
+    Target { name: "raid", run: audited!(raid::raid), max_len: 32, gate: 5000 },
     Target { name: "part", run: audited!(part::part), max_len: 2048, gate: 20000 },
     Target { name: "disklog", run: audited!(disklog::disklog), max_len: 1024, gate: 5000 },
     Target { name: "ext2", run: audited!(ext2::ext2), max_len: 8192, gate: 5000 },

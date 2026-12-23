@@ -17,3 +17,4 @@ mgmt = { path = "../mgmt" }
 events = { path = "../../base/events" }
 # GPT's and the disk log's CRC-32: the tree's one, with no kernel in it.
 crc = { path = "../../common/crc" }
+mdraid = { path = "../../common/storage/mdraid" }
