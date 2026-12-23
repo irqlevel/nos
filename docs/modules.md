@@ -440,7 +440,16 @@ blkload nvme0: randread, bs 4 KiB, qd 8, 2 s over 64 MiB
   CPUs it includes waiting for one, and the test keeps the CPUs busy. With
   `aio`, from the start to the reap that finds it done.
 
-Reads are always allowed. A write test destroys what is on the device, so it
+For a mounted filesystem, run `blkload scratch=/new-file randwrite aio qd=1 secs=2`.
+This creates a **new 16 MiB file** even for a read test. It fills and syncs
+every block before timing, then uses the same image queue as a guest disk.
+Use whole pages up to 512 KiB. Existing names and `force` are refused.
+The output includes the number of requests actually queued. Zero means
+the test did no asynchronous I/O. The file stays in place for inspection,
+including on an error after creation. Remove the test file when done.
+
+Reads of raw devices are allowed subject to the queue claim above.
+A raw write test destroys what is on the device, so it
 has to be asked for by name, and it claims the device first
 (`kernel_blockdev_claim_as`, which mounts and the disk log take too, and the
 shell's `diskwrite` while it writes). The claim is refused

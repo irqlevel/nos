@@ -121,7 +121,7 @@ pub fn init() {
         klog!(0, "block: no memory for the claim table -- writes will be refused");
     }
 
-    register("raid", "raid list | status | assemble | create | check | fail | remove | add | rebuild", raid::status);
+    register("raid", "raid list | status | assemble | create | check | fail | remove | add | rebuild | direct", raid::status);
     register("disks", "disks - list block devices", table::dump);
     register("partitions", "partitions <disk> - show the partition table (MBR or GPT)", dump);
     register("diskread", "diskread <disk> <sector> - read sector", shell::diskread);

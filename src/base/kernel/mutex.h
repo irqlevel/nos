@@ -14,6 +14,8 @@ public:
 
 	void lock();
 
+	bool try_lock();
+
 	void unlock();
 
 	virtual void lock(ulong& flags) override;

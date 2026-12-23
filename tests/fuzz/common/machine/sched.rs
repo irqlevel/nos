@@ -832,6 +832,19 @@ pub fn lock_destroy(h: usize) {
     l.alive = false;
 }
 
+pub fn mutex_try_lock(h: usize) -> bool {
+    check_may_wait("tries a mutex");
+    let me = me();
+    let mut g = lock();
+    let s = sched!(g);
+    let l = s.locks.get_mut(h.wrapping_sub(1)).filter(|l| l.alive && l.kind == LockKind::Mutex)
+        .unwrap_or_else(|| panic!("invariant: mutex {} is no mutex", h));
+    if l.owner != 0 { return false; }
+    l.owner = me;
+    s.took(me, h);
+    true
+}
+
 pub fn mutex_lock(h: usize) {
     /* It may sleep, taken or not: never under a spin lock. */
     check_may_wait("takes a mutex");

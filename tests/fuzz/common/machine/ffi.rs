@@ -254,6 +254,11 @@ pub extern "C" fn kernel_mutex_lock(handle: usize) {
 }
 
 #[no_mangle]
+pub extern "C" fn kernel_mutex_try_lock(handle: usize) -> i32 {
+    sched::harness(|| i32::from(sched::mutex_try_lock(handle)))
+}
+
+#[no_mangle]
 pub extern "C" fn kernel_mutex_unlock(handle: usize) {
     sched::harness(|| sched::mutex_unlock(handle))
 }

@@ -117,15 +117,27 @@ def sample(sh, disk, mode, kib, qd, path, seconds):
                 wall_s=round(wall, 3))
 
 
-def measure(sh, runs):
+def measure(sh, runs, qd1):
     for disk in DISKS:
         for mode in ("randread", "randwrite"):
             sample(sh, disk, mode, 4, 8, "aio", 1)
     results = []
     for n in range(runs):
         for i, case in enumerate(CASES):
-            for disk in (DISKS if (n + i) % 2 == 0 else reversed(DISKS)):
-                results.append(dict(round=n + 1, **sample(sh, disk, *case, 2)))
+            if qd1 and case[2:] != (1, "aio"):
+                continue
+            labels = ("ada1", "worker", "direct") if qd1 else DISKS
+            for label in (labels if (n + i) % 2 == 0 else reversed(labels)):
+                disk = label
+                if label in ("worker", "direct"):
+                    switch = "on" if label == "direct" else "off"
+                    state = sh.run(f"raid direct md1 {switch}")
+                    if f"direct: {switch}" not in state:
+                        raise RuntimeError(state)
+                    disk = "md1"
+                row = sample(sh, disk, *case, 2)
+                row["disk"] = label
+                results.append(dict(round=n + 1, **row))
         state = sh.run("raid status md1")
         if "RAID1 healthy" not in state or state.count("active events") != 2:
             raise RuntimeError("mirror degraded during benchmark")
@@ -144,14 +156,14 @@ def checksum(path):
     return digest.hexdigest()
 
 
-def run(tmp, tree, runs):
+def run(tmp, tree, runs, qd1):
     paths = images(tmp, tree)
     log = tmp / "serial.log"
     proc = launch(tmp, tree / "nos-test.iso", paths)
     try:
         sh = pt.Shell(timeout=3)
         prepare(sh, log)
-        rows = measure(sh, runs)
+        rows = measure(sh, runs, qd1)
         sh.sock.settimeout(4)
         try:
             sh.run("poweroff")
@@ -170,18 +182,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tree", type=Path, default=Path(pt.ROOT))
     parser.add_argument("--runs", type=int, default=4)
+    parser.add_argument("--qd1", action="store_true", help="compare direct and worker I/O in one VM")
     parser.add_argument("--csv", type=Path, help="save individual samples to a new file")
     args = parser.parse_args()
     if args.runs < 1 or (args.csv and args.csv.exists()):
         parser.error("use a positive run count and a new CSV path")
     with tempfile.TemporaryDirectory(prefix="nos-raid-") as tmp:
-        rows = run(Path(tmp), args.tree.resolve(), args.runs)
+        rows = run(Path(tmp), args.tree.resolve(), args.runs, args.qd1)
     if args.csv:
         with args.csv.open("x", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=rows[0].keys())
             writer.writeheader()
             writer.writerows(rows)
     print("Both members match. Median IOPS before final flush")
+    if args.qd1:
+        print("operation   single   worker   direct   speedup   vs single")
+        for mode in ("randread", "randwrite"):
+            single, worker, direct = [median(r["IOPS"] for r in rows if r["disk"] == d and r["mode"] == mode)
+                                      for d in ("ada1", "worker", "direct")]
+            print(f"{mode:10} {single:7.0f} {worker:8.0f} {direct:8.0f} {direct/worker:8.2f}x {direct/single-1:+10.1%}")
+        return
     print("operation   KiB  QD  path     single    RAID1    change")
     for mode, kib, qd, path in CASES:
         single, mirror = [median(r["IOPS"] for r in rows if r["disk"] == d and r["mode"] == mode

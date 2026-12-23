@@ -103,10 +103,62 @@ All rows use asynchronous I/O before the final flush.
 | Random read, 4 KiB | 1 | 11,542 | 11,368 | 0.98× | 64.6% | 63.9% |
 | Random write, 4 KiB | 1 | 10,064 | 9,877 | 0.98× | 68.6% | 66.5% |
 
-Depth one still pays for a round trip through the worker. Its absolute
+Depth one in that implementation still paid for a round trip through the worker. Its absolute
 throughput varied between boots, including on the single disk. The
-measurements show no consistent gain there. Both members matched after
-every boot. Physical SSD performance still needs a separate measurement.
+measurements showed no consistent gain there. Both members matched after
+every boot.
+
+## Single requests
+
+The [single-request path](../src/crates/layers/block/src/raid/batch/single.rs)
+lets the task ringing the doorbell issue one eligible request directly.
+It must be the queue's only request and the only one in the FIFO, with
+no earlier batch executing. The state mutex must be available immediately.
+Before the first write, the worker still persists dirty metadata. Maintenance,
+FUA, flushes, stripes and deeper queues stay on the ordered path.
+
+The array keeps a one-slot DMA window and a spare for retries (128 KiB).
+An interrupt records a physical completion only in that window. It also
+wakes the logical queue by entry number. The caller can reap without
+waiting, and the same state machine drains the command before any
+conflicting operation. Backpressure or a member failure wakes the worker.
+The worker also checks once a second in case an owner stopped reaping.
+The ten-second timeout starts at dispatch and includes all these steps.
+The caller receives its buffer after both writes complete or the surviving
+member persists the exclusion. A late interrupt can wake a reused queue
+entry but cannot post data or a logical completion to it.
+
+The [same-boot comparison](../tests/raid-bench.py) ran with `--qd1 --runs 6`.
+Each round alternated the order of the single partition, the mirror with
+direct dispatch disabled and the same mirror with it enabled. These are
+median IOPS on QEMU AHCI with a 4 KiB block and a final flush timed separately.
+
+| Random I/O | Single | Worker | Direct | Speedup over worker | Direct vs single |
+|---|---:|---:|---:|---:|---:|
+| Read | 30,429 | 10,093 | 25,263 | 2.50× | −17.0% |
+| Write | 28,825 | 9,113 | 18,838 | 2.07× | −34.6% |
+
+Median average latency fell from 97.8 to 38.7 µs for reads and from
+108.4 to 52.0 µs for writes. The two data ranges matched after shutdown.
+The benchmark uses a raw, unmounted data array. Measurements on files
+also include the image mapping and fixed-buffer copy.
+
+On a physical server with two Samsung MZ7GE900 SATA SSDs, the test alternated
+`raid direct md0 off` and `raid direct md0 on` on an otherwise idle
+896 MiB ext4 root. Each sample used a new 16 MiB scratch file, random
+4 KiB I/O, depth one and two seconds of timed I/O. Four rounds yielded
+these medians with the final flush timed separately.
+
+| I/O | Worker IOPS | Direct IOPS | Gain | Mean latency, worker → direct | p99, worker → direct |
+|---|---:|---:|---:|---:|---:|
+| Read | 16,220 | 18,433 | 13.6% | 61.45 → 54.10 µs | 135.1 → 124.9 µs |
+| Write | 26,764 | 31,574 | 18.0% | 37.15 → 31.45 µs | 42.95 → 39.9 µs |
+
+Of 397,790 requests dispatched directly, 397,763 completed on that
+path. Both modes ran on the same mirror and kernel. This comparison
+measures the cost of the worker handoff. The server had no equivalent
+single-drive test volume. After the runs, a full comparison of both
+members completed successfully.
 
 ## Remaining work
 

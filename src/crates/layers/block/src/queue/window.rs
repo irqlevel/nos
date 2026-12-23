@@ -66,6 +66,13 @@ impl Window {
         self.q.reap().map(|(tag, ok)| (tag / 2, tag % 2, ok))
     }
 
+    /// Wake the logical queue on every physical completion. A wake is
+    /// only a reason to reap. The logical request may still be pending.
+    pub fn relay(&mut self, entry: usize) {
+        assert!(entry < super::QUEUES && self.pending() == 0);
+        self.q.relay = Some(entry);
+    }
+
     pub fn wait(&self, timeout: Duration) { self.q.wait(timeout); }
 
     pub fn pending(&self) -> usize { self.q.in_flight }

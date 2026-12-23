@@ -87,7 +87,7 @@ fn blank() -> Media {
 
 pub fn raid(r: &mut Input) {
     let mirror = r.u8() & 1 == 1;
-    let scenario = r.u8() % 38;
+    let scenario = r.u8() % 46;
     let solo = matches!(scenario, 11 | 17);
     let first = (r.u8() & 1) as usize;
     for slot in 0..if solo { 1 } else { 2 } {
@@ -472,6 +472,93 @@ fn module_queue(scenario: u8, first: usize) {
                 invariant!(q.lend(k).unwrap().iter().all(|v| *v == 42 + k as u8), "bad failover read");
             }
             invariant!(cmd::run("raid status md0").contains("degraded"), "failed reader still active");
+        }
+        38 => {
+            // Let the worker park after the preceding batch. A concurrent
+            // operation taking the state lock may legitimately drain us.
+            sched::sleep_ns(1_000_000);
+            q.lend(0).unwrap().fill(97);
+            q.start(0, true, 0, bytes).unwrap();
+            q.kick();
+            for role in 0..2 {
+                disk::with(role, |d| invariant!(d.peak == 1, "kick did not issue both commands"));
+            }
+            invariant!(q.lend(0).is_none(), "direct request returned before DMA");
+            invariant!(q.wait(Duration::from_millis(100)), "no wake for the owner");
+            drain(&q, 1);
+            let status = cmd::run("raid status md0");
+            invariant!(status.contains("issued 1, completed inline 1"), "unexpected worker handoff {}", status);
+        }
+        39 | 40 => {
+            let write = scenario == 39;
+            if write { disk::with(first, |d| d.late = true); }
+            // One foreground read and four queued reads leave role 1 next.
+            else { disk::with(1 - first, |d| { d.fail.insert(0); }); }
+            let ptr = {
+                let mut buf = q.lend(0).unwrap();
+                buf.fill(77);
+                buf.as_ptr() as usize
+            };
+            q.start(0, write, 0, bytes).unwrap();
+            q.kick();
+            if write {
+                // The consumer disappears. The watchdog must still
+                // expire the member before the 11-second late write.
+                sched::sleep_ns(10_300_000_000);
+                invariant!(q.reap(|k, ok| assert!(ok && k == 0)) == 1, "unreaped timeout");
+                let mut buf = q.lend(0).unwrap();
+                invariant!(buf.as_ptr() as usize != ptr && buf.iter().all(|v| *v == 77), "retired loan lost");
+                buf.fill(55);
+                drop(buf);
+                sched::sleep_ns(1_000_000_000);
+                disk::with(first, |d| invariant!(d.current.bytes((PART + OFFSET) * 512, bytes) == vec![77; bytes],
+                    "late write consumed the next loan"));
+            } else {
+                drain(&q, 1);
+                invariant!(q.lend(0).unwrap().iter().all(|v| *v == 42), "failed reader data");
+            }
+            invariant!(cmd::run("raid status md0").contains("degraded"), "failure not persisted");
+        }
+        41 | 42 => {
+            if scenario == 41 { disk::with(first, |d| d.refuse_next = 2); }
+            q.lend(0).unwrap().fill(91);
+            q.start(0, true, 0, bytes).unwrap();
+            q.kick();
+            if scenario == 42 { block::Disk::open("md0").unwrap().flush().unwrap(); }
+            q.start(1, false, 0, bytes).unwrap();
+            q.start_flush(2).unwrap();
+            drain(&q, 3);
+            invariant!(q.lend(1).unwrap().iter().all(|v| *v == 91), "read overtook direct write");
+            for i in 0..2 {
+                disk::with(i, |d| invariant!(d.durable.bytes((PART + OFFSET) * 512, bytes) == vec![91; bytes],
+                    "flush overtook direct write"));
+            }
+        }
+        43 => {
+            invariant!(cmd::run("raid direct md0 off").contains("direct: off"), "cannot disable direct");
+            q.start(0, false, 0, bytes).unwrap();
+            drain(&q, 1);
+            invariant!(cmd::run("raid status md0").contains("issued 0,"), "disabled path used");
+            invariant!(cmd::run("raid direct md0 on").contains("direct: on"), "cannot enable direct");
+            sched::sleep_ns(1_000_000);
+            q.start(0, false, 0, bytes).unwrap();
+            drain(&q, 1);
+            invariant!(cmd::run("raid status md0").contains("issued 1,"), "no direct request");
+        }
+        44 | 45 => {
+            disk::with(1 - first, |d| d.late = true);
+            let len = if scenario == 44 { bytes } else { 512 };
+            q.lend(0).unwrap().fill(71);
+            q.start(0, false, 0, len).unwrap();
+            drain(&q, 1);
+            invariant!(cmd::run("raid status md0").contains("degraded"), "read timeout missed");
+            let mut buf = q.lend(0).unwrap();
+            invariant!(buf[..len].iter().all(|v| *v == 42) && buf[len..].iter().all(|v| *v == 71),
+                "retry changed unrelated bytes");
+            buf.fill(93);
+            drop(buf);
+            sched::sleep_ns(2_000_000_000);
+            invariant!(q.lend(0).unwrap().iter().all(|v| *v == 93), "late direct read crossed loans");
         }
         _ => unreachable!(),
     }

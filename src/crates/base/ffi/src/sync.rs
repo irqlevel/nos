@@ -2,6 +2,7 @@ unsafe extern "C" {
     pub safe fn kernel_mutex_create() -> usize;
     pub fn kernel_mutex_destroy(handle: usize);
     pub fn kernel_mutex_lock(handle: usize);
+    pub fn kernel_mutex_try_lock(handle: usize) -> i32;
     pub fn kernel_mutex_unlock(handle: usize);
     pub safe fn kernel_spinlock_create() -> usize;
     pub fn kernel_spinlock_destroy(handle: usize);

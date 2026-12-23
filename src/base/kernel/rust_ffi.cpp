@@ -414,6 +414,11 @@ void kernel_mutex_lock(unsigned long handle)
     reinterpret_cast<kernel::Mutex*>(handle)->lock();
 }
 
+int kernel_mutex_try_lock(unsigned long handle)
+{
+    return reinterpret_cast<kernel::Mutex*>(handle)->try_lock() ? 1 : 0;
+}
+
 void kernel_mutex_unlock(unsigned long handle)
 {
     reinterpret_cast<kernel::Mutex*>(handle)->unlock();

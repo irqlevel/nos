@@ -802,6 +802,16 @@ def raid(tmp, image, level):
                 check("load block test", m.ssh(["insmod", "/lib/modules/blkload.ko"])[0] == 0)
                 _, refusal = m.ssh(["blkload", "md0", "randread", "aio", "qd=8", "secs=1"])
                 check("mounted array rejects raw queue", "in use by a mounted filesystem" in refusal, refusal)
+                if level == 1:
+                    test = ["blkload", "scratch=/raid-aio", "randwrite", "aio", "qd=1", "secs=1"]
+                    rc, report = m.ssh(test)
+                    check("asynchronous writes on a new file", rc == 0 and "flush done" in report
+                          and "error" not in report and re.search(r"\b[1-9]\d* requests queued", report), report)
+                    _, refusal = m.ssh(test)
+                    check("existing scratch file protected", "needs a new file" in refusal, refusal)
+                    check("remove test file", m.ssh(["rm", "/raid-aio"])[0] == 0)
+                    _, report = m.ssh(["raid", "status", "md0"])
+                    check("direct completions", re.search(r"completed inline [1-9]", report), report)
                 rc, report = m.ssh(["blkload", device, "randread", "aio", "qd=8", "secs=1"])
                 check("async reads through " + device, rc == 0 and "through its queue" in report
                       and "IOPS" in report, report)

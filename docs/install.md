@@ -506,6 +506,14 @@ them, possibly for the rest of the boot. The disk stays
 out of service until reboot. Synchronous drivers and synchronous cache
 flushes still depend on the driver's timeout. RAID0 stops on any error.
 
+On RAID1 the `direct` line reports how many single requests went straight
+from the submitting task to the members and how many also completed on
+the caller's path. Counts are cumulative since assembly. To compare with
+the worker path use `raid direct md0 off` and restore with `raid direct md0 on`.
+This is a runtime setting. It does not change MD metadata. After a DMA
+timeout or if the direct buffer could not be allocated, the line says
+`unavailable`. The usual worker path still serves eligible requests.
+
 For a root that must have both members in sync at boot, include
 `raidstrict=on` in `--cmdline`. This is a startup policy. A failure at
 runtime can still leave a writable degraded mirror.

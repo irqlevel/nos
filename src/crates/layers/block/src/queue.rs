@@ -56,7 +56,6 @@ pub(crate) use window::Window;
 // its DMA allocation before posting the completion, even if it had to
 // replace a buffer after a timeout. No caller address is used as a pin.
 struct Loans {
-    target: crate::raid::Direct,
     returns: Arc<Vec<IrqSpinLock<Option<DmaBuffer>>>>,
 }
 
@@ -129,7 +128,8 @@ static TAKEN: [AtomicBool; QUEUES] = [const { AtomicBool::new(false) }; QUEUES];
 /// ring, and its owner woken. The context is a number (`context`).
 extern "C" fn on_done(ctx: *mut u8, status: i32) {
     let word = ctx as usize;
-    let (entry, buffer) = ((word >> 32).wrapping_sub(1), word & 0xFFFF_FFFF);
+    let relay = word >> 48;
+    let (entry, buffer) = (((word >> 32) & 0xffff).wrapping_sub(1), word & 0xFFFF_FFFF);
     let Some(done) = DONE.get(entry).and_then(OnceBox::get) else {
         klog!(0, "block: a completion for queue {}, which there is not", entry);
         return;
@@ -141,6 +141,9 @@ extern "C" fn on_done(ctx: *mut u8, status: i32) {
         klog!(0, "block: queue {} has no room for a completion: its owner waits for it for good", entry);
     }
     done.signal();
+    // Only a wake hint. Even a late interrupt cannot insert a completion
+    // into the upper ring. Entry numbers are permanent, never pointers.
+    if relay != 0 { wake(relay - 1); }
 }
 
 /// `bio_done`: queue `entry`'s command on `buffer` done -- `ok`, or not --
@@ -158,7 +161,9 @@ fn bio_done(entry: usize, buffer: usize, ok: bool, refused: bool) {
     }
 }
 
-/// An I/O's context: its queue's entry, plus one, above; its buffer below.
+// Bits 0..32 hold the buffer tag, 32..48 the completion entry plus
+// one, and 48..64 the optional queue to wake, also plus one.
+const _: () = assert!(QUEUES <= u16::MAX as usize);
 fn context(entry: usize, buffer: usize) -> *mut u8 {
     (((entry + 1) << 32) | buffer) as *mut u8
 }
@@ -201,6 +206,9 @@ pub struct Queue {
     entry: usize,
     bufs: Vec<Option<DmaBuffer>>,
     loans: Option<Loans>,
+    mirror: Option<crate::raid::Direct>,
+    // A member interrupt may also wake a waiting logical queue.
+    relay: Option<usize>,
     /// A buffer's bytes: what was asked for, whatever the allocator gave.
     len: usize,
     /// The I/O in flight on each buffer, and in all.
@@ -219,6 +227,7 @@ impl Queue {
         let len = pages.checked_mul(PAGE_SIZE)?;
         let entry = take_entry()?;
         let mut queue = Queue { disk, max: 0, entry, bufs: Vec::new(), loans: None, len, busy: Vec::new(),
+            mirror: disk.and_then(crate::raid::direct), relay: None,
             in_flight: 0, quarantined: false };
         /* From here the drop gives the entry back. */
         queue.bufs.try_reserve_exact(buffers).ok()?;
@@ -258,12 +267,11 @@ impl Queue {
     /// next lend. The image queue and arbitrary pinned callers keep
     /// their original, fixed addresses.
     pub(crate) fn allow_replacement(&mut self) {
-        let Some(target) = self.disk.and_then(crate::raid::direct) else { return };
-        if self.len > self.max { return; }
+        if self.mirror.is_none() || self.len > self.max { return; }
         let mut returns = Vec::new();
         if returns.try_reserve_exact(self.bufs.len()).is_err() { return; }
         returns.resize_with(self.bufs.len(), || IrqSpinLock::new(None));
-        self.loans = Some(Loans { target, returns: Arc::new(returns) });
+        self.loans = Some(Loans { returns: Arc::new(returns) });
     }
 
     /// The number of its entry in the table: what `wake` takes.
@@ -323,10 +331,10 @@ impl Queue {
             return Err(SubmitError::Busy);
         }
         let count = u32::try_from(len / ss).map_err(|_| SubmitError::Invalid)?;
-        if let Some(loans) = &self.loans {
+        if let (Some(loans), Some(target)) = (&self.loans, &self.mirror) {
             if at == 0 && len == self.len && self.busy[buffer] == 0 {
                 self.trace_submit(buffer, sector, count, write);
-                if let Err(e) = loans.target.submit(sector, len, write, || Loan {
+                if let Err(e) = target.submit(self.entry, sector, len, write, || Loan {
                     data: self.bufs[buffer].take().expect("checked above"),
                     returns: loans.returns.clone(), entry: self.entry, index: buffer,
                 }) {
@@ -378,14 +386,19 @@ impl Queue {
             sector,
             phys,
             done: on_done,
-            ctx: context(self.entry, tag),
+            ctx: (context(self.entry, tag) as usize | (self.relay.map_or(0, |n| n + 1) << 48)) as *mut u8,
         };
         self.trace_submit(tag, sector, count, write);
         /* The range is inside a buffer the queue owns, contiguous and on a
          * page; the queue frees no buffer while it has I/O on it, and goes
          * only once all of it is done (`Drop`); nothing here hands out a
          * buffer with I/O on it (`bytes`). The context is a number. */
-        if let Err(e) = unsafe { disk.submit(&io, false) } {
+        let request = unsafe { kcore::block::PinnedIo::new(&io, len) };
+        let result = match &self.mirror {
+            Some(target) => target.fixed(self.entry, request),
+            None => crate::table::submit(disk.handle(), request, false),
+        };
+        if let Err(e) = result {
             bio_done(self.entry, tag, false, true);
             return Err(e);
         }
@@ -448,6 +461,7 @@ impl Queue {
 
     /// The doorbell for what `start` handed the device.
     pub fn kick(&self) {
+        if self.in_flight == 1 && self.mirror.as_ref().is_some_and(|m| m.kick(self.entry)) { return; }
         if let Some(disk) = self.disk.filter(|_| self.max != 0) {
             disk.kick();
         }
@@ -462,6 +476,9 @@ impl Queue {
     /// went well. A completion for a buffer with nothing in flight is a
     /// device's -- or this code's -- mistake, said and left out.
     pub fn reap(&mut self) -> Option<(usize, bool)> {
+        if let Some(target) = &self.mirror {
+            if self.in_flight != 0 { target.collect(self.entry); }
+        }
         let done = DONE[self.entry].get()?;
         loop {
             let word = done.ring.pop()?;

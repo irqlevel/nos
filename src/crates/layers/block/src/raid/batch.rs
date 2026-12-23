@@ -24,9 +24,19 @@ impl State {
         })
     }
 
-    fn issue(&mut self, requests: &[Request], legs: &mut [Legs], window: &mut Window, write: bool) -> u8 {
-        let start = boot_time_ns();
-        let mut failed = 0u8;
+    fn limit(&self) -> usize {
+        if self.failed || !self.writable || self.job.is_some() { return 0; }
+        self.drives.iter().flatten().filter(|d| d.active).map(|d| {
+            if d.port.online() && d.port.disk.can_submit() { d.port.limit() } else { 0 }
+        }).min().unwrap_or(0)
+    }
+
+    /// Advance the same command(s) from kick, reap or the worker. Only
+    /// the worker or a caller needing exclusive access may wait or fence.
+    fn issue(&mut self, requests: &[Request], legs: &mut [Legs], window: &mut Window, run: &mut Run,
+             wait: bool) -> bool {
+        let write = requests[0].op == IO_WRITE;
+        let mut failed = run.failed;
         loop {
             let mut kicked = 0;
             let mut blocked = 0;
@@ -61,8 +71,10 @@ impl State {
                 progress = true;
             }
             let todo = legs.iter().fold(0, |mask, leg| mask | leg.todo) & !failed;
-            if window.pending() == 0 && todo == 0 { break; }
-            let left = DEADLINE_NS.saturating_sub(boot_time_ns().saturating_sub(start));
+            run.failed = failed;
+            if window.pending() == 0 && todo == 0 { return wait || failed == 0; }
+            if !wait { return false; }
+            let left = DEADLINE_NS.saturating_sub(boot_time_ns().saturating_sub(run.start));
             if left == 0 {
                 let retired = legs.iter().fold(todo, |mask, leg| mask | leg.running);
                 for role in 0..2 {
@@ -70,9 +82,9 @@ impl State {
                         self.drives[role].as_mut().unwrap().port.expire();
                     }
                 }
-                failed |= retired;
+                run.failed |= retired;
                 if window.pending() != 0 { window.quarantine(); }
-                break;
+                return true;
             }
             if progress { continue; }
             if window.pending() == 0 {
@@ -85,7 +97,6 @@ impl State {
                 window.wait(Duration::from_nanos(wait));
             }
         }
-        failed
     }
 
     fn fence(&mut self, failed: u8) -> bool {
@@ -104,26 +115,19 @@ impl State {
     }
 }
 
-impl Array {
-    /// False means no request was consumed and the caller should use
-    /// the ordinary path. Once anything is issued we finish the whole group.
-    pub(super) fn transfer_batch(&self, requests: &mut [Request], pool: &mut Option<Window>,
-                                scratch: &mut DmaBuffer) -> bool {
-        let Some(window) = pool.as_mut() else { return false };
-        if requests[0].op == IO_FLUSH || requests[0].fua { return false; }
-        let write = requests[0].op == IO_WRITE;
-        let mut state = self.state.lock();
-        if state.failed || !state.writable || state.job.is_some() { return false; }
-        let max = requests.iter().map(|r| r.len).max().unwrap_or(0);
-        if state.drives.iter().flatten().filter(|d| d.active).any(|d| {
-            !d.port.online() || !d.port.disk.can_submit() || d.port.limit() < max
-        }) { return false; }
+struct Run {
+    start: u64,
+    failed: u8,
+}
 
-        if write && !state.dirty && !state.persist(false) { return true; }
-        let active = state.active_mask();
-        if active == 0 { return true; }
-        let mut legs = [Legs::default(); WIDTH];
-        let legs = &mut legs[..requests.len()];
+impl Run {
+    fn new() -> Self { Self { start: boot_time_ns(), failed: 0 } }
+}
+
+impl State {
+    fn prepare(&mut self, requests: &mut [Request], legs: &mut [Legs], window: &mut Window) {
+        let write = requests[0].op == IO_WRITE;
+        let active = self.active_mask();
         for (i, request) in requests.iter_mut().enumerate() {
             match &mut request.body {
                 Body::Loan(loan) => window.exchange(i, &mut loan.data, request.len),
@@ -132,21 +136,24 @@ impl Array {
                 }
             }
             legs[i].todo = if write || active != 3 { active } else {
-                let bit = 1 << state.next_read;
-                state.next_read ^= 1;
+                let bit = 1 << self.next_read;
+                self.next_read ^= 1;
                 bit
             };
         }
+    }
 
-        let failed = state.issue(requests, legs, window, write);
-        let fenced = state.fence(failed);
-        let kept = state.active_mask();
+    fn complete(&mut self, requests: &mut [Request], legs: &[Legs], window: &mut Window,
+                failed: u8, scratch: &mut DmaBuffer) {
+        let write = requests[0].op == IO_WRITE;
+        let fenced = self.fence(failed);
+        let kept = self.active_mask();
         for (i, request) in requests.iter_mut().enumerate() {
             let leg = legs[i];
             if let Body::Loan(loan) = &mut request.body {
                 window.exchange(i, &mut loan.data, request.len);
             }
-            if !fenced || state.failed { continue; }
+            if !fenced || self.failed { continue; }
             if write {
                 request.ok = leg.done & kept == kept;
                 continue;
@@ -159,12 +166,32 @@ impl Array {
                 Body::Fixed(io) if leg.running != 0 => (&mut scratch.as_mut_slice()[..request.len], Some(io)),
                 Body::Fixed(io) => (window.bytes(i, request.len), Some(io)),
             };
-            if leg.done & kept == 0 && !state.mirror(true, |d| {
+            if leg.done & kept == 0 && !self.mirror(true, |d| {
                 d.port.read(d.record.offset + request.sector, data)
             }) { continue; }
             request.ok = fixed.is_none_or(|io| io.copy(data));
         }
+    }
+}
+
+impl Array {
+    pub(super) fn transfer_batch(&self, requests: &mut [Request], pool: &mut Option<Window>,
+                                scratch: &mut DmaBuffer) -> bool {
+        let Some(window) = pool.as_mut() else { return false };
+        if requests[0].op == IO_FLUSH || requests[0].fua { return false; }
+        let mut state = self.state.lock();
+        if state.limit() < requests.iter().map(|r| r.len).max().unwrap_or(0) { return false; }
+        if requests[0].op == IO_WRITE && !state.dirty && !state.persist(false) { return true; }
+        let mut legs = [Legs::default(); WIDTH];
+        let legs = &mut legs[..requests.len()];
+        state.prepare(requests, legs, window);
+        let mut run = Run::new();
+        state.issue(requests, legs, window, &mut run, true);
+        state.complete(requests, legs, window, run.failed, scratch);
         if window.pending() != 0 { *pool = None; }
         true
     }
 }
+
+mod single;
+pub(super) use single::Serialized;

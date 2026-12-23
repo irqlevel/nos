@@ -1275,6 +1275,15 @@ flush time separately. QEMU uses the host's writeback cache. This measures
 the nos block path under emulation and cannot predict SSD throughput or
 per-write durability latency.
 
+For a same-boot comparison, run `python3 tests/raid-bench.py --qd1`.
+It alternates a raw partition, worker dispatch and direct dispatch on the
+same mirror. Both mirror runs use the same kernel, module, data and
+controller. The installer's RAID1 test also exercises a new scratch file
+on the mounted root and checks that a second run cannot overwrite it.
+The RAID fuzzer covers the wakeup on the member interrupt, a flush and
+an overlapping read behind an in-flight write, a busy peer, an owner
+that stops reaping, a lost read and late DMA to both kinds of buffer.
+
 ### `installer-test.py` -- the installer ISO, booted as a server boots it
 
 What `scripts/installer/build.sh` makes has to do on a server ([From an

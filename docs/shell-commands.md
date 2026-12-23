@@ -56,6 +56,7 @@ suppressed while the shell is active (it still lands in `dmesg`).
 | `pci` | Show PCI devices |
 | `disks` | List block devices, each with the id a VM's vm.toml finds it by from boot to boot where it has one: `part:` and a partition's GPT unique GUID, or its MBR's signature and number; `disk:nvme-` and a whole NVMe disk's model and serial |
 | `raid list`, `raid status [mdN]` | Array UUID, level, capacity, health, progress, member roles and events. See [recovery](install.md#operation-and-recovery). |
+| `raid direct mdN on`, `raid direct mdN off` | Allow or disable direct dispatch of single RAID1 requests until reboot. Use `raid status mdN` for issue and completion counts. |
 | `raid assemble mdN UUID [degraded]` | Attach a data array by 32-digit hex UUID. Require both in sync by default. |
 | `raid create mdN raid1 A B confirm`, also `raid0` | Create on two empty Linux RAID partitions. Destructive. Use md1 through md7. |
 | `raid check mdN`, `raid rebuild mdN` | Compare an online mirror or overwrite its excluded member from the active one. |

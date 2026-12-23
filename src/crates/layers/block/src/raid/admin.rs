@@ -11,7 +11,7 @@ use mdraid::{Member, Level, Id, BYTES, SECTOR, SUPER};
 use core::fmt::Write;
 
 static ADMIN: TryLock<()> = TryLock::new(());
-const USAGE: &str = "list | status [mdN] | assemble mdN UUID [degraded] | create mdN raid1|raid0 A B confirm | fail mdN PART | remove mdN PART | add mdN PART confirm | rebuild mdN | check mdN";
+const USAGE: &str = "list | status [mdN] | assemble mdN UUID [degraded] | create mdN raid1|raid0 A B confirm | fail mdN PART | remove mdN PART | add mdN PART confirm | rebuild mdN | check mdN | direct mdN on|off";
 
 pub(super) fn taken(disk: Disk) -> bool {
     ARRAYS.iter().filter_map(Once::get).any(|a| {
@@ -122,6 +122,12 @@ fn maintain(array: &Array, action: &str, args: &[&str]) -> Result<()> {
     if array.level != Level::Mirror { return Err("only RAID1 has a second copy"); }
     if !array.worker.enabled() { return Err("worker unavailable"); }
     match (action, args) {
+        ("direct", ["on" | "off"]) => {
+            let mut state = array.state.lock();
+            let switch = state.direct.as_mut().ok_or("direct I/O unavailable")?;
+            *switch = args[0] == "on";
+            return Ok(());
+        }
         ("fail" | "remove", [name]) => change(&mut array.state.lock(), action, name)?,
         ("add", [name, "confirm"]) => add(array, name)?,
         ("check", []) => {

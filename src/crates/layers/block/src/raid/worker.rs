@@ -16,7 +16,7 @@ pub(super) const MAX: usize = 64 * 1024;
 
 /// Only the exact registered device, never an alias or a partition
 /// needing a sector rebase, can accept a whole device-queue buffer.
-pub(crate) struct Direct(&'static Array);
+pub(crate) struct Direct(pub(super) &'static Array);
 
 pub(crate) fn direct(disk: Disk) -> Option<Direct> {
     let i = NAMES.iter().position(|name| *name == disk.name())?;
@@ -26,7 +26,7 @@ pub(crate) fn direct(disk: Disk) -> Option<Direct> {
 }
 
 impl Direct {
-    pub fn submit(&self, sector: u64, len: usize, write: bool, take: impl FnOnce() -> Loan)
+    pub fn submit(&self, entry: usize, sector: u64, len: usize, write: bool, take: impl FnOnce() -> Loan)
         -> Result<(), SubmitError>
     {
         if len == 0 || len > MAX || len % SECTOR != 0
@@ -35,8 +35,16 @@ impl Direct {
         }
         self.0.worker.push(false, || Request {
             sector, len, op: if write { IO_WRITE } else { IO_READ }, fua: false,
-            body: Body::Loan(take()), ok: false,
+            body: Body::Loan(take()), ok: false, entry: Some(entry),
         })
+    }
+
+    pub fn fixed(&self, entry: usize, req: PinnedIo) -> Result<(), SubmitError> {
+        let io = req.raw();
+        if io.sector.checked_add(u64::from(io.count)).is_none_or(|end| end > self.0.capacity) {
+            return Err(SubmitError::Invalid);
+        }
+        self.0.worker.submit(req, false, Some(entry))
     }
 }
 
@@ -52,6 +60,8 @@ pub(super) struct Request {
     pub fua: bool,
     pub body: Body,
     pub ok: bool,
+    // Only kernel-owned queues can take their own entry back at kick.
+    pub entry: Option<usize>,
 }
 
 impl Request {
@@ -87,7 +97,7 @@ impl Request {
         };
     }
 
-    fn finish(self) {
+    pub(super) fn finish(self) {
         match self.body {
             Body::Fixed(req) => req.finish(self.ok),
             Body::Loan(loan) => loan.finish(self.ok),
@@ -95,8 +105,20 @@ impl Request {
     }
 }
 
+struct Fifo {
+    entries: VecDeque<Request>,
+    // Only the prefix handed over by a kick is the worker's. A wake for
+    // maintenance or a timeout cannot steal an unissued depth-one request.
+    ready: usize,
+    executing: bool,
+}
+
+impl Fifo {
+    fn publish(&mut self) { self.ready = self.entries.len(); }
+}
+
 pub(super) struct Worker {
-    pending: IrqSpinLock<VecDeque<Request>>,
+    pending: IrqSpinLock<Fifo>,
     enabled: AtomicBool,
     wake: Event,
     task: TryLock<Option<TaskHandle>>,
@@ -106,7 +128,8 @@ impl Worker {
     pub fn new() -> Option<Self> {
         let mut pending = VecDeque::new();
         pending.try_reserve_exact(DEPTH).ok()?;
-        Some(Self { pending: IrqSpinLock::new(pending), enabled: AtomicBool::new(false),
+        let fifo = Fifo { entries: pending, ready: 0, executing: false };
+        Some(Self { pending: IrqSpinLock::new(fifo), enabled: AtomicBool::new(false),
             wake: Event::new()?, task: TryLock::new(None) })
     }
 
@@ -129,19 +152,36 @@ impl Worker {
     fn push(&self, kick: bool, take: impl FnOnce() -> Request) -> Result<(), SubmitError> {
         let mut pending = self.pending.lock();
         if !self.enabled() { return Err(SubmitError::Unsupported); }
-        if pending.len() == DEPTH {
+        if pending.entries.len() == DEPTH {
+            pending.publish();
             drop(pending);
             self.notify();
             return Err(SubmitError::Busy);
         }
-        pending.push_back(take());
-        let full = pending.len() == WIDTH;
+        pending.entries.push_back(take());
+        let full = pending.entries.len() - pending.ready == WIDTH;
+        if kick || full { pending.publish(); }
         drop(pending);
         if kick || full { self.notify(); }
         Ok(())
     }
 
-    pub fn submit(&self, req: PinnedIo, kick: bool) -> Result<(), SubmitError> {
+    // The state lock is held. A batch that left the FIFO but has not
+    // finished yet still precedes this request.
+    pub(super) fn take_one(&self, entry: usize, max: usize, dirty: bool) -> Option<Request> {
+        let mut pending = self.pending.lock();
+        if pending.entries.len() != 1 || pending.ready != 0 || !self.enabled() || pending.executing {
+            return None;
+        }
+        let r = pending.entries.front()?;
+        if r.entry != Some(entry) || r.len > max || r.fua || r.op == IO_FLUSH
+            || (r.op == IO_WRITE && !dirty) {
+            return None;
+        }
+        pending.entries.pop_front()
+    }
+
+    pub fn submit(&self, req: PinnedIo, kick: bool, entry: Option<usize>) -> Result<(), SubmitError> {
         let io = req.raw();
         match io.op {
             IO_FLUSH if io.count == 0 => (),
@@ -152,15 +192,21 @@ impl Worker {
         self.push(kick, || {
             let io = req.raw();
             Request { sector: io.sector, len: io.count as usize * SECTOR, op: io.op,
-                fua: io.fua != 0, body: Body::Fixed(req), ok: false }
+                fua: io.fua != 0, body: Body::Fixed(req), ok: false, entry }
         })
+    }
+
+    pub fn kick(&self) {
+        self.pending.lock().publish();
+        self.notify();
     }
 
     pub fn notify(&self) { self.wake.signal(); }
 
     pub fn stop(&self) {
         {
-            let _guard = self.pending.lock();
+            let mut pending = self.pending.lock();
+            pending.publish();
             self.enabled.store(false, Ordering::Release);
         }
         self.wake.signal();
@@ -178,10 +224,13 @@ fn run((array, mut page, mut batch): (&'static Array, DmaBuffer, Vec<Request>)) 
     loop {
         {
             let mut pending = worker.pending.lock();
-            if pending.is_empty() && !worker.enabled() { break; }
-            while batch.len() < WIDTH && pending.front().is_some_and(|next| next.joins(&batch)) {
-                if let Some(req) = pending.pop_front() { batch.push(req); }
+            if pending.entries.is_empty() && !worker.enabled() { break; }
+            while pending.ready != 0 && batch.len() < WIDTH
+                && pending.entries.front().is_some_and(|next| next.joins(&batch)) {
+                batch.push(pending.entries.pop_front().unwrap());
+                pending.ready -= 1;
             }
+            pending.executing = !batch.is_empty();
         }
         if worker.enabled() && array.background(&mut page) {
             budget += 1;
@@ -190,7 +239,13 @@ fn run((array, mut page, mut batch): (&'static Array, DmaBuffer, Vec<Request>)) 
                 if batch.is_empty() { worker.wake.wait_for(kcore::time::Duration::from_millis(1)); }
             }
         } else if batch.is_empty() && worker.enabled() {
-            worker.wake.wait();
+            if array.level == Level::Mirror {
+                // Pick up a direct request even if its owner never
+                // reaps again or its controller never interrupts.
+                worker.wake.wait_for(kcore::time::Duration::from_secs(1));
+            } else {
+                worker.wake.wait();
+            }
         }
         if batch.is_empty() { continue; }
         if allocate {
@@ -200,6 +255,7 @@ fn run((array, mut page, mut batch): (&'static Array, DmaBuffer, Vec<Request>)) 
         if !array.transfer_batch(&mut batch, &mut window, &mut page) {
             for req in &mut batch { req.single(array, &mut page); }
         }
+        worker.pending.lock().executing = false;
         for req in batch.drain(..) { req.finish(); }
     }
 }

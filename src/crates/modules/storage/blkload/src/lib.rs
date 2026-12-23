@@ -7,6 +7,7 @@
 //!     insmod /blkload.ko
 //!     blkload nvme01 randread qd=8
 //!     blkload vdb1 randwrite bs=8k qd=4 secs=10
+//!     blkload scratch=/new-file randwrite aio qd=1 secs=2
 //!
 //! qd tasks each keep one I/O in flight, synchronously: the queue depth
 //! asked of the driver, which passes on as many as it has room for -- 8 at
@@ -40,12 +41,13 @@ use core::fmt;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kcore::block::{Disk, DiskClaim, DiskQueue, Started};
+use kcore::fs::{File, Image, ImageQueue, Open};
 use kcore::cmd::{Command, Output};
 use kcore::dma::DmaBuffer;
 use kcore::time::{boot_time_ns, Duration};
 use latency::Histogram;
 
-const HELP: &str = "blkload <dev> [randread|randwrite|read|write] [bs=4k] [qd=1] [secs=5] [aio] [force] - load test";
+const HELP: &str = "blkload dev|scratch=/new [randread|randwrite|read|write] [bs=4k] [qd=1] [secs=5] [aio] [force]";
 const _: () = assert!(HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it short");
 
 const PAGE_SIZE: u64 = 4096;
@@ -381,6 +383,10 @@ fn check_writable(disk: &Disk, opts: &Options) -> Result<(), String> {
 
 fn run(args: &str, out: &mut Output) -> Result<(), String> {
     let opts = parse(args)?;
+    if let Some(path) = opts.device.strip_prefix("scratch=") {
+        let queue = scratch(&opts, path)?;
+        return run_aio(&opts, Target::Scratch(queue), SCRATCH_BYTES, out);
+    }
     let disk = Disk::open(opts.device)
         .ok_or_else(|| format!("no block device {} -- `disks` lists them", opts.device))?;
 
@@ -409,7 +415,11 @@ fn run(args: &str, out: &mut Output) -> Result<(), String> {
     }
 
     if opts.aio {
-        return run_aio(&opts, disk, block_sectors, blocks, out);
+        let bytes = (opts.bs as usize).div_ceil(PAGE_SIZE as usize) * PAGE_SIZE as usize;
+        let queue = disk.into_queue(opts.write, "blkload", opts.qd as usize, bytes)
+            .map_err(|e| format!("{} gives no queue: {}", opts.device, e))?;
+        if opts.write { check_writable(&disk, &opts)?; }
+        return run_aio(&opts, Target::Device(queue), sectors * sector_size, out);
     }
 
     /* Held to the end of the test: no mount, disk log or other writer can take
@@ -502,7 +512,7 @@ fn run(args: &str, out: &mut Output) -> Result<(), String> {
     for worker in workers.iter() {
         total.merge(&worker.stats);
     }
-    report(out, &opts, &disk, &total, elapsed);
+    report(out, &opts, Some(&disk), &total, elapsed);
 
     if opts.write {
         let begin = boot_time_ns();
@@ -528,18 +538,89 @@ struct Out {
     busy: bool,
 }
 
-/* aio: the test through the device's queue, from this task -- qd buffers,
-   each with a request out as long as the test runs, started again as it
-   comes back; then the stragglers waited for */
-fn run_aio(opts: &Options, disk: Disk, block_sectors: u64, blocks: u64, out: &mut Output) -> Result<(), String> {
+const SCRATCH_BYTES: u64 = 16 * MIB;
+
+/// Leave the file for inspection. Never unlink by name after the hold
+/// ends, since by then the name might refer to a different file.
+fn scratch(opts: &Options, path: &str) -> Result<ImageQueue, String> {
+    if !opts.aio || opts.force || !path.starts_with('/') || opts.bs == 0
+        || opts.bs % PAGE_SIZE != 0 || opts.bs > MAX_BS {
+        return Err(String::from("scratch=/new-file needs aio, whole pages up to 512 KiB and no force"));
+    }
+    let mut buffer = DmaBuffer::new(16).ok_or_else(|| String::from("no scratch buffer"))?;
+    buffer.as_mut_slice().fill(0xa5);
+    let file = File::open_with(path, Open { create: true, exclusive: true, write: true, truncate: false })
+        .map_err(|_| format!("cannot create {} (needs a new file)", path))?;
+    // Populate every block before timing. A hole can read back without
+    // any I/O and its first write needs the filesystem allocator.
+    for offset in (0..SCRATCH_BYTES).step_by(buffer.len()) {
+        let n = buffer.len().min((SCRATCH_BYTES - offset) as usize);
+        file.write_growing(offset, &buffer.as_slice()[..n]).map_err(|_| format!("cannot fill {}", path))?;
+    }
+    file.sync().map_err(|_| format!("cannot sync {}", path))?;
+
+    // Keep an ordinary reader open across the change from writer to
+    // image. This pins the identity through both name lookups.
+    let id = file.identity().ok_or_else(|| format!("no identity for {}", path))?;
+    let reader = File::open_with(path, Open::default()).map_err(|_| format!("cannot pin {}", path))?;
+    if reader.identity() != Some(id) { return Err(format!("{} changed", path)); }
+    drop(file);
+    let image = Image::open(path, opts.write).map_err(|_| format!("cannot hold {}", path))?;
+    if image.identity() != Some(id) || image.size() != Ok(SCRATCH_BYTES) {
+        return Err(format!("{} changed", path));
+    }
+    image.into_queue(opts.qd as usize, opts.bs as usize).map_err(|_| format!("{} gives no queue", path))
+}
+
+enum Target {
+    Device(DiskQueue),
+    Scratch(ImageQueue),
+}
+
+impl Target {
+    fn disk(&self) -> Option<&Disk> {
+        match self { Self::Device(q) => Some(q.disk()), Self::Scratch(_) => None }
+    }
+
+    fn lend(&self, k: usize) -> Option<kcore::block::Lent<'_>> {
+        match self { Self::Device(q) => q.lend(k), Self::Scratch(q) => q.lend(k) }
+    }
+
+    fn start(&self, k: usize, write: bool, at: u64, len: usize) -> kcore::error::Result<Started> {
+        match self {
+            Self::Device(q) => q.start(k, write, at, len),
+            Self::Scratch(q) => q.start(k, write, at, len),
+        }
+    }
+
+    fn kick(&self) {
+        match self { Self::Device(q) => q.kick(), Self::Scratch(q) => q.kick() }
+    }
+
+    fn reap(&self, done: impl FnMut(usize, bool)) -> usize {
+        match self { Self::Device(q) => q.reap(done), Self::Scratch(q) => q.reap(done) }
+    }
+
+    fn poll(&self, d: Duration) -> bool {
+        match self { Self::Device(q) => q.poll(d), Self::Scratch(q) => q.poll(d) }
+    }
+
+    fn wait(&self, d: Duration) -> bool {
+        match self { Self::Device(q) => q.wait(d), Self::Scratch(q) => q.wait(d) }
+    }
+
+    fn flush(&self) -> kcore::error::Result<()> {
+        match self { Self::Device(q) => q.flush(), Self::Scratch(q) => q.image().sync() }
+    }
+}
+
+/// Keep qd buffers in flight, then drain before the final flush.
+fn run_aio(opts: &Options, queue: Target, size: u64, out: &mut Output) -> Result<(), String> {
     let qd = opts.qd as usize;
-    let sector_size = disk.sector_size();
-    let bytes = (opts.bs as usize).div_ceil(PAGE_SIZE as usize) * PAGE_SIZE as usize;
-    let queue: DiskQueue = disk
-        .into_queue(opts.write, "blkload", qd, bytes)
-        .map_err(|e| format!("{} gives no queue: {}", opts.device, e))?;
+    let blocks = size / opts.bs;
+    let sector_size = queue.disk().map_or(512, Disk::sector_size);
+    let mut queued = 0u64;
     if opts.write {
-        check_writable(&disk, opts)?;
         for k in 0..qd {
             if let Some(mut buf) = queue.lend(k) {
                 for (n, byte) in buf.iter_mut().enumerate() {
@@ -557,7 +638,7 @@ fn run_aio(opts: &Options, disk: Disk, block_sectors: u64, blocks: u64, out: &mu
         Size(opts.bs),
         opts.qd,
         opts.secs,
-        Size(disk.sectors() * sector_size)
+        Size(size)
     );
 
     let seed = kcore::random::random_u64().unwrap_or(0x9E37_79B9_7F4A_7C15);
@@ -585,10 +666,10 @@ fn run_aio(opts: &Options, disk: Disk, block_sectors: u64, blocks: u64, out: &mu
                     cursor += 1;
                     b
                 };
-                let offset = block * block_sectors * sector_size;
+                let offset = block * opts.bs;
                 outs[k] = Out { offset, since: boot_time_ns(), busy: true };
                 match queue.start(k, opts.write, offset, opts.bs as usize) {
-                    Ok(Started::InFlight) => {}
+                    Ok(Started::InFlight) => queued += 1,
                     Ok(Started::Done) => {
                         /* The device has no asynchronous path: done here */
                         stats.record(boot_time_ns().saturating_sub(outs[k].since));
@@ -633,7 +714,10 @@ fn run_aio(opts: &Options, disk: Disk, block_sectors: u64, blocks: u64, out: &mu
         }
     }
     let elapsed = boot_time_ns().saturating_sub(start).max(1);
-    report(out, opts, &disk, &stats, elapsed);
+    report(out, opts, queue.disk(), &stats, elapsed);
+    if queue.disk().is_none() {
+        let _ = writeln!(out, "  {} requests queued, scratch file retained", queued);
+    }
 
     if opts.write {
         let begin = boot_time_ns();
@@ -650,7 +734,7 @@ fn run_aio(opts: &Options, disk: Disk, block_sectors: u64, blocks: u64, out: &mu
     Ok(())
 }
 
-fn report(out: &mut Output, opts: &Options, disk: &Disk, total: &Stats, elapsed: u64) {
+fn report(out: &mut Output, opts: &Options, disk: Option<&Disk>, total: &Stats, elapsed: u64) {
     let iops = (total.lat.ios as u128 * NS_PER_SEC as u128 / elapsed as u128) as u64;
     let bytes = total.lat.ios as u128 * opts.bs as u128;
     let tenths_mib = (bytes * 10 * NS_PER_SEC as u128 / elapsed as u128 / MIB as u128) as u64;
@@ -676,7 +760,7 @@ fn report(out: &mut Output, opts: &Options, disk: &Disk, total: &Stats, elapsed:
         /* Nothing went through at all: most likely more in one I/O than the
            driver takes -- say what it does take */
         if total.lat.ios == 0 {
-            if let Some(size) = largest_transfer(disk, opts.bs) {
+            if let Some(size) = disk.and_then(|d| largest_transfer(d, opts.bs)) {
                 let _ = writeln!(
                     out,
                     "  {} takes at most {} in one I/O -- try bs={}",

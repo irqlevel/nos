@@ -57,6 +57,14 @@ impl<T> Mutex<T> {
         unsafe { sync::kernel_mutex_lock(self.handle) };
         MutexGuard { mutex: self, _not_send: PhantomData }
     }
+
+    /// Task context. Take an idle mutex without yielding or waiting.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        // SAFETY: the live mutex belongs to self. Only a successful
+        // acquisition creates the guard that will release it.
+        if unsafe { sync::kernel_mutex_try_lock(self.handle) } == 0 { return None; }
+        Some(MutexGuard { mutex: self, _not_send: PhantomData })
+    }
 }
 
 impl<T> Drop for Mutex<T> {

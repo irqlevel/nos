@@ -19,7 +19,7 @@ use kcore::cmd::Output;
 use kcore::dma::DmaBuffer;
 use kcore::klog;
 use kcore::once::Once;
-use kcore::sync::Mutex;
+use batch::Serialized;
 use mdraid::{Assembly, Level, Member, BYTES, SECTOR, SUPER};
 
 use crate::{BlockDriver, Disk, PartKind, Piece};
@@ -60,6 +60,9 @@ struct State {
     job: Option<Job>,
     last: &'static str,
     next_read: usize,
+    direct: Option<bool>,
+    issued: u64,
+    completed: u64,
     writable: bool,
     dirty: bool,
     failed: bool,
@@ -180,7 +183,7 @@ struct Array {
     capacity: u64,
     name: alloc::string::String,
     worker: Worker,
-    state: Mutex<State>,
+    state: Serialized,
 }
 
 /// Filesystems describe batches one page at a time. Keep their order
@@ -211,9 +214,9 @@ impl BlockDriver for Array {
     fn is_async(&self) -> bool { self.worker.enabled() }
     fn submit_max(&self) -> usize { worker::MAX }
     fn submit_pinned(&'static self, request: PinnedIo, kick: bool) -> core::result::Result<(), SubmitError> {
-        self.worker.submit(request, kick)
+        self.worker.submit(request, kick, None)
     }
-    fn kick(&'static self) { self.worker.notify(); }
+    fn kick(&'static self) { self.worker.kick(); }
 
     fn read_pieces(&'static self, base: u64, buf: &mut DmaBuffer, pieces: &[Piece]) -> bool {
         runs(pieces).all(|(sector, range)| self.read(base + sector, &mut buf.as_mut_slice()[range]))
@@ -390,8 +393,11 @@ fn publish(index: usize, mut drives: [Option<Drive>; 2], strict: bool, uncertain
     name.try_reserve_exact(3 + 2 * id.len()).map_err(|_| "cannot allocate RAID identity")?;
     name.push_str("md-");
     for byte in id { let _ = write!(name, "{:02x}", byte); }
-    let state = Mutex::new(State { drives, job, last: "idle", next_read: 0, writable: false, dirty: assembly == Assembly::Compare, failed: false })
-        .ok_or("cannot allocate array mutex")?;
+    let state = Serialized::new(State {
+        drives, job, last: "idle", next_read: 0, writable: false,
+        dirty: assembly == Assembly::Compare, failed: false,
+        direct: None, issued: 0, completed: 0,
+    }, record.level == Level::Mirror).ok_or("cannot allocate array mutex")?;
     let worker = Worker::new().ok_or("cannot allocate RAID worker")?;
     slot.set(Array { id, index, worker, level: record.level, capacity: record.capacity, name, state })
         .map_err(|_| "already assembled")?;
@@ -437,19 +443,23 @@ pub(crate) fn status(args: &str, out: &mut Output) {
 
 fn describe(array: &Array, out: &mut Output) {
     // A shell may itself write to this array. Snapshot before printing.
-    let (health, roles, job, last) = {
+    let (health, roles, job, last, direct, issued, completed) = {
         let state = array.state.lock();
         let health = if state.failed { "failed" } else if state.active() < 2 { "degraded" } else { "healthy" };
         let roles = state.drives.each_ref().map(|slot| {
             slot.as_ref().map(|d| (d.port.disk, d.active, d.record.events))
         });
-        (health, roles, state.job, state.last)
+        (health, roles, state.job, state.last, state.direct, state.issued, state.completed)
     };
     let _ = writeln!(out, "{} {} RAID{} {} {} sectors", NAMES[array.index], array.name,
         array.level.number(), health, array.capacity);
     match job {
         Some(job) => { let _ = writeln!(out, "  {:?} of {} sectors", job, array.capacity); }
         None => { let _ = writeln!(out, "  background: {}", last); }
+    }
+    if array.level == Level::Mirror {
+        let _ = writeln!(out, "  direct: {}, issued {}, completed inline {}",
+            match direct { Some(true) => "on", Some(false) => "off", None => "unavailable" }, issued, completed);
     }
     for (role, slot) in roles.into_iter().enumerate() {
         if let Some((disk, active, events)) = slot {
