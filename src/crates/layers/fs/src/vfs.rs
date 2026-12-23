@@ -361,6 +361,8 @@ struct Admin {
 }
 
 struct Mount {
+    /// Recovery boot only. Resolve the saved system files on this read-only root.
+    previous: bool,
     /// Tells this mount from the one that takes its place: its entry's
     id: u64,
     fs: Box<dyn FileSystem>,
@@ -733,7 +735,7 @@ impl Vfs {
         let commits_later = !read_only && fs.commits_later();
         let mut slot = self.mounts[index].lock();
         assert!(slot.mount.is_none(), "vfs: a slot the table has no entry for holds a mount");
-        slot.mount = Some(Mount { id, fs, read_only, claim, open_files: 0, opens: BTreeMap::new() });
+        slot.mount = Some(Mount { previous: false, id, fs, read_only, claim, open_files: 0, opens: BTreeMap::new() });
         self.table.lock().entries[index] = Some(entry);
         drop(slot);
         drop(admin);
@@ -1014,6 +1016,14 @@ impl Vfs {
         Some(self.mounts.get(handle.mount_slot())?.lock())
     }
 
+    pub(crate) fn previous_system(&self) -> bool {
+        let Some((mut slot, _)) = self.locate_path(b"/") else { return false };
+        let Some(root) = slot.mount.as_mut() else { return false };
+        if !root.read_only { return false; }
+        root.previous = true;
+        true
+    }
+
     /// Walk what is left of a path past its mount point to what it names.
     fn resolve(mount: &mut Mount, rest: &[u8]) -> Option<Resolved> {
         let fs = &mut mount.fs;
@@ -1066,6 +1076,9 @@ impl Vfs {
                 continue;
             }
 
+            if mount.previous && at == fs.root()? && matches!(component, b"lib" | b"VERSION") {
+                at = fs.lookup(at, b".raid-previous")?;
+            }
             let child = fs.lookup(at, component);
 
             if last {

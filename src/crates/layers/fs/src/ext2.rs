@@ -474,7 +474,7 @@ fn batch_buffer() -> Option<DmaBuffer> {
 
 /// The superblock, off a device that is not mounted. None when the device
 /// carries no ext2 this driver would recognise.
-fn read_super_block(dev: &Disk, scratch: &mut [u8]) -> Option<SuperBlock> {
+fn read_super_block(dev: &Disk, scratch: &mut [u8], probing: bool) -> Option<SuperBlock> {
     let sector_size = dev.sector_size() as usize;
     if sector_size == 0 || sector_size > PAGE_SIZE || !sector_size.is_power_of_two() {
         klog!(0, "ext2: unsupported sector size {}", sector_size);
@@ -486,7 +486,13 @@ fn read_super_block(dev: &Disk, scratch: &mut [u8]) -> Option<SuperBlock> {
     let count = (off + SUPER_BLOCK_SIZE + sector_size - 1) / sector_size;
 
     scratch.fill(0);
-    if dev.read(start as u64, &mut scratch[..count * sector_size]).is_err() {
+    let data = &mut scratch[..count * sector_size];
+    let ok = if probing {
+        block::probe_header(*dev, start as u64, data)
+    } else {
+        dev.read(start as u64, data).is_ok()
+    };
+    if !ok {
         klog!(0, "ext2: failed to read the superblock");
         return None;
     }
@@ -501,7 +507,7 @@ pub fn probe(dev: &Disk, id: &mut Identity) -> bool {
         None => return false,
     };
 
-    let sb = match read_super_block(dev, scratch.as_mut_slice()) {
+    let sb = match read_super_block(dev, scratch.as_mut_slice(), true) {
         Some(sb) => sb,
         None => return false,
     };
@@ -689,7 +695,7 @@ impl Ext2 {
         }
         self.read_only = read_only;
 
-        let sb = match read_super_block(&self.io.dev, self.tmp.as_mut_slice()) {
+        let sb = match read_super_block(&self.io.dev, self.tmp.as_mut_slice(), false) {
             Some(sb) => sb,
             None => return false,
         };

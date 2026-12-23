@@ -180,6 +180,7 @@ pub struct Queue {
     /// The I/O in flight on each buffer, and in all.
     busy: Vec<u32>,
     in_flight: usize,
+    quarantined: bool,
 }
 
 impl Queue {
@@ -191,7 +192,8 @@ impl Queue {
     pub fn new(disk: Option<Disk>, buffers: usize, pages: usize, event: Option<Arc<SharedEvent>>) -> Option<Queue> {
         let len = pages.checked_mul(PAGE_SIZE)?;
         let entry = take_entry()?;
-        let mut queue = Queue { disk, max: 0, entry, bufs: Vec::new(), len, busy: Vec::new(), in_flight: 0 };
+        let mut queue = Queue { disk, max: 0, entry, bufs: Vec::new(), len, busy: Vec::new(),
+            in_flight: 0, quarantined: false };
         /* From here the drop gives the entry back. */
         queue.bufs.try_reserve_exact(buffers).ok()?;
         queue.busy.try_reserve_exact(buffers).ok()?;
@@ -205,7 +207,13 @@ impl Queue {
              * I/O from inside one reaches a page more than its length --
              * and whole pages, which are whole sectors. */
             if sector != 0 && PAGE_SIZE % sector == 0 {
-                queue.max = disk.submit_max().saturating_sub(PAGE_SIZE) / PAGE_SIZE * PAGE_SIZE;
+                let limit = disk.submit_max();
+                // A request entirely within a single page cannot span two.
+                queue.max = if pages == 1 && limit == PAGE_SIZE {
+                    PAGE_SIZE
+                } else {
+                    limit.saturating_sub(PAGE_SIZE) / PAGE_SIZE * PAGE_SIZE
+                };
             }
         }
         if let (Some(event), Some(done)) = (event, DONE[entry].get()) {
@@ -407,6 +415,13 @@ impl Queue {
         }
     }
 
+    /// Quarantine an outstanding DMA after the caller's deadline. No
+    /// queue can ever reuse this completion entry or these DMA pages.
+    /// Only for a disk that has been taken out of service permanently.
+    pub(crate) fn quarantine(mut self) {
+        self.quarantined = true;
+    }
+
     /// The event of the task it was made on let go of, from here on not
     /// signalled: taken out under its lock, so that no completion is in its
     /// signal once this has it, and dropped after -- off the lock, in task
@@ -463,7 +478,7 @@ impl Drop for Queue {
                 break;
             }
             let waited = boot_time_ns().saturating_sub(began);
-            if waited >= DRAIN_GIVE_UP_NS {
+            if self.quarantined || waited >= DRAIN_GIVE_UP_NS {
                 klog!(0, "block: queue {} gives up on {} I/O its disk never finished: its buffers are kept for \
                            good", self.entry, self.in_flight);
                 /* Kept: the device may write them yet, and the entry may be

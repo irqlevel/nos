@@ -68,17 +68,46 @@ fn image(role: usize, mirror: bool, scenario: u8, r: &mut Input) -> Media {
     m
 }
 
+fn blank() -> Media {
+    let mut m = Media::new();
+    let mut entries = [MbrEntry::default(); 4];
+    entries[0] = MbrEntry { status: 0, kind: 0xee, start: 1, size: 8191 };
+    m.write(0, &part::mbr(&entries, part::MBR_SIGNATURE));
+    m.write(512, &part::gpt_header(&GptHeader {
+        signature: part::GPT_SIGNATURE, header_size: 92, crc: None, my_lba: 1, alt_lba: 8191,
+        first_usable: 34, last_usable: 8158, entry_lba: 2, entries: 4, entry_size: 128,
+    }, 512));
+    let entry = GptEntry {
+        kind: [15, 136, 157, 161, 252, 5, 59, 77, 160, 6, 116, 63, 15, 132, 145, 30],
+        first: PART, last: PART + 4095,
+    };
+    m.write(1024, &part::gpt_entry(&entry, 128));
+    m
+}
+
 pub fn raid(r: &mut Input) {
     let mirror = r.u8() & 1 == 1;
-    let scenario = r.u8() % 20;
-    let solo = scenario == 11;
+    let scenario = r.u8() % 28;
+    let solo = matches!(scenario, 11 | 17);
     let first = (r.u8() & 1) as usize;
     for slot in 0..if solo { 1 } else { 2 } {
         let media = image(first ^ slot, mirror, scenario, r);
         let mut d = Disk::new(["vda", "vdb"][slot], 512, 512, media);
         d.volatile = true;
+        if scenario >= 18 { d.take_async(if scenario == 24 { 4096 } else { 65536 }, 8); }
         disk::insert(slot, d);
         disk::register(slot).unwrap();
+    }
+    if scenario == 18 {
+        let bad = image(1, mirror, 1, r);
+        disk::insert(2, Disk::new("vdc", 512, 512, bad));
+        disk::register(2).unwrap();
+    }
+    if matches!(scenario, 21 | 22) {
+        for (i, name) in [(2, "vdc"), (3, "vdd")] {
+            disk::insert(i, Disk::new(name, 512, 8192, blank()));
+            disk::register(i).unwrap();
+        }
     }
     block::rust_partitions_probe();
     for name in ["vda", "vda1"] {
@@ -87,10 +116,11 @@ pub fn raid(r: &mut Input) {
     }
     let mut params = machine::params();
     params.cmdline = format!("raid={},{} raidgen=1234567890abcdef", u8::from(mirror), "11".repeat(16)).into_bytes();
+    if scenario == 17 { params.cmdline.extend_from_slice(b" raidstrict=on"); }
     machine::set_params(params);
     let result = block::raid::boot();
     if scenario == 9 { return; }
-    if (1..=8).contains(&scenario) || solo && !mirror || scenario == 16 && mirror {
+    if scenario == 17 || (1..=8).contains(&scenario) || solo && !mirror || scenario == 16 && mirror {
         invariant!(result.is_err(), "invalid assembly {} succeeded", scenario);
         return;
     }
@@ -110,6 +140,7 @@ pub fn raid(r: &mut Input) {
     if !written {
         invariant!(!mirror && kill, "lost a healthy member");
         invariant!(array.write(sector, data, false).is_err(), "stripe kept writing");
+        block::raid::shutdown();
         return;
     }
     for i in 0..8 {
@@ -132,6 +163,105 @@ pub fn raid(r: &mut Input) {
         }
     } else {
         invariant!(kill && !mirror, "read failed");
+    }
+    if scenario >= 18 {
+        use crate::machine::{cmd, sched};
+        use kcore::time::Duration;
+        let mut q = block::queue::Queue::new(Some(array), 4, 1, None).unwrap();
+        invariant!(q.asynchronous().is_some(), "no asynchronous RAID");
+        for k in 0..4 {
+            q.bytes(k).unwrap().fill(42 + k as u8);
+            q.start(k, 0, 4096, 8 * k as u64, true).unwrap();
+        }
+        let drain = |q: &mut block::queue::Queue| {
+            q.kick();
+            let mut seen = 0;
+            while q.in_flight() > 0 {
+                if let Some((k, ok)) = q.reap() {
+                    invariant!(ok && (seen & (1usize << k)) == 0, "duplicate or failed completion");
+                    seen |= 1usize << k;
+                } else {
+                    q.wait(Duration::from_secs(2));
+                }
+            }
+        };
+        drain(&mut q);
+        q.start_flush(0).unwrap();
+        drain(&mut q);
+        for k in 0..4 {
+            q.bytes(k).unwrap().fill(0);
+            q.start(k, 0, 4096, 8 * k as u64, false).unwrap();
+        }
+        drain(&mut q);
+        for k in 0..4 {
+            invariant!(q.bytes(k).unwrap().iter().all(|v| *v == 42 + k as u8), "wrong asynchronous read");
+        }
+        if mirror && scenario == 19 {
+            let name = if first == 0 { "vda1" } else { "vdb1" };
+            invariant!(cmd::run(&format!("raid fail md0 {}", name)).contains("degraded"), "fail command");
+            data.fill(123);
+            array.write(0, data, true).unwrap();
+            let start = cmd::run("raid rebuild md0");
+            invariant!(start.contains("Rebuild") || start.contains("complete"), "rebuild: {}", start);
+            data.fill(111);
+            array.write(0, data, true).unwrap();
+            sched::sleep_ns(100_000_000);
+            invariant!(cmd::run("raid status md0").contains("healthy"), "rebuild did not finish");
+            array.flush().unwrap();
+            for i in 0..2 {
+                disk::with(i, |d| invariant!(d.durable.bytes((PART + OFFSET) * 512, 4096) == vec![111; 4096],
+                    "lost a foreground write during rebuild"));
+            }
+        }
+        if mirror && scenario == 20 {
+            // Both slots can be the next read. Whichever times out first
+            // must never be handed the caller's DMA range again.
+            disk::with(first, |d| d.late = true);
+            let start = sched::now();
+            array.read(0, data).unwrap();
+            array.read(0, data).unwrap();
+            invariant!(sched::now() - start < 11_000_000_000, "read did not fail over");
+            data.fill(99);
+            sched::sleep_ns(2_000_000_000);
+            invariant!(data.iter().all(|v| *v == 99), "late DMA into caller");
+            invariant!(cmd::run("raid status md0").contains("degraded"), "timeout was silent");
+        }
+        if scenario == 21 {
+            let level = if mirror { "raid1" } else { "raid0" };
+            let create = format!("raid create md1 {} vdc1 vdd1", level);
+            cmd::run(&create);
+            invariant!(block::Disk::open("md1").is_none(), "created without confirmation");
+            let info = cmd::run(&format!("{} confirm", create));
+            invariant!(info.contains("md1 md-"), "creation: {}", info);
+            let vol = block::Disk::open("md1").unwrap();
+            data.fill(73);
+            vol.write(124, data, true).unwrap();
+            sched::sleep_ns(200_000_000);
+            invariant!(cmd::run("raid status md1").contains("healthy"), "new volume not healthy");
+            data.fill(0);
+            vol.read(124, data).unwrap();
+            invariant!(data.iter().all(|v| *v == 73), "new volume lost data");
+            cmd::run("raid create md2 raid1 vdc1 vdd1 confirm");
+            invariant!(block::Disk::open("md2").is_none(), "reused claimed members");
+        }
+        if mirror && scenario == 22 {
+            cmd::run("raid fail md0 vda1");
+            invariant!(cmd::run("raid remove md0 vda1").contains("missing"), "detach failed");
+            disk::with(0, |d| invariant!(d.durable.bytes((PART + 8) * 512 + 256 + first as u64 * 2, 2)
+                == vec![254, 255], "detached disk still active"));
+            let response = cmd::run("raid add md0 vdc1 confirm");
+            sched::sleep_ns(100_000_000);
+            invariant!(cmd::run("raid status md0").contains("healthy"), "replacement: {}", response);
+            disk::with(2, |d| invariant!(d.durable.bytes((PART + OFFSET) * 512, 4096)
+                == vec![42; 4096], "replacement was not copied"));
+        }
+        if mirror && scenario == 23 {
+            disk::with(1, |d| d.current.write((PART + OFFSET) * 512, &[17]));
+            cmd::run("raid check md0");
+            sched::sleep_ns(100_000_000);
+            invariant!(cmd::run("raid status md0").contains("failed"), "scrub ignored mismatch");
+            invariant!(array.read(0, data).is_err(), "served inconsistent data after check");
+        }
     }
     block::raid::shutdown();
 }

@@ -18,6 +18,73 @@ pub use ffi::block::{BLOCK_IO_FLUSH as IO_FLUSH, BLOCK_IO_READ as IO_READ, BLOCK
 /// there.
 pub const HOLDER_MAX: usize = 48;
 
+/// A caller's DMA range until completion. Software disks can service it
+/// from a worker, without converting a physical address into a pointer.
+/// Consume the request to complete it. Rejection transfers nothing.
+pub struct PinnedIo {
+    io: BlockIo,
+    len: usize,
+}
+
+// The submitter lends the range and the completion to any CPU, just as
+// for a hardware device. Only the worker owning this request accesses it.
+unsafe impl Send for PinnedIo {}
+
+impl PinnedIo {
+    /// # Safety
+    /// The caller grants the hardware submission contract: the whole
+    /// physical range is pinned and available for this operation, and
+    /// the completion and context remain valid until completion on any CPU.
+    pub unsafe fn new(io: &BlockIo, len: usize) -> Self {
+        Self {
+            io: BlockIo {
+                op: io.op, fua: io.fua, reserved: io.reserved, count: io.count, sector: io.sector,
+                phys: io.phys, done: io.done, ctx: io.ctx,
+            },
+            len,
+        }
+    }
+
+    pub fn raw(&self) -> &BlockIo { &self.io }
+
+    /// The disk table rebases an operation from a partition to its parent.
+    pub fn rebase(&mut self, sector: u64) { self.io.sector = sector; }
+
+    /// Move one request through a worker's own buffer. The frame bridge
+    /// checks that each physical page is RAM. It never aliases the caller's
+    /// bytes with a Rust reference, even for an unaligned first page.
+    pub fn copy(&mut self, buffer: &mut [u8]) -> bool {
+        use crate::consts::PAGE_SIZE;
+        if buffer.len() != self.len { return false; }
+        let mut phys = self.io.phys;
+        let mut rest = buffer;
+        while !rest.is_empty() {
+            let offset = phys as usize % PAGE_SIZE;
+            let frame = phys - offset as u64;
+            let n = rest.len().min(PAGE_SIZE - offset);
+            let (part, next) = rest.split_at_mut(n);
+            // The request owns this subrange until finish, and part is
+            // exactly n bytes in a separate worker allocation.
+            let result = unsafe {
+                match self.io.op {
+                    IO_WRITE => ffi::frame::kernel_frame_read(frame, offset, part.as_mut_ptr(), n),
+                    IO_READ => ffi::frame::kernel_frame_write(frame, offset, part.as_ptr(), n),
+                    _ => return false,
+                }
+            };
+            if result != 0 { return false; }
+            let Some(after) = phys.checked_add(n as u64) else { return false };
+            phys = after;
+            rest = next;
+        }
+        true
+    }
+
+    pub fn finish(self, ok: bool) {
+        (self.io.done)(self.io.ctx, if ok { 0 } else { -1 });
+    }
+}
+
 /// The longest id a device has (`Disk::ident`): `disk:` and a model and
 /// serial number of 75 bytes at most, or `part:` and a GUID's 36.
 pub const IDENT_MAX: usize = 80;

@@ -13,7 +13,7 @@ pub struct BlockIo {
     pub sector: u64,
     /// Physically contiguous, dword aligned.
     pub phys: u64,
-    /// Called exactly once, from interrupt context: 0, or the device's error.
+    /// Called exactly once, possibly from interrupt context: 0, or the device's error.
     pub done: extern "C" fn(ctx: *mut u8, status: i32),
     pub ctx: *mut u8,
 }
@@ -78,7 +78,7 @@ unsafe extern "C" {
     pub safe fn kernel_blockdev_can_submit(handle: usize) -> i32;
 
     /// Never blocks. 0 once submitted -- io.done is then called exactly
-    /// once, from interrupt context -- 1 when the device has no room right
+    /// once, possibly from interrupt context -- 1 when the device has no room right
     /// now, 2 for an io it cannot take, 3 when it has no asynchronous path.
     /// io is read before this returns. kick 0 leaves the doorbell for
     /// kernel_blockdev_kick. A read alone: a write or a flush is 2 here,

@@ -151,7 +151,7 @@ impl Disk {
 
     /// Hands the device an I/O straight to or from physical memory and
     /// returns at once; io.done is called when the device is done, exactly
-    /// once, from interrupt context. With kick false the device may leave
+    /// once, possibly from interrupt context. With kick false the device may leave
     /// its doorbell for `kick`.
     ///
     /// # Safety
@@ -159,7 +159,10 @@ impl Disk {
     /// aligned, that stay valid -- and, for a read, untouched -- until io.done
     /// has run; io.ctx stays valid as long.
     pub unsafe fn submit(&self, io: &BlockIo, kick: bool) -> core::result::Result<(), SubmitError> {
-        table::submit(self.handle, io, kick)
+        let len = (io.count as usize).checked_mul(self.sector_size() as usize).ok_or(SubmitError::Invalid)?;
+        // The caller lends the range and completion as described above.
+        let request = unsafe { kcore::block::PinnedIo::new(io, len) };
+        table::submit(self.handle, request, kick)
     }
 
     /// Rings the doorbell for what `submit(.., false)` queued.

@@ -23,7 +23,7 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ffi::block::BlockIo;
-use kcore::block::{SubmitError, IO_FLUSH, IO_READ, SUBMIT_BUSY, SUBMIT_INVALID, SUBMIT_OK, SUBMIT_UNSUPPORTED};
+use kcore::block::{PinnedIo, SubmitError, IO_FLUSH, IO_READ, SUBMIT_BUSY, SUBMIT_INVALID, SUBMIT_OK, SUBMIT_UNSUPPORTED};
 use kcore::cmd::Output;
 use kcore::consts::PAGE_SIZE;
 use kcore::dma::DmaBuffer;
@@ -117,11 +117,16 @@ pub trait BlockDriver: Sync + 'static {
 
     /// One asynchronous I/O straight to or from physical memory: never
     /// blocks, never waits. `io.done` is called exactly once when the device
-    /// is done, from interrupt context. With `kick` false the doorbell may
+    /// is done, possibly from interrupt context. With `kick` false the doorbell may
     /// be left for `kick`. That `io.phys` is memory the device may use is
     /// what whoever called `Disk::submit` promised; the driver passes it on.
     fn submit(&'static self, _io: &BlockIo, _kick: bool) -> Result<(), SubmitError> {
         Err(SubmitError::Unsupported)
+    }
+
+    /// Software drivers retain an owned request until their worker completes it.
+    fn submit_pinned(&'static self, request: PinnedIo, kick: bool) -> Result<(), SubmitError> {
+        self.submit(request.raw(), kick)
     }
 
     /// Ring the doorbell for what `submit` queued without one.
@@ -520,7 +525,8 @@ pub(crate) fn kick(handle: usize) {
     }
 }
 
-pub(crate) fn submit(handle: usize, io: &BlockIo, kick_now: bool) -> Result<(), SubmitError> {
+pub(crate) fn submit(handle: usize, mut request: PinnedIo, kick_now: bool) -> Result<(), SubmitError> {
+    let io = request.raw();
     let dev = device(handle).ok_or(SubmitError::Invalid)?;
 
     /* A flush is about the device, not about a range of it: passed on as it
@@ -535,28 +541,15 @@ pub(crate) fn submit(handle: usize, io: &BlockIo, kick_now: bool) -> Result<(), 
     }
 
     let start = match dev.backend {
-        Backend::Driver(driver) if driver.is_async() => return driver.submit(io, kick_now),
+        Backend::Driver(driver) if driver.is_async() => return driver.submit_pinned(request, kick_now),
         Backend::Driver(_) => return Err(SubmitError::Unsupported),
         Backend::Partition { start } => start,
     };
 
-    if io.op == IO_FLUSH {
-        return submit(dev.parent, io, kick_now);
+    if io.op != IO_FLUSH {
+        request.rebase(start + io.sector);
     }
-
-    /* Moved onto the disk in a copy: the caller's io is only read, so it can
-     * be submitted again as it is after a Busy. */
-    let on_disk = BlockIo {
-        op: io.op,
-        fua: io.fua,
-        reserved: io.reserved,
-        count: io.count,
-        sector: start + io.sector,
-        phys: io.phys,
-        done: io.done,
-        ctx: io.ctx,
-    };
-    submit(dev.parent, &on_disk, kick_now)
+    submit(dev.parent, request, kick_now)
 }
 
 static DEVICES: [OnceBox<Device>; MAX_DEVICES] = [const { OnceBox::new() }; MAX_DEVICES];
@@ -1038,7 +1031,10 @@ pub extern "C" fn kernel_blockdev_can_submit(handle: usize) -> i32 {
     can_submit(handle) as i32
 }
 
-fn submit_code(handle: usize, io: &BlockIo, kick_now: bool) -> i32 {
+// Both ABI callers lend the DMA range for the duration of the request.
+unsafe fn submit_code(handle: usize, io: &BlockIo, kick_now: bool) -> i32 {
+    let Some(len) = byte_len(handle, io.count) else { return SUBMIT_INVALID };
+    let io = unsafe { PinnedIo::new(io, len) };
     match submit(handle, io, kick_now) {
         Ok(()) => SUBMIT_OK,
         Err(SubmitError::Busy) => SUBMIT_BUSY,
@@ -1059,7 +1055,7 @@ pub unsafe extern "C" fn kernel_blockdev_submit(
     handle: usize, io: *const BlockIo, kick_now: i32,
 ) -> i32 {
     match unsafe { io.as_ref() } {
-        Some(io) if io.op == IO_READ => submit_code(handle, io, kick_now != 0),
+        Some(io) if io.op == IO_READ => unsafe { submit_code(handle, io, kick_now != 0) },
         _ => SUBMIT_INVALID,
     }
 }
@@ -1074,7 +1070,7 @@ pub unsafe extern "C" fn kernel_blockdev_submit_claimed(
     claim: usize, io: *const BlockIo, kick_now: i32,
 ) -> i32 {
     let (Some(handle), Some(io)) = (claimed_device(claim), unsafe { io.as_ref() }) else { return SUBMIT_INVALID };
-    submit_code(handle, io, kick_now != 0)
+    unsafe { submit_code(handle, io, kick_now != 0) }
 }
 
 /// Ring the doorbell for what a submit without a kick left queued.

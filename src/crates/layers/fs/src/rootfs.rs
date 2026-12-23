@@ -152,18 +152,55 @@ fn mount_procfs() {
 // A local ESP can contain an old kernel after a disk replacement or
 // interrupted update. Check through ext4's read-only journal view before
 // replay, restoring the seed or loading modules from the system image.
-fn generation_matches(boot: &block::raid::Boot) -> bool {
+enum Generation { Current, Previous, Refused }
+
+fn generation(boot: &block::raid::Boot) -> Generation {
     use crate::vfs::{Open, OPEN_READ};
-    let Some(vfs) = crate::vfs_instance() else { return false };
+    let Some(vfs) = crate::vfs_instance() else { return Generation::Refused };
     if extfs::driver_for(&boot.disk) != Some(extfs::Driver::Ext4)
         || extfs::mount_at("/", &boot.disk, true).0 != 1 {
-        return false;
+        return Generation::Refused;
     }
-    let valid = Open::new(vfs, b"/boot/raid-generation", OPEN_READ).is_some_and(|file| {
+    let matches = |path: &[u8]| Open::new(vfs, path, OPEN_READ).is_some_and(|file| {
         let mut buf = [0; 16];
         file.size() == buf.len() && file.read(&mut buf) == Some(buf.len()) && buf == boot.generation
     });
-    vfs.unmount(b"/") && valid
+    let selected = if matches(b"/boot/raid-generation") {
+        Generation::Current
+    } else if matches(b"/.raid-previous/generation") && vfs.previous_system()
+        && vfs.stat(b"/lib/modules/sshd.ko").is_some() && vfs.stat(b"/VERSION").is_some() {
+        // Leave this read-only mount in place. No replay or writes to the
+        // live installation while running the previous generation.
+        klog!(0, "raid: previous system generation, root read-only");
+        return Generation::Previous;
+    } else {
+        Generation::Refused
+    };
+    if vfs.unmount(b"/") { selected } else { Generation::Refused }
+}
+
+/// Only explicitly configured data arrays are assembled, after verifying
+/// the root. A missing data disk must not prevent the host from booting.
+fn data_arrays() {
+    use crate::vfs::{Open, OPEN_READ};
+    let Some(vfs) = crate::vfs_instance() else { return };
+    let Some(file) = Open::new(vfs, b"/etc/raid.conf", OPEN_READ) else { return };
+    let mut bytes = [0u8; 512];
+    let len = file.size();
+    if len > bytes.len() || file.read(&mut bytes[..len]) != Some(len) {
+        klog!(0, "raid: cannot read /etc/raid.conf");
+        return;
+    }
+    drop(file);
+    let Ok(text) = core::str::from_utf8(&bytes[..len]) else {
+        klog!(0, "raid: invalid /etc/raid.conf");
+        return;
+    };
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        if let Err(why) = block::raid::assemble_data(line) {
+            klog!(0, "raid: {}: {}", line, why);
+        }
+    }
 }
 
 /// Mount what the kernel boots with. Called once, from C++, after the block
@@ -192,11 +229,16 @@ pub extern "C" fn rust_mount_root_fs() {
         Some(dev) => {
             let ro = procinfo::root_read_only();
             if let Some(boot) = &array {
-                if matches!(mode, Root::Uuid) && dev == boot.disk && generation_matches(boot) {
-                    if !ro { block::raid::enable_writes(); }
-                    mounted = mount_root_on(&dev, ro);
-                } else {
-                    klog!(0, "raid: wrong root or boot generation - use rescue");
+                if matches!(mode, Root::Uuid) && dev == boot.disk {
+                    match generation(boot) {
+                        Generation::Previous => mounted = true,
+                        Generation::Current if ro || block::raid::enable_writes() => {
+                            mounted = mount_root_on(&dev, ro);
+                            if mounted && !ro { data_arrays(); }
+                        }
+                        Generation::Current => klog!(0, "raid: strict mode refused degraded root"),
+                        Generation::Refused => klog!(0, "raid: boot generation mismatch - use rescue"),
+                    }
                 }
             } else {
                 mounted = mount_root_on(&dev, ro);

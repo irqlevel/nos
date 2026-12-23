@@ -2,6 +2,15 @@
 //! Serialized synchronous I/O gives both devices the same write order. Never
 //! use a read from a member past the first failed operation on that member.
 
+pub(crate) mod port;
+mod worker;
+mod recovery;
+mod admin;
+use recovery::Job;
+
+use port::Port;
+use worker::Worker;
+use kcore::block::{PinnedIo, SubmitError};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 use kcore::cmd::Output;
@@ -20,7 +29,9 @@ pub const KIND: PartKind = PartKind::Gpt([
     0x0f, 0x88, 0x9d, 0xa1, 0xfc, 0x05, 0x3b, 0x4d, 0xa0, 0x06, 0x74, 0x3f, 0x0f, 0x84, 0x91, 0x1e,
 ]);
 
-static ARRAY: Once<Array> = Once::new();
+const NAMES: [&str; 8] = ["md0", "md1", "md2", "md3", "md4", "md5", "md6", "md7"];
+static ARRAYS: [Once<Array>; NAMES.len()] = [const { Once::new() }; NAMES.len()];
+static STRICT: AtomicBool = AtomicBool::new(false);
 static INCOMPLETE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn incomplete() {
@@ -28,7 +39,7 @@ pub(crate) fn incomplete() {
 }
 
 struct Drive {
-    disk: Disk,
+    port: Port,
     record: Member,
     raw: DmaBuffer,
     active: bool,
@@ -38,12 +49,15 @@ impl Drive {
     fn persist(&mut self, clean: bool, degraded: bool) -> bool {
         let raw = self.raw.as_mut_slice();
         let Ok(len) = self.record.stamp(raw, clean, degraded) else { return false };
-        self.disk.flush().is_ok() && self.disk.write(SUPER, &raw[..len], true).is_ok()
+        self.port.flush() && self.port.write(SUPER, &raw[..len], true)
     }
 }
 
 struct State {
     drives: [Option<Drive>; 2],
+    job: Option<Job>,
+    last: &'static str,
+    next_read: usize,
     writable: bool,
     dirty: bool,
     failed: bool,
@@ -68,7 +82,7 @@ impl State {
         for d in self.drives.iter_mut().flatten().filter(|d| d.active) {
             if !d.persist(clean, count == 1) {
                 d.active = false;
-                klog!(0, "raid1: {} metadata write failed", d.disk.name());
+                klog!(0, "raid1: {} metadata write failed", d.port.disk.name());
             }
         }
         let left = self.active();
@@ -81,17 +95,34 @@ impl State {
         true
     }
 
+    /// Submit both writes before waiting on either member. Drain every
+    /// accepted command before publishing a membership change.
+    fn write_pair(&mut self, sector: u64, buf: &[u8], fua: bool) -> bool {
+        if !self.dirty && !self.persist(false) { return false; }
+        let mut issued = [false; 2];
+        for d in self.drives.iter_mut().flatten().filter(|d| d.active) {
+            issued[d.record.role] = d.port.begin(d.record.offset + sector, buf, fua);
+        }
+        self.mirror(false, |d| issued[d.record.role] && d.port.finish(fua))
+            && self.shadow(|d| d.port.write(d.record.offset + sector, buf, fua))
+    }
+
     /// For reads try the next role on failure. Writes and flushes must
     /// complete everywhere still in service.
-    fn mirror(&mut self, read: bool, mut op: impl FnMut(&Drive) -> bool) -> bool {
+    fn mirror(&mut self, read: bool, mut op: impl FnMut(&mut Drive) -> bool) -> bool {
         let mut lost = false;
-        for drive in self.drives.iter_mut().flatten().filter(|d| d.active) {
+        let first = if read { self.next_read } else { 0 };
+        for role in [first, 1 - first] {
+            let Some(drive) = self.drives[role].as_mut().filter(|d| d.active) else { continue };
             if op(drive) {
-                if read { break; }
+                if read {
+                    self.next_read = 1 - role;
+                    break;
+                }
             } else {
                 drive.active = false;
                 lost = true;
-                klog!(0, "raid1: {} I/O error, excluded", drive.disk.name());
+                klog!(0, "raid1: {} I/O error, excluded", drive.port.disk.name());
             }
         }
         if !lost { return true; }
@@ -107,14 +138,14 @@ impl State {
     }
 
     fn stripes(&mut self, level: Level, mut sector: u64, len: usize,
-               mut io: impl FnMut(Disk, u64, core::ops::Range<usize>) -> bool) -> bool {
+               mut io: impl FnMut(&mut Port, u64, core::ops::Range<usize>) -> bool) -> bool {
         let mut at = 0;
         while at < len {
             let count = ((len - at) / SECTOR) as u64;
             let Some((role, relative, n)) = level.stripe(sector, count) else { return self.stop() };
-            let Some(d) = &self.drives[role] else { return self.stop() };
+            let Some(d) = &mut self.drives[role] else { return self.stop() };
             let end = at + n as usize * SECTOR;
-            if n == 0 || !io(d.disk, d.record.offset + relative, at..end) {
+            if n == 0 || !io(&mut d.port, d.record.offset + relative, at..end) {
                 klog!(0, "raid0: role {} I/O error at sector {}", role, sector);
                 return self.stop();
             }
@@ -127,16 +158,19 @@ impl State {
     fn flush(&mut self, level: Level) -> bool {
         if self.failed { return false; }
         match level {
-            Level::Mirror => self.mirror(false, |d| d.disk.flush().is_ok()),
-            Level::Stripe { .. } => self.drives.iter().flatten().all(|d| d.disk.flush().is_ok()) || self.stop(),
+            Level::Mirror => self.mirror(false, |d| d.port.flush()) && self.shadow(|d| d.port.flush()),
+            Level::Stripe { .. } => self.drives.iter_mut().flatten().all(|d| d.port.flush()) || self.stop(),
         }
     }
 }
 
 struct Array {
+    id: mdraid::Id,
+    index: usize,
     level: Level,
     capacity: u64,
     name: alloc::string::String,
+    worker: Worker,
     state: Mutex<State>,
 }
 
@@ -145,29 +179,42 @@ impl BlockDriver for Array {
     fn sector_size(&self) -> u64 { SECTOR as u64 }
     fn identity(&self) -> Option<&str> { Some(&self.name) }
 
-    fn read(&'static self, sector: u64, buf: &mut [u8]) -> bool {
-        let mut state = self.state.lock();
-        if state.failed { return false; }
-        match self.level {
-            Level::Mirror => state.mirror(true, |d| d.disk.read(d.record.offset + sector, buf).is_ok()),
-            level => state.stripes(level, sector, buf.len(), |disk, start, range| {
-                disk.read(start, &mut buf[range]).is_ok()
-            }),
-        }
+    fn is_async(&self) -> bool { self.worker.enabled() }
+    fn submit_max(&self) -> usize { worker::MAX }
+    fn submit_pinned(&'static self, request: PinnedIo, _: bool) -> core::result::Result<(), SubmitError> {
+        self.worker.submit(request)
     }
 
-    fn write(&'static self, sector: u64, buf: &[u8], fua: bool) -> bool {
+    fn read(&'static self, mut sector: u64, buf: &mut [u8]) -> bool {
+        let mut state = self.state.lock();
+        if state.failed { return false; }
+        for page in buf.chunks_mut(BYTES) {
+            let ok = match self.level {
+                Level::Mirror => state.mirror(true, |d| d.port.read(d.record.offset + sector, page)),
+                level => state.stripes(level, sector, page.len(), |port, start, range| {
+                    port.read(start, &mut page[range])
+                }),
+            };
+            if !ok { return false; }
+            sector += (page.len() / SECTOR) as u64;
+        }
+        true
+    }
+
+    fn write(&'static self, mut sector: u64, buf: &[u8], fua: bool) -> bool {
         let mut state = self.state.lock();
         if !state.writable || state.failed { return false; }
-        match self.level {
-            Level::Mirror => {
-                if !state.dirty && !state.persist(false) { return false; }
-                state.mirror(false, |d| d.disk.write(d.record.offset + sector, buf, fua).is_ok())
-            }
-            level => state.stripes(level, sector, buf.len(), |disk, start, range| {
-                disk.write(start, &buf[range], fua).is_ok()
-            }),
+        for page in buf.chunks(BYTES) {
+            let ok = match self.level {
+                Level::Mirror => state.write_pair(sector, page, fua),
+                level => state.stripes(level, sector, page.len(), |port, start, range| {
+                    port.write(start, &page[range], fua)
+                }),
+            };
+            if !ok { return false; }
+            sector += (page.len() / SECTOR) as u64;
         }
+        true
     }
 
     fn flush(&'static self) -> bool {
@@ -188,8 +235,8 @@ fn compare(drives: &mut [Option<Drive>; 2], capacity: u64) -> Result<()> {
         let len = count as usize * SECTOR;
         let x = &mut a.as_mut_slice()[..len];
         let y = &mut b.as_mut_slice()[..len];
-        if left.disk.read(left.record.offset + sector, x).is_err()
-            || right.disk.read(right.record.offset + sector, y).is_err() || x != y {
+        if !left.port.read(left.record.offset + sector, x)
+            || !right.port.read(right.record.offset + sector, y) || x != y {
             return Err("dirty copies differ or cannot be read, use rescue");
         }
         sector += count;
@@ -208,7 +255,12 @@ pub fn boot() -> Result<Option<Boot>> {
     let len = kcore::procinfo::cmdline(&mut args);
     let mut spec = None;
     let mut generation = None;
+    let mut strict = false;
     for arg in args[..len].split(|b| *b == b' ') {
+        if let Some(value) = arg.strip_prefix(b"raidstrict=") {
+            if value != b"on" || strict { return Err("expected one raidstrict=on"); }
+            strict = true;
+        }
         if let Some(value) = arg.strip_prefix(b"raid=") {
             if spec.replace(value).is_some() { return Err("duplicate raid parameter"); }
         }
@@ -221,30 +273,74 @@ pub fn boot() -> Result<Option<Boot>> {
     let id = mdraid::parse_id(hex).ok_or("invalid MD UUID")?;
     let generation: [u8; 16] = generation.and_then(|v| v.try_into().ok()).ok_or("missing boot generation")?;
     if !generation.iter().all(u8::is_ascii_hexdigit) { return Err("bad boot generation"); }
+    STRICT.store(strict, Ordering::Release);
+    let disk = discover(0, id, Some(level - b'0'), strict)?;
+    Ok(Some(Boot { disk, generation }))
+}
+
+fn discover(index: usize, id: mdraid::Id, level: Option<u8>, strict: bool) -> Result<Disk> {
+    if ARRAYS[index].get().is_some() || ARRAYS.iter().filter_map(Once::get).any(|a| a.id == id) {
+        return Err("array name or UUID in use");
+    }
     let mut drives: [Option<Drive>; 2] = [None, None];
-    for index in 0..crate::count() {
-        let disk = crate::at(index).ok_or("incomplete device table")?;
-        if disk.kind() != KIND { continue; }
+    let mut uncertain = INCOMPLETE.load(Ordering::Relaxed);
+    for n in 0..crate::count() {
+        let disk = crate::at(n).ok_or("incomplete device table")?;
+        if disk.kind() != KIND || admin::taken(disk) { continue; }
         let mut raw = DmaBuffer::new(1).ok_or("no MD buffer")?;
-        if disk.sector_size() != SECTOR as u64 || disk.read(SUPER, &mut raw.as_mut_slice()[..BYTES]).is_err() {
-            return Err("cannot read RAID partition");
+        let Ok(mut port) = Port::new(disk) else { uncertain = true; continue };
+        if disk.sector_size() != SECTOR as u64 || !port.read(SUPER, &mut raw.as_mut_slice()[..BYTES]) {
+            klog!(0, "raid: cannot identify {}, skipping", disk.name());
+            uncertain = true;
+            continue;
         }
         let bytes = raw.as_slice();
-        if Member::identity(bytes)? != id { continue; }
+        let found = match Member::identity(bytes) {
+            Ok(found) => found,
+            Err(why) => {
+                klog!(0, "raid: {}: {}, skipped", disk.name(), why);
+                // Unknown identity may hide a peer. It must not veto an
+                // otherwise complete, verified pair of a different array.
+                uncertain = true;
+                continue;
+            }
+        };
+        if found != id { continue; }
+        if Member::retired(bytes) {
+            klog!(0, "raid: {} marked faulty, skipped", disk.name());
+            continue;
+        }
         let record = Member::read(bytes, disk.sectors())?;
-        if record.level.number() != level - b'0' { return Err("unexpected RAID level"); }
-        if drives.iter().flatten().any(|d| d.disk.parent() == disk.parent()) {
+        if level.is_some_and(|l| l != record.level.number()) { return Err("unexpected RAID level"); }
+        if drives.iter().flatten().any(|d| d.port.disk.parent() == disk.parent()) {
             return Err("both roles on one physical disk");
         }
         if drives[record.role].is_some() { return Err("duplicate RAID role"); }
-        drives[record.role] = Some(Drive { disk, raw, record, active: true });
+        drives[record.role] = Some(Drive { port, raw, record, active: true });
     }
+    publish(index, drives, strict, uncertain)
+}
+
+fn publish(index: usize, mut drives: [Option<Drive>; 2], strict: bool, uncertain: bool) -> Result<Disk> {
+    let slot = &ARRAYS[index];
+    if slot.get().is_some() || Disk::open(NAMES[index]).is_some() { return Err("array name in use"); }
     let records = drives.each_ref().map(|d| d.as_ref().map(|d| d.record));
     let record = records.iter().flatten().next().ok_or("array not found")?;
     let assembly = mdraid::assemble(records)?;
+    let id = record.id;
+    let mut job = None;
+    if strict && matches!(assembly, Assembly::Single(_) | Assembly::Recover { .. }) {
+        return Err("strict mode requires both members in sync");
+    }
     match assembly {
+        Assembly::Recover { source, progress } => {
+            if uncertain { return Err("incomplete scan during recovery"); }
+            let target = 1 - source;
+            if let Some(d) = &mut drives[target] { d.active = false; }
+            job = Some(Job::Rebuild { target, at: progress });
+        }
         Assembly::Single(role) => {
-            if INCOMPLETE.load(Ordering::Relaxed) { return Err("incomplete scan, refusing degraded boot"); }
+            if uncertain { return Err("incomplete scan, refusing degraded boot"); }
             if let Some(stale) = &mut drives[1 - role] { stale.active = false; }
             klog!(0, "raid1: degraded, only role {} in service", role);
         }
@@ -255,48 +351,67 @@ pub fn boot() -> Result<Option<Boot>> {
     name.try_reserve_exact(3 + 2 * id.len()).map_err(|_| "cannot allocate RAID identity")?;
     name.push_str("md-");
     for byte in id { let _ = write!(name, "{:02x}", byte); }
-    let state = Mutex::new(State { drives, writable: false, dirty: assembly == Assembly::Compare, failed: false })
+    let state = Mutex::new(State { drives, job, last: "idle", next_read: 0, writable: false, dirty: assembly == Assembly::Compare, failed: false })
         .ok_or("cannot allocate array mutex")?;
-    ARRAY.set(Array { level: record.level, capacity: record.capacity, name, state })
+    let worker = Worker::new().ok_or("cannot allocate RAID worker")?;
+    slot.set(Array { id, index, worker, level: record.level, capacity: record.capacity, name, state })
         .map_err(|_| "already assembled")?;
-    let array = ARRAY.get().ok_or("missing array")?;
-    let disk = crate::register_driver("md0", array).ok_or("no device slot for array")?;
-    klog!(0, "raid{}: md0 {} {:?}", array.level.number(), array.name, assembly);
-    Ok(Some(Boot { disk, generation }))
+    let array = slot.get().ok_or("missing array")?;
+    let disk = crate::register_driver(NAMES[index], array).ok_or("no device slot for array")?;
+    klog!(0, "raid{}: {} {} {:?}", array.level.number(), NAMES[index], array.name, assembly);
+    if index != 0 { array.start(); }
+    Ok(disk)
 }
 
-pub fn enable_writes() {
-    if let Some(array) = ARRAY.get() { array.state.lock().writable = true; }
+impl Array {
+    fn start(&'static self) {
+        self.state.lock().writable = true;
+        if !self.worker.start(self) { klog!(0, "raid: no worker, synchronous I/O only"); }
+    }
+}
+
+pub fn enable_writes() -> bool {
+    let Some(array) = ARRAYS[0].get() else { return false };
+    if STRICT.load(Ordering::Acquire) && array.state.lock().active() != 2 { return false; }
+    array.start();
+    true
 }
 
 pub fn shutdown() {
-    let Some(array) = ARRAY.get() else { return };
-    let mut state = array.state.lock();
-    if state.writable && state.flush(array.level) && state.dirty && !state.persist(true) {
-        klog!(0, "raid: failed to mark mirror clean");
+    for array in ARRAYS.iter().filter_map(Once::get) {
+        array.worker.stop();
+        let mut state = array.state.lock();
+        if state.writable && state.flush(array.level) && state.dirty {
+            if !state.persist(true) {
+                klog!(0, "raid: failed to mark mirror clean");
+            } else if let Some(Job::Rebuild { target, at }) = state.job {
+                if let Err(why) = state.checkpoint(target, at) { klog!(0, "raid: {}", why); }
+            }
+        }
+        state.writable = false;
     }
-    state.writable = false;
 }
 
 pub(crate) fn status(args: &str, out: &mut Output) {
-    if !matches!(args.trim(), "" | "status") {
-        let _ = writeln!(out, "usage: raid status");
-        return;
-    }
-    let Some(array) = ARRAY.get() else {
-        let _ = writeln!(out, "no array assembled");
-        return;
-    };
+    if let Err(why) = admin::command(args, out) { let _ = writeln!(out, "raid: {}", why); }
+}
+
+fn describe(array: &Array, out: &mut Output) {
     // A shell may itself write to this array. Snapshot before printing.
-    let (health, roles) = {
+    let (health, roles, job, last) = {
         let state = array.state.lock();
         let health = if state.failed { "failed" } else if state.active() < 2 { "degraded" } else { "healthy" };
         let roles = state.drives.each_ref().map(|slot| {
-            slot.as_ref().map(|d| (d.disk, d.active, d.record.events))
+            slot.as_ref().map(|d| (d.port.disk, d.active, d.record.events))
         });
-        (health, roles)
+        (health, roles, state.job, state.last)
     };
-    let _ = writeln!(out, "md0 {} RAID{} {} {} sectors", array.name, array.level.number(), health, array.capacity);
+    let _ = writeln!(out, "{} {} RAID{} {} {} sectors", NAMES[array.index], array.name,
+        array.level.number(), health, array.capacity);
+    match job {
+        Some(job) => { let _ = writeln!(out, "  {:?} of {} sectors", job, array.capacity); }
+        None => { let _ = writeln!(out, "  background: {}", last); }
+    }
     for (role, slot) in roles.into_iter().enumerate() {
         if let Some((disk, active, events)) = slot {
             let _ = writeln!(out, "role {} {} {} events {}", role, disk.name(),
@@ -305,4 +420,8 @@ pub(crate) fn status(args: &str, out: &mut Output) {
             let _ = writeln!(out, "role {} missing", role);
         }
     }
+}
+
+pub fn assemble_data(line: &str) -> Result<()> {
+    admin::assemble(line)
 }

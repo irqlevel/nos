@@ -582,6 +582,24 @@ pub fn dma_live(addr: usize, len: usize) -> bool {
     d.iter().any(|&(at, layout)| addr >= at && addr.checked_add(len).is_some_and(|end| end <= at + layout.size()))
 }
 
+// A software block driver transfers to or from a pinned submission.
+// The fake machine uses the DMA allocation's address as its physical one.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_frame_read(phys: u64, offset: usize, buf: *mut u8, len: usize) -> i32 {
+    let at = phys as usize + offset;
+    assert!(dma_live(at, len));
+    unsafe { core::ptr::copy_nonoverlapping(at as *const u8, buf, len); }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kernel_frame_write(phys: u64, offset: usize, data: *const u8, len: usize) -> i32 {
+    let at = phys as usize + offset;
+    assert!(dma_live(at, len));
+    unsafe { core::ptr::copy_nonoverlapping(data, at as *mut u8, len); }
+    0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn kernel_free_dma_pages(ptr: *mut u8) {
     super::heap::check("frees DMA pages at", ptr as usize);

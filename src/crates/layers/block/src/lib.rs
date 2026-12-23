@@ -121,7 +121,7 @@ pub fn init() {
         klog!(0, "block: no memory for the claim table -- writes will be refused");
     }
 
-    register("raid", "raid status - boot array and member state", raid::status);
+    register("raid", "raid list | status | assemble | create | check | fail | remove | add | rebuild", raid::status);
     register("disks", "disks - list block devices", table::dump);
     register("partitions", "partitions <disk> - show the partition table (MBR or GPT)", dump);
     register("diskread", "diskread <disk> <sector> - read sector", shell::diskread);
@@ -171,6 +171,23 @@ fn read_sector(disk: &Disk, lba: u64, buf: &mut [u8]) -> bool {
     disk.read(lba, buf).is_ok()
 }
 
+fn probe_read(port: &mut Option<raid::port::Port>, disk: Disk, sector: u64, buf: &mut [u8]) -> bool {
+    match port {
+        Some(p) => p.read(sector, buf),
+        None => read_sector(&disk, sector, buf),
+    }
+}
+
+/// Root selection also probes non-MD disks. Never send a synchronous
+/// read to an asynchronous disk we retired during partition discovery.
+pub fn probe_header(disk: Disk, sector: u64, buf: &mut [u8]) -> bool {
+    if interrupts_started() && disk.can_submit() {
+        raid::port::Port::new(disk).is_ok_and(|mut port| port.read(sector, buf))
+    } else {
+        disk.read(sector, buf).is_ok()
+    }
+}
+
 fn probe_disk(disk: Disk) {
     let sector_size = disk.sector_size() as usize;
     if sector_size < MBR_SIZE || sector_size > PAGE_SIZE {
@@ -178,13 +195,20 @@ fn probe_disk(disk: Disk) {
         return;
     }
 
+    let mut timed = if interrupts_started() && disk.can_submit() {
+        match raid::port::Port::new(disk) {
+            Ok(port) => Some(port),
+            Err(_) => { raid::incomplete(); return; }
+        }
+    } else { None };
+
     /* The driver DMAs into this, so it is a DmaBuffer and not a Vec. */
     let mut buf = match DmaBuffer::new(1) {
         Some(buf) => buf,
         None => { raid::incomplete(); return; }
     };
 
-    if !read_sector(&disk, 0, &mut buf.as_mut_slice()[..sector_size]) {
+    if !probe_read(&mut timed, disk, 0, &mut buf.as_mut_slice()[..sector_size]) {
         raid::incomplete();
         return;
     }
@@ -199,7 +223,7 @@ fn probe_disk(disk: Disk) {
      * a "partition" spanning the disk and hide every real one. */
     for i in 0..MBR_PARTS {
         if mbr_entry(sector, i).part_type == MBR_TYPE_GPT_PROTECTIVE {
-            probe_gpt(disk, sector_size);
+            probe_gpt(disk, sector_size, &mut timed);
             return;
         }
     }
@@ -221,13 +245,13 @@ fn probe_disk(disk: Disk) {
     }
 }
 
-fn probe_gpt(disk: Disk, sector_size: usize) {
+fn probe_gpt(disk: Disk, sector_size: usize, timed: &mut Option<raid::port::Port>) {
     let mut buf = match DmaBuffer::new(1) {
         Some(buf) => buf,
         None => { raid::incomplete(); return; }
     };
 
-    if !read_sector(&disk, 1, &mut buf.as_mut_slice()[..sector_size]) {
+    if !probe_read(timed, disk, 1, &mut buf.as_mut_slice()[..sector_size]) {
         raid::incomplete();
         return;
     }
@@ -273,7 +297,7 @@ fn probe_gpt(disk: Disk, sector_size: usize) {
                 Some(lba) => lba,
                 None => { raid::incomplete(); break; }
             };
-            if !read_sector(&disk, lba, &mut ebuf.as_mut_slice()[..sector_size]) {
+            if !probe_read(timed, disk, lba, &mut ebuf.as_mut_slice()[..sector_size]) {
                 raid::incomplete();
                 break;
             }

@@ -193,6 +193,7 @@ pub struct Disk {
     /// most bytes one moves -- and how many at once, past which it is busy.
     pub asynchronous: Option<usize>,
     pub depth: usize,
+    pub late: bool,
     /// Its asynchronous I/O not yet done, and the timer that does it.
     flying: Vec<Flying>,
     timer: usize,
@@ -220,6 +221,7 @@ impl Disk {
             chaos: 0x2545_F491_4F6C_DD1D,
             asynchronous: None,
             depth: 0,
+            late: false,
             flying: Vec::new(),
             timer: 0,
         }
@@ -567,7 +569,9 @@ impl block::BlockDriver for RamDisk {
         });
         let Ok(start_timer) = started else { return started.map(|_| ()) };
         if start_timer {
-            let timer = sched::timer_start(finish_async, index, ASYNC_TICK_NS);
+            // Deliver after the RAID caller's timeout, without busy ticking.
+            let delay = if with(index, |d| d.late) { 11_000_000_000 } else { ASYNC_TICK_NS };
+            let timer = sched::timer_start(finish_async, index, delay);
             with(index, |d| d.timer = timer);
         }
         Ok(())
