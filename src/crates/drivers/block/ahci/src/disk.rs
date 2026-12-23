@@ -24,7 +24,7 @@ use kcore::block::{BlockIo, SubmitError, IO_FLUSH, IO_READ, IO_WRITE};
 use kcore::consts::PAGE_SIZE;
 use kcore::dma::{self, DmaBuffer};
 use kcore::klog;
-use kcore::sync::{Event, SpinLock, TryLock};
+use kcore::sync::{Event, IrqSpinLock, TryLock};
 use kcore::time::{boot_time_ns, Deadline, Duration};
 
 use crate::port::{relax, PortRegs};
@@ -164,6 +164,9 @@ pub(crate) struct Queue {
     mem: DmaBuffer,
     /// A command table a slot
     tables: DmaBuffer,
+    /// Dedicated storage for a final polled disk log write. A timeout
+    /// must never hand a controller a pointer into the logger's buffer.
+    panic_page: Option<DmaBuffer>,
     slots: [Slot; MAX_SLOTS],
     /// Queued slots nobody holds
     free: u32,
@@ -203,6 +206,7 @@ impl Queue {
         Some(Queue {
             mem,
             tables,
+            panic_page: DmaBuffer::new(1).filter(|b| s64a || reach(b, PAGE_SIZE)),
             slots: [Slot::EMPTY; MAX_SLOTS],
             free: 0,
             issued: 0,
@@ -447,7 +451,8 @@ fn fis_read_log(log: u8) -> [u8; FIS_H2D_BYTES] {
 pub(crate) struct AhciDisk {
     pub(crate) hba: &'static Hba,
     pub(crate) port: PortRegs,
-    queue: SpinLock<Queue>,
+    // The panic CPU can only try this once. The holder may be stopped.
+    queue: IrqSpinLock<Queue>,
     /// Per slot, for a task that waits on it: PENDING, DONE_OK, DONE_FAILED
     outcome: [AtomicU8; MAX_SLOTS],
     /// Per slot, signalled once its outcome is set, for the task that sleeps
@@ -493,7 +498,7 @@ impl AhciDisk {
         let own = if slots > ncq_depth { ncq_depth } else { 0 };
         let mut queue = queue;
         queue.free = if depth >= 32 { u32::MAX } else { (1u32 << depth) - 1 };
-        let queue = SpinLock::new(queue)?;
+        let queue = IrqSpinLock::new(queue);
         let identity = ataproto::identify::identity_word(&id.model, &id.serial);
         let mut ended = Vec::new();
         ended.try_reserve_exact(MAX_SLOTS).ok()?;
@@ -1079,6 +1084,71 @@ impl AhciDisk {
         q.slots[t] = Slot::EMPTY;
         q.exclusive = false;
         ok
+    }
+
+    /// The final log after the other CPUs have stopped. Never mix a
+    /// non-queued command with an NCQ transfer or steal a slot from an
+    /// interrupted task. A busy port costs the report, never the reset.
+    pub(crate) fn write_final(&self, lba: u64, data: &[u8]) -> bool {
+        let size = self.id.sector_size as usize;
+        if !klog::panic_active() || size == 0 || data.is_empty() || data.len() > PAGE_SIZE
+            || data.len() % size != 0 || !self.within(lba, (data.len() / size) as u64) {
+            return false;
+        }
+        let Some(mut q) = self.queue.try_lock() else { return false };
+        if q.failed || q.recovering || q.exclusive || q.issued != 0 || q.owed != 0
+            || q.flush_call.is_some() || q.free != self.queued_mask() || self.attention.load(Ordering::Acquire)
+            || self.port.read(PX_CMD) & CMD_ST == 0
+            || self.port.read(PX_CI) | self.port.read(PX_SACT) != 0
+            || self.port.read(PX_TFD) & (TFD_BSY | TFD_DRQ | TFD_DF | TFD_ERR) != 0 {
+            return false;
+        }
+        let Some(page) = q.panic_page.as_mut() else { return false };
+        page.as_mut_slice()[..data.len()].copy_from_slice(data);
+        let phys = page.phys();
+        let opcode = if self.id.lba48 { cmd::WRITE_DMA_EXT } else { cmd::WRITE_DMA };
+        let fis = fis_dma(opcode, lba, (data.len() / size) as u64, self.id.lba48);
+        if q.put_prd(self.own, 0, phys, data.len(), self.s64a()).is_err()
+            || q.command(self.own, &fis, 1, true).is_err() {
+            return false;
+        }
+        // On any failure leave the port fenced, including its pinned
+        // page and command table. There is no recovery task at panic.
+        q.failed = true;
+        if !self.poll_final() || q.moved(self.own) as usize != data.len() {
+            return false;
+        }
+        let flush = match self.id.flush {
+            Flush::Flush => Some(cmd::FLUSH_CACHE),
+            Flush::FlushExt => Some(cmd::FLUSH_CACHE_EXT),
+            Flush::None => None,
+        };
+        if let Some(cmd) = flush {
+            if q.command(self.own, &fis_dma(cmd, 0, 0, false), 0, false).is_err() || !self.poll_final() {
+                return false;
+            }
+        } else if self.id.write_cache != Some(false) {
+            return false;
+        }
+        q.failed = false;
+        true
+    }
+
+    fn poll_final(&self) -> bool {
+        let bit = 1u32 << self.own;
+        self.port.write(PX_IS, u32::MAX);
+        kcore::barrier::dma_wmb();
+        self.port.write(PX_CI, bit);
+        // No clock, allocation, callbacks or IRQ delivery needed.
+        if !kcore::time::poll_until_busy(1_000_000, || {
+            self.port.read(PX_CI) & bit == 0 || self.port.read(PX_IS) & (IS_ERRORS | IS_LINK) != 0
+        }) {
+            return false;
+        }
+        kcore::barrier::dma_rmb();
+        self.port.read(PX_CI) & bit == 0
+            && self.port.read(PX_IS) & (IS_ERRORS | IS_LINK) == 0
+            && self.port.read(PX_TFD) & (TFD_BSY | TFD_DRQ | TFD_ERR | TFD_DF) == 0
     }
 
     /// The write cache pushed out, where the disk has a command for it.

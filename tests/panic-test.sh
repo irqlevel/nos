@@ -206,7 +206,7 @@ done
 # collector, the command typed once the collector has heard from the machine
 # (its address resolved, which the report's flush needs), and what came out.
 ACCEL="${ACCEL_OPTS:-}"
-# $1: which panic -- offstack, the third boot's, or overflow, the fourth's
+# $1: offstack, overflow, or a repeat of offstack with the log on SATA.
 shell_panic() {
 python3 - "$ARCH" "$TMPDIR_PT/panic-$1.log" "out/x86_64/panic-offstack.iso" \
     "$SHELL_PORT" "$NC_PORT" "$PANIC_TIMEOUT" "$RESET_WITHIN" "$OFFSTACK_ARGS" "$ACCEL" "$1" <<'PY'
@@ -251,8 +251,13 @@ if arch == "x86_64":
         f.truncate(16 << 20)
     disklog = [sys.executable, os.path.join("scripts", "disklog.py")]
     subprocess.run(disklog + ["format", area], check=True)
-    device = ("nvme,drive=dl,serial=NOSPANIC" if kind == "offstack" else
-              "virtio-blk-pci,drive=dl,disable-legacy=on")
+    if kind == "ahci":
+        argv += ["-device", "ich9-ahci,id=sata"]
+        device = "ide-hd,drive=dl,bus=sata.0"
+    elif kind == "offstack":
+        device = "nvme,drive=dl,serial=NOSPANIC"
+    else:
+        device = "virtio-blk-pci,drive=dl,disable-legacy=on"
     argv += ["-boot", "d", "-drive", "if=none,id=dl,format=raw,file=" + area, "-device", device]
 else:
     argv = ["qemu-system-aarch64", "-M", "virt,gic-version=3", "-smp", "2", "-m", "1024",
@@ -335,6 +340,9 @@ PY
 
 shell_panic offstack || exit 1
 shell_panic overflow || exit 1
+if [ "$ARCH" = x86_64 ]; then
+    shell_panic ahci || exit 1
+fi
 
 echo "panic-test: OK ($ARCH)"
 exit 0

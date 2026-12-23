@@ -694,6 +694,10 @@ impl BlockDriver for AhciDisk {
         self.batch(false, buf.phys(), base, pieces)
     }
 
+    fn panic_write(&'static self, sector: u64, data: &[u8]) -> bool {
+        self.write_final(sector, data)
+    }
+
     fn flush(&'static self) -> bool {
         self.flush_cache()
     }
