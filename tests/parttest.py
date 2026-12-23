@@ -157,7 +157,8 @@ def gpt_slot(i, part):
     return part[2] if len(part) > 2 else i
 
 
-def gpt_image(path, size_mb=GPT_DISK_MB, parts=GPT_PARTS, unique=gpt_unique, disk_guid=DISK_GUID, marked=True):
+def gpt_image(path, size_mb=GPT_DISK_MB, parts=GPT_PARTS, unique=gpt_unique, disk_guid=DISK_GUID,
+              marked=True, kind=LINUX_DATA_GUID):
     """A GPT disk: the protective MBR that says to look at LBA 1, a header
     with the checksum the kernel verifies, and an entry array -- this test's
     partitions, or `parts` (first and last LBA each, and a slot of the table
@@ -181,7 +182,7 @@ def gpt_image(path, size_mb=GPT_DISK_MB, parts=GPT_PARTS, unique=gpt_unique, dis
     for i, part in enumerate(parts):
         first, last = part[0], part[1]
         at = gpt_slot(i, part) * 128
-        entries[at:at + 16] = LINUX_DATA_GUID
+        entries[at:at + 16] = kind
         entries[at + 16:at + 32] = unique(i)
         entries[at + 32:at + 40] = struct.pack("<Q", first)
         entries[at + 40:at + 48] = struct.pack("<Q", last)

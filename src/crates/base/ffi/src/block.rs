@@ -19,12 +19,14 @@ pub struct BlockIo {
 }
 
 /// A request a device's queue is done with (`kernel_blockq_reap`): its
-/// buffer, and 1 when it went well.
+/// buffer, 1 when it went well, and the address to use from now on.
+/// A retired disk can keep the old DMA allocation after a timeout.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct QueueDone {
     pub buffer: u32,
     pub ok: u32,
+    pub address: *mut u8,
 }
 
 /* A block device already in the kernel's table -- a disk, or a partition of
@@ -168,6 +170,7 @@ unsafe extern "C" {
     pub safe fn kernel_blockq_kick(q: usize);
 
     /// Requests done, `max` at most, into `out`: how many, -1 for no queue.
+    /// Replace the corresponding buffer address before lending it again.
     pub fn kernel_blockq_reap(q: usize, out: *mut QueueDone, max: usize) -> isize;
 
     /// A wait for a request done or a wake, up to `timeout_ns`; the same

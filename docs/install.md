@@ -499,8 +499,10 @@ In nos, use `raid list` and `raid status md0` for the ID, level, sector
 count, recovery progress and each role's disk, state and MD event count.
 RAID1 retries a failed read on the peer. It records a failure on the
 survivor before acknowledging further writes. For asynchronous member
-I/O the deadline is ten seconds per command, including submission.
-An outstanding DMA page stays reserved after a timeout. The disk stays
+I/O the deadline is ten seconds including submission. Commands in one
+RAID1 batch share that deadline. After a timeout, all buffers still
+accessible to the controller stay reserved until it is safe to release
+them, possibly for the rest of the boot. The disk stays
 out of service until reboot. Synchronous drivers and synchronous cache
 flushes still depend on the driver's timeout. RAID0 stops on any error.
 

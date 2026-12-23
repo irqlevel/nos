@@ -49,6 +49,31 @@ use kcore::klog;
 
 use crate::Disk;
 
+mod window;
+pub(crate) use window::Window;
+
+// Only device queues can exchange an entire buffer. The worker deposits
+// its DMA allocation before posting the completion, even if it had to
+// replace a buffer after a timeout. No caller address is used as a pin.
+struct Loans {
+    target: crate::raid::Direct,
+    returns: Arc<Vec<IrqSpinLock<Option<DmaBuffer>>>>,
+}
+
+pub(crate) struct Loan {
+    pub data: DmaBuffer,
+    returns: Arc<Vec<IrqSpinLock<Option<DmaBuffer>>>>,
+    entry: usize,
+    index: usize,
+}
+
+impl Loan {
+    pub fn finish(self, ok: bool) {
+        *self.returns[self.index].lock() = Some(self.data);
+        on_done(context(self.entry, self.index), if ok { 0 } else { -1 });
+    }
+}
+
 /// Queues there may be at once: every disk of every guest, and more.
 pub const QUEUES: usize = 128;
 
@@ -174,7 +199,8 @@ pub struct Queue {
     /// Whether the disk takes asynchronous I/O, and the most bytes one moves.
     max: usize,
     entry: usize,
-    bufs: Vec<DmaBuffer>,
+    bufs: Vec<Option<DmaBuffer>>,
+    loans: Option<Loans>,
     /// A buffer's bytes: what was asked for, whatever the allocator gave.
     len: usize,
     /// The I/O in flight on each buffer, and in all.
@@ -192,13 +218,13 @@ impl Queue {
     pub fn new(disk: Option<Disk>, buffers: usize, pages: usize, event: Option<Arc<SharedEvent>>) -> Option<Queue> {
         let len = pages.checked_mul(PAGE_SIZE)?;
         let entry = take_entry()?;
-        let mut queue = Queue { disk, max: 0, entry, bufs: Vec::new(), len, busy: Vec::new(),
+        let mut queue = Queue { disk, max: 0, entry, bufs: Vec::new(), loans: None, len, busy: Vec::new(),
             in_flight: 0, quarantined: false };
         /* From here the drop gives the entry back. */
         queue.bufs.try_reserve_exact(buffers).ok()?;
         queue.busy.try_reserve_exact(buffers).ok()?;
         for _ in 0..buffers {
-            queue.bufs.push(DmaBuffer::new(pages).filter(|b| b.pages() >= pages)?);
+            queue.bufs.push(Some(DmaBuffer::new(pages).filter(|b| b.pages() >= pages)?));
             queue.busy.push(0);
         }
         if let Some(disk) = queue.disk.filter(|d| d.can_submit()) {
@@ -208,9 +234,10 @@ impl Queue {
              * and whole pages, which are whole sectors. */
             if sector != 0 && PAGE_SIZE % sector == 0 {
                 let limit = disk.submit_max();
-                // A request entirely within a single page cannot span two.
-                queue.max = if pages == 1 && limit == PAGE_SIZE {
-                    PAGE_SIZE
+                queue.max = if len == limit {
+                    // A request entirely within a contiguous allocation
+                    // cannot span more pages than the allocation itself.
+                    len
                 } else {
                     limit.saturating_sub(PAGE_SIZE) / PAGE_SIZE * PAGE_SIZE
                 };
@@ -225,6 +252,18 @@ impl Queue {
             drop(before);
         }
         Some(queue)
+    }
+
+    /// Opt in only where a completion publishes the address for the
+    /// next lend. The image queue and arbitrary pinned callers keep
+    /// their original, fixed addresses.
+    pub(crate) fn allow_replacement(&mut self) {
+        let Some(target) = self.disk.and_then(crate::raid::direct) else { return };
+        if self.len > self.max { return; }
+        let mut returns = Vec::new();
+        if returns.try_reserve_exact(self.bufs.len()).is_err() { return; }
+        returns.resize_with(self.bufs.len(), || IrqSpinLock::new(None));
+        self.loans = Some(Loans { target, returns: Arc::new(returns) });
     }
 
     /// The number of its entry in the table: what `wake` takes.
@@ -251,7 +290,7 @@ impl Queue {
         if *self.busy.get(buffer)? != 0 {
             return None;
         }
-        Some(&mut self.bufs[buffer].as_mut_slice()[..self.len])
+        Some(&mut self.bufs[buffer].as_mut()?.as_mut_slice()[..self.len])
     }
 
     /// Where buffer `buffer` is in the kernel's address space, for whoever
@@ -259,7 +298,7 @@ impl Queue {
     /// address, which is nothing to have -- to use it is the holder's
     /// promise to keep off the buffer while it has I/O in flight.
     pub fn address(&mut self, buffer: usize) -> Option<*mut u8> {
-        self.bufs.get_mut(buffer).map(DmaBuffer::as_mut_ptr)
+        self.bufs.get_mut(buffer)?.as_mut().map(DmaBuffer::as_mut_ptr)
     }
 
     /// `len` bytes of buffer `buffer` from `at` -- whole sectors, `at` a
@@ -274,7 +313,7 @@ impl Queue {
             return Err(SubmitError::Unsupported);
         }
         let ss = disk.sector_size() as usize;
-        let Some(buf) = self.bufs.get(buffer) else { return Err(SubmitError::Invalid) };
+        if self.bufs.get(buffer).is_none_or(Option::is_none) { return Err(SubmitError::Invalid); }
         if len == 0 || len > self.max || len % ss != 0 || at % ss != 0
             || at.checked_add(len).is_none_or(|end| end > self.len)
         {
@@ -284,16 +323,25 @@ impl Queue {
             return Err(SubmitError::Busy);
         }
         let count = u32::try_from(len / ss).map_err(|_| SubmitError::Invalid)?;
-        let io = BlockIo {
-            op: if write { IO_WRITE } else { IO_READ },
-            fua: 0,
-            reserved: 0,
-            count,
-            sector,
-            phys: buf.phys() + at as u64,
-            done: on_done,
-            ctx: context(self.entry, buffer),
-        };
+        if let Some(loans) = &self.loans {
+            if at == 0 && len == self.len && self.busy[buffer] == 0 {
+                self.trace_submit(buffer, sector, count, write);
+                if let Err(e) = loans.target.submit(sector, len, write, || Loan {
+                    data: self.bufs[buffer].take().expect("checked above"),
+                    returns: loans.returns.clone(), entry: self.entry, index: buffer,
+                }) {
+                    bio_done(self.entry, buffer, false, true);
+                    return Err(e);
+                }
+                self.busy[buffer] = 1;
+                self.in_flight += 1;
+                return Ok(());
+            }
+        }
+        self.post(disk, buffer, sector, count, write, (buffer, at))
+    }
+
+    fn trace_submit(&self, buffer: usize, sector: u64, count: u32, write: bool) {
         /* Recorded before the device can have it -- its doorbell may be
          * someone else's to ring -- so that its completion comes after; a
          * refusal is the completion, said so. */
@@ -309,15 +357,39 @@ impl Queue {
                 _pad: 0,
             });
         }
+    }
+
+    // Ordinary I/O uses one tag per slot. The mirror window has two,
+    // one per member, and holds the slot until both tags are clear.
+    fn post(&mut self, disk: Disk, tag: usize, sector: u64, count: u32, write: bool, (slot, at): (usize, usize))
+        -> Result<(), SubmitError>
+    {
+        let Some(Some(page)) = self.bufs.get(slot) else { return Err(SubmitError::Invalid) };
+        let len = (count as usize).checked_mul(disk.sector_size() as usize).ok_or(SubmitError::Invalid)?;
+        if tag >= self.busy.len() || at.checked_add(len).is_none_or(|end| end > page.len()) {
+            return Err(SubmitError::Invalid);
+        }
+        let phys = page.phys().checked_add(at as u64).ok_or(SubmitError::Invalid)?;
+        let io = BlockIo {
+            op: if write { IO_WRITE } else { IO_READ },
+            fua: 0,
+            reserved: 0,
+            count,
+            sector,
+            phys,
+            done: on_done,
+            ctx: context(self.entry, tag),
+        };
+        self.trace_submit(tag, sector, count, write);
         /* The range is inside a buffer the queue owns, contiguous and on a
          * page; the queue frees no buffer while it has I/O on it, and goes
          * only once all of it is done (`Drop`); nothing here hands out a
          * buffer with I/O on it (`bytes`). The context is a number. */
         if let Err(e) = unsafe { disk.submit(&io, false) } {
-            bio_done(self.entry, buffer, false, true);
+            bio_done(self.entry, tag, false, true);
             return Err(e);
         }
-        self.busy[buffer] += 1;
+        self.busy[tag] += 1;
         self.in_flight += 1;
         Ok(())
     }
@@ -334,7 +406,7 @@ impl Queue {
         if self.max == 0 {
             return Err(SubmitError::Unsupported);
         }
-        if buffer >= self.bufs.len() {
+        if self.bufs.get(buffer).is_none_or(Option::is_none) {
             return Err(SubmitError::Invalid);
         }
         if self.in_flight >= IN_FLIGHT_MAX {
@@ -370,7 +442,7 @@ impl Queue {
         if self.busy.get(buffer).is_none_or(|&n| n != 0) {
             return false;
         }
-        let buf = &mut self.bufs[buffer];
+        let Some(buf) = self.bufs[buffer].as_mut() else { return false };
         if write { disk.write_pieces(buf, pieces).is_ok() } else { disk.read_pieces(buf, pieces).is_ok() }
     }
 
@@ -398,6 +470,12 @@ impl Queue {
                 Some(n) if *n > 0 => {
                     *n -= 1;
                     self.in_flight -= 1;
+                    if let Some(loans) = &self.loans {
+                        if self.bufs[buffer].is_none() {
+                            let data = loans.returns[buffer].lock().take().expect("missing returned DMA buffer");
+                            self.bufs[buffer] = Some(data);
+                        }
+                    }
                     return Some((buffer, ok));
                 }
                 _ => klog!(0, "block: queue {} has a completion for buffer {}, which has no I/O in flight",
@@ -470,6 +548,7 @@ impl Drop for Queue {
     /// kept for -- saying so when that is long; past `DRAIN_GIVE_UP_NS` the
     /// buffers and the entry are given up on for good instead.
     fn drop(&mut self) {
+        if self.in_flight != 0 && !self.quarantined { self.kick(); }
         let began = boot_time_ns();
         let mut said = false;
         while self.in_flight > 0 {

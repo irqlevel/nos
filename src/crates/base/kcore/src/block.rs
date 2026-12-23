@@ -671,7 +671,10 @@ impl DiskQueue {
                 /* Only what was started comes back: anything else is a
                  * broken promise of the kernel's, which no request of the
                  * caller's may be taken for. */
-                assert!(self.buffers.give_back(k), "a device's queue gave back buffer {}, which it did not have", k);
+                // SAFETY: kernel_blockq_reap returns the buffer now owned
+                // by this slot, of the size negotiated at open.
+                assert!(unsafe { self.buffers.return_at(k, d.address) },
+                    "a device's queue gave back buffer {}, which it did not have", k);
                 done(k, d.ok != 0);
             }
             total += n;

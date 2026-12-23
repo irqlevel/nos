@@ -1225,6 +1225,13 @@ mirrored and striped I/O against independent volatile media, member errors,
 crossing stripe boundaries, dirty mismatches, strict assembly, malformed
 foreign metadata, a late DMA completion after failover, asynchronous
 reads and writes, creation, replacement, scrub and online rebuild.
+Filesystem batches test contiguous runs with gaps in memory or on disk.
+The module queue cases observe the physical commands and DMA addresses.
+They check a shared 64 KiB write, splitting on a 4 KiB controller,
+balanced reads, concurrent commands, overlap and flush ordering,
+backpressure, a lost reader, loss of both members and late reads and
+writes after the caller has reused a buffer.
+
 `python3 tests/installer-test.py --raid 1` and `--raid 0` each build an
 ISO with two targets. They install through Linux MD in QEMU and check
 that a repeat unattended boot leaves both disks unchanged. The system
@@ -1249,6 +1256,24 @@ new root generation is published. Boot the copies. Require the previous
 generation log, read `/VERSION`, load a module, and verify a write to
 the root fails. In rescue, check the array and filesystem, repeat the
 update and verify a rollback.
+
+#### Measuring RAID1 overhead
+
+Build `make nocheck` and `make nos-test.iso TEST_ISO_ARGS=udpshell=9100`
+for x86-64. Run `python3 tests/raid-bench.py --csv out/raid-samples.csv`
+on an idle host. Use a new CSV path for each run. With `--tree ../before`
+the same runner uses the ISO and matching `blkload.ko` from another build.
+It needs QEMU and the same ext4 image tools as the smoke tests.
+
+The runner creates three disposable AHCI images on QEMU q35 with four
+TCG CPUs. After the mirror synchronizes, it warms up the disks, compares
+equal 128 MiB data ranges, alternates the order within each pair and
+checks both complete copies after power-off. By default each measurement
+lasts two seconds and runs four times. Compare median IOPS against the
+single partition in the same VM. The CSV includes latency and the final
+flush time separately. QEMU uses the host's writeback cache. This measures
+the nos block path under emulation and cannot predict SSD throughput or
+per-write durability latency.
 
 ### `installer-test.py` -- the installer ISO, booted as a server boots it
 

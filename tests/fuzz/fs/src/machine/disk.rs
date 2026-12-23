@@ -194,6 +194,11 @@ pub struct Disk {
     pub asynchronous: Option<usize>,
     pub depth: usize,
     pub late: bool,
+    /// Queue full due to traffic whose completions go elsewhere.
+    pub refuse_next: usize,
+    /// Peak simultaneous hardware commands, and the last data buffer.
+    pub peak: usize,
+    pub last_dma: usize,
     /// Its asynchronous I/O not yet done, and the timer that does it.
     flying: Vec<Flying>,
     timer: usize,
@@ -222,6 +227,9 @@ impl Disk {
             asynchronous: None,
             depth: 0,
             late: false,
+            refuse_next: 0,
+            peak: 0,
+            last_dma: 0,
             flying: Vec::new(),
             timer: 0,
         }
@@ -554,6 +562,10 @@ impl block::BlockDriver for RamDisk {
                             pages' the kernel holds", d.name, len, io.phys);
                 }
             }
+            if d.refuse_next != 0 {
+                d.refuse_next -= 1;
+                return Err(SubmitError::Busy);
+            }
             if d.flying.len() >= d.depth {
                 FULL.fetch_add(1, Ordering::Relaxed);
                 crate::reached("a disk busy with asynchronous I/O");
@@ -561,6 +573,8 @@ impl block::BlockDriver for RamDisk {
             }
             d.flying.push(Flying { op: io.op, sector: io.sector, len, phys: io.phys as usize, done: io.done,
                                    ctx: io.ctx as usize, due: None });
+            d.peak = d.peak.max(d.flying.len());
+            if io.op != IO_FLUSH { d.last_dma = io.phys as usize; }
             if kick {
                 d.ring();
             }

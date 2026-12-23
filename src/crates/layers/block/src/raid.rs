@@ -1,15 +1,17 @@
-//! A boot array is one normal block driver over two reserved GPT partitions.
-//! Serialized synchronous I/O gives both devices the same write order. Never
-//! use a read from a member past the first failed operation on that member.
+//! A block driver over two reserved GPT partitions. One sleeping mutex
+//! orders batches, maintenance and metadata. Independent commands within
+//! a mirror batch may run on both controllers at the same time.
 
 pub(crate) mod port;
 mod worker;
+mod batch;
 mod recovery;
 mod admin;
 use recovery::Job;
 
 use port::Port;
 use worker::Worker;
+pub(crate) use worker::{direct, Direct};
 use kcore::block::{PinnedIo, SubmitError};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +22,7 @@ use kcore::once::Once;
 use kcore::sync::Mutex;
 use mdraid::{Assembly, Level, Member, BYTES, SECTOR, SUPER};
 
-use crate::{BlockDriver, Disk, PartKind};
+use crate::{BlockDriver, Disk, PartKind, Piece};
 
 type Result<T> = core::result::Result<T, &'static str>;
 
@@ -72,6 +74,13 @@ impl State {
 
     fn active(&self) -> usize {
         self.drives.iter().flatten().filter(|d| d.active).count()
+    }
+
+    fn transfer_limit(&self) -> usize {
+        // Include the rebuild target receiving shadow writes, but do
+        // not let a retired member reduce the survivor to page I/O.
+        self.drives.iter().flatten().filter(|d| d.active || self.job.is_some())
+            .map(|d| d.port.limit()).min().unwrap_or(BYTES)
     }
 
     /// The caller holds the array mutex until the complete transition is
@@ -174,6 +183,26 @@ struct Array {
     state: Mutex<State>,
 }
 
+/// Filesystems describe batches one page at a time. Keep their order
+/// and join only adjacent sectors in adjacent bytes. The device table
+/// checked each range against the disk and buffer before dispatch.
+fn runs(mut pieces: &[Piece]) -> impl Iterator<Item = (u64, core::ops::Range<usize>)> + '_ {
+    core::iter::from_fn(move || {
+        let (&first, rest) = pieces.split_first()?;
+        pieces = rest;
+        let mut len = first.len;
+        while let Some((next, rest)) = pieces.split_first() {
+            if next.at != first.at + len || next.sector != first.sector + (len / SECTOR) as u64
+                || len + next.len > worker::MAX {
+                break;
+            }
+            len += next.len;
+            pieces = rest;
+        }
+        Some((first.sector, first.at..first.at + len))
+    })
+}
+
 impl BlockDriver for Array {
     fn capacity(&self) -> u64 { self.capacity }
     fn sector_size(&self) -> u64 { SECTOR as u64 }
@@ -181,14 +210,23 @@ impl BlockDriver for Array {
 
     fn is_async(&self) -> bool { self.worker.enabled() }
     fn submit_max(&self) -> usize { worker::MAX }
-    fn submit_pinned(&'static self, request: PinnedIo, _: bool) -> core::result::Result<(), SubmitError> {
-        self.worker.submit(request)
+    fn submit_pinned(&'static self, request: PinnedIo, kick: bool) -> core::result::Result<(), SubmitError> {
+        self.worker.submit(request, kick)
+    }
+    fn kick(&'static self) { self.worker.notify(); }
+
+    fn read_pieces(&'static self, base: u64, buf: &mut DmaBuffer, pieces: &[Piece]) -> bool {
+        runs(pieces).all(|(sector, range)| self.read(base + sector, &mut buf.as_mut_slice()[range]))
+    }
+
+    fn write_pieces(&'static self, base: u64, buf: &DmaBuffer, pieces: &[Piece]) -> bool {
+        runs(pieces).all(|(sector, range)| self.write(base + sector, &buf.as_slice()[range], false))
     }
 
     fn read(&'static self, mut sector: u64, buf: &mut [u8]) -> bool {
         let mut state = self.state.lock();
         if state.failed { return false; }
-        for page in buf.chunks_mut(BYTES) {
+        for page in buf.chunks_mut(state.transfer_limit()) {
             let ok = match self.level {
                 Level::Mirror => state.mirror(true, |d| d.port.read(d.record.offset + sector, page)),
                 level => state.stripes(level, sector, page.len(), |port, start, range| {
@@ -204,7 +242,7 @@ impl BlockDriver for Array {
     fn write(&'static self, mut sector: u64, buf: &[u8], fua: bool) -> bool {
         let mut state = self.state.lock();
         if !state.writable || state.failed { return false; }
-        for page in buf.chunks(BYTES) {
+        for page in buf.chunks(state.transfer_limit()) {
             let ok = match self.level {
                 Level::Mirror => state.write_pair(sector, page, fua),
                 level => state.stripes(level, sector, page.len(), |port, start, range| {
@@ -347,6 +385,7 @@ fn publish(index: usize, mut drives: [Option<Drive>; 2], strict: bool, uncertain
         Assembly::Compare => compare(&mut drives, record.capacity)?,
         Assembly::Healthy => (),
     }
+    for drive in drives.iter_mut().flatten() { drive.port.widen(); }
     let mut name = alloc::string::String::new();
     name.try_reserve_exact(3 + 2 * id.len()).map_err(|_| "cannot allocate RAID identity")?;
     name.push_str("md-");

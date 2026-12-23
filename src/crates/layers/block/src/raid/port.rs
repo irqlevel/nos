@@ -1,5 +1,5 @@
-//! A member's private DMA page. After a deadline the device may still
-//! complete, so its page and completion slot must never be reassigned.
+//! A member's private DMA buffer. After a deadline the device may still
+//! complete, so its pages and completion slot must never be reassigned.
 use core::sync::atomic::{AtomicU64, Ordering};
 use kcore::block::SubmitError;
 use kcore::time::{boot_time_ns, Duration};
@@ -7,7 +7,7 @@ use kcore::{klog, task};
 use crate::{Disk, queue::Queue};
 use super::Result;
 
-const DEADLINE_NS: u64 = 10_000_000_000;
+pub(super) const DEADLINE_NS: u64 = 10_000_000_000;
 static RETIRED: AtomicU64 = AtomicU64::new(0);
 const _: () = assert!(crate::table::MAX_DEVICES < 64);
 
@@ -34,7 +34,25 @@ impl Port {
         Ok(Self { disk, queue, started: 0 })
     }
 
-    fn expire(&mut self) -> bool {
+    // Keep probes small. Once selected, the member can also take
+    // ordinary reads and writes larger than a page in one command.
+    pub(super) fn widen(&mut self) {
+        if self.queue.is_none() { return; }
+        let pages = self.disk.submit_max().min(super::worker::MAX) / mdraid::BYTES;
+        if pages > 1 {
+            if let Some(q) = Queue::new(Some(self.disk), 1, pages, None) {
+                if q.asynchronous().is_some() { self.queue = Some(q); }
+            }
+        }
+    }
+
+    pub(super) fn limit(&self) -> usize {
+        self.queue.as_ref().map_or(mdraid::BYTES, |q| {
+            q.buffer_len().min(q.asynchronous().unwrap_or(mdraid::BYTES))
+        })
+    }
+
+    pub(super) fn expire(&mut self) -> bool {
         RETIRED.fetch_or(Self::bit(self.disk), Ordering::AcqRel);
         if let Some(q) = self.queue.take() { q.quarantine(); }
         klog!(0, "raid: {} timed out, controller I/O quarantined", self.disk.name());
@@ -71,14 +89,14 @@ impl Port {
         }
     }
 
-    fn online(&self) -> bool {
+    pub(super) fn online(&self) -> bool {
         RETIRED.load(Ordering::Acquire) & Self::bit(self.disk) == 0
     }
 
     pub fn read(&mut self, sector: u64, out: &mut [u8]) -> bool {
         if !self.online() { return false; }
         if self.queue.is_none() { return self.disk.read(sector, out).is_ok(); }
-        if out.len() > mdraid::BYTES { return false; }
+        if out.len() > self.limit() { return false; }
         if !self.start(sector, out.len(), false) || !self.wait() { return false; }
         let Some(bytes) = self.queue.as_mut().and_then(|q| q.bytes(0)) else { return false };
         out.copy_from_slice(&bytes[..out.len()]);

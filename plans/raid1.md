@@ -39,7 +39,7 @@ Reject every other mismatch.
 2. **Serve the mirror.** The [block driver](../src/crates/layers/block/src/raid.rs)
    serializes changes under one sleeping mutex. Read from alternating
    roles, issue both writes before waiting where the driver allows,
-   and bound asynchronous member I/O using private DMA pages.
+   and bound asynchronous member I/O using owned DMA buffers.
    Persist dirty state before the first write, fence a failed member on
    the survivor, and flush before marking clean after VFS unmount. An
    event count alone cannot identify the authoritative copy. Dirty
@@ -63,6 +63,50 @@ Reject every other mismatch.
    md7 for explicitly requested UUIDs. Include both boot and data
    volumes in the installer. Recovery of an entire boot disk also
    requires GRUB and the ESP, handled by `nos-install replace`.
+7. **Queue independent mirror I/O.** The [worker](../src/crates/layers/block/src/raid/worker.rs)
+   accepts up to 64 pending requests. It takes up to 16 reads or disjoint
+   writes in FIFO order. A direction change, overlapping write, flush or
+   FUA ends the batch. The [batch](../src/crates/layers/block/src/raid/batch.rs)
+   submits reads to alternating members and writes to both before waiting.
+   Wait for every accepted command and persist any exclusion before
+   acknowledging writes. Scrub, rebuild and synchronous members use the
+   ordered path. Contiguous transfers can reach 64 KiB on capable disks.
+   Merge adjacent filesystem pages up to this limit when both their
+   sectors and their bytes in the batch buffer are contiguous.
+
+The [DMA window](../src/crates/layers/block/src/queue/window.rs) has one
+buffer and two completion tags per slot. Allocate it once on first use
+(up to 1 MiB per mirror). If allocation fails, continue serially. Full
+buffers of the mirror's device queue move to the worker. Both controllers
+read the same allocation on writes. Short requests and fixed-address
+callers use a private buffer per request. A timed-out DMA keeps its old
+pages and completion tag. Return the slot's spare to the caller, retry
+reads on the survivor, and switch to serial transfers. Device queue
+completions now carry the current address, so rebuild modules with the
+kernel. The MD format stays the same.
+
+## RAID1 measurements
+
+The [AHCI benchmark](../docs/testing.md#measuring-raid1-overhead) compared
+`ee2efdf4` with the batched implementation under QEMU TCG. Two boots per
+build, four rounds per boot, gave eight paired measurements per workload.
+The speedup is the ratio of median RAID1 IOPS. The last two columns give
+the median throughput loss against the single disk paired with each run.
+All rows use asynchronous I/O before the final flush.
+
+| Workload | Depth | Old IOPS | New IOPS | Speedup | Old loss | New loss |
+|---|---:|---:|---:|---:|---:|---:|
+| Random read, 4 KiB | 8 | 15,407 | 48,184 | 3.13× | 83.7% | 48.9% |
+| Random write, 4 KiB | 8 | 13,859 | 33,247 | 2.40× | 84.7% | 60.0% |
+| Sequential read, 32 KiB | 8 | 2,124 | 44,258 | 20.84× | 97.8% | 50.1% |
+| Sequential write, 32 KiB | 8 | 1,861 | 32,958 | 17.71× | 97.9% | 60.4% |
+| Random read, 4 KiB | 1 | 11,542 | 11,368 | 0.98× | 64.6% | 63.9% |
+| Random write, 4 KiB | 1 | 10,064 | 9,877 | 0.98× | 68.6% | 66.5% |
+
+Depth one still pays for a round trip through the worker. Its absolute
+throughput varied between boots, including on the single disk. The
+measurements show no consistent gain there. Both members matched after
+every boot. Physical SSD performance still needs a separate measurement.
 
 ## Remaining work
 

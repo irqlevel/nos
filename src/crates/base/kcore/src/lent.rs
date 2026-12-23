@@ -10,7 +10,7 @@
 //! only on a buffer nobody has.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
 use crate::error::{Error, Result};
 
@@ -32,7 +32,7 @@ pub enum Started {
 
 /// A buffer: where it is, and whose it is now.
 struct Buffer {
-    at: *mut u8,
+    at: AtomicPtr<u8>,
     state: AtomicU8,
 }
 
@@ -41,23 +41,18 @@ pub(crate) struct Buffers {
     len: usize,
 }
 
-/* The buffers are the kernel's, kept for as long as the queue holding these
- * is open -- which outlives them -- and each one's bytes are reached only by
- * the one guard its state lets have them. */
-unsafe impl Send for Buffers {}
-unsafe impl Sync for Buffers {}
-
 impl Buffers {
     /// The buffers at `at`, `len` bytes each. NoMemory when there is none
     /// for the list.
     ///
     /// # Safety
     /// Each of `at` is `len` bytes of the kernel's that stay its -- and are
-    /// reached through these alone -- for as long as the `Buffers` lives.
+    /// reached through these alone -- until the queue closes or returns a
+    /// replacement for that started buffer.
     pub(crate) unsafe fn new(at: Vec<*mut u8>, len: usize) -> Result<Buffers> {
         let mut list = Vec::new();
         list.try_reserve_exact(at.len()).map_err(|_| Error::NoMemory)?;
-        list.extend(at.into_iter().map(|at| Buffer { at, state: AtomicU8::new(FREE) }));
+        list.extend(at.into_iter().map(|at| Buffer { at: AtomicPtr::new(at), state: AtomicU8::new(FREE) }));
         Ok(Buffers { list, len })
     }
 
@@ -98,6 +93,19 @@ impl Buffers {
     pub(crate) fn give_back(&self, k: usize) -> bool {
         self.list.get(k).is_some_and(|b| b.state.compare_exchange(STARTED, FREE, Ordering::AcqRel, Ordering::Relaxed).is_ok())
     }
+
+    /// # Safety
+    /// The kernel returned this unique buffer for request k, under the
+    /// same lifetime and size contract as the addresses passed to new.
+    pub(crate) unsafe fn return_at(&self, k: usize, at: *mut u8) -> bool {
+        let Some(b) = self.list.get(k) else { return false };
+        if at.is_null() || b.state.compare_exchange(STARTED, LENT, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return false;
+        }
+        b.at.store(at, Ordering::Relaxed);
+        b.state.store(FREE, Ordering::Release);
+        true
+    }
 }
 
 /// A buffer of a queue's, lent (`Buffers::lend`): its bytes, until this goes.
@@ -112,14 +120,14 @@ impl core::ops::Deref for Lent<'_> {
     fn deref(&self) -> &[u8] {
         /* Lent: the state says these bytes are this guard's alone, and the
          * kernel keeps them for as long as the queue is open. */
-        unsafe { core::slice::from_raw_parts(self.buffers.list[self.k].at, self.buffers.len) }
+        unsafe { core::slice::from_raw_parts(self.buffers.list[self.k].at.load(Ordering::Relaxed), self.buffers.len) }
     }
 }
 
 impl core::ops::DerefMut for Lent<'_> {
     fn deref_mut(&mut self) -> &mut [u8] {
         /* As `deref`, and `&mut self` is this guard's one way in. */
-        unsafe { core::slice::from_raw_parts_mut(self.buffers.list[self.k].at, self.buffers.len) }
+        unsafe { core::slice::from_raw_parts_mut(self.buffers.list[self.k].at.load(Ordering::Relaxed), self.buffers.len) }
     }
 }
 

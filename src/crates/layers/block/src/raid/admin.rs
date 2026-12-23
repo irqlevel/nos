@@ -81,7 +81,8 @@ fn create(n: usize, level: &str, a: &str, b: &str) -> Result<()> {
 }
 
 fn add(array: &Array, name: &str) -> Result<()> {
-    let (port, mut raw) = blank(name)?;
+    let (mut port, mut raw) = blank(name)?;
+    port.widen();
     let device = random_id()?;
     let mut state = array.state.lock();
     if state.failed || !state.writable || state.job.is_some() || state.active() != 1 {

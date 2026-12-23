@@ -87,14 +87,14 @@ fn blank() -> Media {
 
 pub fn raid(r: &mut Input) {
     let mirror = r.u8() & 1 == 1;
-    let scenario = r.u8() % 28;
+    let scenario = r.u8() % 38;
     let solo = matches!(scenario, 11 | 17);
     let first = (r.u8() & 1) as usize;
     for slot in 0..if solo { 1 } else { 2 } {
         let media = image(first ^ slot, mirror, scenario, r);
         let mut d = Disk::new(["vda", "vdb"][slot], 512, 512, media);
         d.volatile = true;
-        if scenario >= 18 { d.take_async(if scenario == 24 { 4096 } else { 65536 }, 8); }
+        if scenario >= 18 { d.take_async(if matches!(scenario, 24 | 34) { 4096 } else { 65536 }, 8); }
         disk::insert(slot, d);
         disk::register(slot).unwrap();
     }
@@ -262,6 +262,217 @@ pub fn raid(r: &mut Input) {
             invariant!(cmd::run("raid status md0").contains("failed"), "scrub ignored mismatch");
             invariant!(array.read(0, data).is_err(), "served inconsistent data after check");
         }
+        if scenario == 37 {
+            filesystem_batch(array, mirror);
+        } else if mirror && scenario >= 25 {
+            module_queue(scenario, first);
+        }
     }
     block::raid::shutdown();
+}
+
+fn filesystem_batch(array: block::Disk, mirror: bool) {
+    let mut buf = kcore::dma::DmaBuffer::new(8).unwrap();
+    // Break the first run in memory only, the second on disk only.
+    let pieces = [(0, 0), (1, 1), (2, 2), (4, 3), (5, 4), (6, 6), (7, 7)]
+        .map(|(slot, block)| block::Piece { sector: block * 8, at: slot * 4096, len: 4096 });
+    for (i, page) in buf.as_mut_slice().chunks_mut(4096).enumerate() { page.fill(70 + i as u8); }
+    let gap = (PART + OFFSET + 40) * 512;
+    let before = [0, 1].map(|i| disk::with(i, |d| {
+        d.log.clear();
+        d.current.bytes(gap, 4096)
+    }));
+    array.write_pieces(&buf, &pieces).unwrap();
+    if mirror {
+        for i in 0..2 {
+            disk::with(i, |d| {
+                let counts: Vec<_> = d.log.iter().map(|io| io.count).collect();
+                invariant!(counts == [24, 16, 16], "wrong write runs {:?}", counts);
+                invariant!(d.current.bytes(gap, 4096) == before[i], "wrote across a disk gap");
+                d.log.clear();
+            });
+        }
+    }
+    buf.as_mut_slice().fill(21);
+    array.read_pieces(&mut buf, &pieces).unwrap();
+    if mirror {
+        let reads: usize = (0..2).map(|i| disk::with(i, |d| d.log.len())).sum();
+        invariant!(reads == 3, "adjacent reads remained split");
+    }
+    for (i, page) in buf.as_slice()[..32768].chunks(4096).enumerate() {
+        let expected = if i == 3 { 21 } else { 70 + i as u8 };
+        invariant!(page.iter().all(|b| *b == expected), "wrong filesystem batch page {}", i);
+    }
+}
+
+/// Exercise the module ABI as blkload and guest disks do. The fake
+/// machine uses identity DMA addresses, so the data path is observable.
+fn module_queue(scenario: u8, first: usize) {
+    use crate::machine::{cmd, sched};
+    use kcore::block::{Disk as Device, DiskQueue, Started};
+    use kcore::time::Duration;
+    let bytes = if matches!(scenario, 25 | 34) { 65536 } else { 4096 };
+    let device = Device::open("md0").unwrap();
+    let q = device.into_queue(true, "raid-test", 10, bytes).unwrap();
+    let drain = |q: &DiskQueue, count: usize| {
+        q.kick();
+        let mut seen = 0usize;
+        let start = sched::now();
+        while seen != (1 << count) - 1 {
+            if q.reap(|k, ok| {
+                invariant!(ok && k < count && seen & (1 << k) == 0, "failed or repeated completion {}", k);
+                seen |= 1 << k;
+            }) == 0 {
+                q.wait(Duration::from_millis(100));
+            }
+            invariant!(sched::now() - start < 10_500_000_000, "batch did not drain before late DMA");
+        }
+    };
+    for role in 0..2 {
+        disk::with(role, |d| {
+            d.peak = 0;
+            d.log.clear();
+            if scenario == 32 { d.depth = 1; }
+        });
+    }
+    match scenario {
+        25 | 34 => {
+            let ptr = {
+                let mut buf = q.lend(0).unwrap();
+                buf.fill(61);
+                buf.as_ptr() as usize
+            };
+            assert_eq!(q.start(0, true, 0, bytes).unwrap(), Started::InFlight);
+            assert!(q.lend(0).is_none());
+            drain(&q, 1);
+            for role in 0..2 {
+                disk::with(role, |d| {
+                    if scenario == 25 {
+                        invariant!(d.last_dma == ptr, "member did not share the original write buffer");
+                        invariant!(d.log.len() == 1 && d.log[0].count == 128, "large mirrored command was split");
+                    } else {
+                        invariant!(d.log.len() == 16 && d.log.iter().all(|io| io.count == 8),
+                            "ignored the member transfer limit");
+                    }
+                });
+            }
+            q.lend(0).unwrap().fill(0);
+            q.start(0, false, 0, bytes).unwrap();
+            drain(&q, 1);
+            invariant!(q.lend(0).unwrap().iter().all(|v| *v == 61), "wrong read after direct write");
+        }
+        26 | 27 | 30 | 32 => {
+            let write = scenario != 26;
+            if scenario == 30 { disk::with(first, |d| { d.fail.insert(2); }); }
+            for k in 0..8 {
+                q.lend(k).unwrap().fill(k as u8 + 50);
+                q.start(k, write, (k * bytes) as u64, bytes).unwrap();
+            }
+            q.start_flush(8).unwrap();
+            drain(&q, 9);
+            if scenario == 30 {
+                invariant!(cmd::run("raid status md0").contains("degraded"), "failed leg still active");
+            }
+            for role in 0..2 {
+                disk::with(role, |d| {
+                    if scenario != 32 {
+                        invariant!(d.peak > 1, "no parallelism on role {}", role);
+                    }
+                    if !write {
+                        invariant!(d.log.iter().filter(|io| io.op == disk::Op::Read).count() == 4,
+                            "reads not balanced");
+                    } else if scenario != 30 || role != first {
+                        for k in 0..8 {
+                            let at = (PART + OFFSET) * 512 + k * bytes as u64;
+                            invariant!(d.durable.bytes(at, bytes) == vec![k as u8 + 50; bytes], "flush overtook write");
+                        }
+                    }
+                });
+            }
+        }
+        28 | 29 => {
+            let write = scenario == 29;
+            disk::with(first, |d| d.late = true);
+            if write { disk::with(1 - first, |d| d.refuse_next = 2); }
+            let mut original = [0; 4];
+            for k in 0..4 {
+                let mut buf = q.lend(k).unwrap();
+                original[k] = buf.as_ptr() as usize;
+                buf.fill(80 + k as u8);
+                drop(buf);
+                q.start(k, write, (k * bytes) as u64, bytes).unwrap();
+            }
+            drain(&q, 4);
+            let mut replaced = 0;
+            for k in 0..4 {
+                let mut buf = q.lend(k).unwrap();
+                replaced += usize::from(buf.as_ptr() as usize != original[k]);
+                let expected = if write { 80 } else { 42 };
+                invariant!(buf.iter().all(|v| *v == expected + k as u8), "lost data on timeout");
+                buf.fill(99);
+            }
+            invariant!(replaced == if write { 4 } else { 2 }, "wrong number of retired DMA ranges");
+            sched::sleep_ns(2_000_000_000);
+            for k in 0..4 {
+                invariant!(q.lend(k).unwrap().iter().all(|v| *v == 99), "late DMA altered a new loan");
+            }
+            invariant!(cmd::run("raid status md0").contains("degraded"), "silent timeout");
+        }
+        31 => {
+            for k in 0..3 {
+                q.lend(k).unwrap().fill(70 + k as u8);
+                q.start(k, true, 0, bytes).unwrap();
+            }
+            q.start(3, false, 0, bytes).unwrap();
+            drain(&q, 4);
+            invariant!(q.lend(3).unwrap().iter().all(|v| *v == 72), "overlapping operations reordered");
+        }
+        33 => {
+            // A short transfer must preserve the untouched buffer tail,
+            // even when a member is still writing the retired read page.
+            q.lend(0).unwrap().fill(97);
+            q.start(0, true, 512, 512).unwrap();
+            drain(&q, 1);
+            disk::with(first, |d| d.late = true);
+            for k in 0..2 {
+                q.lend(k).unwrap().fill(44);
+                q.start(k, false, 512, 512).unwrap();
+            }
+            drain(&q, 2);
+            sched::sleep_ns(2_000_000_000);
+            for k in 0..2 {
+                let b = q.lend(k).unwrap();
+                invariant!(b[..512] == [97; 512] && b[512..].iter().all(|v| *v == 44), "short I/O overwrote tail");
+            }
+        }
+        35 => {
+            for i in 0..2 { disk::with(i, |d| d.dead_from = Some(0)); }
+            for k in 0..4 {
+                q.start(k, true, (k * bytes) as u64, bytes).unwrap();
+            }
+            q.kick();
+            let start = sched::now();
+            let mut seen = 0usize;
+            while seen != 15 {
+                if q.reap(|k, ok| {
+                    invariant!(!ok && k < 4 && seen & (1 << k) == 0, "write accepted without a survivor");
+                    seen |= 1 << k;
+                }) == 0 { q.wait(Duration::from_millis(100)); }
+                invariant!(sched::now() - start < 1_000_000_000, "lost completion on double failure");
+            }
+            invariant!(cmd::run("raid status md0").contains("failed"), "failed array still active");
+        }
+        36 => {
+            disk::with(first, |d| { d.fail.insert(0); });
+            for k in 0..4 {
+                q.start(k, false, (k * bytes) as u64, bytes).unwrap();
+            }
+            drain(&q, 4);
+            for k in 0..4 {
+                invariant!(q.lend(k).unwrap().iter().all(|v| *v == 42 + k as u8), "bad failover read");
+            }
+            invariant!(cmd::run("raid status md0").contains("degraded"), "failed reader still active");
+        }
+        _ => unreachable!(),
+    }
 }

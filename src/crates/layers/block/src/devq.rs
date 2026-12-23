@@ -107,7 +107,8 @@ impl DevQueue {
     {
         let claim = Claim(table::claim(disk.handle(), holder, owner)?);
         let pages = bytes / PAGE_SIZE;
-        let Some(queue) = Queue::new(Some(disk), buffers, pages, event) else { return Ok(None) };
+        let Some(mut queue) = Queue::new(Some(disk), buffers, pages, event) else { return Ok(None) };
+        queue.allow_replacement();
         let (mut flights, mut done, mut pieces) = (Vec::new(), VecDeque::new(), Vec::new());
         if flights.try_reserve_exact(buffers).is_err() || done.try_reserve_exact(buffers).is_err()
             || pieces.try_reserve_exact(pages).is_err()
@@ -471,7 +472,8 @@ pub unsafe extern "C" fn kernel_blockq_reap(q: usize, out: *mut QueueDone, max: 
         let mut n = 0;
         while n < out.len() {
             let Some((buffer, ok)) = dq.reap() else { break };
-            out[n] = QueueDone { buffer: buffer as u32, ok: u32::from(ok) };
+            let address = dq.queue.address(buffer).expect("completed device buffer");
+            out[n] = QueueDone { buffer: buffer as u32, ok: u32::from(ok), address };
             n += 1;
         }
         n
