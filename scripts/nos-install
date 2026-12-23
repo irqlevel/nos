@@ -25,6 +25,7 @@
 #                         partition with nothing on it, nos-data: for the
 #                         VMs' disks and NBS
 #   --raid1 DISK          mirror the root onto a second whole disk
+#   --data-raid 0|1       use remaining space for a second raw array, md1
 #   --raid0 DISK          stripe the root, losing either disk loses the root
 #   --wipe                erase what the disk holds -- a partition table, a
 #                         filesystem, any data: refused without it
@@ -1771,7 +1772,13 @@ size=$((root * per)), type=$RAID_TYPE, name=\"nos-raid$RAID_LEVEL\""
 size=$((root * per)), type=$GPT_LINUX, name=\"$LABEL\""
             plan_line "$root" "$LABEL" "nos's root, ext4: the image"
         fi
-        if [ "$rest" -ge "$DATA_MIN_MIB" ] && [ "$RAID_ALL" = 0 ]; then
+        if [ -n "$DATA_RAID" ]; then
+            [ "$rest" -ge "$DATA_SIZE" ] || die "$dev too small for data array"
+            DISK_TABLE="$DISK_TABLE
+size=$((DATA_SIZE * per)), type=$RAID_TYPE, name=\"nos-data-raid$DATA_RAID\""
+            DISK_PARTS=4
+            plan_line "$DATA_SIZE" "RAID$DATA_RAID" "md1 data member"
+        elif [ "$rest" -ge "$DATA_MIN_MIB" ] && [ "$RAID_ALL" = 0 ]; then
             DISK_TABLE="$DISK_TABLE
 type=$GPT_LINUX, name=\"$DATA_NAME\""
             DISK_PARTS=4
@@ -2107,6 +2114,10 @@ firmware_boot() {
 # arbitrary arrays, and only stop an array this invocation created.
 RAID_LEVEL=
 RAID_PEER=
+DATA_RAID=
+DATA_SIZE=0
+DATA_ID=
+DATA_MEMBERS=()
 REPLACEMENT=
 RAID_OWN=
 RAID_UUID=
@@ -2147,16 +2158,78 @@ raid_check_args() {
     esac
 }
 
-# One independent boot tree on each FAT ESP. The root generation is
-# invalidated before an update and published last, after both boot trees.
+# Preserve a complete set of system files before touching a single live
+# file. The previous kernel sees its own /lib and /VERSION read-only.
+raid_snapshot() {
+    local old tmp=$MNT/.raid-previous.new
+    if [ ! -f "$MNT/boot/raid-generation" ]; then
+        [ -f "$MNT/.raid-previous/generation" ] || die "no intact RAID generation to preserve"
+        say "resuming interrupted publication, retaining previous generation"
+        return
+    fi
+    old=$(cat "$MNT/boot/raid-generation")
+    [[ "$old" =~ ^[0-9a-f]{16}$ ]] || die "invalid current generation"
+    rm -rf "$tmp"
+    mkdir -p "$tmp/boot"
+    cp -a "$MNT/lib" "$MNT/VERSION" "$MNT/grubenv" "$tmp/"
+    cp "$MNT/boot/kernel64.elf" "$tmp/boot/"
+    if [ -f "$MNT/boot/ucode" ]; then cp "$MNT/boot/ucode" "$tmp/boot/"; fi
+    printf %s "$old" > "$tmp/generation"
+    sync -f "$tmp"
+    rm -rf "$MNT/.raid-previous"
+    mv -T "$tmp" "$MNT/.raid-previous"
+    sync -f "$MNT"
+}
+
+raid_slot() {
+    local base=$1 dir=$2 gen=$3 slot=$2/boot/raid-$3
+    if [ ! -d "$slot" ]; then
+        mkdir "$slot.new"
+        cp "$base/boot/kernel64.elf" "$base/grubenv" "$slot.new/"
+        if [ -f "$base/boot/ucode" ]; then cp "$base/boot/ucode" "$slot.new/"; fi
+        sync -f "$dir"
+        mv -T "$slot.new" "$slot"
+    fi
+    cmp "$base/boot/kernel64.elf" "$slot/kernel64.elf"
+    cmp "$base/grubenv" "$slot/grubenv"
+    if [ -f "$base/boot/ucode" ]; then cmp "$base/boot/ucode" "$slot/ucode"; fi
+}
+
+raid_entry() {
+    local gen=$1 title=$2 uuid=$3
+    cat <<EOF
+menuentry "nos RAID$RAID_LEVEL $title" {
+    insmod multiboot2
+    insmod all_video
+    set nos_cmdline=
+    load_env -f /boot/raid-$gen/grubenv nos_cmdline
+    multiboot2 /boot/raid-$gen/kernel64.elf raid=$RAID_LEVEL,$RAID_UUID raidgen=$gen root=UUID=$uuid dhcp=auto dns=on panic=10 \${nos_cmdline}
+    if [ -f /boot/raid-$gen/ucode ]; then
+        module2 /boot/raid-$gen/ucode ucode
+    fi
+    boot
+}
+EOF
+}
+
+# Each ESP retains two self-contained generations. The newly staged
+# generation becomes the default only after the root marker is durable.
 raid_publish() {
-    local install=$1 generation uuid esp fat dir i params
+    local install=$1 generation uuid esp fat dir i params previous= cfg slot
     params=$(editenv "$MNT/grubenv" list | sed -n 's/^nos_cmdline=//p')
     raid_check_args "$params"
     uuid=$(blkid -p -o value -s UUID "$PART")
     [[ "$uuid" =~ ^[0-9a-f-]{36}$ ]] || die "missing ext4 UUID"
-    generation=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+    if [ "$install" = replace ]; then
+        generation=$(cat "$MNT/boot/raid-generation")
+    else
+        generation=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+    fi
     [[ "$generation" =~ ^[0-9a-f]{16}$ ]] || die "no boot generation"
+    if [ -f "$MNT/.raid-previous/generation" ]; then
+        previous=$(cat "$MNT/.raid-previous/generation")
+        [[ "$previous" =~ ^[0-9a-f]{16}$ ]] && [ "$previous" != "$generation" ] || die "bad previous generation"
+    fi
     for i in 0 1; do
         esp=${RAID_ESPS[i]}
         fat=$(blkid -p -o value -s UUID "$esp")
@@ -2169,38 +2242,25 @@ raid_publish() {
             disk_partitions "${RAID_DISKS[i]}" 3
             install_grub "${RAID_DISKS[i]}" "$dir" "$esp"
         fi
-        cp "$MNT/boot/kernel64.elf" "$dir/boot/kernel.new"
-        cp "$MNT/grubenv" "$dir/boot/grubenv.new"
-        if [ -f "$MNT/boot/ucode" ]; then
-            cp "$MNT/boot/ucode" "$dir/boot/ucode.new"
-            mv -f "$dir/boot/ucode.new" "$dir/boot/ucode"
-        else
-            rm -f "$dir/boot/ucode"
-        fi
-        mv -f "$dir/boot/kernel.new" "$dir/boot/kernel64.elf"
-        mv -f "$dir/boot/grubenv.new" "$dir/boot/grubenv"
-        cat > "$dir/boot/grub/grub.cfg.new" <<EOF
+        [ -z "$previous" ] || raid_slot "$MNT/.raid-previous" "$dir" "$previous"
+        raid_slot "$MNT" "$dir" "$generation"
+        cfg=$dir/boot/grub/grub.cfg
+        cat > "$cfg.new" <<EOF
 # nos RAID$RAID_LEVEL $RAID_UUID $generation
 insmod part_gpt
 insmod fat
 search --no-floppy --fs-uuid --set=root $fat
 set default=0
 set timeout=3
-load_env -f /boot/grubenv nos_cmdline
-menuentry "nos RAID$RAID_LEVEL" {
-    insmod multiboot2
-    insmod all_video
-    multiboot2 /boot/kernel64.elf raid=$RAID_LEVEL,$RAID_UUID raidgen=$generation root=UUID=$uuid dhcp=auto dns=on panic=10 \${nos_cmdline}
-    if [ -f /boot/ucode ]; then
-        module2 /boot/ucode ucode
-    fi
-    boot
-}
 EOF
-        mv -f "$dir/boot/grub/grub.cfg.new" "$dir/boot/grub/grub.cfg"
+        if [ -n "$previous" ]; then
+            echo "if [ ! -f /boot/raid-$generation/active ]; then set default=1; fi" >> "$cfg.new"
+        fi
+        raid_entry "$generation" current "$uuid" >> "$cfg.new"
+        if [ -n "$previous" ]; then raid_entry "$previous" "previous (read-only)" "$uuid" >> "$cfg.new"; fi
         sync -f "$dir"
-        cmp "$MNT/boot/kernel64.elf" "$dir/boot/kernel64.elf"
-        cmp "$MNT/grubenv" "$dir/boot/grubenv"
+        mv -f "$cfg.new" "$cfg"
+        sync -f "$dir"
         umount "$dir" || die "cannot unmount $esp"
         rmdir "$dir"
         fsck_esp "$esp"
@@ -2209,6 +2269,20 @@ EOF
     printf %s "$generation" > "$MNT/boot/raid-generation.new"
     mv -T "$MNT/boot/raid-generation.new" "$MNT/boot/raid-generation"
     sync -f "$MNT"
+    for esp in "${RAID_ESPS[@]}"; do
+        dir=$(mktemp -d /tmp/nos-active.XXXXXX)
+        mount -t vfat -o nosuid,nodev,noexec "$esp" "$dir" || { rmdir "$dir"; die "cannot mount $esp"; }
+        MOUNT_DIRS+=("$dir")
+        touch "$dir/boot/raid-$generation/active"
+        sync -f "$dir"
+        for slot in "$dir"/boot/raid-*; do
+            [[ "${slot##*/}" =~ ^raid-[0-9a-f]{16}$ ]] || continue
+            [ "$slot" = "$dir/boot/raid-$generation" ] || [ "$slot" = "$dir/boot/raid-$previous" ] ||
+                rm -rf "$slot"
+        done
+        umount "$dir"
+        rmdir "$dir"
+    done
 }
 
 raid_firmware() {
@@ -2217,6 +2291,26 @@ raid_firmware() {
         firmware_boot "${RAID_DISKS[i]}" "${RAID_ESPS[i]}" default ||
             warn "set the boot order for ${RAID_DISKS[i]} in firmware"
     done
+}
+
+# Reuse the temporary MD device number. Only the recorded UUID is used
+# by nos and the data array never needs to be mounted by the installer.
+raid_data_create() {
+    local RAID_LEVEL=$DATA_RAID RAID_UUID=
+    local -a options=(--bitmap=none)
+    if [ "$DATA_RAID" = 0 ]; then options=(--chunk=64); fi
+    mdadm --create "$PART" --name=nos-data --run --level="$DATA_RAID" --raid-devices=2 --metadata=1.2 \
+        --data-offset="${RAID_RESERVE}M" "${options[@]}" "${DATA_MEMBERS[@]}" || die "data array creation failed"
+    RAID_OWN=$PART
+    raid_wait
+    raid_id
+    DATA_ID=$RAID_UUID
+    [ "$(blockdev --getsize64 "$PART")" = "$(((DATA_SIZE - RAID_RESERVE) * MIB * (2 - DATA_RAID)))" ] ||
+        die "unexpected data capacity"
+    mdadm --stop "$PART" || die "could not stop temporary data array"
+    RAID_OWN=
+    udevadm settle 2>/dev/null || true
+    say "md1 RAID$DATA_RAID $DATA_ID, unformatted"
 }
 
 # Plan both disks first. A fixed --root-size is the usable size of
@@ -2260,6 +2354,12 @@ raid_install() {
         size=$(((root + 1) / 2))
     fi
     member=$((size + RAID_RESERVE))
+    if [ -n "$DATA_RAID" ]; then
+        DATA_SIZE=$((min - size))
+        [ "$DATA_SIZE" -ge "$DATA_MIN_MIB" ] || die "md1 needs a fixed root size and at least 1 GiB left per disk"
+        modprobe "raid$DATA_RAID" || die "this Linux lacks raid$DATA_RAID"
+        if [ "$DATA_RAID" = 0 ]; then warn "md1 is RAID0. Either disk failing loses all data on md1."; fi
+    fi
     if [ "$RAID_LEVEL" = 1 ]; then
         [ "$size" -ge "$ROOT_MIN_MIB" ] || die "no room for RAID1"
         options=(--bitmap=none)
@@ -2279,7 +2379,8 @@ raid_install() {
         say "$disk ($ids): erase ${held:-blank disk}, GPT and local boot files"
         printf '%s' "$DISK_PLAN"
     done
-    say "nos-data partitions are independent. Both boot entries follow PXE unless --keep-boot-order"
+    if [ -z "$DATA_RAID" ]; then say "nos-data partitions are independent"; fi
+    say "Both boot entries follow PXE unless --keep-boot-order"
     [ "$DRY_RUN" = 0 ] || return 0
     for i in 0 1; do
         disk=${RAID_DISKS[i]}
@@ -2293,8 +2394,10 @@ raid_install() {
         RAID_ESPS+=("${PART_DEV[2]}")
         RAID_MEMBERS+=("${PART_DEV[3]}")
         [ -z "${PART_DEV[4]:-}" ] || blank_partition "${PART_DEV[4]}"
+        if [ -n "$DATA_RAID" ]; then DATA_MEMBERS+=("${PART_DEV[4]}"); fi
         "$MKFS_FAT" -F 32 -n "$ESP_LABEL" "${PART_DEV[2]}" >/dev/null
     done
+    if [ -n "$DATA_RAID" ]; then raid_data_create; fi
     mdadm --create "$PART" --run --level="$RAID_LEVEL" --raid-devices=2 --metadata=1.2 \
         --data-offset="${RAID_RESERVE}M" "${options[@]}" "${RAID_MEMBERS[@]}" || die "MD creation failed"
     RAID_OWN=$PART
@@ -2309,6 +2412,9 @@ raid_install() {
     mount_partition "$PART"
     put_system "$MNT"
     printf '%s\n# RAID%s %s\n' "$STANDALONE_MARK" "$RAID_LEVEL" "$RAID_UUID" > "$MNT/boot/grub/grub.cfg"
+    if [ -n "$DATA_ID" ]; then
+        printf 'md1 %s\n' "$DATA_ID" > "$MNT/etc/raid.conf"
+    fi
     raid_publish install
     unmount_partition "$PART"
     fsck_partition "$PART" "after RAID install"
@@ -2384,6 +2490,7 @@ raid_invalidate() {
     params=$(editenv "$MNT/grubenv" list | sed -n 's/^nos_cmdline=//p')
     if [ "$SET_CMDLINE" = 1 ]; then params=$CMDLINE; fi
     raid_check_args "$params"
+    raid_snapshot
     rm -f "$MNT/boot/raid-generation"
     sync -f "$MNT"
 }
@@ -2406,6 +2513,16 @@ cmd_replace() {
     held=$(disk_holds "$target")
     [ -z "$held" ] || [ "$WIPE" = 1 ] || die "$target holds $held, --wipe is required"
     [ -n "$held" ] || say "$target is blank"
+    disk_partitions "${RAID_DISKS[0]}" 3
+    if [ -n "${PART_DEV[4]:-}" ]; then
+        local label
+        label=$(blkid -p -o value -s PART_ENTRY_NAME "${PART_DEV[4]}" 2>/dev/null || true)
+        if [[ "$label" =~ ^nos-data-raid([01])$ ]]; then
+            DATA_RAID=${BASH_REMATCH[1]}
+            DATA_SIZE=$(($(blockdev --getsize64 "${PART_DEV[4]}") / MIB))
+            warn "Only the root is rebuilt. The new data partition is blank. Recover md1 separately."
+        fi
+    fi
     size=$(blockdev --getsize64 "${RAID_MEMBERS[0]}")
     [ $((size % MIB)) = 0 ] || die "unexpected MD partition size"
     plan_disk "$target" "$((size / MIB))"
@@ -2422,7 +2539,6 @@ cmd_replace() {
     raid_wait
     fsck_partition "$PART" "after rebuild"
     mount_partition "$PART"
-    raid_invalidate
     raid_publish replace
     unmount_partition "$PART"
     [ "$KEEP_BOOT_ORDER" = 1 ] || raid_firmware
@@ -2483,6 +2599,9 @@ parse_options() {
             --root-size) [ $# -ge 2 ] || usage; ROOT_SIZE=$2; shift ;;
             --root-size=*) ROOT_SIZE=${1#*=} ;;
             --new-disk) [ $# -ge 2 ] && [ -z "$REPLACEMENT" ] || usage; REPLACEMENT=$2; shift ;;
+            --data-raid)
+                [ -z "$DATA_RAID" ] && [ $# -ge 2 ] && [[ "$2" =~ ^[01]$ ]] || die "--data-raid takes 0 or 1"
+                DATA_RAID=$2; shift ;;
             --raid0|--raid1)
                 [ -z "$RAID_LEVEL" ] && [ $# -ge 2 ] && [ -n "$2" ] || die "specify one RAID level and peer disk"
                 RAID_LEVEL=${1#--raid}; RAID_PEER=$2; shift ;;
@@ -2776,6 +2895,7 @@ cmd_disk() {
     need_fat
     need_grub_install
     [ -n "$PART" ] || die "onto which disk? (nos-install disk /dev/nvme0n1)"
+    [ -z "$DATA_RAID" ] || [ -n "$RAID_LEVEL" ] || die "--data-raid requires two disks"
     DISK=$PART
     PART=
     root=$(parse_root_size "$ROOT_SIZE")
@@ -2878,7 +2998,7 @@ case "$COMMAND" in
         cmd_install "$COMMAND" ;;
     disk)
         only_options --image --ssh-key --udpshell --netconsole --cmdline --network-here --ip --gw --dns \
-            --dhcp --panel --no-panel --nbs --nbs-host --no-nbs --root-size --wipe --dry-run --keep-boot-order --reboot --raid1 --raid0
+            --dhcp --panel --no-panel --nbs --nbs-host --no-nbs --root-size --wipe --dry-run --keep-boot-order --reboot --raid1 --raid0 --data-raid
         cmd_disk ;;
     replace) only_options --new-disk --dry-run --wipe --keep-boot-order; cmd_replace ;;
     disks)

@@ -26,7 +26,8 @@ came from a one-shot flag GRUB could not clear on an MD mirror.
 Give each disk a local, self-contained boot tree. Keep the single-disk
 trial mechanism off on arrays. Invalidate the root generation before
 changing system files and publish it after both boot trees. On an
-interrupted update boot must fail closed.
+interrupted update allow the saved generation only read-only.
+Reject every other mismatch.
 
 ## Implementation sequence
 
@@ -36,8 +37,9 @@ interrupted update boot must fail closed.
    replacement. Enumeration order never chooses a source. The installer
    pins the level, array UUID, ext4 UUID and boot generation.
 2. **Serve the mirror.** The [block driver](../src/crates/layers/block/src/raid.rs)
-   serializes I/O under one sleeping mutex. It uses the two physical
-   drivers' synchronous paths and inherits the default batch operations.
+   serializes changes under one sleeping mutex. Read from alternating
+   roles, issue both writes before waiting where the driver allows,
+   and bound asynchronous member I/O using private DMA pages.
    Persist dirty state before the first write, fence a failed member on
    the survivor, and flush before marking clean after VFS unmount. An
    event count alone cannot identify the authoritative copy. Dirty
@@ -51,22 +53,23 @@ interrupted update boot must fail closed.
    Create the array once and populate ext4 once. Keep maintenance on the
    assembled device in Linux. Rebuild a replacement through Linux MD and
    install GRUB on it before returning to service.
+5. **Recover online.** Each array owns a bounded queue and a worker.
+   A background job compares or rebuilds a page under the same mutex
+   as foreground writes. Only the authoritative member serves reads
+   during recovery. Use the MD recovery offset on the copy, and trust
+   it only when the events match and both members stopped cleanly.
+   A clean survivor can start alone unless `raidstrict=on` was set.
+6. **Keep arrays separate.** Reserve md0 for the root and md1 through
+   md7 for explicitly requested UUIDs. Include both boot and data
+   volumes in the installer. Recovery of an entire boot disk also
+   requires GRUB and the ESP, handled by `nos-install replace`.
 
 ## Remaining work
 
-- Test real controller failure and power loss on spare hardware with
-  independent rescue access. Audit bounded command completion and DMA
-  quiescence per driver. The current array can handle an error reported
-  by a driver. A lost completion can still block the caller.
-- Add a strict boot policy for hosts where a clean member cannot be
-  assumed authoritative in isolation. Independently writable halves
-  require an external source of truth or a manual choice.
-- Measure boot-time comparison and foreground I/O on large NVMe and
-  SATA roots. Add parallel submission and bounded recovery work with
-  tests for ordering, completion ownership and cancellation.
-- Add persistent rebuild progress, scrub and online replacement before
-  adopting write-intent bitmaps. Keep a safe recovery path for unknown
-  features, a partial rebuild and conflicting readable copies.
-- Extend explicit assembly to multiple volumes and optional data arrays.
-  Today `nos-data` remains independent on each disk. A mixed layout
-  with a RAID1 root and RAID0 data would need two separate arrays.
+- Test real controller failures, loss of a cable and power cuts with
+  dedicated spare disks and an independent rescue console. Audit
+  command completion on synchronous-only devices and cache flushes.
+- Measure boot comparison and foreground latency on large NVMe and
+  SATA roots. Evaluate a write-intent bitmap for large mirrors.
+- Independent writers still need external fencing. A clean disk
+  cannot establish freshness while its peer is absent.

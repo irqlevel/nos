@@ -444,9 +444,9 @@ curl -fsSL https://nos-os.tech/install.sh | sh -s -- boot --default
 
 ## Two disks for the system
 
-The x86-64 installer can create **one bootable software array** on two
-dedicated disks. Use two independent drives visible to nos, with 512-byte
-logical sectors. Choose the root layout in the ISO or rescue dialog, or
+The x86-64 installer can create a bootable software array and an
+optional data array on two dedicated disks. Use two independent drives
+visible to nos, with 512-byte logical sectors. Choose the root layout in the ISO or rescue dialog, or
 preview it with the release's `nos-install` as root in rescue Linux.
 
 ```sh
@@ -466,11 +466,20 @@ flag. Have a backup and a working rescue console before changing disks.
 | `--raid0 DISK_B` | Twice that space, equal stripes of 64 KiB | The root is lost. Restore a backup on a new array |
 
 A fixed size is the usable size of the ext4 root, rounded up to an even
-MiB for RAID0. With a fixed size, any remaining `nos-data` partitions
-are **independent and unprotected**, including a partition on a disk
-about to be replaced. With `all`, unused space on a larger disk stays
-unallocated. In an [answers file](../scripts/installer/answers.example)
-give `disk=` and one of `raid1=` or `raid0=`, each a disk by ID. A repeat
+MiB for RAID0. By default any remaining `nos-data` partitions are
+**independent and unprotected**. With `all`, unused space on a larger
+disk stays unallocated.
+
+To mirror the root and stripe the remaining common space, add
+`--data-raid 0` to the preview above. Use `--data-raid 1` for a second
+mirror. Leave at least 1 GiB per disk after the fixed root. The installer
+writes the data array's UUID to `/etc/raid.conf`. It appears as an
+**unformatted** `md1`. A disk loss destroys a striped data volume even
+when `md0` is mirrored. Failure to assemble `md1` does not stop `md0`.
+
+In an [answers file](../scripts/installer/answers.example) give `disk=`
+and one of `raid1=` or `raid0=`, each a disk by ID. Optionally add
+`data_raid=0` or `data_raid=1` for the data array. A repeat
 unattended boot skips an existing nos RAID layout on either disk, even
 a partial install. Inspect it in rescue before retrying.
 
@@ -486,21 +495,67 @@ installer path.
 
 ### Operation and recovery
 
-In nos, `raid status` shows the level, ID, roles, events and active,
-excluded or missing members. `disks` shows the logical device `md0`.
-RAID1 retries reads on the peer and records a failed member on the
-survivor before acknowledging further writes. This requires the lower
-driver to complete the request or report an error. A hung controller
-can still stall I/O. RAID0 stops on an I/O failure.
+In nos, use `raid list` and `raid status md0` for the ID, level, sector
+count, recovery progress and each role's disk, state and MD event count.
+RAID1 retries a failed read on the peer. It records a failure on the
+survivor before acknowledging further writes. For asynchronous member
+I/O the deadline is ten seconds per command, including submission.
+An outstanding DMA page stays reserved after a timeout. The disk stays
+out of service until reboot. Synchronous drivers and synchronous cache
+flushes still depend on the driver's timeout. RAID0 stops on any error.
+
+For a root that must have both members in sync at boot, include
+`raidstrict=on` in `--cmdline`. This is a startup policy. A failure at
+runtime can still leave a writable degraded mirror.
 
 Keep an absent disk offline. A clean disk alone cannot tell whether its
 peer was run separately. Never let both halves accept independent writes.
 A stale disk explicitly excluded by a newer clean survivor stays excluded
 until rebuilt. After an unclean shutdown nos compares matching dirty
 mirrors in full before mounting, which can take time on a large root.
-A dirty single member, conflicting histories, mismatched data or an
-incomplete rebuild require rescue. Boot recovery may leave only a local
-ramfs shell. Do not select a source by disk order or force assembly.
+A dirty single member, conflicting histories or mismatched data require
+rescue. Boot recovery may leave only a local ramfs shell. Do not select
+a source by disk order or force assembly.
+
+Use `raid check md0` to compare both copies online. A mismatch stops I/O
+for manual recovery. With one verified source and its excluded peer,
+`raid rebuild md0` overwrites the excluded member in the background.
+It takes concurrent writes but serves no reads until the copy is complete.
+After a clean halt both members can resume from a matching checkpoint.
+An unclean interruption with an identifiable recovery target restarts
+the copy at zero. Monitor with `raid status md0`.
+
+### Data arrays in nos
+
+`md0` is reserved for boot. To attach an existing data array, use
+`raid assemble md1 UUID`, with 32 hex digits and no separators. To
+repeat this at startup, put `md1 UUID` on its own line in
+`/etc/raid.conf` on a verified writable RAID root. Names run through
+`md7`. Append `degraded` to permit an eligible single mirror member
+or a recovering pair. The file is limited to 512 bytes.
+
+For example, on **empty dedicated Linux RAID GPT partitions** of equal
+size on separate disks, `raid create md2 raid1 vdc1 vdd1 confirm`
+starts a mirror and a background copy. Use `raid0` for a stripe.
+Creation overwrites metadata and can overwrite all contents. Signature
+checks cannot detect arbitrary data. Record the UUID for the next boot.
+
+For a data mirror with a failing member, first verify which disk holds
+the good copy. The following example detaches vdd1 and overwrites vde1.
+
+```text
+raid fail md2 vdd1
+raid remove md2 vdd1
+raid add md2 vde1 confirm
+raid status md2
+```
+
+Skip `fail` for an already excluded member. If the disk cannot record
+its removal, disconnect it before rebooting. A missing slot needs only
+`add`. This procedure copies the MD data area. For replacement of an
+entire boot disk, including GRUB and the ESP, use rescue Linux.
+
+### Boot disk maintenance
 
 For maintenance, shut down nos and use rescue Linux. Inspect both
 members with `mdadm --examine` and check `/proc/mdstat`. Use the MD
@@ -515,9 +570,13 @@ mdadm --assemble /dev/md127 /dev/disk/by-id/DISK_A-part3 /dev/disk/by-id/DISK_B-
 
 For a healthy, unmounted array, `update /dev/md127` and
 `rollback /dev/md127` update both boot trees. The kernel checks the
-generation on the root before replaying the journal. If publication
-was interrupted, complete an update from a known good RAID-capable
-image in rescue. The one-shot `nos-next` entry is unavailable on RAID.
+generation on the root before replaying the journal. During publication
+the installer keeps a previous GRUB entry and a matching copy of the
+system libraries and version. If an update is interrupted, the previous
+kernel can use them with the root mounted read-only. This requires a
+kernel with generation fallback support and an intact boot tree. The
+copy does not include user data. Complete the update from a known good
+RAID-capable image in rescue. The one-shot `nos-next` entry is unavailable on RAID.
 Use `boot /dev/md127 --default` for the firmware order. Stop the array
 cleanly with `mdadm --stop /dev/md127` before rebooting.
 
@@ -532,7 +591,9 @@ With the resulting degraded mirror unmounted, preview replacement.
 Review the source and target. Removing `--dry-run` erases the entire
 replacement disk, also requiring `--wipe` if it holds data. The command
 waits for Linux MD to rebuild, checks ext4 and installs the replacement's
-bootloader. After an interruption check `/proc/mdstat` and let Linux
+bootloader. A data array needs separate recovery. The replacement's
+fourth partition is blank. Rebuild a data mirror from its survivor or
+restore a stripe from backup. After an interruption check `/proc/mdstat` and let Linux
 finish recovery before updating boot files. Verify both boot paths and
 stop MD cleanly. RAID1 provides no history of deleted or overwritten files.
 

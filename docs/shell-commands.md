@@ -55,7 +55,11 @@ suppressed while the shell is active (it still lands in `dmesg`).
 | `memsites [on\|off\|dump\|tags\|N]` | Who holds Rust's heap: `on` gives every block Rust allocates from then on its site -- the stack that asked, past the allocator's own frames -- and `memsites` reads the heap by them: the N sites (20 by default) holding the most, merged by the frame that is the code's own, with what each takes and asked for, its blocks and the two frames that called it, and what of the heap has no site; `tags`, the heap's pool blocks by their owners' tags, C++'s and Rust's; `dump`, every site's frames as addresses, which `scripts/memsites.py` names to files and lines; `off` stops giving sites, and those given stay. `memsites=on` at boot starts it with the first allocation. See [memsites](memsites.md) |
 | `pci` | Show PCI devices |
 | `disks` | List block devices, each with the id a VM's vm.toml finds it by from boot to boot where it has one: `part:` and a partition's GPT unique GUID, or its MBR's signature and number; `disk:nvme-` and a whole NVMe disk's model and serial |
-| `raid status` | Show the boot array ID, level, sector count, health and each member’s role, device, state and MD event count |
+| `raid list`, `raid status [mdN]` | Array UUID, level, capacity, health, progress, member roles and events. See [recovery](install.md#operation-and-recovery). |
+| `raid assemble mdN UUID [degraded]` | Attach a data array by 32-digit hex UUID. Require both in sync by default. |
+| `raid create mdN raid1 A B confirm`, also `raid0` | Create on two empty Linux RAID partitions. Destructive. Use md1 through md7. |
+| `raid check mdN`, `raid rebuild mdN` | Compare an online mirror or overwrite its excluded member from the active one. |
+| `raid fail mdN PART`, `raid remove mdN PART`, `raid add mdN PART confirm` | Exclude a mirror member, detach an excluded member or overwrite a blank replacement and rebuild. Bootloader replacement requires rescue. |
 | `diskread <disk> <sector>` | Read and hex-dump a sector |
 | `diskwrite <disk> <sector> <hex>` | Write hex data to a sector. Refused on a device a mounted filesystem, the disk log or a `blkload` write test holds, or on a disk or partition overlapping one (see [Filesystems](filesystems.md)) |
 | `partitions <disk>` | Show the partition table (MBR or GPT) |

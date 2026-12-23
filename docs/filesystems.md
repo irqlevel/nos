@@ -41,8 +41,11 @@ parameters name both the array and the ext4 volume. After the last
 partition probe, `block::raid` registers the array as `md0`. The MD
 members, whole disks containing them and overlapping aliases stay
 reserved. Root selection checks the generation file on a read-only
-mount before allowing writes. A mismatch or assembly failure leaves
-a ramfs shell and skips the fallback `/boot` scan.
+mount before allowing writes. A kernel matching the saved previous
+generation keeps that mount read-only and resolves `/lib` and `/VERSION`
+under `/.raid-previous`. Any other mismatch or assembly failure leaves
+a ramfs shell and skips the fallback `/boot` scan. Only a verified,
+writable RAID root enables data arrays from `/etc/raid.conf`.
 
 Both shipped configs say `root=auto`: the ISO (`build/grub.cfg`) so that any
 disk labelled `nos` attached to QEMU becomes the root, and the disk image

@@ -11,6 +11,8 @@ disk=/dev/disk/by-id/ata-TOSHIBA_MG04ACA400E_69P3KB9HFJKA
 # RAID1 mirrors the root. RAID0 loses the root on either disk failure.
 #raid1=/dev/disk/by-id/ata-SECOND_DISK
 #raid0=/dev/disk/by-id/ata-SECOND_DISK
+# Optional raw md1 with a fixed root_size. 0 stripes, 1 mirrors.
+#data_raid=0
 
 # Erase what it holds. Without this, a disk that is not blank is refused.
 wipe=yes

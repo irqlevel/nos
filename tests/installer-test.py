@@ -741,11 +741,12 @@ def raid(tmp, image, level):
     disks = [(os.path.join(tmp, name + ".raw"), name) for name in (SERIAL, "NOSPEER")]
     for path, _ in disks:
         with open(path, "wb") as disk:
-            disk.truncate(1024 * MiB)
+            disk.truncate(2048 * MiB)
     answers = os.path.join(tmp, "answers")
     with open(answers, "w") as f:
         f.write("disk=%s\n%s=/dev/disk/by-id/virtio-NOSPEER\nwipe=yes\nroot_size=300M\n"
                 "key=%s\ncmdline=fstest=on\nafter=poweroff\n" % (BY_ID, mode, open(key + ".pub").read().strip()))
+        f.write("data_raid=%d\n" % (1 - level))
     iso = os.path.join(tmp, "installer.iso")
     subprocess.run([os.path.join(ROOT, "scripts", "installer", "build.sh"), "--image", image,
                     "--answers", answers, "--out", iso], check=True)
@@ -787,16 +788,38 @@ def raid(tmp, image, level):
                 return
             if not check(name + " SSH", m.wait_ssh(180)):
                 return
-            status, text = m.ssh(["raid", "status"])
+            status, text = m.ssh(["raid", "status", "md0"])
+            if name == "resume":
+                until = time.monotonic() + BOOT_TIMEOUT
+                while "Rebuild" in text and time.monotonic() < until:
+                    time.sleep(3)
+                    status, text = m.ssh(["raid", "status", "md0"])
+            if name == "healthy":
+                device = "md1"
+                rc, listing = m.ssh(["raid", "status", device])
+                check("independent data array", rc == 0 and "md1 md-" in listing and
+                      "RAID%d healthy" % (1 - level) in listing, listing)
+                check("load block test", m.ssh(["insmod", "/lib/modules/blkload.ko"])[0] == 0)
+                _, refusal = m.ssh(["blkload", "md0", "randread", "aio", "qd=8", "secs=1"])
+                check("mounted array rejects raw queue", "in use by a mounted filesystem" in refusal, refusal)
+                rc, report = m.ssh(["blkload", device, "randread", "aio", "qd=8", "secs=1"])
+                check("async reads through " + device, rc == 0 and "through its queue" in report
+                      and "IOPS" in report, report)
             check(name + " member state", status == 0 and expected in text and mode.upper() in text, text)
             if name != "healthy":
-                marker = "after-loss" if name == "stale-peer" else "both-present"
+                marker = ("during-copy" if name in ("resume", "rebuilt") else
+                          "after-loss" if name == "stale-peer" else "both-present")
                 rc, value = m.ssh(["cat", "/raid-test"])
                 check(name + " reads last synced file", rc == 0 and value.strip() == marker, value)
             if name in ("healthy", "lost-peer"):
                 marker = "after-loss" if name == "lost-peer" else "both-present"
                 check(name + " writes marker", m.ssh(["write", "/raid-test", marker])[0] == 0)
                 check(name + " syncs marker", m.ssh(["sync"])[0] == 0)
+            if name == "stale-peer":
+                rc, progress = m.ssh(["raid", "rebuild", "md0"])
+                check("copy starts", rc == 0 and ("Rebuild" in progress or "complete" in progress), progress)
+                check("concurrent write", m.ssh(["write", "/raid-test", "during-copy"])[0] == 0)
+                check("concurrent sync", m.ssh(["sync"])[0] == 0)
             m.ssh(["poweroff"], timeout=60)
             check(name + " clean halt", m.wait_exit(120))
         finally:
@@ -812,6 +835,8 @@ def raid(tmp, image, level):
             boot("solo-%d" % i, [(path, disks[i][1])], fw, "degraded")
         boot("lost-peer", disks[:1], None, "degraded")
         boot("stale-peer", disks[::-1], firmware, "degraded")
+        boot("resume", disks, None, "healthy")
+        boot("rebuilt", disks[1:], firmware, "degraded")
     else:
         boot("striped", disks, None, "healthy")
         boot("missing", disks[:1], None, "refused")

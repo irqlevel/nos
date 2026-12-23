@@ -1222,20 +1222,33 @@ TCG.
 
 Run `python3 tests/fs-fuzz.py --target raid` for crafted MD records, claims,
 mirrored and striped I/O against independent volatile media, member errors,
-crossing stripe boundaries, dirty mismatches and invalid metadata.
+crossing stripe boundaries, dirty mismatches, strict assembly, malformed
+foreign metadata, a late DMA completion after failover, asynchronous
+reads and writes, creation, replacement, scrub and online rebuild.
 `python3 tests/installer-test.py --raid 1` and `--raid 0` each build an
 ISO with two targets. They install through Linux MD in QEMU and check
 that a repeat unattended boot leaves both disks unchanged. The system
 must mount ext4 from md0, pass a filesystem test, accept SSH and retain
 a synced file between boots. RAID1 also boots from either disk alone
-and excludes a stale member after degraded writes. RAID0 refuses a
-missing member. Both run in CI and for releases.
+and excludes a stale member after degraded writes. It exercises a
+separate striped md1, writes during online rebuild, reboots, waits for
+recovery and boots the rebuilt member alone. RAID0 uses a mirrored
+data array and refuses a missing root member. Each test checks the
+mounted root rejects raw queue access and runs asynchronous reads on
+the idle data volume. Both run in CI and for releases.
 
 In a disposable rescue VM also run [replacement and maintenance](install.md#operation-and-recovery),
 including an update followed by rollback. Check the stopped devices with
 `mdadm --examine`, run `e2fsck -fn` on the unmounted assembled array, and
 boot the replacement alone. Use disposable images for tests with a bad
 second target or a duplicate ID and compare both images to their inputs.
+
+On copies of a healthy pair, cut power to the rescue VM during an
+update after both GRUB configurations have been synced but before the
+new root generation is published. Boot the copies. Require the previous
+generation log, read `/VERSION`, load a module, and verify a write to
+the root fails. In rescue, check the array and filesystem, repeat the
+update and verify a rollback.
 
 ### `installer-test.py` -- the installer ISO, booted as a server boots it
 

@@ -70,7 +70,7 @@ add_answer() {
     case "$k" in
         key) KEYS+=("$v") ;;
         key_url) KEY_URLS+=("$v") ;;
-        disk|raid1|raid0|wipe|root_size|ip|gw|dns|netconsole|cmdline|panel|nbs|nbs_host|after) ANS[$k]=$v ;;
+        disk|raid1|raid0|data_raid|wipe|root_size|ip|gw|dns|netconsole|cmdline|panel|nbs|nbs_host|after) ANS[$k]=$v ;;
         *) say "answers: there is no answer called $k -- left out" ;;
     esac
 }
@@ -475,6 +475,7 @@ eject_media() {
 run_install() {
     local args=(disk "$DISK" --root-size "$ROOT_SIZE") line
     [ -z "${RAID:-}" ] || args+=("--$RAID" "$PEER")
+    [ -z "${DATA_RAID:-}" ] || args+=(--data-raid "$DATA_RAID")
     [ "$WIPE" = 0 ] || args+=(--wipe)
     [ ! -s "$KEYS_FILE" ] || args+=(--ssh-key "$KEYS_FILE")
     args+=(${NOS_NET[@]+"${NOS_NET[@]}"})
@@ -497,6 +498,7 @@ run_install() {
 DISK=
 RAID=
 PEER=
+DATA_RAID=
 ROOT_SIZE=$ROOT_SIZE_DEFAULT
 WIPE=0
 # nos's network, as nos-install's options: what it writes to /etc/net.toml
@@ -554,6 +556,7 @@ unattended() {
     touch "$DONE"
     KMSG_LEVEL=2
     say "installing $(image_version) as the answers say, asking nothing"
+    DATA_RAID=${ANS[data_raid]:-}
     DISK=${ANS[disk]}
     RAID=; PEER=
     local key prior=
@@ -705,7 +708,7 @@ ask_disk() {
             continue
         fi
         DISK=$choice
-        RAID=; PEER=
+        RAID=; PEER=; DATA_RAID=
         if [ "${#items[@]}" -ge 4 ]; then
             choice=$(dialog_ --menu "Root storage" 14 76 3 single "One disk" raid1 "Mirror, survives one disk failure" raid0 "Stripe, either disk failing loses everything") || return 1
             if [ "$choice" != single ]; then
@@ -724,9 +727,13 @@ ask_disk() {
 ask_root_size() {
     local v
     while :; do
-        v=$(dialog_ --inputbox "Usable root size (M, G, T or all)\n\nRemaining nos-data partitions are independent and have no RAID protection." 14 76 "$ROOT_SIZE") || return 1
+        v=$(dialog_ --inputbox "Usable root size (M, G, T or all)\n\nChoose all to use all available space for the root." 14 76 "$ROOT_SIZE") || return 1
         if [[ "$v" = all || "$v" =~ ^[0-9]{1,9}[MmGgTt]$ ]]; then
             ROOT_SIZE=$v
+            if [ -n "$RAID" ] && [ "$v" != all ]; then
+                DATA_RAID=$(dialog_ --menu "Space after the root partitions" 15 76 3 separate "Independent partitions" 1 "md1 mirror" 0 "md1 stripe, either failure loses all data") || return 1
+                [ "$DATA_RAID" != separate ] || DATA_RAID=
+            fi
             return 0
         fi
         msg "$v is not a size: 10G, 512M, 1T."
