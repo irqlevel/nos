@@ -160,6 +160,146 @@ measures the cost of the worker handoff. The server had no equivalent
 single-drive test volume. After the runs, a full comparison of both
 members completed successfully.
 
+## One GiB on two SATA SSDs
+
+On two Samsung MZ7GE900HMHP SATA SSDs connected to AHCI, the cost of
+mirroring depended on queue depth. Sequential writes at depth eight
+reached 381.6 MiB/s on the mirror, within 1% of the single-drive mean.
+At the same depth, random writes lost 28.8% and random reads lost 44.0%.
+The [individual samples](raid1-metal.csv) include both SSDs, the mirror
+and a Linux MD run on the same storage.
+
+### Setup
+
+Each SSD held two fully allocated temporary files on ext4. One provided
+a single-drive target. The other held a mirror member with an additional
+1 MiB for MD 1.2 metadata. Each target exposed exactly 1 GiB of data.
+The test used a separate mirror and left the partition tables and the
+installed root array out of the workload.
+
+A disposable build of `199b774e` mapped the four files through the same
+block adapter to AHCI, with both backing filesystems unmounted. It checked
+the disk and partition identities and the contents of every page. It
+also verified that extents were aligned, within bounds and free of
+overlaps. Each request had to fit in a single extent. This temporary
+mapping was specific to this boot and is absent from the shipped kernel.
+
+After initial synchronization and a warm-up, one job ran for three
+seconds per target, rotating the order over three rounds. Depth 16 ran
+as a separate three-round series. The 4 KiB tests used random offsets
+and the 32 KiB tests used sequential offsets. The sync rows used a blocking call
+per operation. Other rows used asynchronous I/O. Writes ended with a
+separate flush outside the timed interval. These are short runs over
+a small range with no durability barrier per write.
+
+A, B and RAID1 show median IOPS for each target. The change is
+`100 × (RAID1 / ((A + B) / 2) − 1)` percent. The p99 column is
+the median of the mirror's per-run 99th percentiles. Busy time includes
+the load generator and background activity, with 100% per logical CPU
+and 3200% for the whole host. The single-drive CPU column averages the
+two single-drive medians. Each CPU sample spans 900 ms during the
+run. The first nos QD16 mirror write missed that window, so its CPU
+fields are empty and the CPU result uses two samples.
+
+### nos with blkload
+
+| I/O | QD | A | B | RAID1 | Change | p99 (µs) | Busy, single → mirror |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Read 4 KiB | 1 | 9,129 | 9,189 | 9,079 | −0.9% | 129.0 | 99.9 → 99.9 |
+| Write 4 KiB | 1 | 36,098 | 36,645 | 32,988 | −9.3% | 37.8 | 99.9 → 99.9 |
+| Read 4 KiB | 8 | 59,026 | 59,136 | 33,099 | −44.0% | 335.8 | 99.9 → 107.6 |
+| Write 4 KiB | 8 | 80,882 | 81,142 | 57,654 | −28.8% | 143.3 | 99.9 → 119.6 |
+| Read 4 KiB | 16 | 87,744 | 88,026 | 49,732 | −43.4% | 417.7 | 99.9 → 109.0 |
+| Write 4 KiB | 16 | 80,875 | 81,211 | 65,154 | −19.6% | 270.3 | 99.9 → 116.0 |
+| Read 4 KiB | 32 | 88,014 | 88,168 | 69,756 | −20.8% | 573.4 | 32.9 → 107.9 |
+| Write 4 KiB | 32 | 80,876 | 81,060 | 69,900 | −13.7% | 516.0 | 28.0 → 115.3 |
+| Read 32 KiB | 8 | 16,335 | 16,229 | 19,007 | +16.7% | 466.9 | 99.9 → 54.9 |
+| Write 32 KiB | 8 | 12,321 | 12,308 | 12,212 | −0.8% | 1474.5 | 97.2 → 36.2 |
+| Read 4 KiB sync | 1 | 8,965 | 9,000 | 8,849 | −1.5% | 135.1 | 99.9 → 3.3 |
+| Write 4 KiB sync | 1 | 34,317 | 33,368 | 31,376 | −7.3% | 39.9 | 99.9 → 14.6 |
+
+The mirror used direct dispatch for eligible single requests. At QD1
+the asynchronous load occupied about one logical CPU on both paths.
+The [load generator](../src/crates/modules/storage/blkload/src/lib.rs)
+polls for up to 200 µs before sleeping. Dividing busy time by logical
+IOPS gives an estimated 27.5 → 30.3 CPU µs per random write at QD1,
+12.3 → 20.7 at QD8 and 3.5 → 16.5 at QD32. The QD32 difference is
+0.87 logical CPUs, or 2.73 percentage points of host capacity. The
+RAID worker alone accounted for 21.7% of one CPU there. These figures
+include time spent polling and reflect different achieved IOPS.
+
+At QD8 the random write penalty ranged from 27.8% to 29.0% across the
+three paired rounds. The sequential read gain was less stable, ranging
+from 0.7% to 17.3%. A full comparison of each mirror completed after
+the runs.
+
+### Linux MD with fio
+
+Ubuntu 26.04.1 ran kernel 7.0.0-42-generic with 32 logical CPUs and
+`mq-deadline`. After the nos shutdown, the file extents still matched
+the original allocation and the two 1 GiB payloads had identical SHA-256
+digests. All four loop devices used 512-byte sectors and had direct
+I/O enabled. mdadm 4.5 assembled the existing nos
+mirror with both roles active. Its payload offset was 2048 sectors.
+
+fio 3.41 used one thread, direct I/O, a 1 GiB range, time-based runs
+and `norandommap`, with `libaio` for asynchronous I/O and `psync` for
+blocking I/O. The harness called `fsync` on the block device after
+each write run. Linux busy time comes from system-wide `/proc/stat`
+deltas excluding idle and I/O wait. nos uses the non-idle task total
+from `top`. These counters account for interrupts differently. In the
+CSV, `worker_pct` is the nos RAID workers' share and `fio_pct` is
+fio's own user plus system percentage. The Linux `A_ratio` and `B_ratio`
+columns show physical bytes per logical byte in the tested direction.
+Other activity on the same disks can also contribute.
+
+Compare the mirror with its own single-drive controls in each system.
+Linux ran through loop and ext4 on mounted filesystems. In nos the
+adapter translated offsets without a filesystem in the I/O path. The
+difference between kernels includes the generators, drivers and those
+extra layers. It cannot establish the isolated CPU cost of MD on raw
+partitions.
+
+| I/O | QD | A | B | RAID1 | Change | p99 (µs) | Busy, single → mirror |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Read 4 KiB | 1 | 6,106 | 5,843 | 5,978 | +0.1% | 197.6 | 25.5 → 26.6 |
+| Write 4 KiB | 1 | 13,764 | 16,031 | 9,495 | −36.3% | 127.5 | 45.0 → 88.8 |
+| Read 4 KiB | 8 | 40,950 | 44,679 | 48,847 | +14.1% | 248.8 | 128.8 → 171.0 |
+| Write 4 KiB | 8 | 78,582 | 78,528 | 62,514 | −20.4% | 199.7 | 161.1 → 262.1 |
+| Read 4 KiB | 16 | 73,094 | 72,549 | 92,243 | +26.7% | 261.1 | 158.8 → 219.9 |
+| Write 4 KiB | 16 | 80,139 | 80,152 | 64,850 | −19.1% | 370.7 | 160.5 → 265.4 |
+| Read 4 KiB | 32 | 84,508 | 84,137 | 120,351 | +42.7% | 391.2 | 158.8 → 271.0 |
+| Write 4 KiB | 32 | 78,791 | 80,025 | 70,475 | −11.2% | 741.4 | 170.5 → 273.2 |
+| Read 32 KiB | 8 | 16,455 | 16,429 | 16,433 | −0.1% | 544.8 | 88.3 → 94.4 |
+| Write 32 KiB | 8 | 12,503 | 12,539 | 12,396 | −1.0% | 1794.0 | 74.4 → 125.5 |
+| Read 4 KiB sync | 1 | 7,456 | 7,549 | 7,166 | −4.5% | 177.2 | 16.1 → 17.8 |
+| Write 4 KiB sync | 1 | 20,101 | 20,924 | 16,424 | −19.9% | 76.3 | 50.5 → 77.8 |
+
+The physical counters showed a full copy on each disk for every mirrored
+write run. At QD32 the median random write rates were close, 69,900 IOPS
+in nos and 70,475 in Linux. The Linux write penalty ranged from 5.9% to
+18.9% across paired rounds. Linux used about 21.5 → 38.8 CPU µs per
+logical write at QD32, including loop and fio. Its host busy time rose
+by 3.21 percentage points. Both the write penalty and the extra CPU
+time varied with queue depth.
+
+Linux distributed QD32 random reads almost evenly but throughput varied
+widely. The three mirror runs reached 129,846, 120,351 and 64,665 IOPS,
+with the last one slower than either single SSD. In nos the QD32 read
+penalty held between 19.6% and 21.2% in all three rounds. After stopping
+the test array in Linux, the two full payload digests matched again.
+
+### What to test next
+
+The [worker](../src/crates/layers/block/src/raid/worker.rs) takes up to
+16 requests and [waits for the batch](../src/crates/layers/block/src/raid/batch.rs)
+before returning any completions. Measure how long member queues sit
+empty at QD8 and QD16. Test refilling a slot when its logical request
+finishes, keeping the ordering of overlapping writes, flushes, failure
+handling and DMA retirement. The throughput measurements alone cannot
+separate time waiting for the slowest request from controller and
+scheduler effects.
+
 ## Remaining work
 
 - Test real controller failures, loss of a cable and power cuts with
