@@ -87,7 +87,7 @@ fn blank() -> Media {
 
 pub fn raid(r: &mut Input) {
     let mirror = r.u8() & 1 == 1;
-    let scenario = r.u8() % 46;
+    let scenario = r.u8() % 50;
     let solo = matches!(scenario, 11 | 17);
     let first = (r.u8() & 1) as usize;
     for slot in 0..if solo { 1 } else { 2 } {
@@ -313,7 +313,14 @@ fn module_queue(scenario: u8, first: usize) {
     use kcore::time::Duration;
     let bytes = if matches!(scenario, 25 | 34) { 65536 } else { 4096 };
     let device = Device::open("md0").unwrap();
-    let q = device.into_queue(true, "raid-test", 10, bytes).unwrap();
+    let depth = if scenario == 48 { 32 } else { 10 };
+    let q = device.into_queue(true, "raid-test", depth, bytes).unwrap();
+    let counters = || {
+        let status = cmd::run("raid status md0");
+        let value = |key| status.split_once(key).unwrap().1.split(|c: char| !c.is_ascii_digit())
+            .next().unwrap().parse::<usize>().unwrap();
+        (value("issued "), value("completed inline "))
+    };
     let drain = |q: &DiskQueue, count: usize| {
         q.kick();
         let mut seen = 0usize;
@@ -474,6 +481,7 @@ fn module_queue(scenario: u8, first: usize) {
             invariant!(cmd::run("raid status md0").contains("degraded"), "failed reader still active");
         }
         38 => {
+            let (issued, inline) = counters();
             // Let the worker park after the preceding batch. A concurrent
             // operation taking the state lock may legitimately drain us.
             sched::sleep_ns(1_000_000);
@@ -486,8 +494,7 @@ fn module_queue(scenario: u8, first: usize) {
             invariant!(q.lend(0).is_none(), "direct request returned before DMA");
             invariant!(q.wait(Duration::from_millis(100)), "no wake for the owner");
             drain(&q, 1);
-            let status = cmd::run("raid status md0");
-            invariant!(status.contains("issued 1, completed inline 1"), "unexpected worker handoff {}", status);
+            invariant!(counters() == (issued + 1, inline + 1), "unexpected worker handoff");
         }
         39 | 40 => {
             let write = scenario == 39;
@@ -535,15 +542,16 @@ fn module_queue(scenario: u8, first: usize) {
             }
         }
         43 => {
+            let before = counters();
             invariant!(cmd::run("raid direct md0 off").contains("direct: off"), "cannot disable direct");
             q.start(0, false, 0, bytes).unwrap();
             drain(&q, 1);
-            invariant!(cmd::run("raid status md0").contains("issued 0,"), "disabled path used");
+            invariant!(counters() == before, "disabled path used");
             invariant!(cmd::run("raid direct md0 on").contains("direct: on"), "cannot enable direct");
             sched::sleep_ns(1_000_000);
             q.start(0, false, 0, bytes).unwrap();
             drain(&q, 1);
-            invariant!(cmd::run("raid status md0").contains("issued 1,"), "no direct request");
+            invariant!(counters().0 == before.0 + 1, "no direct request");
         }
         44 | 45 => {
             disk::with(1 - first, |d| d.late = true);
@@ -559,6 +567,91 @@ fn module_queue(scenario: u8, first: usize) {
             drop(buf);
             sched::sleep_ns(2_000_000_000);
             invariant!(q.lend(0).unwrap().iter().all(|v| *v == 93), "late direct read crossed loans");
+        }
+        46 => {
+            // One disk is silent. Refill the other slot repeatedly
+            // while the first read is still performing DMA.
+            sched::sleep_ns(1_000_000);
+            disk::with(1 - first, |d| d.late = true);
+            for k in 0..2 { q.start(k, false, (k * bytes) as u64, bytes).unwrap(); }
+            q.kick();
+            let start = sched::now();
+            let mut fast = None;
+            // Cross two idle watchdog ticks without blocking refill.
+            for n in 0..9 {
+                if let Some(k) = fast {
+                    sched::sleep_ns(300_000_000);
+                    q.start(k, false, (k * bytes) as u64, bytes).unwrap();
+                    q.kick();
+                }
+                let mut hit = None;
+                while hit.is_none() {
+                    q.reap(|k, ok| {
+                        invariant!(ok && hit.replace(k).is_none(), "unexpected second completion");
+                    });
+                    if hit.is_none() { q.wait(Duration::from_millis(1)); }
+                    invariant!(sched::now() - start < 3_000_000_000, "read {} waited behind a slow peer", n);
+                }
+                let k = hit.unwrap();
+                invariant!(fast.is_none_or(|old| old == k), "slow slot reused");
+                invariant!(q.lend(k).unwrap().iter().all(|v| *v == 42 + k as u8), "bad early read");
+                invariant!(q.lend(1-k).is_none(), "uncompleted buffer returned");
+                fast = Some(k);
+            }
+            disk::with(first, |d| invariant!(d.log.len() == 9, "refill ignored member load"));
+            sched::sleep_ns(10_300_000_000 - (sched::now() - start));
+            let k = 1 - fast.unwrap();
+            assert_eq!(q.reap(|i, ok| assert!(ok && i == k)), 1);
+            q.lend(k).unwrap().fill(97);
+            sched::sleep_ns(1_000_000_000);
+            invariant!(q.lend(k).unwrap().iter().all(|v| *v == 97), "late DMA into refilled slot");
+        }
+        47 => {
+            // A second kick writes the same range while the first two
+            // requests are still in flight. The flush must cover all three.
+            for k in 0..3 {
+                q.lend(k).unwrap().fill(90 + k as u8);
+                q.start(k, true, (k % 2 * bytes) as u64, bytes).unwrap();
+                if k == 1 { q.kick(); }
+            }
+            q.start_flush(3).unwrap();
+            drain(&q, 4);
+            for i in 0..2 {
+                disk::with(i, |d| {
+                    let at = (PART + OFFSET) * 512;
+                    invariant!(d.durable.bytes(at, bytes) == vec![92; bytes], "second kick overtook first");
+                    invariant!(d.durable.bytes(at + bytes as u64, bytes) == vec![91; bytes], "flush missed slot");
+                });
+            }
+        }
+        48 => {
+            // More requests than either physical queue has room for.
+            let issued = counters().0;
+            sched::sleep_ns(1_000_000);
+            for k in 0..depth {
+                q.start(k, false, ((k % 4) * bytes) as u64, bytes).unwrap();
+            }
+            drain(&q, depth);
+            invariant!(counters().0 == issued + depth, "deep queue handed to worker");
+            for k in 0..depth {
+                invariant!(q.lend(k).unwrap().iter().all(|v| *v == 42 + (k % 4) as u8), "wrong read tag");
+            }
+        }
+        49 => {
+            // The first write is direct. The second must wait for it,
+            // then the worker should return ownership to this queue.
+            let (issued, _) = counters();
+            sched::sleep_ns(1_000_000);
+            for k in 0..2 {
+                q.lend(k).unwrap().fill(42 + k as u8);
+                q.start(k, true, 0, bytes).unwrap();
+            }
+            drain(&q, 2);
+            invariant!(counters().0 == issued + 2, "queue did not regain direct dispatch");
+            for i in 0..2 {
+                disk::with(i, |d| invariant!(d.current.bytes((PART + OFFSET) * 512, bytes)
+                    == vec![43; bytes], "overlapping write lost after resuming"));
+            }
         }
         _ => unreachable!(),
     }

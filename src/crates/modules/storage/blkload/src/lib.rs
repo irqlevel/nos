@@ -47,7 +47,7 @@ use kcore::dma::DmaBuffer;
 use kcore::time::{boot_time_ns, Duration};
 use latency::Histogram;
 
-const HELP: &str = "blkload dev|scratch=/new [randread|randwrite|read|write] [bs=4k] [qd=1] [secs=5] [aio] [force]";
+const HELP: &str = "blkload dev|scratch=/new [rand]read|[rand]write [bs=4k qd=1 secs=5] [aio [adaptive]] [force]";
 const _: () = assert!(HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it short");
 
 const PAGE_SIZE: u64 = 4096;
@@ -123,6 +123,7 @@ struct Options<'a> {
     qd: u64,
     secs: u64,
     aio: bool,
+    adaptive: bool,
     force: bool,
 }
 
@@ -161,6 +162,7 @@ fn parse(args: &str) -> Result<Options<'_>, String> {
         qd: 1,
         secs: DEFAULT_SECS,
         aio: false,
+        adaptive: false,
         force: false,
     };
 
@@ -172,6 +174,7 @@ fn parse(args: &str) -> Result<Options<'_>, String> {
             "write" => (opts.pattern, opts.write) = (Pattern::Sequential, true),
             "force" => opts.force = true,
             "aio" => opts.aio = true,
+            "adaptive" => opts.adaptive = true,
             _ => {
                 let value = |v: Option<u64>| v.ok_or_else(|| format!("{}: not a number", word));
                 match word.split_once('=') {
@@ -184,6 +187,7 @@ fn parse(args: &str) -> Result<Options<'_>, String> {
         }
     }
 
+    if opts.adaptive && !opts.aio { return Err(String::from("adaptive requires aio")); }
     Ok(opts)
 }
 
@@ -383,6 +387,12 @@ fn check_writable(disk: &Disk, opts: &Options) -> Result<(), String> {
 
 fn run(args: &str, out: &mut Output) -> Result<(), String> {
     let opts = parse(args)?;
+    if opts.qd == 0 || opts.qd > MAX_QD {
+        return Err(format!("qd from 1 to {}", MAX_QD));
+    }
+    if opts.secs == 0 || opts.secs > MAX_SECS {
+        return Err(format!("secs from 1 to {}", MAX_SECS));
+    }
     if let Some(path) = opts.device.strip_prefix("scratch=") {
         let queue = scratch(&opts, path)?;
         return run_aio(&opts, Target::Scratch(queue), SCRATCH_BYTES, out);
@@ -401,13 +411,6 @@ fn run(args: &str, out: &mut Output) -> Result<(), String> {
             opts.bs, opts.device, sector_size, Size(MAX_BS)
         ));
     }
-    if opts.qd == 0 || opts.qd > MAX_QD {
-        return Err(format!("qd from 1 to {}", MAX_QD));
-    }
-    if opts.secs == 0 || opts.secs > MAX_SECS {
-        return Err(format!("secs from 1 to {}", MAX_SECS));
-    }
-
     let block_sectors = opts.bs / sector_size;
     let blocks = sectors / block_sectors;
     if blocks == 0 {
@@ -614,6 +617,32 @@ impl Target {
     }
 }
 
+// A stale event (or just one leg of a mirrored write) can wake us
+// without completing a logical request. Grow the budget only for a
+// useful wake. A miss quickly reduces spinning on slower devices.
+struct PollBudget {
+    us: u64,
+    limit: u64,
+    polled: bool,
+}
+
+impl PollBudget {
+    fn observe(&mut self, completed: usize) {
+        if self.polled && completed != 0 { self.us = (self.us + 1).min(self.limit); }
+        self.polled = false;
+    }
+
+    fn wait(&mut self, queue: &Target, adaptive: bool) {
+        let us = if adaptive { self.us } else { AIO_POLL_US };
+        if queue.poll(Duration::from_nanos(us * NS_PER_US)) {
+            self.polled = adaptive;
+        } else {
+            if adaptive { self.us = (self.us / 2).max(1); }
+            let _ = queue.wait(Duration::from_millis(AIO_SLEEP_MS));
+        }
+    }
+}
+
 /// Keep qd buffers in flight, then drain before the final flush.
 fn run_aio(opts: &Options, queue: Target, size: u64, out: &mut Output) -> Result<(), String> {
     let qd = opts.qd as usize;
@@ -644,6 +673,11 @@ fn run_aio(opts: &Options, queue: Target, size: u64, out: &mut Output) -> Result
     let seed = kcore::random::random_u64().unwrap_or(0x9E37_79B9_7F4A_7C15);
     let mut rng = Rng::new(seed, 0);
     let mut cursor = 0u64;
+    // At depth the stream of short gaps can keep increasing the
+    // budget even when polling has already occupied a whole CPU.
+    let limit = (32 / opts.qd).clamp(2, 32);
+    let mut budget = PollBudget { us: 8.min(limit), limit, polled: false };
+    if opts.adaptive { let _ = writeln!(out, "  adaptive polling, 1..{} us", limit); }
     let mut outs: Vec<Out> = Vec::new();
     outs.try_reserve_exact(qd).map_err(|_| String::from("no memory for the test"))?;
     outs.resize(qd, Out::default());
@@ -657,7 +691,7 @@ fn run_aio(opts: &Options, queue: Target, size: u64, out: &mut Output) -> Result
     loop {
         let now = boot_time_ns();
         let going = now < deadline && stats.error_at.is_none();
-        if going {
+        if going && (!opts.adaptive || !ready.is_empty()) {
             for k in ready.drain(..) {
                 let block = if opts.pattern == Pattern::Random {
                     rng.next() % blocks
@@ -709,9 +743,8 @@ fn run_aio(opts: &Options, queue: Target, size: u64, out: &mut Output) -> Result
             }
         }
         ready.append(&mut came);
-        if reaped == 0 && busy != 0 && !queue.poll(Duration::from_nanos(AIO_POLL_US * NS_PER_US)) {
-            let _ = queue.wait(Duration::from_nanos(AIO_SLEEP_MS * NS_PER_MS));
-        }
+        budget.observe(reaped);
+        if reaped == 0 && busy != 0 { budget.wait(&queue, opts.adaptive); }
     }
     let elapsed = boot_time_ns().saturating_sub(start).max(1);
     report(out, opts, queue.disk(), &stats, elapsed);

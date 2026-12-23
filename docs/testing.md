@@ -1257,6 +1257,11 @@ generation log, read `/VERSION`, load a module, and verify a write to
 the root fails. In rescue, check the array and filesystem, repeat the
 update and verify a rollback.
 
+The deep queue cases stall one member, refill a completed read slot
+across two watchdog ticks and check that late DMA cannot corrupt a returned buffer.
+They also cover a second overlapping write followed by a flush across
+two kicks, and a 32-slot queue with eight hardware slots per member.
+
 #### Measuring RAID1 overhead
 
 Build `make nocheck` and `make nos-test.iso TEST_ISO_ARGS=udpshell=9100`
@@ -1274,6 +1279,12 @@ single partition in the same VM. The CSV includes latency and the final
 flush time separately. QEMU uses the host's writeback cache. This measures
 the nos block path under emulation and cannot predict SSD throughput or
 per-write durability latency.
+
+Run `python3 tests/raid-bench.py --pipeline --runs 1` to compare random
+4 KiB QD8, QD16 and QD32 on a single partition and the mirror. It runs
+the mirror with worker dispatch, direct dispatch and direct dispatch
+with adaptive polling, checking dispatch counters and both members
+after shutdown. The default `aio` poll remains fixed for the first two.
 
 For a same-boot comparison, run `python3 tests/raid-bench.py --qd1`.
 It alternates a raw partition, worker dispatch and direct dispatch on the

@@ -804,6 +804,9 @@ def raid(tmp, image, level):
                 check("mounted array rejects raw queue", "in use by a mounted filesystem" in refusal, refusal)
                 if level == 1:
                     test = ["blkload", "scratch=/raid-aio", "randwrite", "aio", "qd=1", "secs=1"]
+                    for invalid, problem in (("qd=0", "qd from 1"), ("secs=0", "secs from 1")):
+                        _, refusal = m.ssh(test + ["adaptive", invalid])
+                        check("reject " + invalid + " before creating scratch", problem in refusal, refusal)
                     rc, report = m.ssh(test)
                     check("asynchronous writes on a new file", rc == 0 and "flush done" in report
                           and "error" not in report and re.search(r"\b[1-9]\d* requests queued", report), report)

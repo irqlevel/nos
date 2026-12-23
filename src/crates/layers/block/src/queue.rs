@@ -461,7 +461,7 @@ impl Queue {
 
     /// The doorbell for what `start` handed the device.
     pub fn kick(&self) {
-        if self.in_flight == 1 && self.mirror.as_ref().is_some_and(|m| m.kick(self.entry)) { return; }
+        if self.in_flight != 0 && self.mirror.as_ref().is_some_and(|m| m.kick(self.entry)) { return; }
         if let Some(disk) = self.disk.filter(|_| self.max != 0) {
             disk.kick();
         }

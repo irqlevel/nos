@@ -100,14 +100,20 @@ def prepare(sh, log):
     raise RuntimeError("failed to synchronize both members")
 
 
-def sample(sh, disk, mode, kib, qd, path, seconds):
+def sample(sh, disk, mode, kib, qd, path, seconds, adaptive=False):
     start = time.monotonic()
-    out = sh.run(f"blkload {disk} {mode} bs={kib}k qd={qd} secs={seconds}" + (" aio" if path == "aio" else ""))
+    options = " aio" if path == "aio" else ""
+    if adaptive:
+        options += " adaptive"
+    out = sh.run(f"blkload {disk} {mode} bs={kib}k qd={qd} secs={seconds}" + options)
     wall = time.monotonic() - start
     speed = re.search(r"(\d+) ios in ([\d.]+) s: (\d+) IOPS, ([\d.]+) MiB/s", out)
     latency = re.search(r"latency us: .*?avg ([\d.]+), p50 ([\d.]+),.*?p99 ([\d.]+),", out)
     flush = re.search(r"flush done in ([\d.]+) ms", out)
+    if adaptive and f"adaptive polling, 1..{max(2, 32 // qd)} us" not in out:
+        raise RuntimeError(f"unexpected poll limit at depth {qd}: {out}")
     if (not speed or not latency or int(speed[3]) == 0 or float(speed[2]) < seconds - 0.05
+            or ("adaptive polling" in out) != adaptive
             or ("through its queue" in out) != (path == "aio") or ("write" in mode and not flush)
             or re.search(r"error|fail", out, re.I)):
         raise RuntimeError(out)
@@ -117,25 +123,40 @@ def sample(sh, disk, mode, kib, qd, path, seconds):
                 wall_s=round(wall, 3))
 
 
-def measure(sh, runs, qd1):
+DEEP = [(mode, 4, depth, "aio") for depth in (8, 16, 32) for mode in ("randread", "randwrite")]
+
+
+def issued(status):
+    return int(re.search(r"issued (\d+),", status)[1])
+
+
+def measure(sh, runs, qd1, pipeline):
     for disk in DISKS:
         for mode in ("randread", "randwrite"):
             sample(sh, disk, mode, 4, 8, "aio", 1)
+    if pipeline and "adaptive requires aio" not in sh.run("blkload md1 randread secs=1 adaptive"):
+        raise RuntimeError("adaptive polling accepted without aio")
     results = []
     for n in range(runs):
-        for i, case in enumerate(CASES):
+        for i, case in enumerate(DEEP if pipeline else CASES):
             if qd1 and case[2:] != (1, "aio"):
                 continue
             labels = ("ada1", "worker", "direct") if qd1 else DISKS
+            if pipeline:
+                labels = ("ada1", "worker", "direct", "adaptive")
             for label in (labels if (n + i) % 2 == 0 else reversed(labels)):
                 disk = label
-                if label in ("worker", "direct"):
-                    switch = "on" if label == "direct" else "off"
+                if label in ("worker", "direct", "adaptive"):
+                    switch = "off" if label == "worker" else "on"
                     state = sh.run(f"raid direct md1 {switch}")
                     if f"direct: {switch}" not in state:
                         raise RuntimeError(state)
                     disk = "md1"
-                row = sample(sh, disk, *case, 2)
+                row = sample(sh, disk, *case, 2, label == "adaptive")
+                if pipeline and label != "ada1":
+                    after = sh.run("raid status md1")
+                    if (issued(after) > issued(state)) != (label != "worker"):
+                        raise RuntimeError(f"unexpected dispatch for {label} at {case}: {state} -> {after}")
                 row["disk"] = label
                 results.append(dict(round=n + 1, **row))
         state = sh.run("raid status md1")
@@ -156,14 +177,14 @@ def checksum(path):
     return digest.hexdigest()
 
 
-def run(tmp, tree, runs, qd1):
+def run(tmp, tree, runs, qd1, pipeline):
     paths = images(tmp, tree)
     log = tmp / "serial.log"
     proc = launch(tmp, tree / "nos-test.iso", paths)
     try:
         sh = pt.Shell(timeout=3)
         prepare(sh, log)
-        rows = measure(sh, runs, qd1)
+        rows = measure(sh, runs, qd1, pipeline)
         sh.sock.settimeout(4)
         try:
             sh.run("poweroff")
@@ -182,19 +203,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tree", type=Path, default=Path(pt.ROOT))
     parser.add_argument("--runs", type=int, default=4)
-    parser.add_argument("--qd1", action="store_true", help="compare direct and worker I/O in one VM")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--pipeline", action="store_true", help="compare QD8/16/32 dispatch and polling")
+    comparison.add_argument("--qd1", action="store_true", help="compare direct and worker I/O in one VM")
     parser.add_argument("--csv", type=Path, help="save individual samples to a new file")
     args = parser.parse_args()
     if args.runs < 1 or (args.csv and args.csv.exists()):
         parser.error("use a positive run count and a new CSV path")
     with tempfile.TemporaryDirectory(prefix="nos-raid-") as tmp:
-        rows = run(Path(tmp), args.tree.resolve(), args.runs, args.qd1)
+        rows = run(Path(tmp), args.tree.resolve(), args.runs, args.qd1, args.pipeline)
     if args.csv:
         with args.csv.open("x", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=rows[0].keys())
             writer.writeheader()
             writer.writerows(rows)
     print("Both members match. Median IOPS before final flush")
+    if args.pipeline:
+        print("operation   QD   single   worker   direct adaptive")
+        for mode, _, depth, _ in DEEP:
+            rates = [median(r["IOPS"] for r in rows if r["disk"] == d and r["mode"] == mode and r["QD"] == depth)
+                     for d in ("ada1", "worker", "direct", "adaptive")]
+            print(f"{mode:10} {depth:3}", *(f"{v:8.0f}" for v in rates))
+        return
     if args.qd1:
         print("operation   single   worker   direct   speedup   vs single")
         for mode in ("randread", "randwrite"):

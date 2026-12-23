@@ -1,21 +1,13 @@
-//! Issue disjoint writes to both members, or distribute reads. One
-//! completion ring identifies both the logical request and the member.
-//! The mutex fences metadata changes, flushes, scrub and recovery until
-//! every accepted command has completed or its DMA has been retired.
-use super::{Array, State, port::DEADLINE_NS, worker::{Body, Request, WIDTH}};
+//! A mirror holds one DMA allocation per live logical request. Each
+//! physical tag names a slot and a role. Slots retire independently, but
+//! a change of direction, overlapping writes or a flush require a drain.
+use alloc::vec::Vec;
+use super::{State, port::DEADLINE_NS, worker::{Body, Request, MAX, WIDTH}, BYTES};
 use crate::queue::Window;
 use kcore::block::{SubmitError, IO_FLUSH, IO_WRITE};
 use kcore::dma::DmaBuffer;
 use kcore::time::{boot_time_ns, Duration};
 use kcore::{klog, task};
-
-#[derive(Clone, Copy, Default)]
-struct Legs {
-    // One bit per physical role. A failed role is not issued more I/O.
-    todo: u8,
-    running: u8,
-    done: u8,
-}
 
 impl State {
     fn active_mask(&self) -> u8 {
@@ -29,74 +21,6 @@ impl State {
         self.drives.iter().flatten().filter(|d| d.active).map(|d| {
             if d.port.online() && d.port.disk.can_submit() { d.port.limit() } else { 0 }
         }).min().unwrap_or(0)
-    }
-
-    /// Advance the same command(s) from kick, reap or the worker. Only
-    /// the worker or a caller needing exclusive access may wait or fence.
-    fn issue(&mut self, requests: &[Request], legs: &mut [Legs], window: &mut Window, run: &mut Run,
-             wait: bool) -> bool {
-        let write = requests[0].op == IO_WRITE;
-        let mut failed = run.failed;
-        loop {
-            let mut kicked = 0;
-            let mut blocked = 0;
-            for (slot, leg) in legs.iter_mut().enumerate() {
-                for role in 0..2 {
-                    let bit = 1 << role;
-                    if leg.todo & bit == 0 || (failed | blocked) & bit != 0 { continue; }
-                    let drive = self.drives[role].as_ref().unwrap();
-                    let req = &requests[slot];
-                    let disk = drive.port.disk;
-                    match window.issue(disk, role, slot, drive.record.offset + req.sector, req.len, write) {
-                        Ok(()) => {
-                            leg.todo &= !bit;
-                            leg.running |= bit;
-                            kicked |= bit;
-                        }
-                        Err(SubmitError::Busy) => blocked |= bit,
-                        Err(_) => failed |= bit,
-                    }
-                }
-            }
-            for role in 0..2 {
-                if (kicked | blocked) & (1 << role) != 0 {
-                    self.drives[role].as_ref().unwrap().port.disk.kick();
-                }
-            }
-            let mut progress = false;
-            while let Some((slot, role, ok)) = window.reap() {
-                let bit = 1 << role;
-                legs[slot].running &= !bit;
-                if ok { legs[slot].done |= bit; } else { failed |= bit; }
-                progress = true;
-            }
-            let todo = legs.iter().fold(0, |mask, leg| mask | leg.todo) & !failed;
-            run.failed = failed;
-            if window.pending() == 0 && todo == 0 { return wait || failed == 0; }
-            if !wait { return false; }
-            let left = DEADLINE_NS.saturating_sub(boot_time_ns().saturating_sub(run.start));
-            if left == 0 {
-                let retired = legs.iter().fold(todo, |mask, leg| mask | leg.running);
-                for role in 0..2 {
-                    if retired & (1 << role) != 0 {
-                        self.drives[role].as_mut().unwrap().port.expire();
-                    }
-                }
-                run.failed |= retired;
-                if window.pending() != 0 { window.quarantine(); }
-                return true;
-            }
-            if progress { continue; }
-            if window.pending() == 0 {
-                task::sleep_ms(1);
-            } else {
-                // A full controller can free a slot for us without
-                // signalling this ring. Retry it even if the other
-                // member has stopped completing commands.
-                let wait = if todo == 0 { left } else { left.min(1_000_000) };
-                window.wait(Duration::from_nanos(wait));
-            }
-        }
     }
 
     fn fence(&mut self, failed: u8) -> bool {
@@ -115,83 +39,213 @@ impl State {
     }
 }
 
-struct Run {
+// One bit per slot. The worker also uses this pool when the caller
+// cannot drive the requests itself.
+const SLOTS: usize = u32::BITS as usize;
+const _: () = assert!(WIDTH <= SLOTS);
+
+fn indices(mut mask: u32) -> impl Iterator<Item = usize> + Clone {
+    core::iter::from_fn(move || {
+        if mask == 0 { return None; }
+        let i = mask.trailing_zeros();
+        mask &= mask - 1;
+        Some(i as usize)
+    })
+}
+
+struct Flight {
+    req: Request,
     start: u64,
+    // One bit per member. Only successfully submitted commands run.
+    todo: u8,
+    running: u8,
+    done: u8,
+}
+
+struct Pipeline {
+    window: Window,
+    scratch: DmaBuffer,
+    slots: Vec<Option<Flight>>,
+    live: u32,
+    submit: u32,
+    ready: u32,
+    // Outstanding commands per role, including staged submissions.
+    load: [usize; 2],
     failed: u8,
+    drained: bool,
 }
 
-impl Run {
-    fn new() -> Self { Self { start: boot_time_ns(), failed: 0 } }
-}
+impl Pipeline {
+    fn new() -> Option<Self> {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(SLOTS).ok()?;
+        slots.resize_with(SLOTS, || None);
+        Some(Self { window: Window::new(SLOTS, MAX)?, scratch: DmaBuffer::new(MAX / BYTES)?,
+            slots, live: 0, submit: 0, ready: 0, load: [0; 2], failed: 0, drained: false })
+    }
 
-impl State {
-    fn prepare(&mut self, requests: &mut [Request], legs: &mut [Legs], window: &mut Window) {
-        let write = requests[0].op == IO_WRITE;
-        let active = self.active_mask();
-        for (i, request) in requests.iter_mut().enumerate() {
-            match &mut request.body {
-                Body::Loan(loan) => window.exchange(i, &mut loan.data, request.len),
-                Body::Fixed(io) => {
-                    if write && !io.copy(window.bytes(i, request.len)) { continue; }
+    fn accepts(&self, req: &Request, max: usize, dirty: bool) -> bool {
+        self.live != u32::MAX && !self.drained && self.failed == 0
+            && req.len <= max && !req.fua && req.op != IO_FLUSH && (req.op != IO_WRITE || dirty)
+            && req.joins(indices(self.live).map(|i| &self.slots[i].as_ref().unwrap().req))
+    }
+
+    fn stage(&mut self, state: &mut State, mut req: Request, start: u64) {
+        let slot = self.live.trailing_ones() as usize;
+        let bit = 1 << slot;
+        let write = req.op == IO_WRITE;
+        let mut todo = state.active_mask();
+        match &mut req.body {
+            Body::Loan(loan) => self.window.exchange(slot, &mut loan.data, req.len),
+            Body::Fixed(io) => {
+                if write && !io.copy(self.window.bytes(slot, req.len)) { todo = 0; }
+            }
+        }
+        if !write && todo == 3 {
+            let role = match self.load[0].cmp(&self.load[1]) {
+                core::cmp::Ordering::Less => 0,
+                core::cmp::Ordering::Greater => 1,
+                core::cmp::Ordering::Equal => state.next_read,
+            };
+            state.next_read = 1 - role;
+            todo = 1 << role;
+        }
+        for role in 0..2 {
+            self.load[role] += usize::from(todo & (1 << role) != 0);
+        }
+        self.slots[slot] = Some(Flight { req, start, todo, running: 0, done: 0 });
+        self.live |= bit;
+        if todo == 0 { self.ready |= bit; } else { self.submit |= bit; }
+    }
+
+    // A busy member must not prevent dispatch to the other. Retry after
+    // the next completion, without duplicating any accepted command.
+    fn issue(&mut self, state: &State) {
+        let mut kicked = 0;
+        let mut blocked = 0;
+        for slot in indices(self.submit) {
+            let f = self.slots[slot].as_mut().unwrap();
+            for role in 0..2 {
+                let bit = 1 << role;
+                if f.todo & bit == 0 || (self.failed | blocked) & bit != 0 { continue; }
+                let drive = state.drives[role].as_ref().unwrap();
+                let sector = drive.record.offset + f.req.sector;
+                match self.window.issue(drive.port.disk, role, slot, sector, f.req.len, f.req.op == IO_WRITE) {
+                    Ok(()) => {
+                        f.todo &= !bit;
+                        f.running |= bit;
+                        kicked |= bit;
+                    }
+                    Err(SubmitError::Busy) => blocked |= bit,
+                    Err(_) => self.failed |= bit,
                 }
             }
-            legs[i].todo = if write || active != 3 { active } else {
-                let bit = 1 << self.next_read;
-                self.next_read ^= 1;
-                bit
-            };
+            if f.todo == 0 { self.submit &= !(1 << slot); }
+        }
+        for role in 0..2 {
+            if (kicked | blocked) & (1 << role) != 0 {
+                state.drives[role].as_ref().unwrap().port.disk.kick();
+            }
         }
     }
 
-    fn complete(&mut self, requests: &mut [Request], legs: &[Legs], window: &mut Window,
-                failed: u8, scratch: &mut DmaBuffer) {
-        let write = requests[0].op == IO_WRITE;
-        let fenced = self.fence(failed);
-        let kept = self.active_mask();
-        for (i, request) in requests.iter_mut().enumerate() {
-            let leg = legs[i];
-            if let Body::Loan(loan) = &mut request.body {
-                window.exchange(i, &mut loan.data, request.len);
-            }
-            if !fenced || self.failed { continue; }
-            if write {
-                request.ok = leg.done & kept == kept;
-                continue;
-            }
-
-            // A timed-out read can still DMA to its old page. Read the
-            // survivor into a fresh buffer, never over the late command.
-            let (data, fixed) = match &mut request.body {
-                Body::Loan(loan) => (&mut loan.data.as_mut_slice()[..request.len], None),
-                Body::Fixed(io) if leg.running != 0 => (&mut scratch.as_mut_slice()[..request.len], Some(io)),
-                Body::Fixed(io) => (window.bytes(i, request.len), Some(io)),
-            };
-            if leg.done & kept == 0 && !self.mirror(true, |d| {
-                d.port.read(d.record.offset + request.sector, data)
-            }) { continue; }
-            request.ok = fixed.is_none_or(|io| io.copy(data));
+    fn reap(&mut self) -> bool {
+        let mut progress = false;
+        while let Some((slot, role, ok)) = self.window.reap() {
+            let f = self.slots[slot].as_mut().unwrap();
+            let bit = 1 << role;
+            f.running &= !bit;
+            self.load[role] -= 1;
+            if ok { f.done |= bit; } else { self.failed |= bit; }
+            if f.running | f.todo == 0 { self.ready |= 1 << slot; }
+            progress = true;
         }
+        progress
+    }
+
+    // Only the exclusive path can wait, retire DMA or persist an
+    // exclusion. Bound each command by its own admission time, even
+    // while other slots are turning over. A timeout on one member must
+    // not retire newer I/O on the other.
+    fn drain(&mut self, state: &mut State) {
+        if self.drained { return; }
+        let mut retired = 0;
+        loop {
+            let progress = self.reap();
+            let now = boot_time_ns();
+            let mut left = DEADLINE_NS;
+            let mut pending = 0;
+            for slot in indices(self.live & !self.ready) {
+                let f = self.slots[slot].as_ref().unwrap();
+                let roles = (f.running & !retired) | (f.todo & !self.failed);
+                if roles == 0 { continue; }
+                let remaining = DEADLINE_NS.saturating_sub(now.saturating_sub(f.start));
+                if remaining == 0 {
+                    for role in 0..2 {
+                        if roles & (1 << role) != 0 {
+                            state.drives[role].as_mut().unwrap().port.expire();
+                        }
+                    }
+                    retired |= roles;
+                    self.failed |= roles;
+                } else {
+                    pending |= roles;
+                    left = left.min(remaining);
+                }
+            }
+            if pending & !retired == 0 { break; }
+            if self.submit != 0 {
+                self.issue(state);
+                if self.reap() || progress { continue; }
+                left = left.min(1_000_000);
+            }
+            if self.window.pending() == 0 { task::sleep_ms(1); }
+            else { self.window.wait(Duration::from_nanos(left)); }
+        }
+        if self.window.pending() != 0 { self.window.quarantine(); }
+        state.fence(self.failed);
+        self.ready = self.live;
+        self.drained = true;
+    }
+
+    // A normal completion touches only its own slot. A failure first
+    // drains the whole window and fences all lost members.
+    fn take(&mut self, state: &mut State) -> Request {
+        let slot = self.ready.trailing_zeros() as usize;
+        let mut f = self.slots[slot].take().unwrap();
+        self.live &= !(1 << slot);
+        self.ready &= !(1 << slot);
+        if self.live == 0 {
+            self.submit = 0;
+            self.failed = 0;
+            self.load = [0; 2];
+            self.drained = false;
+        }
+        let req = &mut f.req;
+        if let Body::Loan(loan) = &mut req.body {
+            self.window.exchange(slot, &mut loan.data, req.len);
+        }
+        let kept = state.active_mask();
+        if state.failed || kept == 0 { return f.req; }
+        if req.op == IO_WRITE {
+            req.ok = f.done & kept == kept;
+            return f.req;
+        }
+
+        // A retired read can still DMA to its old page. Read the
+        // survivor into a fresh buffer, never over the late command.
+        let (data, fixed) = match &mut req.body {
+            Body::Loan(loan) => (&mut loan.data.as_mut_slice()[..req.len], None),
+            Body::Fixed(io) if f.running != 0 => (&mut self.scratch.as_mut_slice()[..req.len], Some(io)),
+            Body::Fixed(io) => (self.window.bytes(slot, req.len), Some(io)),
+        };
+        let ok = f.done & kept != 0 || state.mirror(true, |d| {
+            d.port.read(d.record.offset + req.sector, data)
+        });
+        req.ok = ok && fixed.is_none_or(|io| io.copy(data));
+        f.req
     }
 }
 
-impl Array {
-    pub(super) fn transfer_batch(&self, requests: &mut [Request], pool: &mut Option<Window>,
-                                scratch: &mut DmaBuffer) -> bool {
-        let Some(window) = pool.as_mut() else { return false };
-        if requests[0].op == IO_FLUSH || requests[0].fua { return false; }
-        let mut state = self.state.lock();
-        if state.limit() < requests.iter().map(|r| r.len).max().unwrap_or(0) { return false; }
-        if requests[0].op == IO_WRITE && !state.dirty && !state.persist(false) { return true; }
-        let mut legs = [Legs::default(); WIDTH];
-        let legs = &mut legs[..requests.len()];
-        state.prepare(requests, legs, window);
-        let mut run = Run::new();
-        state.issue(requests, legs, window, &mut run, true);
-        state.complete(requests, legs, window, run.failed, scratch);
-        if window.pending() != 0 { *pool = None; }
-        true
-    }
-}
-
-mod single;
-pub(super) use single::Serialized;
+mod direct;
+pub(super) use direct::Serialized;

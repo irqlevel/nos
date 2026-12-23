@@ -64,20 +64,20 @@ Reject every other mismatch.
    volumes in the installer. Recovery of an entire boot disk also
    requires GRUB and the ESP, handled by `nos-install replace`.
 7. **Queue independent mirror I/O.** The [worker](../src/crates/layers/block/src/raid/worker.rs)
-   accepts up to 64 pending requests. It takes up to 16 reads or disjoint
-   writes in FIFO order. A direction change, overlapping write, flush or
-   FUA ends the batch. The [batch](../src/crates/layers/block/src/raid/batch.rs)
-   submits reads to alternating members and writes to both before waiting.
-   Wait for every accepted command and persist any exclusion before
-   acknowledging writes. Scrub, rebuild and synchronous members use the
+   accepts up to 64 pending requests. The [pipeline](#pipelined-raid1)
+   can run 32 reads or disjoint writes at once. A direction change,
+   overlapping write, flush or FUA ends the group. Reads favor the
+   less busy member. Each write must complete on both active disks
+   or wait for the survivor to persist the exclusion of a failed
+   peer. Scrub, rebuild and synchronous members use the
    ordered path. Contiguous transfers can reach 64 KiB on capable disks.
    Merge adjacent filesystem pages up to this limit when both their
    sectors and their bytes in the batch buffer are contiguous.
 
 The [DMA window](../src/crates/layers/block/src/queue/window.rs) has one
-buffer and two completion tags per slot. Allocate it once on first use
-(up to 1 MiB per mirror). If allocation fails, continue serially. Full
-buffers of the mirror's device queue move to the worker. Both controllers
+buffer and two completion tags per slot. Allocate it at mirror assembly.
+If allocation fails, continue serially. Full buffers of the mirror's
+device queue move to the window during transfer. Both controllers
 read the same allocation on writes. Short requests and fixed-address
 callers use a private buffer per request. A timed-out DMA keeps its old
 pages and completion tag. Return the slot's spare to the caller, retry
@@ -110,23 +110,11 @@ every boot.
 
 ## Single requests
 
-The [single-request path](../src/crates/layers/block/src/raid/batch/single.rs)
-lets the task ringing the doorbell issue one eligible request directly.
-It must be the queue's only request and the only one in the FIFO, with
-no earlier batch executing. The state mutex must be available immediately.
-Before the first write, the worker still persists dirty metadata. Maintenance,
-FUA, flushes, stripes and deeper queues stay on the ordered path.
-
-The array keeps a one-slot DMA window and a spare for retries (128 KiB).
-An interrupt records a physical completion only in that window. It also
-wakes the logical queue by entry number. The caller can reap without
-waiting, and the same state machine drains the command before any
-conflicting operation. Backpressure or a member failure wakes the worker.
-The worker also checks once a second in case an owner stopped reaping.
-The ten-second timeout starts at dispatch and includes all these steps.
-The caller receives its buffer after both writes complete or the surviving
-member persists the exclusion. A late interrupt can wake a reused queue
-entry but cannot post data or a logical completion to it.
+In `199b774e` the task ringing the doorbell could issue one eligible
+request directly. The request had to be alone in the FIFO and in its
+queue, with no earlier batch executing. The original implementation
+used a single DMA slot and a spare for retries (128 KiB). The
+[pipelined path](#pipelined-raid1) extends this to deeper queues.
 
 The [same-boot comparison](../tests/raid-bench.py) ran with `--qd1 --runs 6`.
 Each round alternated the order of the single partition, the mirror with
@@ -289,16 +277,46 @@ with the last one slower than either single SSD. In nos the QD32 read
 penalty held between 19.6% and 21.2% in all three rounds. After stopping
 the test array in Linux, the two full payload digests matched again.
 
-### What to test next
+## Pipelined RAID1
 
-The [worker](../src/crates/layers/block/src/raid/worker.rs) takes up to
-16 requests and [waits for the batch](../src/crates/layers/block/src/raid/batch.rs)
-before returning any completions. Measure how long member queues sit
-empty at QD8 and QD16. Test refilling a slot when its logical request
-finishes, keeping the ordering of overlapping writes, flushes, failure
-handling and DMA retirement. The throughput measurements alone cannot
-separate time waiting for the slowest request from controller and
-scheduler effects.
+The [direct path](../src/crates/layers/block/src/raid/batch/direct.rs)
+lets one kernel queue drive up to 32 independent requests on a mirror.
+On each kick it takes a compatible prefix from the array FIFO. No
+request can pass a published batch, another queue, a flush, FUA, a
+change of direction or overlapping writes. The first write still
+waits for the worker to mark the array dirty. Maintenance and stripes
+keep their ordered paths. `raid direct mdN off` selects worker dispatch
+until explicitly enabled or rebooted.
+
+The caller and the [worker](../src/crates/layers/block/src/raid/worker.rs)
+share one [DMA window](../src/crates/layers/block/src/queue/window.rs)
+per mirror. Its 32 slots of 64 KiB and one retry buffer cost 2112 KiB.
+The worker keeps its separate scratch page allocation. If window
+allocation fails, the worker can still transfer one request at a time.
+
+Each [slot](../src/crates/layers/block/src/raid/batch.rs) tracks the
+members awaiting submission, those performing DMA and those that
+succeeded. A read goes to the member with fewer outstanding commands,
+counting those staged in the same kick. Ties alternate. Both write
+commands share the same allocation. On a healthy mirror a completed
+read or a write acknowledged by both members can return its buffer as
+soon as its own tags clear. The next kick can reuse that slot while
+other commands are still outstanding. A busy device gets another
+chance on completion without resubmitting a successful leg.
+
+Each physical completion wakes the logical queue by entry number. Only
+the slot owner can publish a logical completion. A failed command
+stops direct admission. The worker or an exclusive caller drains the
+window and persists membership changes before acknowledging surviving
+writes. The idle worker checks once a second without draining an active
+queue on every tick. Deferral is capped by the oldest slot, so a busy
+peer cannot hide a stuck command. After a temporary conflict, the
+worker can return the final compatible group to its owner. The issued
+counter includes these handoffs. The inline completion counter counts
+requests reaped by the owner. Each slot has a ten-second timeout.
+A timed-out controller keeps its DMA pages and completion entry pinned.
+The surviving member can retry a read into fresh memory. A late interrupt
+can wake the owner but cannot inject data into a reused slot.
 
 ## Remaining work
 

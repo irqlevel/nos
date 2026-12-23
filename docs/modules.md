@@ -409,7 +409,7 @@ blkload nvme0: randread, bs 4 KiB, qd 8, 2 s over 64 MiB
   latency us: min 56.0, avg 297.6, p50 270.3, p90 434.1, p99 770.0, p99.9 1146.8, max 9557.0
 ```
 
-    blkload <dev> [randread|randwrite|read|write] [bs=4k] [qd=1] [secs=5] [aio] [force]
+    blkload <dev> [randread|randwrite|read|write] [bs=4k] [qd=1] [secs=5] [aio [adaptive]] [force]
 
 - `randread`, the default, and `randwrite` pick blocks at random over the
   whole device; `read` and `write` go through it in order, the tasks taking
@@ -424,6 +424,13 @@ blkload nvme0: randread, bs 4 KiB, qd 8, 2 s over 64 MiB
   NBS's chunk server and `netblk` take. A device with no asynchronous path
   does each as it is started, one at a time. The queue claims the device for
   a read test too, so a mounted filesystem's device is refused.
+- With `aio adaptive`, the polling budget starts at 8 µs or the
+  depth-dependent limit, whichever is smaller. The limit in microseconds
+  is `max(2, 32 / qd)` using integer division. A poll followed by a
+  logical completion adds 1 µs up to that limit. A timeout halves the
+  budget down to 1 µs and the task sleeps until signalled or its wait
+  expires. A wake from only one copy of a write cannot increase the
+  budget by itself. Plain `aio` retains its 200 µs poll for comparison.
 - `bs` is a whole number of sectors, up to 512 KiB -- and no more than the
   driver takes in one I/O, which today is a page for virtio-blk (one
   descriptor per request) and two for NVMe (two PRP entries, no PRP lists).

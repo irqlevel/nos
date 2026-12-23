@@ -1,6 +1,6 @@
 //! One completion queue for a bounded set of two-way transfers. Both
 //! write commands may read the same allocation. A read has one writer.
-//! A buffer can change hands only between batches, after both legs end.
+//! A buffer can change hands once both tags for its own slot are clear.
 use super::{Disk, DmaBuffer, Queue, SubmitError, IN_FLIGHT_MAX, PAGE_SIZE};
 use kcore::time::Duration;
 
@@ -68,9 +68,9 @@ impl Window {
 
     /// Wake the logical queue on every physical completion. A wake is
     /// only a reason to reap. The logical request may still be pending.
-    pub fn relay(&mut self, entry: usize) {
-        assert!(entry < super::QUEUES && self.pending() == 0);
-        self.q.relay = Some(entry);
+    pub fn relay(&mut self, entry: Option<usize>) {
+        assert!(entry.is_none_or(|e| e < super::QUEUES) && self.pending() == 0);
+        self.q.relay = entry;
     }
 
     pub fn wait(&self, timeout: Duration) { self.q.wait(timeout); }
