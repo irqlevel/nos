@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Intel X552 driver host tests: its register map and control bits."""
+"""Intel X552 and 82599ES driver host tests: its register map and control bits."""
 
 import os
 import subprocess
@@ -13,7 +13,7 @@ OUT = os.path.join(ROOT, "out", "ixgbe-test")
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    for case in ("regs", "rss"):
+    for case in ("regs", "rss", "sfp"):
         source = os.path.join(CASES, case + ".rs")
         binary = os.path.join(OUT, case + "-test")
         r = subprocess.run([

@@ -42,7 +42,8 @@ but cannot fix any of them:
   the kernel -- it reads disks through the firmware -- but nos finds no root
   there: no modules, no `/etc/rc`, no sshd.
 - **A network card nos drives**: Realtek RTL8168 or RTL8125, Intel 82576,
-  I210, I211 or I350 (the `igb` driver), Intel X552 (the `ixgbe` driver),
+  I210, I211 or I350 (the `igb` driver), Intel X552 or 82599ES SFP+
+  with 10G DAC (the `ixgbe` driver),
   Intel 82574L (the `e1000e` driver), Mellanox ConnectX-3 or ConnectX-3 Pro
   Ethernet (`mlx4`), ConnectX-6 Lx physical functions (`mlx5`, polled), or virtio-net. With any other, nos boots and nobody can reach it. A network
   that hands out no address by DHCP is given one with

@@ -1,4 +1,4 @@
-//! Intel X552 (X550EM_X) Ethernet: four RSS receive and four transmit
+//! Intel X552 and 82599ES SFP+ Ethernet: four RSS receive and four transmit
 //! queues, advanced one-buffer descriptors, and no SR-IOV.
 //! The descriptor ring implementation is shared with igb.
 
@@ -19,6 +19,7 @@ use net::{Frame, FrameQueue, NetDriver, RxQueue, TxQueue};
 
 mod regs;
 mod rss;
+mod sfp;
 use regs::*;
 use rss::{OTHER_VECTOR, QUEUES};
 
@@ -26,7 +27,10 @@ const MAX_DEVICES: usize = 4;
 static DEVICES: [Once<&'static IxgbeDevice>; MAX_DEVICES] = [const { Once::new() }; MAX_DEVICES];
 static DEVICE_COUNT: AtomicU32 = AtomicU32::new(0);
 
-const BAR_MAP_PAGES: usize = 512;
+// BAR0 on a dual-port X520 can be just 512 KiB. All PF registers
+// used here, including FACTPS, lie in the first 128 KiB. The MSI-X
+// table is mapped separately through the capability's own BAR.
+const BAR_MAP_PAGES: usize = 32;
 const RX_BUDGET: u32 = 64;
 const MAX_POLLS: u32 = 8;
 const TX_RS_EVERY: u32 = 32;
@@ -52,6 +56,7 @@ pub struct TxLane {
 }
 
 struct IxgbeDevice {
+    chip: Mac,
     irqs: IrqSpinLock<Option<Irqs>>,
     name: [u8; ETH_NAME_MAX],
     name_len: usize,
@@ -405,7 +410,13 @@ fn arm_msix(regs: &io::MmioRegion) {
     regs.write32(EIMS, EICR_QUEUE_MASK | EICR_LSC);
 }
 
-fn init_device(pci_dev: &pci::PciDevice) {
+impl sfp::Registers for io::MmioRegion {
+    fn read(&self, reg: usize) -> u32 { self.read32(reg) }
+    fn write(&self, reg: usize, value: u32) { self.write32(reg, value); }
+    fn delay_us(&self, us: u64) { udelay(us); }
+}
+
+fn init_device(pci_dev: &pci::PciDevice, chip: Mac) {
     let idx = DEVICE_COUNT.load(Ordering::Relaxed);
     if idx as usize >= MAX_DEVICES {
         klog!(0, "ixgbe: too many devices");
@@ -424,7 +435,8 @@ fn init_device(pci_dev: &pci::PciDevice) {
     let regs = bar_mapping.region();
     klog!(
         0,
-        "ixgbe: X552 at {:02x}:{:02x}.{}, BAR {:#x}",
+        "ixgbe: {} at {:02x}:{:02x}.{}, BAR {:#x}",
+        chip.name(),
         pci_dev.bus,
         pci_dev.slot,
         pci_dev.func,
@@ -434,6 +446,10 @@ fn init_device(pci_dev: &pci::PciDevice) {
         klog!(0, "ixgbe: reset timed out");
         stop_engines(&regs);
         return;
+    }
+    if chip == Mac::I82599 && !sfp::start(&regs) {
+        klog!(0, "ixgbe: 82599 SFI not ready, AUTOC {:#x} AUTOC2 {:#x}",
+            regs.read32(AUTOC), regs.read32(AUTOC2));
     }
     let Some(mac) = read_mac(&regs) else {
         klog!(0, "ixgbe: no valid station address in RAL0/RAH0");
@@ -532,7 +548,7 @@ fn init_device(pci_dev: &pci::PciDevice) {
         RDRXCTL,
         (regs.read32(RDRXCTL) & !RDRXCTL_RSCFRSTSIZE_MASK)
             | RDRXCTL_CRCSTRIP
-            | RDRXCTL_AGGDIS
+            | (if chip == Mac::X552 { RDRXCTL_AGGDIS } else { 0 })
             | RDRXCTL_RSCACKC
             | RDRXCTL_FCOE_WRFIX,
     );
@@ -542,12 +558,9 @@ fn init_device(pci_dev: &pci::PciDevice) {
     for (index, word) in rss::KEY.into_iter().enumerate() {
         regs.write32(RSSRK0 + index * 4, word);
     }
-    for index in 0..rss::RETA_WORDS {
-        let value = rss::reta_word(index);
-        if index < 32 {
-            regs.write32(RETA0 + index * 4, value);
-        } else {
-            regs.write32(ERETA0 + (index - 32) * 4, value);
+    for index in 0..rss::reta_registers(chip) {
+        if let Some(reg) = rss::reta_offset(chip, index) {
+            regs.write32(reg, rss::reta_word(index));
         }
     }
     regs.write32(MRQC, rss::mrqc());
@@ -599,6 +612,7 @@ fn init_device(pci_dev: &pci::PciDevice) {
         }
     };
     let dev: &'static IxgbeDevice = Box::leak(Box::new(IxgbeDevice {
+        chip,
         irqs: IrqSpinLock::new(None),
         name: name_buf,
         name_len,
@@ -632,28 +646,19 @@ fn init_device(pci_dev: &pci::PciDevice) {
 pub fn init() {
     match Command::register(
         "ixgbedump",
-        "ixgbedump [n] - X552 chip and ring state, of the nth ixgbe (0)",
+        "ixgbedump [n] - chip, link and ring state of the nth ixgbe (0)",
         dump,
     ) {
         Ok(cmd) => core::mem::forget(cmd),
         Err(_) => klog!(0, "ixgbe: cannot register ixgbedump"),
     }
-    let mut start = 0;
-    loop {
-        match pci::find_device_from(PCI_VENDOR_INTEL, PCI_DEVICE_X550EM_X_SFP, start) {
-            None => break,
-            Some((idx, dev)) => {
-                klog!(
-                    0,
-                    "ixgbe: found 8086:15ac at {:02x}:{:02x}.{}",
-                    dev.bus,
-                    dev.slot,
-                    dev.func
-                );
-                init_device(&dev);
-                start = idx + 1;
-            }
-        }
+    // One scan keeps both families in PCI order, as in nos-install.
+    for index in 0..pci::device_count() {
+        let Some(dev) = pci::get_device(index) else { continue };
+        let Some(chip) = Mac::identify(dev.vendor, dev.device) else { continue };
+        klog!(0, "ixgbe: found 8086:{:04x} at {:02x}:{:02x}.{}",
+            dev.device, dev.bus, dev.slot, dev.func);
+        init_device(&dev, chip);
     }
 }
 
@@ -682,6 +687,11 @@ fn dump(args: &str, out: &mut Output) {
         return;
     };
     let regs = &dev.regs;
+    let _ = writeln!(out, "{} {} RSS entries", dev.chip.name(), rss::reta_registers(dev.chip) * 4);
+    if dev.chip == Mac::I82599 {
+        let _ = writeln!(out, "autoc {:#x} autoc2 {:#x} esdp {:#x} anlp1 {:#x}",
+            regs.read32(AUTOC), regs.read32(AUTOC2), regs.read32(ESDP), regs.read32(ANLP1));
+    }
     let _ = writeln!(
         out,
         "{}: ctrl {:#x} links {:#x} rxctrl {:#x} dmatxctl {:#x} mrqc {:#x} psrtype {:#x}",

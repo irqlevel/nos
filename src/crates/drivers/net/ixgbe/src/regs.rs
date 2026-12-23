@@ -1,9 +1,52 @@
 pub const PCI_VENDOR_INTEL: u16 = 0x8086;
 pub const PCI_DEVICE_X550EM_X_SFP: u16 = 0x15AC;
+pub const PCI_DEVICE_82599_SFP: u16 = 0x10FB;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mac {
+    X552,
+    I82599,
+}
+
+impl Mac {
+    pub fn identify(vendor: u16, device: u16) -> Option<Self> {
+        match (vendor, device) {
+            (PCI_VENDOR_INTEL, PCI_DEVICE_X550EM_X_SFP) => Some(Self::X552),
+            (PCI_VENDOR_INTEL, PCI_DEVICE_82599_SFP) => Some(Self::I82599),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::X552 => "X552",
+            Self::I82599 => "82599ES",
+        }
+    }
+}
 
 pub const CTRL: usize = 0x00000;
 pub const STATUS: usize = 0x00008;
 pub const CTRL_EXT: usize = 0x00018;
+pub const ESDP: usize = 0x00020;
+pub const AUTOC: usize = 0x042A0;
+pub const AUTOC2: usize = 0x042A8;
+pub const ANLP1: usize = 0x042B0;
+pub const MANC: usize = 0x05820;
+pub const FWSM: usize = 0x10148;
+pub const FACTPS: usize = 0x10150;
+pub const ESDP_TX_DISABLE: u32 = 1 << 3;
+pub const AUTOC_RESTART: u32 = 1 << 12;
+pub const AUTOC_LMS: u32 = 7 << 13;
+pub const AUTOC_SERIAL: u32 = 3 << 13;
+pub const AUTOC2_10G_MODE: u32 = 3 << 16;
+pub const AUTOC2_SFI: u32 = 2 << 16;
+pub const AUTOC2_DISABLED: u32 = 7 << 28;
+pub const ANLP1_STATE: u32 = 15 << 16;
+pub const MANC_RCV_TCO_EN: u32 = 1 << 17;
+pub const FWSM_MODE_MASK: u32 = 0xe;
+pub const FWSM_PASSTHROUGH: u32 = 4;
+pub const FACTPS_MNGCG: u32 = 1 << 29;
 pub const EICR: usize = 0x00800;
 pub const EICS: usize = 0x00808;
 pub const EIAC: usize = 0x00810;

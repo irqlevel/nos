@@ -9,7 +9,8 @@ mod rss;
 fn four_lanes_share_the_indirection_table_evenly() {
     assert_eq!(rss::QUEUES, 4);
     assert_eq!(rss::OTHER_VECTOR, 4);
-    assert_eq!(rss::RETA_WORDS * 4, 512);
+    assert_eq!(rss::reta_registers(regs::Mac::X552) * 4, 512);
+    assert_eq!(rss::reta_registers(regs::Mac::I82599) * 4, 128);
     for index in 0..16 {
         assert_eq!(rss::reta_word(index), (index % 4) as u32 * 0x0101_0101);
     }
@@ -32,4 +33,22 @@ fn toeplitz_key_is_the_standard_forty_bytes() {
     assert_eq!(rss::KEY.len(), 10);
     assert_eq!(rss::KEY[0], 0xda56_5a6d);
     assert_eq!(rss::KEY[9], 0xfa01_acbe);
+}
+
+#[test]
+fn legacy_table_stops_before_the_key_and_never_uses_ereta() {
+    use regs::Mac::*;
+    for mac in [I82599, X552] {
+        let mut lanes = [0; 4];
+        for i in 0..rss::reta_registers(mac) {
+            let at = rss::reta_offset(mac, i).unwrap();
+            assert_eq!(at, if i < 32 { 0x5c00 + 4*i } else { 0xee80 + 4*(i - 32) });
+            for q in rss::reta_word(i).to_le_bytes() { lanes[q as usize] += 1; }
+        }
+        assert_eq!(lanes, [rss::reta_registers(mac); 4]);
+        assert_eq!(rss::reta_offset(mac, rss::reta_registers(mac)), None);
+        assert_eq!(rss::reta_offset(mac, usize::MAX), None);
+    }
+    assert_eq!(rss::reta_offset(I82599, 32), None);
+    assert_eq!(rss::reta_offset(X552, 32), Some(0xee80));
 }

@@ -384,6 +384,22 @@ def network_here(tmp):
     print("--- two links in --network-here", flush=True)
     where = os.path.join(tmp, "network-here")
     os.makedirs(where)
+    # Each driver scans in PCI order, but igb registers before ixgbe.
+    # Keep a mixed X520/X552 host in the same order as the kernel.
+    scan = shell_functions(os.path.join(ROOT, "scripts", "nos-install"), ("nos_nics",))
+    if not check("nos-install has nos_nics", scan is not None):
+        return
+    for slot, product in [("02:00.0", "1521"), ("02:00.1", "1521"), ("01:00.0", "10fb"),
+                          ("01:00.1", "10fb"), ("03:00.0", "15ac"), ("04:00.0", "10ed")]:
+        directory = os.path.join(where, "pci", "0000:" + slot)
+        os.makedirs(directory)
+        for name, value in [("vendor", "8086"), ("device", product)]:
+            with open(os.path.join(directory, name), "w") as entry:
+                entry.write("0x%s\n" % value)
+    slots = subprocess.check_output(["bash", "-c", scan.replace("/sys/bus/pci/devices", "pci") + "nos_nics"],
+                                    cwd=where, text=True).splitlines()
+    check("two I350 ports, then the X520 pair and X552, excluding the VF",
+          slots == ["0000:02:00.0", "0000:02:00.1", "0000:01:00.0", "0000:01:00.1", "0000:03:00.0"], slots)
     fns = shell_functions(os.path.join(ROOT, "scripts", "nos-install"), NETWORK_HERE_FUNCTIONS)
     if not check("nos-install has " + ", ".join(NETWORK_HERE_FUNCTIONS), fns is not None):
         return

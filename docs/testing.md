@@ -357,7 +357,7 @@ how it works and what it found.
 | the editor: `src/crates/common/text/edit`, `modules/tools/edit`; the terminal a session lends the command it runs -- the pty-req's and window-changes' size in `ssh`, `Output::terminal`, `kernel_printer_terminal` | `edit-test.py` (host, in CI): the crate run as the module runs it, on a terminal of the test's own that does what xterm does -- key sessions held to what they leave in the file, at the cursor and on the screen; files read and saved back byte for byte; random sessions after every key of which the editor keeps its promises and the terminal has had nothing it would wrap, scroll or not know, the screen drawn a row at a time what a full redraw draws, and undoing everything the file as it was read. Then `sshd-test.py` (arm64), whose editor phase types at `edit` through `ssh -t` on a pty of its own: drawn at the pty's size, saved, a file changed meanwhile asked about, a resize drawn again whole, `<file>.save` when the connection goes; and `net-fuzz.py`, whose `term` command is told the size its client gave and changed |
 | the receive path, the frame pool, `modules/net/netload`, a module's UDP listener in `kcore::net`, the tick's receive poll (`rxpoll`) | `netload-test.py` (arm64; about seven minutes, by design), and `--arch x86_64`, its short form, after touching the module ABI |
 | `drivers/net/igb`, the driver seam in `layers/net/src/device.rs` | `tcp-test.py --nic igb` and `netload-test.py --nic igb`: QEMU's 82576 (QEMU 8.0 or later, by hand); the I350's path -- its bring-up, its link not waited for, its negotiation said by `handle_link_event` when the link comes -- nothing emulates: the Supermicro X11SSD-F's two ports or Newton's |
-| `drivers/net/ixgbe` (Intel X552), the multi-TX API in `layers/net/src/device.rs` | `ixgbe-test.py` (host, in CI: the X552 register map and control bits, the four-lane RSS indirection table, hash fields and MSI-X mapping); `net-fuzz.py --target multi_tx` (independent TX lanes, flow ordering and single-TX compatibility); then the X552 server (`15ac`), both SFP+ ports, static IPv4, ARP, SSH, `net lanes` and TCP/UDP throughput, reboot and link-loss recovery -- nothing emulates |
+| `drivers/net/ixgbe` (Intel X552 and 82599ES), the multi-TX API in `layers/net/src/device.rs` | `ixgbe-test.py` (host, in CI: the ixgbe register map and control bits, the four-lane RSS indirection table, hash fields and MSI-X mapping); `net-fuzz.py --target multi_tx` (independent TX lanes, flow ordering and single-TX compatibility); then the X552 server (`15ac`), both SFP+ ports, static IPv4, ARP, SSH, `net lanes` and TCP/UDP throughput, reboot and link-loss recovery -- nothing emulates |
 | `drivers/net/e1000e` (8254x) | `tcp-test.py` and `netload-test.py --arch x86_64` with each of `--nic e1000`, `--nic e1000-82544gc` and `--nic e1000-82545em` |
 | `drivers/net/e1000e` (the 82574L), the net layer's `free_eth_name` | `sshd-test.py --arch x86_64 --nic e1000e` (a login and SFTP both ways over the card), `tcp-test.py --nic e1000e` and `netload-test.py --nic e1000e`: QEMU's 82574L model, by hand; two of them as a server board has them (`-machine q35`, each behind a `pcie-root-port`, the second's link off) for the names, by hand -- see [The hardware NIC drivers](#the-hardware-nic-drivers) |
 | `drivers/usb/` | `usb-test.py` (x86-64): types at the kernel through QEMU's monitor |
@@ -1420,14 +1420,16 @@ which makes the host's key, and everything else is the registry's
 - nothing panicked.
 
 
-### `ixgbe-test.py` -- Intel X552's register map
+### `ixgbe-test.py` -- Intel X552 and 82599ES
 
 Compiles the driver's register declarations and RSS configuration as they are
 and checks the X552 queue, interrupt, filter, link and reset addresses and
 bits, the four-lane indirection table, hash fields and MSI-X mapping against
-Intel's published layout. The X552 has no emulator: the RX/TX path, both ports,
-static IPv4, ARP, SSH, `net lanes`, TCP/UDP throughput, reboot and link-loss
-recovery are the manual hardware checklist on the `15ac` server.
+Intel's published layout. On the 82599ES it checks that writes stop
+at RETA31, SFI restarts with a bounded wait, and a live or firmware-owned
+link is left alone. Check both ports, static IPv4, ARP, SSH, `net lanes`,
+TCP/UDP throughput, reboot and link-loss recovery on real hardware for
+both `15ac` and `10fb` devices.
 
 ### `mlx5-test.py` -- ConnectX-6 Lx command and queue formats
 

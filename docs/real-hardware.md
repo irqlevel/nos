@@ -627,6 +627,26 @@ are `0x81818080` and `0x83838282`, held to those values by the host test.
 Writing one register per queue instead had left RX3 without a valid vector:
 its descriptors filled, but no interrupt came.
 
+## Supermicro X9DRW with Intel X520-2
+
+The X9DRW has two Intel I350 functions and two 82599ES SFP+ functions
+(`8086:10fb`), with direct-attach copper on the X520. A BIOS GRUB
+trial boot kept both I350 functions and the storage controllers away
+from the host drivers with `guestpci=`. That made the first X520 port
+eth0. Static IPv4 with a /31 gateway answered external ICMP, including
+six out of six unfragmented 1280-byte IP packets, the limit of the
+test route. Ubuntu came back after the `deadman` deadline and reset.
+This trial did not cover SSH in nos, the second port, throughput or
+an installed RAID root. With all NICs visible, `nos-install network
+--toml` places the default route on eth2 after the two I350s.
+
+For a trial with `disklog=on`, leave the SATA controller visible and
+prepare a dedicated log partition. A timer expiry deliberately produces
+a panic. Check the saved message for `past its deadline` after reboot.
+On AHCI, the last write can use an idle port with interrupts off. If
+the port is busy, the kernel abandons the final write to avoid blocking
+the reset or overwriting an in-flight command.
+
 ## Yandex Y4N with two EPYC 7713 processors
 
 The two Yandex Y4N servers have the same configuration. The figures

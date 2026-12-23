@@ -384,7 +384,7 @@ nos_nics() {
             0x8086:0x10c9|0x8086:0x10e8|0x8086:0x150a|\
             0x8086:0x1533|0x8086:0x1536|0x8086:0x1537|0x8086:0x1538|\
             0x8086:0x1539|0x8086:0x157b|0x8086:0x157c|0x8086:0x1521) rank=20 ;;
-            0x8086:0x15ac) rank=30 ;;
+            0x8086:0x15ac|0x8086:0x10fb) rank=30 ;;
             0x15b3:0x101f) rank=35 ;;
             0x8086:0x10d3) rank=40 ;;
             0x1af4:0x1000|0x1af4:0x1041) rank=50 ;;
@@ -413,7 +413,7 @@ check_hardware() {
     # The network is a server's only console
     found=$(nos_nics)
     [ -n "$found" ] ||
-        warn "no network card here that nos has a driver for (RTL8168, RTL8125, Intel 82576/I210/I211/I350, Intel X552, Intel 82574L, ConnectX-6 Lx, virtio-net): booted, nos cannot be reached"
+        warn "no network card here that nos has a driver for (RTL8168, RTL8125, Intel 82576/I210/I211/I350, Intel X552/82599ES, Intel 82574L, ConnectX-6 Lx, virtio-net): booted, nos cannot be reached"
 
     if [ -d /sys/firmware/efi ]; then
         local sb

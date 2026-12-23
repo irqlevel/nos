@@ -1,9 +1,24 @@
-//! X552 RSS configuration: four lanes, a flow kept to one of them.
+//! Four RSS lanes. Only the X552 implements the extended table.
 
 use crate::regs::*;
 
 pub const QUEUES: usize = 4;
-pub const RETA_WORDS: usize = 128;
+pub const fn reta_registers(mac: Mac) -> usize {
+    match mac {
+        Mac::X552 => 128,
+        Mac::I82599 => 32,
+    }
+}
+
+pub fn reta_offset(mac: Mac, index: usize) -> Option<usize> {
+    if index >= reta_registers(mac) {
+        None
+    } else if index < 32 {
+        Some(RETA0 + index * 4)
+    } else {
+        Some(ERETA0 + (index - 32) * 4)
+    }
+}
 pub const OTHER_VECTOR: usize = QUEUES;
 
 pub const KEY: [u32; 10] = [
