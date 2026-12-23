@@ -100,7 +100,7 @@ class Machine:
         self.qemu = None
         self.log = None
 
-    def boot(self, name, iso=None, firmware=None):
+    def boot(self, name, iso=None, firmware=None, disks=None):
         """The disk, with the installer's ISO on a CD in front of it when
         given; UEFI's code and variables, or SeaBIOS."""
         self.log = os.path.join(self.tmp, "serial-%s.log" % name)
@@ -114,10 +114,11 @@ class Machine:
         if iso is not None:
             argv += ["-drive", "file=%s,if=none,id=cd,media=cdrom,readonly=on" % iso,
                      "-device", "ide-cd,drive=cd,bootindex=0"]
-        argv += ["-drive", "file=%s,format=raw,if=none,id=d0" % os.path.join(self.tmp, "disk.raw"),
-                 "-device", "virtio-blk-pci,drive=d0,serial=%s,bootindex=1,disable-legacy=on,disable-modern=off"
-                 % SERIAL,
-                 "-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:22" % self.ssh_port,
+        for i, (path, serial) in enumerate(disks or [(os.path.join(self.tmp, "disk.raw"), SERIAL)]):
+            argv += ["-drive", "file=%s,format=raw,if=none,id=d%d" % (path, i),
+                     "-device", "virtio-blk-pci,drive=d%d,serial=%s,bootindex=%d,disable-legacy=on,disable-modern=off"
+                     % (i, serial, i + 1)]
+        argv += ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:22" % self.ssh_port,
                  "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,disable-modern=off",
                  "-device", "virtio-rng-pci", "-serial", "file:" + self.log]
         if os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.W_OK):
@@ -716,10 +717,95 @@ def run(tmp, image):
     check("the disk is as it was, byte for byte", digest(disk) == before)
 
 
+def raid(tmp, image, level):
+    """Boot the two-disk ISO, then each independent firmware path."""
+    mode = "raid%d" % level
+    key = os.path.join(tmp, "key")
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
+    disks = [(os.path.join(tmp, name + ".raw"), name) for name in (SERIAL, "NOSPEER")]
+    for path, _ in disks:
+        with open(path, "wb") as disk:
+            disk.truncate(1024 * MiB)
+    answers = os.path.join(tmp, "answers")
+    with open(answers, "w") as f:
+        f.write("disk=%s\n%s=/dev/disk/by-id/virtio-NOSPEER\nwipe=yes\nroot_size=300M\n"
+                "key=%s\ncmdline=fstest=on\nafter=poweroff\n" % (BY_ID, mode, open(key + ".pub").read().strip()))
+    iso = os.path.join(tmp, "installer.iso")
+    subprocess.run([os.path.join(ROOT, "scripts", "installer", "build.sh"), "--image", image,
+                    "--answers", answers, "--out", iso], check=True)
+    m = Machine(tmp, key)
+    m.boot("install", iso=iso, disks=disks)
+    try:
+        if not check(mode + " ISO installs both disks", m.wait_log("nos-setup: done: nos is on ", INSTALL_TIMEOUT)
+                     and m.wait_exit(180), m.text()[-3000:]):
+            return
+    finally:
+        m.stop()
+    for path, _ in disks:
+        parts = gpt_partitions(path)
+        if not check("RAID member GPT", parts and len(parts) >= 3 and parts[2]["name"] == "nos-" + mode and
+                     parts[2]["type"] == "A19D880F-05FC-4D3B-A006-743F0F84911E", parts):
+            return
+    firmware = ovmf()
+    if not check("OVMF available", firmware):
+        return
+    before = [digest(p) for p, _ in disks]
+    m.boot("repeat", iso=iso, firmware=firmware, disks=disks[::-1])
+    try:
+        check("unattended re-install refused", m.wait_log("skipping both disks", INSTALL_TIMEOUT), m.text()[-2000:])
+    finally:
+        m.stop()
+    check("both disks unchanged", [digest(p) for p, _ in disks] == before)
+
+    def boot(name, members, fw, expected):
+        m.boot(name, firmware=fw, disks=members)
+        try:
+            if not check(name + " reaches shell", m.wait_log("boot: complete", BOOT_TIMEOUT), m.text()[-2000:]):
+                return
+            if expected == "refused":
+                check(name + " cannot mount a stripe with a missing member",
+                      "root refused" in m.text() and "from md0 (rw)" not in m.text())
+                return
+            if not check(name + " mounts array", "from md0 (rw)" in m.text() and "fstest: passed" in m.text(),
+                         m.text()[-3000:]):
+                return
+            if not check(name + " SSH", m.wait_ssh(180)):
+                return
+            status, text = m.ssh(["raid", "status"])
+            check(name + " member state", status == 0 and expected in text and mode.upper() in text, text)
+            if name != "healthy":
+                marker = "after-loss" if name == "stale-peer" else "both-present"
+                rc, value = m.ssh(["cat", "/raid-test"])
+                check(name + " reads last synced file", rc == 0 and value.strip() == marker, value)
+            if name in ("healthy", "lost-peer"):
+                marker = "after-loss" if name == "lost-peer" else "both-present"
+                check(name + " writes marker", m.ssh(["write", "/raid-test", marker])[0] == 0)
+                check(name + " syncs marker", m.ssh(["sync"])[0] == 0)
+            m.ssh(["poweroff"], timeout=60)
+            check(name + " clean halt", m.wait_exit(120))
+        finally:
+            m.stop()
+
+    boot("healthy", disks[::-1], firmware, "healthy")
+    if level == 1:
+        # Never fork the history of the actual pair. Test removal of
+        # either side on an independent copy of the clean baseline.
+        for i, fw in enumerate((None, firmware)):
+            path = os.path.join(tmp, "solo.raw")
+            shutil.copyfile(disks[i][0], path)
+            boot("solo-%d" % i, [(path, disks[i][1])], fw, "degraded")
+        boot("lost-peer", disks[:1], None, "degraded")
+        boot("stale-peer", disks[::-1], firmware, "degraded")
+    else:
+        boot("striped", disks, None, "healthy")
+        boot("missing", disks[:1], None, "refused")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--image", default=os.path.join(ROOT, "nos-x86_64.squashfs"))
     p.add_argument("--keep", action="store_true", help="keep the scratch directory: the ISO, the disk, the logs")
+    p.add_argument("--raid", type=int, choices=(0, 1), help="exercise a two-disk installation")
     args = p.parse_args()
     if not os.path.exists(args.image):
         sys.exit("no %s: make image, or scripts/build-image.sh" % args.image)
@@ -730,7 +816,10 @@ def main():
     tmp = tempfile.mkdtemp(prefix="installer-test.")
     print("installer-test: %s, scratch in %s" % (args.image, tmp), flush=True)
     try:
-        run(tmp, os.path.abspath(args.image))
+        if args.raid is None:
+            run(tmp, os.path.abspath(args.image))
+        else:
+            raid(tmp, os.path.abspath(args.image), args.raid)
     finally:
         if args.keep or failures:
             print("installer-test: kept %s" % tmp, flush=True)

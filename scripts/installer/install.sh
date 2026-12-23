@@ -61,6 +61,7 @@ nos_lacks() {
     nos_tools="lsblk:util-linux blkid:util-linux e2fsck:e2fsprogs debugfs:e2fsprogs grub-editenv:grub2-common ip:iproute2 unsquashfs:squashfs-tools"
     if [ "$1" != other ]; then
         nos_tools="$nos_tools sfdisk:fdisk mkfs.ext4:e2fsprogs mkfs.vfat:dosfstools grub-install:grub2-common udevadm:udev"
+        if [ "$1" = dialog ] || [ "${nos_raid:-0}" = 1 ]; then nos_tools="$nos_tools mdadm:mdadm"; fi
         [ -d /usr/lib/grub/i386-pc ] || nos_p="$nos_p grub-pc-bin"
         [ -d /usr/lib/grub/x86_64-efi ] || nos_p="$nos_p grub-efi-amd64-bin"
     fi
@@ -151,7 +152,9 @@ nos_main() {
     # gives this script itself
     nos_dialog=0
     nos_panel=0
+    nos_raid=0
     for nos_arg in "$@"; do
+        case "$nos_arg" in --raid0|--raid1) nos_raid=1 ;; esac
         [ "$nos_arg" != --panel ] || nos_panel=1
     done
     if [ $# = 0 ]; then
@@ -163,6 +166,7 @@ nos_main() {
         nos_packages dialog "$nos_panel"
     else
         case "$1" in
+            replace) nos_raid=1; nos_packages disk "$nos_panel" ;;
             disk) nos_packages disk "$nos_panel" ;;
             update|boot|status|rollback) nos_packages other "$nos_panel" ;;
         esac

@@ -11,6 +11,7 @@
 #                                                --toml prints every interface's
 #                                                settings, not just the default's
 #   nos-install update [<partition>] [options]   a new image over the one there
+#   nos-install replace /dev/mdN --new-disk DISK [--wipe] [--dry-run]
 #   nos-install rollback [<partition>]           back to the image before it
 #   nos-install boot [<partition>] [--reboot]    boot nos once, the next time
 #   nos-install boot --default                   a disk of nos's own the
@@ -23,6 +24,8 @@
 #                         the whole disk). The rest of the disk is left as a
 #                         partition with nothing on it, nos-data: for the
 #                         VMs' disks and NBS
+#   --raid1 DISK          mirror the root onto a second whole disk
+#   --raid0 DISK          stripe the root, losing either disk loses the root
 #   --wipe                erase what the disk holds -- a partition table, a
 #                         filesystem, any data: refused without it
 #   --dry-run             check everything, say what would be written, and
@@ -224,6 +227,7 @@ cleanup() {
             warn "could not unmount ${MOUNT_DIRS[i]}"
         fi
     done
+    if [ -n "${RAID_OWN:-}" ]; then mdadm --stop "$RAID_OWN" || warn "stop $RAID_OWN manually"; fi
     for i in ${TEMP_DIRS[@]+"${TEMP_DIRS[@]}"}; do
         rm -rf "$i"
     done
@@ -480,6 +484,7 @@ mount_partition() {
         MOUNTED_HERE=0
     else
         MNT=$(mktemp -d /tmp/nos-part.XXXXXX)
+        if [ "$how" = ro ] && [ -n "$RAID_LEVEL" ]; then how=ro,noload; fi
         if ! mount -o "$how" "$dev" "$MNT"; then
             rmdir "$MNT"
             die "cannot mount $dev"
@@ -1728,6 +1733,7 @@ plan_line() {
 }
 plan_disk() {
     local dev=$1 root=$2 ss per total used rest
+    DISK_PARTS=3
     ss=$(blockdev --getss "$dev")
     # A 4Kn disk is untried: BIOS's GRUB on it, and nos's drivers
     [ "$ss" = 512 ] ||
@@ -1740,7 +1746,7 @@ plan_disk() {
         [ "$rest" -ge "$ROOT_MIN_MIB" ] ||
             die "$dev is $total MiB: no room for a root of $ROOT_MIN_MIB MiB beside GRUB's $used"
     else
-        [ "$root" -ge "$ROOT_MIN_MIB" ] || die "--root-size: $root MiB is less than the $ROOT_MIN_MIB MiB nos's root takes"
+        [ -n "$RAID_LEVEL" ] || [ "$root" -ge "$ROOT_MIN_MIB" ] || die "--root-size: $root MiB is less than the $ROOT_MIN_MIB MiB nos's root takes"
         rest=$((total - used - root - 1))
         [ "$rest" -ge 0 ] ||
             die "$dev is $total MiB: no room for a root of $root MiB beside GRUB's $used (--root-size)"
@@ -1756,10 +1762,16 @@ size=$((ESP_MIB * per)), type=$GPT_ESP, name=\"EFI System\""
 type=$GPT_LINUX, name=\"$LABEL\""
         plan_line "$rest" "$LABEL" "nos's root, ext4: the image"
     else
-        DISK_TABLE="$DISK_TABLE
+        if [ -n "$RAID_LEVEL" ]; then
+            DISK_TABLE="$DISK_TABLE
+size=$((root * per)), type=$RAID_TYPE, name=\"nos-raid$RAID_LEVEL\""
+            plan_line "$root" "RAID$RAID_LEVEL" "Linux MD member"
+        else
+            DISK_TABLE="$DISK_TABLE
 size=$((root * per)), type=$GPT_LINUX, name=\"$LABEL\""
-        plan_line "$root" "$LABEL" "nos's root, ext4: the image"
-        if [ "$rest" -ge "$DATA_MIN_MIB" ]; then
+            plan_line "$root" "$LABEL" "nos's root, ext4: the image"
+        fi
+        if [ "$rest" -ge "$DATA_MIN_MIB" ] && [ "$RAID_ALL" = 0 ]; then
             DISK_TABLE="$DISK_TABLE
 type=$GPT_LINUX, name=\"$DATA_NAME\""
             DISK_PARTS=4
@@ -2091,6 +2103,332 @@ firmware_boot() {
     vm_note
 }
 
+# Linux owns MD only during installation and maintenance. Never assemble
+# arbitrary arrays, and only stop an array this invocation created.
+RAID_LEVEL=
+RAID_PEER=
+REPLACEMENT=
+RAID_OWN=
+RAID_UUID=
+RAID_DISKS=()
+RAID_ESPS=()
+RAID_MEMBERS=()
+RAID_TYPE=A19D880F-05FC-4D3B-A006-743F0F84911E
+RAID_RESERVE=1   # --data-offset, MiB. Both members have the same size.
+RAID_ALL=0
+RAID_ARGS_MAX=112
+
+raid_wait() {
+    local sys=/sys/class/block/$(basename "$(readlink -f "$PART")")/md
+    if [ "$RAID_LEVEL" = 1 ]; then
+        say "waiting for RAID1 synchronization"
+        mdadm --wait "$PART" || [ "$(cat "$sys/sync_action")" = idle ] || die "MD sync failed"
+        [ "$(cat "$sys/degraded")" = 0 ] && [ "$(cat "$sys/sync_action")" = idle ] ||
+            die "mirror degraded or incomplete"
+    fi
+}
+
+raid_id() {
+    local id
+    id=$(mdadm --detail --export "$PART" | sed -n 's/^MD_UUID=//p' | tr -d :)
+    [[ "$id" =~ ^[0-9a-f]{32}$ ]] || die "$PART has no MD UUID"
+    RAID_UUID=$id
+}
+
+raid_image() {
+    [ "$(version_of "$1" raid_boot)" = 1 ] || die "$1 lacks nos RAID boot support"
+}
+
+raid_check_args() {
+    local params=$1
+    [ "${#params}" -le "$RAID_ARGS_MAX" ] || die "RAID leaves $RAID_ARGS_MAX characters for kernel options"
+    case " $params " in
+        *" root="*|*" raid="*|*" raidgen="*) die "the array supplies root, raid and raidgen" ;;
+    esac
+}
+
+# One independent boot tree on each FAT ESP. The root generation is
+# invalidated before an update and published last, after both boot trees.
+raid_publish() {
+    local install=$1 generation uuid esp fat dir i params
+    params=$(editenv "$MNT/grubenv" list | sed -n 's/^nos_cmdline=//p')
+    raid_check_args "$params"
+    uuid=$(blkid -p -o value -s UUID "$PART")
+    [[ "$uuid" =~ ^[0-9a-f-]{36}$ ]] || die "missing ext4 UUID"
+    generation=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+    [[ "$generation" =~ ^[0-9a-f]{16}$ ]] || die "no boot generation"
+    for i in 0 1; do
+        esp=${RAID_ESPS[i]}
+        fat=$(blkid -p -o value -s UUID "$esp")
+        [[ "$fat" =~ ^[0-9a-fA-F]{4}-[0-9a-fA-F]{4}$ ]] || die "$esp has no FAT UUID"
+        dir=$(mktemp -d /tmp/nos-boot.XXXXXX)
+        mount -t vfat -o nosuid,nodev,noexec "$esp" "$dir" || { rmdir "$dir"; die "cannot mount $esp"; }
+        MOUNT_DIRS+=("$dir")
+        mkdir -p "$dir/boot/grub"
+        if [ "$install" = install ] || { [ "$install" = replace ] && [ "$i" = 1 ]; }; then
+            disk_partitions "${RAID_DISKS[i]}" 3
+            install_grub "${RAID_DISKS[i]}" "$dir" "$esp"
+        fi
+        cp "$MNT/boot/kernel64.elf" "$dir/boot/kernel.new"
+        cp "$MNT/grubenv" "$dir/boot/grubenv.new"
+        if [ -f "$MNT/boot/ucode" ]; then
+            cp "$MNT/boot/ucode" "$dir/boot/ucode.new"
+            mv -f "$dir/boot/ucode.new" "$dir/boot/ucode"
+        else
+            rm -f "$dir/boot/ucode"
+        fi
+        mv -f "$dir/boot/kernel.new" "$dir/boot/kernel64.elf"
+        mv -f "$dir/boot/grubenv.new" "$dir/boot/grubenv"
+        cat > "$dir/boot/grub/grub.cfg.new" <<EOF
+# nos RAID$RAID_LEVEL $RAID_UUID $generation
+insmod part_gpt
+insmod fat
+search --no-floppy --fs-uuid --set=root $fat
+set default=0
+set timeout=3
+load_env -f /boot/grubenv nos_cmdline
+menuentry "nos RAID$RAID_LEVEL" {
+    insmod multiboot2
+    insmod all_video
+    multiboot2 /boot/kernel64.elf raid=$RAID_LEVEL,$RAID_UUID raidgen=$generation root=UUID=$uuid dhcp=auto dns=on panic=10 \${nos_cmdline}
+    if [ -f /boot/ucode ]; then
+        module2 /boot/ucode ucode
+    fi
+    boot
+}
+EOF
+        mv -f "$dir/boot/grub/grub.cfg.new" "$dir/boot/grub/grub.cfg"
+        sync -f "$dir"
+        cmp "$MNT/boot/kernel64.elf" "$dir/boot/kernel64.elf"
+        cmp "$MNT/grubenv" "$dir/boot/grubenv"
+        umount "$dir" || die "cannot unmount $esp"
+        rmdir "$dir"
+        fsck_esp "$esp"
+    done
+    sync -f "$MNT"
+    printf %s "$generation" > "$MNT/boot/raid-generation.new"
+    mv -T "$MNT/boot/raid-generation.new" "$MNT/boot/raid-generation"
+    sync -f "$MNT"
+}
+
+raid_firmware() {
+    local i
+    for i in 1 0; do
+        firmware_boot "${RAID_DISKS[i]}" "${RAID_ESPS[i]}" default ||
+            warn "set the boot order for ${RAID_DISKS[i]} in firmware"
+    done
+}
+
+# Plan both disks first. A fixed --root-size is the usable size of
+# the array, so each stripe member takes half and each mirror the whole.
+raid_install() {
+    local root=$1 disk dev i free member size min=0 held real ids
+    local -a tables parts nodes options
+    need mdadm cmp modprobe stat
+    raid_image "$IMG/VERSION"
+    raid_check_args "$CMDLINE"
+    modprobe "raid$RAID_LEVEL" || die "this Linux lacks raid$RAID_LEVEL"
+    [ -r /proc/mdstat ] || die "no Linux MD driver"
+    local md
+    PART=
+    for ((md=127; md>=0; md--)); do
+        if [ ! -e "/sys/class/block/md$md" ] && [ ! -e "/dev/md$md" ]; then
+            PART=/dev/md$md
+            break
+        fi
+    done
+    [ -n "$PART" ] || die "no free MD device"
+    [ "$GRUB_BIOS$GRUB_EFI" = 11 ] || die "RAID needs GRUB for BIOS and UEFI"
+    [ "$root" = all ] || [ "$root" -ge "$ROOT_MIN_MIB" ] || die "root is too small"
+    for dev in "$DISK" "$RAID_PEER"; do
+        check_disk "$dev"
+        check_hardware "$dev" disk
+        real=$(readlink -f "$dev")
+        RAID_DISKS+=("$real")
+        nodes+=("$(stat -Lc '%t:%T' "$real")")
+        free=$(($(blockdev --getsize64 "$real") / MIB - BIOS_BOOT_MIB - ESP_MIB - 2 - RAID_RESERVE))
+        [ "$free" -gt 0 ] || die "no room on $real"
+        if [ "$min" = 0 ] || [ "$free" -lt "$min" ]; then min=$free; fi
+    done
+    [ "${nodes[0]}" != "${nodes[1]}" ] || die "RAID requires two distinct physical disks"
+    if [ "$root" = all ]; then
+        RAID_ALL=1
+        size=$min
+    elif [ "$RAID_LEVEL" = 1 ]; then
+        size=$root
+    else
+        size=$(((root + 1) / 2))
+    fi
+    member=$((size + RAID_RESERVE))
+    if [ "$RAID_LEVEL" = 1 ]; then
+        [ "$size" -ge "$ROOT_MIN_MIB" ] || die "no room for RAID1"
+        options=(--bitmap=none)
+        say "RAID1: $(mib_human "$size") mirrored root, a clean survivor can boot alone"
+    else
+        [ "$((2 * size))" -ge "$ROOT_MIN_MIB" ] || die "no room for RAID0"
+        options=(--chunk=64)
+        warn "RAID0: $(mib_human "$((2 * size))") striped root, either disk failing loses the entire array"
+    fi
+    for disk in "${RAID_DISKS[@]}"; do
+        plan_disk "$disk" "$member"
+        tables+=("$DISK_TABLE")
+        parts+=("$DISK_PARTS")
+        held=$(disk_holds "$disk")
+        [ -z "$held" ] || [ "$WIPE" = 1 ] || die "$disk holds $held, --wipe is required"
+        ids=$(disk_model_serial "$disk")
+        say "$disk ($ids): erase ${held:-blank disk}, GPT and local boot files"
+        printf '%s' "$DISK_PLAN"
+    done
+    say "nos-data partitions are independent. Both boot entries follow PXE unless --keep-boot-order"
+    [ "$DRY_RUN" = 0 ] || return 0
+    for i in 0 1; do
+        disk=${RAID_DISKS[i]}
+        check_disk "$disk"
+        [ "$(stat -Lc '%t:%T' "$disk")" = "${nodes[i]}" ] || die "disk changed: $disk"
+    done
+    for i in 0 1; do
+        DISK_TABLE=${tables[i]}
+        DISK_PARTS=${parts[i]}
+        partition_disk "${RAID_DISKS[i]}"
+        RAID_ESPS+=("${PART_DEV[2]}")
+        RAID_MEMBERS+=("${PART_DEV[3]}")
+        [ -z "${PART_DEV[4]:-}" ] || blank_partition "${PART_DEV[4]}"
+        "$MKFS_FAT" -F 32 -n "$ESP_LABEL" "${PART_DEV[2]}" >/dev/null
+    done
+    mdadm --create "$PART" --run --level="$RAID_LEVEL" --raid-devices=2 --metadata=1.2 \
+        --data-offset="${RAID_RESERVE}M" "${options[@]}" "${RAID_MEMBERS[@]}" || die "MD creation failed"
+    RAID_OWN=$PART
+    raid_wait
+    raid_id
+    [ "$(blockdev --getsize64 "$PART")" = "$((size * MIB * (2 - RAID_LEVEL)))" ] ||
+        die "unexpected MD capacity"
+    mkfs.ext4 -F -q -L "$LABEL" -b 4096 -m 0 -O "$EXT4_FEATURES" \
+        -E lazy_itable_init=0,lazy_journal_init=0,nodiscard "$PART"
+    check_fs "$PART" ext4
+    SET_CMDLINE=1
+    mount_partition "$PART"
+    put_system "$MNT"
+    printf '%s\n# RAID%s %s\n' "$STANDALONE_MARK" "$RAID_LEVEL" "$RAID_UUID" > "$MNT/boot/grub/grub.cfg"
+    raid_publish install
+    unmount_partition "$PART"
+    fsck_partition "$PART" "after RAID install"
+    raid_wait
+    mdadm --stop "$PART" || die "could not stop $PART cleanly"
+    RAID_OWN=
+    [ "$KEEP_BOOT_ORDER" = 1 ] || raid_firmware
+    say "installed nos on RAID$RAID_LEVEL $RAID_UUID, root on ${RAID_MEMBERS[*]}"
+    [ "$REBOOT" = 0 ] || reboot_now
+}
+
+# Maintenance takes an explicitly assembled Linux array. Check the
+# installation marker and derive both ESPs from sysfs, never from MD names
+# or shell commands supplied by the root filesystem.
+raid_existing() {
+    local node sys level marker slave member disk esp info
+    node=$(basename "$(readlink -f "$PART")")
+    sys=/sys/class/block/$node
+    if [ ! -d "$sys/md" ]; then
+        [ "$(blkid -p -s TYPE -o value "$PART" 2>/dev/null || true)" != linux_raid_member ] ||
+            die "$PART is a RAID member. Assemble the array and name its MD device."
+        return 0
+    fi
+    [ "$COMMAND" != install ] || die "use disk --raid1 or --raid0 to create a nos array"
+    need mdadm debugfs cmp
+    level=$(cat "$sys/md/level")
+    case "$level" in raid1|raid0) RAID_LEVEL=${level#raid} ;; *) die "unsupported MD level $level" ;; esac
+    [ "$(cat "$sys/md/metadata_version")" = 1.2 ] && [ "$(cat "$sys/md/raid_disks")" = 2 ] ||
+        die "expected a two-member MD 1.2 array"
+    raid_id
+    marker=$(debugfs -R 'cat /boot/grub/grub.cfg' "$PART" 2>/dev/null)
+    [ "$marker" = "$(printf '%s\n# RAID%s %s' "$STANDALONE_MARK" "$RAID_LEVEL" "$RAID_UUID")" ] ||
+        die "$PART is not a nos RAID installation"
+    for slave in "$sys"/slaves/*; do
+        [ -f "$slave/partition" ] && [ "$(cat "$slave/partition")" = 3 ] || die "unexpected member $slave"
+        member=/dev/${slave##*/}
+        disk=/dev/$(lsblk -dnro PKNAME "$member")
+        [ -b "$disk" ] || die "missing parent of $member"
+        disk_partitions "$disk" 3
+        esp=${PART_DEV[2]}
+        [ "$member" = "${PART_DEV[3]}" ] &&
+            [ "$(blkid -p -o value -s PART_ENTRY_NAME "$member")" = "nos-$level" ] &&
+            [ "$(blkid -p -o value -s LABEL "$esp")" = "$ESP_LABEL" ] &&
+            [ "$(disk_esp "$disk")" = "$esp" ] || die "$disk lacks the nos RAID layout"
+        if [ "$COMMAND" != status ]; then
+            [ -z "$(findmnt -rn --source "$esp" || true)" ] || die "$esp is in use"
+            info=$(mdadm --examine "$member")
+            grep -Eq 'Feature Map *: 0x(0|1000)$' <<<"$info" || die "unsupported MD features on $member"
+        fi
+        RAID_DISKS+=("$disk")
+        RAID_ESPS+=("$esp")
+        RAID_MEMBERS+=("$member")
+    done
+    say "$PART RAID$RAID_LEVEL $RAID_UUID, members ${RAID_MEMBERS[*]}"
+    if [ "$COMMAND" = status ]; then
+        mdadm --detail "$PART"
+        return
+    fi
+    [ -z "$(findmnt -rn --source "$PART" || true)" ] || die "$PART must be unmounted"
+    if [ "$COMMAND" = replace ]; then
+        [ "$level" = raid1 ] && [ "${#RAID_MEMBERS[@]}" = 1 ] && [ "$(cat "$sys/md/degraded")" = 1 ] ||
+            die "replace requires a degraded RAID1 assembled with only its authoritative member"
+        return
+    fi
+    [ "${#RAID_DISKS[@]}" = 2 ] && [ "${RAID_DISKS[0]}" != "${RAID_DISKS[1]}" ] ||
+        die "need both RAID disks for maintenance"
+    raid_wait
+}
+
+raid_invalidate() {
+    [ -n "$RAID_LEVEL" ] || return 0
+    local params
+    params=$(editenv "$MNT/grubenv" list | sed -n 's/^nos_cmdline=//p')
+    if [ "$SET_CMDLINE" = 1 ]; then params=$CMDLINE; fi
+    raid_check_args "$params"
+    rm -f "$MNT/boot/raid-generation"
+    sync -f "$MNT"
+}
+
+cmd_replace() {
+    local target size held
+    need mdadm sfdisk blockdev partx blkid findmnt mount umount e2fsck
+    need_grub_install
+    need_fat
+    need_editenv
+    grub_targets
+    [ "$GRUB_BIOS$GRUB_EFI" = 11 ] || die "replacement needs both GRUB targets"
+    [ -n "$PART" ] && [ -n "$REPLACEMENT" ] || die "replace /dev/mdN --new-disk DISK"
+    raid_existing
+    [ "$RAID_LEVEL" = 1 ] || die "not a nos RAID1"
+    target=$(readlink -f "$REPLACEMENT")
+    check_disk "$target"
+    check_hardware "$target" disk
+    [ "$target" != "${RAID_DISKS[0]}" ] || die "refusing to overwrite the surviving disk"
+    held=$(disk_holds "$target")
+    [ -z "$held" ] || [ "$WIPE" = 1 ] || die "$target holds $held, --wipe is required"
+    [ -n "$held" ] || say "$target is blank"
+    size=$(blockdev --getsize64 "${RAID_MEMBERS[0]}")
+    [ $((size % MIB)) = 0 ] || die "unexpected MD partition size"
+    plan_disk "$target" "$((size / MIB))"
+    say "rebuild $RAID_UUID from ${RAID_MEMBERS[0]} onto $target, erasing the entire target including nos-data"
+    printf '%s' "$DISK_PLAN"
+    [ "$DRY_RUN" = 0 ] || return 0
+    check_disk "$target"
+    partition_disk "$target"
+    [ -z "${PART_DEV[4]:-}" ] || blank_partition "${PART_DEV[4]}"
+    "$MKFS_FAT" -F 32 -n "$ESP_LABEL" "${PART_DEV[2]}" >/dev/null
+    RAID_DISKS+=("$target")
+    RAID_ESPS+=("${PART_DEV[2]}")
+    mdadm --manage "$PART" --add "${PART_DEV[3]}"
+    raid_wait
+    fsck_partition "$PART" "after rebuild"
+    mount_partition "$PART"
+    raid_invalidate
+    raid_publish replace
+    unmount_partition "$PART"
+    [ "$KEEP_BOOT_ORDER" = 1 ] || raid_firmware
+    say "RAID1 restored. Stop $PART cleanly before booting nos."
+}
+
 # ---- the commands ------------------------------------------------------
 
 FORMAT=0
@@ -2144,6 +2482,10 @@ parse_options() {
             --reboot) BOOT_ONCE=1; REBOOT=1 ;;
             --root-size) [ $# -ge 2 ] || usage; ROOT_SIZE=$2; shift ;;
             --root-size=*) ROOT_SIZE=${1#*=} ;;
+            --new-disk) [ $# -ge 2 ] && [ -z "$REPLACEMENT" ] || usage; REPLACEMENT=$2; shift ;;
+            --raid0|--raid1)
+                [ -z "$RAID_LEVEL" ] && [ $# -ge 2 ] && [ -n "$2" ] || die "specify one RAID level and peer disk"
+                RAID_LEVEL=${1#--raid}; RAID_PEER=$2; shift ;;
             --wipe) WIPE=1 ;;
             --dry-run) DRY_RUN=1 ;;
             --network-here) NETWORK_HERE=1; SET_NETWORK=1 ;;
@@ -2188,12 +2530,14 @@ cmd_install() {
         [ "$FORMAT" = 0 ] || die "update keeps what is on the partition; --format is install's"
     fi
     resolve_partition
+    raid_existing
     compose_cmdline
     compose_network
     compose_nbs
     open_image
+    if [ -n "$RAID_LEVEL" ]; then raid_image "$IMG/VERSION"; fi
     check_partition "$PART"
-    check_hardware "$PART"
+    [ -n "$RAID_LEVEL" ] || check_hardware "$PART"
     # The root of a disk of nos's own is booted by that disk's GRUB: an
     # update leaves this machine's alone, and an install would put a second
     # GRUB's entry on it
@@ -2225,7 +2569,9 @@ cmd_install() {
 
     mount_partition "$PART"
     before=$(describe "$MNT/VERSION")
+    raid_invalidate
     put_system "$MNT"
+    if [ -n "$RAID_LEVEL" ]; then raid_publish update; fi
     if [ "$BOOT_ONCE" = 1 ] && [ "$standalone" = 0 ]; then
         editenv "$MNT/grubenv" set nos_next=nos
     fi
@@ -2259,6 +2605,7 @@ cmd_rollback() {
     local p m
     need blkid findmnt lsblk mount umount mountpoint e2fsck
     resolve_partition
+    raid_existing
     check_partition "$PART"
     fsck_partition "$PART" "before anything is written"
     mount_partition "$PART"
@@ -2268,6 +2615,8 @@ cmd_rollback() {
     for p in boot/kernel64.elf lib/modules VERSION; do
         [ -e "$m/$p.prev" ] || die "nothing to go back to: no /$p.prev on $PART"
     done
+    if [ -n "$RAID_LEVEL" ]; then raid_image "$m/VERSION.prev"; fi
+    raid_invalidate
     for p in $SYSTEM; do
         rm -rf "$m/$p.back"
         if [ -e "$m/$p" ]; then
@@ -2280,6 +2629,7 @@ cmd_rollback() {
             mv -T "$m/$p.back" "$m/$p.prev"
         fi
     done
+    if [ -n "$RAID_LEVEL" ]; then raid_publish rollback; fi
     say "$PART: $(describe "$m/VERSION"), and $(describe "$m/VERSION.prev") is the one to go back to"
     unmount_partition "$PART"
     fsck_partition "$PART" "after the rollback"
@@ -2289,8 +2639,18 @@ cmd_boot() {
     need blkid findmnt lsblk mount umount mountpoint e2fsck
     need_editenv
     resolve_partition
+    raid_existing
     check_partition "$PART"
     if is_standalone "$PART"; then
+        if [ -n "$RAID_LEVEL" ]; then
+            if [ "$BOOT_DEFAULT" = 1 ]; then
+                raid_firmware
+            else
+                firmware_boot "${RAID_DISKS[0]}" "${RAID_ESPS[0]}" once || die "cannot select boot disk"
+            fi
+            [ "$REBOOT" = 0 ] || reboot_now
+            return
+        fi
         # Its disk's GRUB boots nos every time: what is left is the
         # firmware's choice of the disk
         local disk esp
@@ -2326,6 +2686,7 @@ cmd_status() {
         echo "GRUB entry:  none"
     fi
     resolve_partition
+    raid_existing
     mp=$(findmnt -rno TARGET --source "$PART" 2>/dev/null | head -n 1 || true)
     echo "partition:   $PART${mp:+, mounted at $mp}"
     if is_standalone "$PART"; then
@@ -2422,9 +2783,13 @@ cmd_disk() {
     compose_network
     compose_nbs
     open_image
+    grub_targets
+    if [ -n "$RAID_LEVEL" ]; then
+        raid_install "$root"
+        return
+    fi
     check_disk "$DISK"
     check_hardware "$DISK" disk
-    grub_targets
     plan_disk "$DISK" "$root"
     what=$(disk_holds "$DISK")
     if [ -n "$what" ]; then
@@ -2513,8 +2878,9 @@ case "$COMMAND" in
         cmd_install "$COMMAND" ;;
     disk)
         only_options --image --ssh-key --udpshell --netconsole --cmdline --network-here --ip --gw --dns \
-            --dhcp --panel --no-panel --nbs --nbs-host --no-nbs --root-size --wipe --dry-run --keep-boot-order --reboot
+            --dhcp --panel --no-panel --nbs --nbs-host --no-nbs --root-size --wipe --dry-run --keep-boot-order --reboot --raid1 --raid0
         cmd_disk ;;
+    replace) only_options --new-disk --dry-run --wipe --keep-boot-order; cmd_replace ;;
     disks)
         only_options
         [ -z "$PART" ] || die "disks takes no device: it lists them"

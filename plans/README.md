@@ -68,6 +68,8 @@ Windows Server and desktop Windows, the platform and devices they need.
 [many-cpus.md](many-cpus.md) covers dense numbering and x2APIC on
 256 logical CPUs. [mlx5.md](mlx5.md) records the 25 Gbit/s TCP runs
 on two such hosts and the next steps for tracing late ACKs.
+[raid1.md](raid1.md) covers local RAID1 and RAID0, installing nos onto
+two disks, booting from either mirror and replacing a failed member.
 
 ### Reordering history
 

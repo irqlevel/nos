@@ -70,7 +70,7 @@ add_answer() {
     case "$k" in
         key) KEYS+=("$v") ;;
         key_url) KEY_URLS+=("$v") ;;
-        disk|wipe|root_size|ip|gw|dns|netconsole|cmdline|panel|nbs|nbs_host|after) ANS[$k]=$v ;;
+        disk|raid1|raid0|wipe|root_size|ip|gw|dns|netconsole|cmdline|panel|nbs|nbs_host|after) ANS[$k]=$v ;;
         *) say "answers: there is no answer called $k -- left out" ;;
     esac
 }
@@ -474,6 +474,7 @@ eject_media() {
 # "--dry-run" only says what it would write
 run_install() {
     local args=(disk "$DISK" --root-size "$ROOT_SIZE") line
+    [ -z "${RAID:-}" ] || args+=("--$RAID" "$PEER")
     [ "$WIPE" = 0 ] || args+=(--wipe)
     [ ! -s "$KEYS_FILE" ] || args+=(--ssh-key "$KEYS_FILE")
     args+=(${NOS_NET[@]+"${NOS_NET[@]}"})
@@ -494,6 +495,8 @@ run_install() {
 }
 
 DISK=
+RAID=
+PEER=
 ROOT_SIZE=$ROOT_SIZE_DEFAULT
 WIPE=0
 # nos's network, as nos-install's options: what it writes to /etc/net.toml
@@ -552,6 +555,28 @@ unattended() {
     KMSG_LEVEL=2
     say "installing $(image_version) as the answers say, asking nothing"
     DISK=${ANS[disk]}
+    RAID=; PEER=
+    local key prior=
+    for key in raid1 raid0; do
+        [ -n "${ANS[$key]+given}" ] || continue
+        if [ -n "$RAID" ] || [ -z "${ANS[$key]}" ]; then
+            say "FAILED: specify exactly one RAID peer"
+            return 1
+        fi
+        RAID=$key; PEER=${ANS[$key]}
+    done
+    # Even a partial installation can have written the first GPT.
+    for key in "$DISK" "$PEER"; do
+        [ -b "$key" ] || continue
+        prior=$(lsblk -nr -o PARTLABEL "$key" 2>/dev/null) || {
+            say "FAILED: cannot inspect $key"
+            return 1
+        }
+        if grep -Eq '^nos-raid[01]$' <<<"$prior"; then
+            say "$key has a nos RAID layout already, skipping both disks. Check status in rescue if incomplete."
+            return 0
+        fi
+    done
     if [ -b "$DISK" ] && installed_here "$DISK"; then
         say "$DISK has $(image_version) on it already, as this installer would put it there: not installed again -- take the installer's medium out, and boot the disk"
         return 0
@@ -598,7 +623,7 @@ unattended() {
         say "FAILED: nos-install disk did not finish -- see above; nothing is rebooted"
         return 1
     fi
-    say "done: nos is on $DISK"
+    say "done: nos is on $DISK${PEER:+ and $PEER ($RAID)}"
     if in_vm; then
         say "this installer ran in a virtual machine: if it is a provider's over the server's disks (Selectel's qemu-iso), have the server's firmware boot nos first, in its rescue system: $RESCUE_LINE"
     fi
@@ -680,6 +705,18 @@ ask_disk() {
             continue
         fi
         DISK=$choice
+        RAID=; PEER=
+        if [ "${#items[@]}" -ge 4 ]; then
+            choice=$(dialog_ --menu "Root storage" 14 76 3 single "One disk" raid1 "Mirror, survives one disk failure" raid0 "Stripe, either disk failing loses everything") || return 1
+            if [ "$choice" != single ]; then
+                RAID=$choice
+                PEER=$(dialog_ --menu "Second disk for $RAID alongside $DISK. Both will be erased." 18 76 8 "${items[@]}") || return 1
+                if [ "$PEER" = "$DISK" ] || [ "${DISK_PROBLEM[$PEER]}" != ok ] || [ -n "${DISK_USED[$PEER]}" ]; then
+                    msg "Choose another supported, idle disk."
+                    continue
+                fi
+            fi
+        fi
         return 0
     done
 }
@@ -687,8 +724,8 @@ ask_disk() {
 ask_root_size() {
     local v
     while :; do
-        v=$(dialog_ --inputbox "How big is nos's root to be? (M, G or T)\n\nThe rest of the disk is left as a partition with nothing on it, nos-data: for the VMs' disks and NBS." 14 76 "$ROOT_SIZE") || return 1
-        if [[ "$v" =~ ^[0-9]{1,9}[MmGgTt]$ ]]; then
+        v=$(dialog_ --inputbox "Usable root size (M, G, T or all)\n\nRemaining nos-data partitions are independent and have no RAID protection." 14 76 "$ROOT_SIZE") || return 1
+        if [[ "$v" = all || "$v" =~ ^[0-9]{1,9}[MmGgTt]$ ]]; then
             ROOT_SIZE=$v
             return 0
         fi
@@ -955,6 +992,12 @@ confirm() {
     fi
     whiptail --title "$TITLE" --msgbox "What will be written:\n\n$plan\n\nThe keys let in: $fp" 24 76
     name=${DISK##*/}
+    if [ -n "$PEER" ]; then
+        name="$name ${PEER##*/}"
+        typed=$(dialog_ --inputbox "Erase $DISK and $PEER for $RAID.\nType both names in order: $name" 12 76) || return 1
+        [ "$typed" = "$name" ]
+        return
+    fi
     typed=$(dialog_ --inputbox "Everything on $DISK will be erased.\n${DISK_HOLDS[$DISK]:+It holds: ${DISK_HOLDS[$DISK]}\n}\nType $name to install nos onto it:" 14 76) || return 1
     [ "$typed" = "$name" ]
 }
@@ -992,9 +1035,9 @@ the_end() {
 # What is left to do, once nos is on DISK
 done_text() {
     if [ "$ON_ISO" = 1 ]; then
-        echo "$(image_version) is on $DISK.\n\nTake the installer's ISO out of the virtual media (or the USB stick out), and reboot."
+        echo "$(image_version) is on $DISK${PEER:+ and $PEER ($RAID)}.\n\nTake the installer's ISO out of the virtual media (or the USB stick out), and reboot."
     else
-        echo "$(image_version) is on $DISK.\n\nIn the provider's panel, have the server boot its disks again instead of the rescue system; then reboot it."
+        echo "$(image_version) is on $DISK${PEER:+ and $PEER ($RAID)}.\n\nIn the provider's panel, have the server boot its disks again instead of the rescue system; then reboot it."
     fi
 }
 

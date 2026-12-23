@@ -107,7 +107,10 @@ jobs:
       # installs nothing. The release runs the same before it publishes one.
       - name: Installer ISO test (x86_64, TCG)
         if: matrix.arch == 'x86_64'
-        run: python3 tests/installer-test.py
+        run: |
+          python3 tests/installer-test.py
+          python3 tests/installer-test.py --raid 1
+          python3 tests/installer-test.py --raid 0
 
       # A host's PCI function given to a Linux guest of nos's
       # (docs/testing.md): QEMU's NVMe behind its VT-d, kept from nos's own

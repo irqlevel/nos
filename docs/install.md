@@ -49,12 +49,9 @@ but cannot fix any of them:
   `--ip A.B.C.D/N --gw A.B.C.D --dns A.B.C.D` -- what its Linux has
   statically -- or `--network-here`, which takes this Linux's: written to
   nos's `/etc/net.toml` ([The network](#the-network)).
-- **A plain partition** of at least 64 MiB (256 MiB is comfortable; a guest's
-  disk images need more): not a member of an md RAID, not an LVM volume, not
-  encrypted -- nos reads none of those. A server installed with its disks
-  mirrored end to end has no such partition. Leave space for one when
-  installing it (Hetzner's `installimage` takes a partition list) or make one
-  from free space.
+- For a shared host, a **plain partition** of at least 64 MiB (256 MiB
+  is comfortable). A whole disk install can also use
+  [two dedicated disks for RAID1 or RAID0](#two-disks-for-the-system).
 - **Linux booting with GRUB 2**, BIOS or UEFI, with **Secure Boot off**: nos
   is a Multiboot2 kernel, and a GRUB under Secure Boot's lockdown refuses to
   load one. `nos-install` runs under that Linux, as root, and wants
@@ -444,6 +441,100 @@ rescue system before the reboot:
 curl -fsSL https://nos-os.tech/install.sh | sh -s -- boot --default
 ```
 
+## Two disks for the system
+
+The x86-64 installer can create **one bootable software array** on two
+dedicated disks. Use two independent drives visible to nos, with 512-byte
+logical sectors. Choose the root layout in the ISO or rescue dialog, or
+preview it with the release's `nos-install` as root in rescue Linux.
+
+```sh
+/mnt/nos-install disk /dev/disk/by-id/DISK_A --raid1 /dev/disk/by-id/DISK_B \
+    --root-size 10G --ssh-key /root/.ssh/authorized_keys --dry-run
+```
+
+Replace the two example IDs with the actual disk IDs. Check the names,
+serials, contents and partitions. **Installation repartitions both whole
+disks.** Remove `--dry-run` to install. If either disk has contents the
+installer also requires `--wipe`. It refuses busy targets even with that
+flag. Have a backup and a working rescue console before changing disks.
+
+| Option | Usable space with `--root-size all` | Loss of one disk |
+| --- | --- | --- |
+| `--raid1 DISK_B` | The smaller disk after boot and MD space | A clean active survivor can boot and accept writes |
+| `--raid0 DISK_B` | Twice that space, equal stripes of 64 KiB | The root is lost. Restore a backup on a new array |
+
+A fixed size is the usable size of the ext4 root, rounded up to an even
+MiB for RAID0. With a fixed size, any remaining `nos-data` partitions
+are **independent and unprotected**, including a partition on a disk
+about to be replaced. With `all`, unused space on a larger disk stays
+unallocated. In an [answers file](../scripts/installer/answers.example)
+give `disk=` and one of `raid1=` or `raid0=`, each a disk by ID. A repeat
+unattended boot skips an existing nos RAID layout on either disk, even
+a partial install. Inspect it in rescue before retrying.
+
+Rescue Linux needs mdadm, kernel MD support, GRUB for BIOS and UEFI,
+and the usual disk tools. Each disk has its own BIOS boot partition
+and FAT ESP containing GRUB, the kernel and any microcode. Set BIOS
+boot order to try both. UEFI gets both entries after PXE unless
+`--keep-boot-order` was given. The two local boot trees share one ext4
+root on Linux MD 1.2. The kernel supports the profile created here,
+with no write-intent bitmap, reshape or active bad-block list. Existing
+foreign arrays, hardware RAID and in-place conversion are outside this
+installer path.
+
+### Operation and recovery
+
+In nos, `raid status` shows the level, ID, roles, events and active,
+excluded or missing members. `disks` shows the logical device `md0`.
+RAID1 retries reads on the peer and records a failed member on the
+survivor before acknowledging further writes. This requires the lower
+driver to complete the request or report an error. A hung controller
+can still stall I/O. RAID0 stops on an I/O failure.
+
+Keep an absent disk offline. A clean disk alone cannot tell whether its
+peer was run separately. Never let both halves accept independent writes.
+A stale disk explicitly excluded by a newer clean survivor stays excluded
+until rebuilt. After an unclean shutdown nos compares matching dirty
+mirrors in full before mounting, which can take time on a large root.
+A dirty single member, conflicting histories, mismatched data or an
+incomplete rebuild require rescue. Boot recovery may leave only a local
+ramfs shell. Do not select a source by disk order or force assembly.
+
+For maintenance, shut down nos and use rescue Linux. Inspect both
+members with `mdadm --examine` and check `/proc/mdstat`. Use the MD
+device Linux assembled, or explicitly assemble the verified members of
+one healthy array. Names below are examples. Never mount or run a
+filesystem repair on an individual member.
+
+```sh
+mdadm --assemble /dev/md127 /dev/disk/by-id/DISK_A-part3 /dev/disk/by-id/DISK_B-part3
+/mnt/nos-install status /dev/md127
+```
+
+For a healthy, unmounted array, `update /dev/md127` and
+`rollback /dev/md127` update both boot trees. The kernel checks the
+generation on the root before replaying the journal. If publication
+was interrupted, complete an update from a known good RAID-capable
+image in rescue. The one-shot `nos-next` entry is unavailable on RAID.
+Use `boot /dev/md127 --default` for the firmware order. Stop the array
+cleanly with `mdadm --stop /dev/md127` before rebooting.
+
+For a failed RAID1 disk, first verify the authoritative survivor, take
+the failed disk out of service and assemble only the survivor in Linux.
+With the resulting degraded mirror unmounted, preview replacement.
+
+```sh
+/mnt/nos-install replace /dev/md127 --new-disk /dev/disk/by-id/NEW_DISK --dry-run
+```
+
+Review the source and target. Removing `--dry-run` erases the entire
+replacement disk, also requiring `--wipe` if it holds data. The command
+waits for Linux MD to rebuild, checks ext4 and installs the replacement's
+bootloader. After an interruption check `/proc/mdstat` and let Linux
+finish recovery before updating boot files. Verify both boot paths and
+stop MD cleanly. RAID1 provides no history of deleted or overwritten files.
+
 ## From an ISO
 
 Many providers install a dedicated server from an ISO: mounted through the
@@ -459,7 +550,7 @@ image's `nos-install disk`. It boots by BIOS or UEFI; its menu:
 | ... on ttyS0, ... on ttyS1 | the dialog on a serial port: an IPMI Serial over LAN is often the second |
 | Try nos | the image's own kernel, booted from the ISO with no root: nothing mounted, nothing written, and the screen says which disks and network cards nos finds -- whether this machine is one nos runs on, before anything is erased |
 
-The dialog asks which disk -- every one Linux sees, each said with its
+The dialog asks which disk or pair -- every one Linux sees, each said with its
 model, serial and size, what it holds and whether nos can read it -- how big
 nos's root is to be, the network, the keys sshd is to let in (pasted, or
 fetched by URL or as a GitHub user's `https://github.com/<user>.keys`, their
@@ -684,10 +775,9 @@ it finds one. So does an `/etc/rc` that loads a module from outside
   tree the ones another system made there ([Filesystems](filesystems.md)).
 - A server whose disks or network card nos has no driver for is not one this
   works on: see the first section.
-- A disk of nos's own is one disk: nos reads no md mirror, so its root is
-  not mirrored onto a second. Its sectors are 512 bytes, as BIOS boots them
-  (a 4Kn disk is refused). Under UEFI the firmware's order is set, its
-  network entries first still; under BIOS it is the firmware's setup's.
+- Dedicated disks have 512-byte logical sectors. A two-disk installation
+  uses the [RAID layout](#two-disks-for-the-system). The BIOS boot order
+  is set in firmware.
 - The installer's dialog takes keys, not a password: nos's sshd lets in
   ssh-ed25519 keys alone.
 

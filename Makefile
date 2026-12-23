@@ -697,7 +697,7 @@ $(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc sc
 	        "$$(sha256sum '$(PANEL_BUNDLE)' | cut -d' ' -f1)" > $(IMAGE_STAGE)/lib/panel/bundle; \
 	    chmod 0644 $(IMAGE_STAGE)/lib/panel/bundle; \
 	fi
-	printf 'version=%s\nrevision=%s\narch=%s\nmodule_abi=%s\n' '$(VERSION)' \
+	printf 'version=%s\nrevision=%s\narch=%s\nmodule_abi=%s\nraid_boot=1\n' '$(VERSION)' \
 	    "$$(sed -n 's/^#define KERNEL_GIT_REV "\(.*\)"$$/\1/p' $(OUT)/version_gen.h)" \
 	    '$(ARCH)' '$(MODULE_ABI)' > $(IMAGE_STAGE)/VERSION
 	@grep -q '^revision=.' $(IMAGE_STAGE)/VERSION || { echo "$@: no revision in $(OUT)/version_gen.h"; exit 1; }

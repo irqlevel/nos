@@ -7,6 +7,11 @@
 # does not change from boot to boot as /dev/sda can.
 disk=/dev/disk/by-id/ata-TOSHIBA_MG04ACA400E_69P3KB9HFJKA
 
+# Optional second whole disk. Set one of these. Both disks are erased.
+# RAID1 mirrors the root. RAID0 loses the root on either disk failure.
+#raid1=/dev/disk/by-id/ata-SECOND_DISK
+#raid0=/dev/disk/by-id/ata-SECOND_DISK
+
 # Erase what it holds. Without this, a disk that is not blank is refused.
 wipe=yes
 

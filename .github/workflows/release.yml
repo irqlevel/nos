@@ -67,6 +67,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 ovmf
           python3 tests/installer-test.py --image nos-x86_64.squashfs
+          python3 tests/installer-test.py --image nos-x86_64.squashfs --raid 1
+          python3 tests/installer-test.py --image nos-x86_64.squashfs --raid 0
 
       - name: Stage the release files
         run: |

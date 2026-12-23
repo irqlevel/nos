@@ -33,3 +33,4 @@ linux-lts
 linux-firmware-none
 linux-firmware-rtl_nic
 intel-ucode
+mdadm

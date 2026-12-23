@@ -101,6 +101,11 @@ it took.
 - `its=off` — arm64 only: disable the GICv3 ITS and degrade PCIe MSI gracefully (default `its=on`; virtio-mmio devices don't need it)
 - `hwrng=off` — ignore the CPU's random instruction (RDRAND/RDSEED, RNDR), leaving the entropy pool with virtio-rng and timing jitter. How the fallback path gets exercised on a machine that has one; `entropy` then reports whether anything else reached the pool. See [Randomness](random.md)
 - `rc=off` — do not run `/etc/rc`, the shell commands the shell's task runs once the network is up (the `rc` command edits it). The way past a line in it that keeps the machine from coming up. See [sshd](sshd.md#starting-it-at-boot)
+- `raid=1,<uuid>` or `raid=0,<uuid>` together with `raidgen=<generation>`
+  and `root=UUID=<filesystem-uuid>` select a [two-disk installation](install.md#two-disks-for-the-system).
+  The installer writes the MD UUID as 32 hex digits and the boot
+  generation as 16. A missing or ambiguous array, wrong root or stale
+  generation leaves a ramfs shell without a fallback disk mount.
 - `root=auto` — mount the ext4 (or ext2) filesystem labelled `nos` read-write on `/`; without one, a ramfs on `/`, and the first of the ext family found read-only on `/boot`. Without `root=` the VFS starts empty and filesystems are mounted from the shell
 - `root=<device>` / `root=LABEL=<label>` / `root=UUID=<uuid>` — the root by block device name (`vda1`, `nvme01`), ext4 or ext2 volume label or UUID. A root that is not found falls back to the `auto` layout, so the shell is always there; so does a label or a UUID two devices carry -- `auto`'s `nos` among them -- which names neither, the boot saying which two, since one may be a guest's (`hv devices`). See [Filesystems](filesystems.md)
 - `ro` — mount the root read-only

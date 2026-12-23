@@ -71,6 +71,11 @@ if [ -L "$ROOTFS/lib/modules/$KVER/vmlinuz" ]; then
 fi
 chroot "$ROOTFS" depmod "$KVER"
 
+# Only an explicit install may start MD. Auto-assembly by udev can start
+# recovery on disks the installer was never asked to touch.
+mkdir -p "$ROOTFS/etc/udev/rules.d"
+ln -sf /dev/null "$ROOTFS/etc/udev/rules.d/64-md-raid-assembly.rules"
+
 # The installer's own files
 install -m 0755 /installer/init "$ROOTFS/init"
 install -d "$ROOTFS/usr/lib/nos-installer" "$ROOTFS/etc/nos-installer"
