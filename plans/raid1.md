@@ -318,6 +318,78 @@ A timed-out controller keeps its DMA pages and completion entry pinned.
 The surviving member can retry a read into fresh memory. A late interrupt
 can wake the owner but cannot inject data into a reused slot.
 
+### Pipeline measurements on SATA
+
+The [252 samples](raid1-pipeline.csv) for `a17b43ce` repeat the [1 GiB experiment](#one-gib-on-two-sata-ssds)
+on the same server. Each target ran for three seconds per sample over
+three rounds with the device order rotated. Each single-drive control
+used its own file. The old column uses the prior nos mirror medians from
+`199b774e`. Those runs used different temporary files in an earlier boot.
+The single column averages the new medians for the two individual SSDs.
+All throughput columns in the following tables are in logical IOPS.
+The RAID1 p99 column is the median of the three per-run percentiles.
+These results include submission, completion and polling, with the
+final flush measured independently.
+
+| Random 4 KiB | QD | Old RAID1 | Single | RAID1 | vs single | vs old | RAID1 p99 (µs) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Read | 1 | 9,079 | 9,143 | 9,014 | −1.4% | −0.7% | 124.9 |
+| Write | 1 | 32,988 | 36,879 | 32,417 | −12.1% | −1.7% | 37.8 |
+| Read | 8 | 33,099 | 59,054 | 66,247 | +12.2% | +100.1% | 176.1 |
+| Write | 8 | 57,654 | 81,204 | 76,753 | −5.5% | +33.1% | 143.3 |
+| Read | 16 | 49,732 | 88,242 | 117,203 | +32.8% | +135.7% | 217.0 |
+| Write | 16 | 65,154 | 81,170 | 79,967 | −1.5% | +22.7% | 249.8 |
+| Read | 32 | 69,756 | 88,136 | 175,810 | +99.5% | +152.0% | 286.7 |
+| Write | 32 | 69,900 | 81,178 | 80,139 | −1.3% | +14.6% | 499.7 |
+
+With the fixed poll, QD32 random read throughput nearly doubled versus
+one SSD. QD8 random write overhead fell from 28.8% to 5.5%. The QD1
+write median was 1.7% lower than in the earlier boot and 12.1% below
+the new single-drive baseline. The sequential 32 KiB QD8 tests reached
+799.7 MiB/s on reads and 382.0 MiB/s on writes, a 56.6% gain and a
+0.2% loss versus one SSD, respectively.
+
+The CSV has four policies. Blocking uses one synchronous request at a
+time. Fixed is the original 200 µs poll and is the basis of the table
+above. The pilot used an adaptive poll capped at 32 µs regardless of queue
+depth. It ran interleaved with fixed polling. The final adaptive policy
+ran in a separate series in the same boot after reloading only the
+`blkload` module. It also avoids ringing the doorbell when there is
+nothing new to submit. Its first CPU sample on SSD A for 4 KiB QD1
+writes missed the timed interval. Row 184 retains the I/O data, with
+two samples available for that CPU median.
+
+| Random 4 KiB | QD | Single | RAID1 | vs single | Busy, single → mirror (%) | Mirror CPU µs/I/O, fixed → adaptive |
+|---|---:|---:|---:|---:|---:|---:|
+| Read | 1 | 8,809 | 8,755 | −0.6% | 4.3 → 5.9 | 110.8 → 6.7 |
+| Write | 1 | 32,023 | 30,760 | −3.9% | 15.1 → 23.0 | 30.8 → 7.5 |
+| Read | 8 | 57,510 | 64,570 | +12.3% | 28.7 → 35.4 | 15.1 → 5.5 |
+| Write | 8 | 81,153 | 80,341 | −1.0% | 37.5 → 63.3 | 13.5 → 7.9 |
+| Read | 16 | 88,054 | 114,585 | +30.1% | 41.7 → 55.1 | 8.5 → 4.8 |
+| Write | 16 | 81,182 | 80,918 | −0.3% | 38.2 → 71.2 | 12.7 → 8.8 |
+| Read | 32 | 88,574 | 175,908 | +98.6% | 33.0 → 75.9 | 5.7 → 4.3 |
+| Write | 32 | 81,188 | 80,910 | −0.3% | 29.9 → 74.2 | 12.5 → 9.2 |
+
+Busy time is the non-idle task total in a 900 ms sample. One logical
+CPU is 100%. The last column estimates busy microseconds per logical
+I/O from the median busy percentage and median IOPS. This includes
+time spent actively waiting in `blkload`. Comparing the mirror with its
+single-drive control at the same queue depth measures different achieved
+I/O rates. It does not isolate RAID instructions at a fixed I/O rate.
+
+At QD32 the adaptive policy reduced mirror write busy time from
+100.3% to 74.2% of one logical CPU. The difference from a single SSD
+was 1.39 percentage points of the 32-CPU host, above a one-point goal.
+At QD1 the relative write loss fell to 3.9% partly because a single
+SSD also slowed down. The mirror wrote 30,760 IOPS with adaptive
+polling versus 32,417 with fixed polling. Keep the two policies
+separate when comparing results.
+
+On the test server both arrays completed a full comparison after the
+runs. The [QEMU benchmark](../tests/raid-bench.py) supports
+`--pipeline` for repeating the dispatch and polling comparison on
+disposable images.
+
 ## Remaining work
 
 - Test real controller failures, loss of a cable and power cuts with
