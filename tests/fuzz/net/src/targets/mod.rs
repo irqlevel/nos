@@ -26,6 +26,7 @@ use crate::Target;
 
 pub static ALL: &[Target] = &[
     Target { name: "stack", run: stack::stack, max_len: 4096, gate: 5000 },
+    Target { name: "checksum", run: stack::checksum, max_len: 16, gate: 8 },
     Target { name: "tcp", run: tcp::tcp, max_len: 4096, gate: 2000 },
     Target { name: "tcp_stream", run: streams::stream, max_len: 8, gate: 1 },
     Target { name: "neighbors", run: streams::neighbors, max_len: 8, gate: 1 },
