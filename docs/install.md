@@ -62,6 +62,47 @@ but cannot fix any of them:
   nos's own needs no Linux of the server's: a rescue system's will do, or
   the installer's own, and Secure Boot off all the same.
 
+## Release files
+
+Each tag publishes the x86-64 installer `nos-installer-x86_64.iso`,
+the system image `nos-x86_64.squashfs`, the [two VM disks](run.md#release-disks)
+and `SHA256SUMS`. The ISO contains the same SquashFS at its root.
+Use the installer menu to try nos without installing.
+
+To extract one file in a running nos, give the image a path on a
+mounted filesystem and choose a new output name. Verify the input with
+`sha256` against the release's manifest before loading any code.
+
+```sh
+image ls /install.iso
+image extract /install.iso /nos-x86_64.squashfs /system.sq
+image ls /system.sq /lib/modules
+image extract /system.sq /lib/modules/hello.ko /hello.ko
+image extract /system.sq /boot/kernel64.elf /candidate.elf
+```
+
+| Path in the release SquashFS | Contents |
+| --- | --- |
+| `/boot/kernel64.elf` | x86-64 boot kernel with the bootctl footer |
+| `/lib/modules/` | x86-64 loadable modules |
+| `/release/kernel-x86_64.elf` | x86-64 kernel with debug information |
+| `/release/arm64/kernel-arm64.elf` | ARM64 kernel with debug information |
+| `/release/arm64/boot/nos-arm64.img` | ARM64 Linux-protocol Image |
+| `/release/arm64/lib/modules/` | ARM64 loadable modules |
+| `/release/install.sh` | installer pinned to this release |
+| `/release/panel.tar.gz` | management panel bundle |
+
+`nos-install` leaves `/release` in the image. An existing Linux system
+can use `unsquashfs -cat nos-x86_64.squashfs lib/modules/hello.ko >hello.ko`.
+On older versions of nos, extract on Linux and copy the result via SCP.
+
+The built-in reader supports ISO 9660 with single extents and inline
+Rock Ridge names and SquashFS 4 with gzip and 4–256 KiB blocks.
+Each call lists one directory or extracts one regular file of up to
+512 MiB. Use paths without whitespace. There is no recursive unpack or
+symlink traversal. An I/O error can leave an incomplete output file.
+Remove it before retrying.
+
 ## The image
 
 From a release -- every tag `v*` builds one (`.github/workflows/release.yml`):
@@ -387,9 +428,8 @@ command, as root there:
 curl -fsSL https://nos-os.tech/install.sh | sh
 ```
 
-`https://nos-os.tech/install.sh` runs the newest release's `install.sh`
-(`scripts/installer/install.sh`, its release's tag written in by
-`release.yml`), which fetches that release's system image and its
+`https://nos-os.tech/install.sh` runs `scripts/installer/install.sh` from
+the newest published tag. That script fetches the matching system image and its
 `SHA256SUMS`, checks the one against the other, mounts the image and runs
 the dialog in it -- the ISO's ([From an ISO](#from-an-iso)), on the rescue
 system's own terminal, with two differences:
@@ -756,7 +796,7 @@ own Linux would; and the random pool's first seed is the installer's own
 
 The installer's Linux is GPL software among others: the packages it is made
 of are listed in the ISO's `/etc/nos-installer/packages`, by version -- and
-beside the ISO in the release, as `nos-installer-packages.txt` -- for their
+at the root of the ISO as `nos-installer-packages.txt` -- for their
 sources at Alpine's.
 
 ## Updating, and going back
@@ -791,7 +831,10 @@ replaces the running one, as [Real hardware](real-hardware.md#updating-the-kerne
 describes -- here into `/boot`:
 
 ```sh
-wget https://github.com/irqlevel/nos/releases/download/<tag>/kernel-x86_64.elf /boot/kernel64.elf.next
+wget https://github.com/irqlevel/nos/releases/download/<tag>/nos-x86_64.squashfs /system.sq
+sha256 /system.sq
+# Check the result against SHA256SUMS before extracting.
+image extract /system.sq /boot/kernel64.elf /boot/kernel64.elf.next
 grubenv /grubenv nos_next=nos-next
 reboot
 ```

@@ -303,7 +303,9 @@ open_image() {
             *" $p "*) ;;
             *) unknown="$unknown /$p" ;;
         esac
-    done < <(cd "$IMG" && find . -mindepth 1 -path ./lib/modules -prune -o -print | sed 's|^\./||')
+    # /release is a distribution archive only. Its debug ELF, ARM64
+    # binaries and panel tarball are never installed on the host root.
+    done < <(cd "$IMG" && find . -mindepth 1 \( -path ./lib/modules -o -path ./release \) -prune -o -print | sed 's|^\./||')
     [ -z "$unknown" ] ||
         die "the image has$unknown, which this nos-install would leave out: run the nos-install in that image"
 }

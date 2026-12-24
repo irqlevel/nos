@@ -134,8 +134,9 @@ github.com answers a release URL with a 302 to a signed link on release-assets.g
 With all of this in place, a running kernel can update itself. On the Hetzner servers set up by hand, a new kernel goes in from the [UDP shell](/docs/udp-shell) ([Real hardware](/docs/real-hardware#updating-the-kernel-from-inside-nos)):
 
 ```sh
-wget https://github.com/irqlevel/nos/releases/latest/download/kernel-x86_64.elf /nos-kernel64.elf.next
-sha256 /nos-kernel64.elf.next        # against the release's SHA256SUMS
+wget https://github.com/irqlevel/nos/releases/latest/download/nos-x86_64.squashfs /system.sq
+sha256 /system.sq                   # SHA256SUMS
+image extract /system.sq /boot/kernel64.elf /nos-kernel64.elf.next
 grubenv /grubenv nos_next=nos-next   # one boot of the candidate
 reboot
 ```

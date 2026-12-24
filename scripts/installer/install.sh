@@ -23,7 +23,7 @@
 # them, and a download cut short runs nothing.
 
 NOS_REPO=https://github.com/irqlevel/nos
-# The release this script comes with: release.yml writes its tag here
+# The copy inside a release image has its tag filled in by release-images.sh.
 NOS_RELEASE=@NOS_RELEASE@
 NOS_IMAGE=nos-x86_64.squashfs
 

@@ -109,6 +109,18 @@ until python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.arg
     fi
     sleep 10
 done
+case \"$url\" in
+    *.squashfs)
+        # A release packs its panel in the same image as its kernel.
+        # Explicit bundle URLs continue to point directly to a tarball.
+        if ! command -v unsquashfs >/dev/null 2>&1; then
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends squashfs-tools
+        fi
+        unsquashfs -cat \"$tgz\" release/panel.tar.gz > \"$tgz.new\"
+        mv \"$tgz.new\" \"$tgz\"
+        ;;
+esac
 echo \"$sum  $tgz\" | sha256sum -c -
 rm -rf \"$dir.new\"
 mkdir -p \"$dir.new\"

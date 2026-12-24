@@ -380,10 +380,10 @@ check: $(CXX_SRC)
 # scripts/memsites.py.
 nos.iso: build/grub.cfg $(KERNEL)
 	rm -rf iso
-	rm -rf bin
 	mkdir -p iso/boot/grub
 	mkdir -p bin
 	$(OBJCOPY) --strip-debug $(KERNEL) iso/boot/kernel64.elf
+	python3 scripts/bootstamp.py iso/boot/kernel64.elf $(MODULE_ABI)
 	cp $(KERNEL) bin/kernel64.elf
 	cp build/grub.cfg iso/boot/grub/grub.cfg
 	$(MKRESCUE) -o nos.iso iso
@@ -662,6 +662,12 @@ LICENSES = src/crates/base/crypto/cryptogams/LICENSE build/image/CLOUDHV.license
     src/crates/drivers/net/mlx5/LICENSE src/crates/drivers/net/mlx5/NOTICE
 PANEL_BUNDLE ?=
 PANEL_BUNDLE_URL ?=
+# Release-only files live outside the paths nos-install copies to a root.
+RELEASE_FILES ?=
+ifneq ($(RELEASE_FILES),)
+.PHONY: force-release-image
+$(IMAGE): force-release-image
+endif
 
 ifeq ($(ARCH),x86_64)
 image: $(IMAGE)
@@ -703,6 +709,7 @@ $(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc sc
 	    '$(ARCH)' '$(MODULE_ABI)' > $(IMAGE_STAGE)/VERSION
 	@grep -q '^revision=.' $(IMAGE_STAGE)/VERSION || { echo "$@: no revision in $(OUT)/version_gen.h"; exit 1; }
 	chmod 0644 $(IMAGE_STAGE)/VERSION
+	@if [ -n '$(RELEASE_FILES)' ]; then cp -r '$(RELEASE_FILES)' $(IMAGE_STAGE)/release; fi
 	find $(IMAGE_STAGE) -type d -exec chmod 0755 {} +
 	mksquashfs $(IMAGE_STAGE) $@.tmp -noappend -comp gzip -all-root -no-xattrs \
 	    -mkfs-time 0 -all-time 0 -quiet -no-progress

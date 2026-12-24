@@ -184,24 +184,23 @@ demangler in the kernel otherwise.
 
 ### Releases
 
-A tagged release (`.github/workflows/release.yml`) carries every module the
-Makefile builds, next to the kernels it was built with, as `<name>-x86_64.ko`
-and `<name>-arm64.ko` -- so a running nos can fetch one over HTTPS and load
-it:
+The [release SquashFS](install.md#release-files) carries x86-64 modules
+in `/lib/modules` and ARM64 modules in `/release/arm64/lib/modules`.
+Both VM disks and a server installed from that image already contain
+their own architecture's modules under `/lib/modules`.
+
+Use the tag reported by `version` and compare the system image's digest
+with the release's `SHA256SUMS`. For example, on x86-64 run the following
+commands individually.
 
 ```
-$ wget https://github.com/irqlevel/nos/releases/download/<tag>/blkload-x86_64.ko /blkload.ko
+$ wget https://github.com/irqlevel/nos/releases/download/<tag>/nos-x86_64.squashfs /system.sq
+$ sha256 /system.sq
+$ image extract /system.sq /lib/modules/blkload.ko /blkload.ko
 $ insmod /blkload.ko
 ```
 
-The release's system image, `nos-x86_64.squashfs`, carries them all too, in
-`/lib/modules` next to the kernel they were built with, and that is where a
-server set up from it loads them from ([Install](install.md)).
-
-Take it from the release the running kernel came from (`version` names it):
-the kernel from another release may have another kernel interface, and then
-refuses the module ([What a module may call](#what-a-module-may-call)). The
-release's `SHA256SUMS` covers the modules too, for `sha256` to check.
+The loader rejects a different [module interface](#what-a-module-may-call).
 
 ## Loading
 
@@ -475,7 +474,7 @@ the module from the release the machine's kernel came from
 ([Releases](#releases)), and start with reads:
 
 ```
-wget https://github.com/irqlevel/nos/releases/download/<tag>/blkload-x86_64.ko /blkload.ko
+image extract /system.sq /lib/modules/blkload.ko /blkload.ko
 insmod /blkload.ko
 blkload nvme02 randread qd=32 secs=10
 blkload nvme02 randwrite qd=32 secs=10

@@ -201,8 +201,9 @@ left alone on purpose: it is ext3 on an md mirror, which nos could read
 through one member but never write safely, and nothing about updating nos
 needs it. So a new kernel goes in from the [UDP shell](udp-shell.md):
 
-    wget https://github.com/irqlevel/nos/releases/latest/download/kernel-x86_64.elf /nos-kernel64.elf.next
-    sha256 /nos-kernel64.elf.next        # against the release's SHA256SUMS
+    wget https://github.com/irqlevel/nos/releases/latest/download/nos-x86_64.squashfs /system.sq
+    sha256 /system.sq                    # against the release's SHA256SUMS
+    image extract /system.sq /boot/kernel64.elf /nos-kernel64.elf.next
     grubenv /grubenv nos_next=nos-next   # one boot of the candidate
     reboot
 
@@ -241,7 +242,9 @@ Loadable modules come from the same place, and from the same release as the
 kernel that is running -- a kernel refuses a module built against another
 kernel interface ([Modules](modules.md#releases)):
 
-    wget https://github.com/irqlevel/nos/releases/download/<tag>/blkload-x86_64.ko /blkload.ko
+    wget https://github.com/irqlevel/nos/releases/download/<tag>/nos-x86_64.squashfs /system.sq
+    sha256 /system.sq
+    image extract /system.sq /lib/modules/blkload.ko /blkload.ko
     insmod /blkload.ko
 
 ## ASUS RS500-E6-PS4

@@ -194,7 +194,7 @@ The self-tests run on every boot, from `Test()` in [`src/base/kernel/test.cpp`](
 
 - **`target remote` fails.** QEMU isn't running with `-s`, or another QEMU already holds port 1234. Only one QEMU can use the port at a time.
 - **`gdb-arm64.sh` prints `No aarch64 GDB found`.** Install `gdb-multiarch` or `aarch64-elf-gdb`, or use LLDB as shown above.
-- **`bin/kernel-arm64.elf` is missing.** Building the x86-64 ISO deletes and recreates `bin/`. The same ELF is in the repository root, so copy it back: `cp kernel-arm64.elf bin/`.
+- **Missing `bin/kernel-arm64.elf`.** Copy `kernel-arm64.elf` from the build root or extract `/release/arm64/kernel-arm64.elf` from the matching release image.
 - **GDB's symbols don't match what's running.** Load the ELF from the same build as the image you booted. After a rebuild, restart both QEMU and GDB.
 - **`loglevel 4` floods everything.** It traces every allocation, and every line also goes out the serial port. Run `loglevel 1` to return to the default.
 - **The panic report never reached the netconsole.** During a panic, the report goes out only if the collector's MAC address is in the ARP cache. Also boot with `disklog=on` and a prepared area, or use `panic=N` to get the machine back.

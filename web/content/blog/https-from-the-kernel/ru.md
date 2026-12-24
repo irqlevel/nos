@@ -134,8 +134,9 @@ github.com отвечает на адрес релиза редиректом 30
 Когда всё это заработало, ядро научилось обновлять само себя. На серверах Hetzner, которые настраивали вручную, новое ядро ставится из [UDP-шелла](/docs/udp-shell) ([«Реальное железо»](/docs/real-hardware#updating-the-kernel-from-inside-nos)):
 
 ```sh
-wget https://github.com/irqlevel/nos/releases/latest/download/kernel-x86_64.elf /nos-kernel64.elf.next
-sha256 /nos-kernel64.elf.next        # against the release's SHA256SUMS
+wget https://github.com/irqlevel/nos/releases/latest/download/nos-x86_64.squashfs /system.sq
+sha256 /system.sq                   # SHA256SUMS
+image extract /system.sq /boot/kernel64.elf /nos-kernel64.elf.next
 grubenv /grubenv nos_next=nos-next   # one boot of the candidate
 reboot
 ```

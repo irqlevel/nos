@@ -93,13 +93,14 @@ mkdir -p "$TREE/boot/grub"
 
 # ---- the system image, and its kernel ----------------------------------
 
-rm -rf /tmp/image /tmp/kernel
-mkdir -p /tmp/image/usr/share/nos
-cp /work/in/nos-x86_64.squashfs /tmp/image/usr/share/nos/
-(cd /tmp/image/usr/share/nos && sha256sum nos-x86_64.squashfs > SHA256SUMS)
-# Not compressed again: a squashfs is
-(cd /tmp/image && find . | sort | cpio -o -H newc --quiet) > "$TREE/boot/nos.img"
-unsquashfs -no-progress -d /tmp/kernel /work/in/nos-x86_64.squashfs boot/kernel64.elf VERSION >/dev/null
+# Keep the release image directly accessible to ISO readers. GRUB wraps
+# these two files in a newc archive in memory when it boots the installer.
+rm -rf /tmp/kernel
+cp /work/in/nos-x86_64.squashfs "$TREE/"
+(cd "$TREE" && sha256sum nos-x86_64.squashfs > SHA256SUMS)
+cp /tmp/packages.txt "$TREE/nos-installer-packages.txt"
+unsquashfs -no-progress -d /tmp/kernel /work/in/nos-x86_64.squashfs boot/kernel64.elf VERSION lib/licenses/CRYPTOGAMS >/dev/null
+cp /tmp/kernel/lib/licenses/CRYPTOGAMS "$TREE/LICENSE-CRYPTOGAMS"
 cp /tmp/kernel/boot/kernel64.elf "$TREE/boot/kernel64.elf"
 
 cp /tmp/vmlinuz "$TREE/boot/vmlinuz"
@@ -115,4 +116,4 @@ grub-mkrescue -o /work/nos-installer-x86_64.iso "$TREE" -- -volid NOS_INSTALLER 
     { grub-mkrescue -o /work/nos-installer-x86_64.iso "$TREE" -- -volid NOS_INSTALLER; exit 1; }
 cp /tmp/packages.txt /work/packages.txt
 echo "mkiso.sh: kernel $KVER, initramfs $(($(wc -c < "$TREE/boot/initramfs") / 1048576)) MiB," \
-    "image $(($(wc -c < "$TREE/boot/nos.img") / 1048576)) MiB, $(wc -l < /tmp/packages.txt) packages"
+    "image $(($(wc -c < "$TREE/nos-x86_64.squashfs") / 1048576)) MiB, $(wc -l < /tmp/packages.txt) packages"

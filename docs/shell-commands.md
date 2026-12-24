@@ -68,6 +68,8 @@ suppressed while the shell is active (it still lands in `dmesg`).
 | `diskread <disk> <sector>` | Read and hex-dump a sector |
 | `diskwrite <disk> <sector> <hex>` | Write hex data to a sector. Refused on a device a mounted filesystem, the disk log or a `blkload` write test holds, or on a disk or partition overlapping one (see [Filesystems](filesystems.md)) |
 | `partitions <disk>` | Show the partition table (MBR or GPT) |
+| `image ls <image> [dir]` | List one directory in an ISO 9660 or SquashFS release image. |
+| `image extract <image> <file> <new-path>` | Stream one regular file to a fresh destination. See [release files](install.md#release-files) for paths and limits. |
 | `imgstat` | Counters per open [disk image](filesystems.md#a-disks-image). `runs` counts mapped runs (`-` if no private map). `hits` and `vfs` count batches resolved locally and through the mount. `refresh` counts map updates and `lost` counts dropped maps. `fast` includes reads satisfied with zeros. `slow` counts synchronous requests. `partial` counts direct transfers covering part of a filesystem block. `peak` is the maximum number of device commands in flight. |
 | `disklog` | Kernel-log-to-disk state: off unless the kernel was booted with `disklog=on`; otherwise the prepared area it found (if any), boot number, sectors written, lines queued and dropped. The area is laid down under the host OS with `scripts/disklog.py format` and read back with `scripts/disklog.py read` |
 | `irqstat` | Show per-device interrupt counters |

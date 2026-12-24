@@ -197,10 +197,12 @@ Then `ld.lld` links the module as a shared object with `-Bsymbolic`. Every segme
   ```
 
   Without a root disk, `/` is a ramfs that lives in memory, so the file is gone at the next boot.
-- **From a release, for the modules in the tree.** Every release includes each module as `<name>-x86_64.ko` and `<name>-arm64.ko`. Download it from the same release as the running kernel (the `version` command tells you which one):
+- **From a release.** Use the image for the tag shown by `version`. Verify its digest against `SHA256SUMS`. For ARM64 use `/release/arm64/lib/modules`. The example below uses x86-64.
 
   ```sh
-  wget https://github.com/irqlevel/nos/releases/download/<tag>/hello-x86_64.ko /hello.ko
+  wget https://github.com/irqlevel/nos/releases/download/<tag>/nos-x86_64.squashfs /system.sq
+  sha256 /system.sq
+  image extract /system.sq /lib/modules/hello.ko /hello.ko
   ```
 
 On a server installed from the system image, `/lib/modules` belongs to the image, and every update replaces it. Keep your own modules somewhere else ([Install nos on a server](/howto/install-on-a-server)).

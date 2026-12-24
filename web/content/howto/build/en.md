@@ -115,7 +115,7 @@ make
 | `make smoke` | runs `tests/smoke-test.sh`, which builds in Docker and boots headless |
 | `make clean` | removes `out/`, the kernels, `nos-arm64.img`, the ISO and the system image, and runs `cargo clean` |
 
-`ARCH` selects the architecture: `x86_64` (the default) or `aarch64`. Objects go to `out/$(ARCH)/`. An arm64-only build needs only make, clang, lld, llvm and the nightly; that's all the release workflow installs for it. `make smoke` builds in Docker. With a native toolchain, build with `make nocheck` and then run `./tests/smoke-test.sh --skip-build`.
+`ARCH` selects the architecture: `x86_64` (the default) or `aarch64`. Objects go to `out/$(ARCH)/`. An arm64-only build needs only make, clang, lld, llvm and the nightly. `make smoke` builds in Docker. With a native toolchain, build with `make nocheck` and then run `./tests/smoke-test.sh --skip-build`.
 
 ## What you get
 
@@ -129,7 +129,7 @@ make
 | `nos.qcow2` | the disk image, from `scripts/build-disk.sh` |
 | `nos-x86_64.squashfs` | the system image, from `make image` or `scripts/build-image.sh` |
 
-A module loads only into a kernel built from the same tree. The loader checks a digest of the kernel interface and refuses a module built against a different one (see [What a module may call](/docs/modules#what-a-module-may-call)). Tagged releases come with everything prebuilt: the kernels, `nos.iso`, `nos.qcow2`, `nos-arm64.img`, the system image and every module ([`release.yml`](https://github.com/irqlevel/nos/blob/master/.github/workflows/release.yml)).
+The loader checks the module interface against the kernel. A [release](https://github.com/irqlevel/nos/releases) includes the installer ISO, SquashFS, two QCOW2 disks and `SHA256SUMS`. [Extract kernels and modules from SquashFS](/docs/install#release-files).
 
 ## How the toolchain is pinned and dependencies are vendored
 

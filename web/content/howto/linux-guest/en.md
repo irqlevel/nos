@@ -17,7 +17,7 @@ You need:
 - **A CPU virtualization extension that nos can see.** Under QEMU you have two options:
   - **TCG**, QEMU's software emulator, works on any host, a Mac included. With `-cpu max` it emulates AMD-V with nested paging (hardware translation of guest physical addresses). It is slow: the guest is emulated twice, and booting it to a shell takes minutes.
   - **KVM** on a Linux host, with nested virtualization turned on (`nested=1` for `kvm_amd` or `kvm_intel`). `-enable-kvm -cpu host` hands nos the host's own AMD-V or Intel VT-x, which is far faster. TCG has no VT-x, so the hypervisor's Intel backend runs only under KVM or on real hardware.
-- **`nos.iso` and `hv.ko` from the same build or the same release.** A kernel refuses a module built against a different kernel interface.
+- **`nos.iso` and `hv.ko` from the same build.** A kernel refuses a module built against a different kernel interface.
 - **A checkout of the nos repository**, for its scripts.
 - **An x86-64 Linux machine or container to build the guest**, with the source of Linux 6.6 or later. The project's own gates (its test scripts) use 6.18.
 - **QEMU 9.2 or later**, if you want guests with more than one CPU under TCG.
@@ -110,7 +110,7 @@ Build nos in the checkout. The build leaves `nos.iso`, `out/x86_64/modules/hv.ko
 cd nos && ./scripts/build-iso-docker.sh && cd ..
 ```
 
-Instead, you can take `nos.iso`, `hv-x86_64.ko` and `sshd-x86_64.ko` from a single [release](https://github.com/irqlevel/nos/releases). Copy the modules in as `hv.ko` and `sshd.ko`, and use that release's `nos.iso` in the QEMU command below.
+The [release](https://github.com/irqlevel/nos/releases) ships modules in `/lib/modules` inside `nos-x86_64.squashfs`. For a local `nos.iso`, use the modules from the same build.
 
 Collect what nos needs in `rootdir/` and make an ext4 image of it:
 

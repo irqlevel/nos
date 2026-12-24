@@ -312,6 +312,11 @@ SIZE_MB=4096 ROOTFS=my-root ./scripts/build-disk.sh   # bigger, with my-root/ co
 
 This produces `nos.qcow2` (MBR, virtio-blk compatible, suitable for KVM-based public clouds including Google Cloud Compute Engine). It runs entirely inside Docker and needs no `--privileged`: the filesystem is populated by `mke2fs -d` and GRUB's boot code is written with `dd`. See [Run](run.md#google-cloud) for deploying it and [Filesystems](filesystems.md) for the root filesystem itself.
 
+For a local ARM64 disk, run `bash scripts/vm-disk.sh aarch64` in the
+Linux builder after `make ARCH=aarch64 nocheck`. The output is
+`nos-arm64.qcow2`. See [Release disks](run.md#release-disks) for the
+U-Boot firmware and virtio-mmio settings.
+
 ## System image
 
 The release artifact a server is set up from ([Install](install.md)):
@@ -333,6 +338,18 @@ as the kernel's is, so give `make image` the one the kernel was built with
 (the release workflow builds both in one builder image with one value).
 x86-64 only: what boots it is a server's own GRUB, over Multiboot2. Needs
 `mksquashfs` (squashfs-tools, in the Docker image).
+
+## Release packaging
+
+After building both architectures, `scripts/release-images.sh` builds
+the ARM64 disk and a system image containing the [release files](install.md#release-files).
+The tag, path to the panel tarball and final URL of the SquashFS are
+`VERSION`, `PANEL_BUNDLE` and `PANEL_BUNDLE_URL`. The installer ISO
+takes that same SquashFS. GRUB generates the initramfs entries for the
+system image and its checksum at boot. The site fetches the installer
+from the chosen Git tag. `scripts/stage-release.sh dist` prepares four
+images plus their manifest in a fresh directory. Before publication,
+run `python3 tests/release-images-test.py dist`.
 
 ## hvboot
 

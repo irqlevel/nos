@@ -211,11 +211,12 @@ downloads the image, makes the VM's disk of it and starts it:
   every start, which `allow_hv0` then lets in -- nos's port 39233 forwarded
   to its 443, `protected`, booted again when it resets itself.
 
-The bundle is `nos-panel-<version>.tar.gz` of the release the system image
-came with, which names its URL and SHA-256 in `/lib/panel/bundle`
-(`make image PANEL_BUNDLE=... PANEL_BUNDLE_URL=...`); an image built without
-one has no `/lib/panel`, and `api panel create` asks for `bundle=` and
-`sha256=`. `scripts/panel-bundle.py` builds it: Node 24 and Caddy at pinned
+The release carries the bundle at `/release/panel.tar.gz` in its SquashFS.
+The VM downloads the image from the URL in `/lib/panel/bundle`, installs
+`squashfs-tools` on Debian if needed and extracts just that file. It checks
+the tarball against the SHA-256 in the same configuration before installing.
+Explicit tarball URLs still work. An image built without a panel has no
+`/lib/panel`, and `api panel create` asks for `bundle=` and `sha256=`. `scripts/panel-bundle.py` builds it: Node 24 and Caddy at pinned
 versions held to the checksums their releases publish, the panel built
 standalone, and `panel/appliance/` -- `install.sh`, the Caddyfile and two
 systemd units. In the VM it is `/opt/nos-panel`, the panel's data

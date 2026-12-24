@@ -115,7 +115,7 @@ make
 | `make smoke` | запускает `tests/smoke-test.sh`: сборка в Docker и загрузка без экрана |
 | `make clean` | удаляет `out/`, ядра, `nos-arm64.img`, ISO и системный образ и выполняет `cargo clean` |
 
-`ARCH` выбирает архитектуру: `x86_64` (по умолчанию) или `aarch64`. Объектные файлы попадают в `out/$(ARCH)/`. Для сборки только под arm64 достаточно make, clang, lld, llvm и nightly: больше релизный workflow для неё ничего не ставит. `make smoke` собирает в Docker. С тулчейном на своей машине соберите ядро через `make nocheck`, а затем запустите `./tests/smoke-test.sh --skip-build`.
+`ARCH` выбирает архитектуру: `x86_64` (по умолчанию) или `aarch64`. Объектные файлы попадают в `out/$(ARCH)/`. Для сборки только под arm64 достаточно make, clang, lld, llvm и nightly. `make smoke` собирает в Docker. С тулчейном на своей машине соберите ядро через `make nocheck`, а затем запустите `./tests/smoke-test.sh --skip-build`.
 
 ## Что получится
 
@@ -129,7 +129,7 @@ make
 | `nos.qcow2` | образ диска из `scripts/build-disk.sh` |
 | `nos-x86_64.squashfs` | системный образ из `make image` или `scripts/build-image.sh` |
 
-Модуль загружается только в ядро, собранное из того же дерева. Загрузчик сверяет дайджест интерфейса ядра и отвергает модуль, собранный под другой интерфейс (см. [What a module may call](/docs/modules#what-a-module-may-call)). В релизах по тегам всё лежит в готовом виде: ядра, `nos.iso`, `nos.qcow2`, `nos-arm64.img`, системный образ и все модули ([`release.yml`](https://github.com/irqlevel/nos/blob/master/.github/workflows/release.yml)).
+Загрузчик проверяет совместимость модулей с ядром. В [релизе](https://github.com/irqlevel/nos/releases) есть установочный ISO, SquashFS, два диска QCOW2 и `SHA256SUMS`. Ядра и модули можно [извлечь из SquashFS](/docs/install#release-files).
 
 ## Как закреплён тулчейн и как устроен вендоринг зависимостей
 

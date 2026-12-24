@@ -5,6 +5,36 @@ on Google Cloud. Boot-time options are listed in
 [Kernel parameters](kernel-parameters.md); for the two bare-metal machines
 see [Real hardware](real-hardware.md).
 
+## Release disks
+
+Use a copy or add `-snapshot` for a disposable run. Both QCOW2 disks
+have an ext4 root labelled `nos`, their kernel in `/boot` and modules
+in `/lib/modules`. Verify the downloads against `SHA256SUMS`.
+
+For x86-64, boot with BIOS and a virtio disk.
+
+```sh
+qemu-system-x86_64 -cpu max -smp 4 -m 1536 -nographic \
+    -drive file=nos-x86_64.qcow2,format=qcow2,if=virtio
+```
+
+For ARM64, install the `u-boot-qemu` package on Debian or Ubuntu.
+Use QEMU virt with GICv3. U-Boot reads the disk's extlinux configuration.
+The kernel uses virtio-mmio for this disk. Keep it first in the firmware's
+boot order.
+
+```sh
+qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a72 -smp 4 -m 1536 \
+    -bios /usr/lib/u-boot/qemu_arm64/u-boot.bin -nographic \
+    -global virtio-mmio.force-legacy=false \
+    -drive file=nos-arm64.qcow2,format=qcow2,if=none,id=os \
+    -device virtio-blk-device,drive=os
+```
+
+For a direct `-kernel` boot, the flat Image is also in the release
+[SquashFS](install.md#release-files). Local build names below are
+unchanged.
+
 ## QEMU, x86-64
 
 Give the ISO boot 1 GiB of RAM: QEMU's default 128 MiB is not enough for

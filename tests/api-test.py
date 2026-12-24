@@ -141,8 +141,8 @@ VM_RC = "insmod /hv.ko\nhv on\nhv create t1 /lib/hvboot mem=64\n"
 # The management panel's VM: the highest port of the switch, its address,
 # and what /etc/rc makes it with -- the test's raw image as its disk, the
 # test's stand-in for a bundle, 64 MiB.
-PANEL_PORT = 15
-PANEL_IP = "10.0.100.17"
+PANEL_PORT = 127  # hv::net::MAX_PORTS - 1
+PANEL_IP = "10.0.100.%d" % (PANEL_PORT + 2)
 HV0_IP = "10.0.100.1"
 PANEL_RC = "api panel create image=%sraw.img bundle=%sbundle.tar.gz sha256=%s memory=64\n"
 

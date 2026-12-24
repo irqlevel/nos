@@ -197,10 +197,12 @@ docker run --platform linux/amd64 --rm -v "$PWD:/src" -w /src nos-builder make m
   ```
 
   Без корневого диска `/` — это ramfs, файловая система в памяти, и после перезагрузки файла не будет.
-- **Из релиза, если это модуль из дерева.** В каждом релизе есть все модули в виде `<name>-x86_64.ko` и `<name>-arm64.ko`. Берите модуль из того же релиза, что и работающее ядро (какой это релиз, покажет команда `version`):
+- **Из релиза.** Возьмите системный образ для версии, которую показывает `version`. Проверьте сумму по `SHA256SUMS`. Модули для ARM64 лежат в `/release/arm64/lib/modules`. Пример для x86-64 приведён ниже.
 
   ```sh
-  wget https://github.com/irqlevel/nos/releases/download/<tag>/hello-x86_64.ko /hello.ko
+  wget https://github.com/irqlevel/nos/releases/download/<tag>/nos-x86_64.squashfs /system.sq
+  sha256 /system.sq
+  image extract /system.sq /lib/modules/hello.ko /hello.ko
   ```
 
 На сервере, установленном из системного образа, каталог `/lib/modules` принадлежит образу, и каждое обновление его заменяет. Поэтому свои модули держите в другом месте ([Установка nos на выделенный сервер](/howto/install-on-a-server)).
