@@ -318,7 +318,7 @@ loop devices or `--privileged`. The GPT has three partitions.
 | Linux filesystem | Remaining space | ext4 labelled `nos`, including `/boot/kernel64.elf`, the shared GRUB configuration and the modules |
 
 Both GRUB loaders find the ext4 filesystem by UUID. The kernel mounts it
-read-write as [its root](filesystems.md) with `root=auto`. See
+read-write as [its root](filesystems.md) with `root=UUID=…`. See
 [Release disks](run.md#release-disks) for both QEMU commands and
 [Google Cloud](run.md#google-cloud) for deployment.
 

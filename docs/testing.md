@@ -1241,6 +1241,20 @@ exercises SquashFS stored, compressed, sparse and fragment blocks. The
 host harness mutates metadata and checks every read against the input
 length, including reads of truncated images.
 
+### Versioned system updates
+
+`python3 tests/version-update-test.py <image.squashfs> <version> <disk> [second-disk]`
+creates disposable QCOW2 overlays on the given QCOW2 or raw disks. Use a
+healthy installed pair for RAID. The guest downloads from a loopback HTTP
+server, refuses a bad digest, installs the release and removes the download.
+The test exercises a one-shot boot, restart without confirmation, commit,
+boot from the other disk, rollback, protected deletion and cleanup. It
+uses SeaBIOS and OVMF. Pass `--changed-abi` when testing a different module
+interface. The old kernel must reject the new module before reboot, then
+the new kernel must load it. The release workflow runs the single-disk
+case on the staged x86-64 QCOW2. Use `--expire` to exercise the watchdog
+reset with an accelerated first trial.
+
 ### Bootable RAID arrays
 
 Run `python3 tests/fs-fuzz.py --target bootfat` for the FAT32 boot

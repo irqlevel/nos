@@ -84,6 +84,7 @@ image extract /system.sq /boot/kernel64.elf /candidate.elf
 | Path in the release SquashFS | Contents |
 | --- | --- |
 | `/boot/kernel64.elf` | x86-64 boot kernel with the bootctl footer |
+| `/boot/nos.manifest` | Files, sizes, digests and module descriptors for native x86-64 upgrades |
 | `/lib/modules/` | x86-64 loadable modules |
 | `/release/kernel-x86_64.elf` | x86-64 kernel with debug information |
 | `/release/arm64/kernel-arm64.elf` | ARM64 kernel with debug information |
@@ -605,6 +606,81 @@ its removal, disconnect it before rebooting. A missing slot needs only
 `add`. This procedure copies the MD data area. For replacement of an
 entire boot disk, including GRUB and the ESP, use rescue Linux.
 
+### Installing a complete release inside nos
+
+On a new x86-64 installation or QCOW2, run `bootctl status` and
+`bootctl list`. The loader must support version selection, the root must
+be writable ext4, and a RAID1 or RAID0 boot pair must be healthy and idle.
+The original installation is called `factory`. An older loader or kernel
+without this protocol needs an initial upgrade of the boot configuration.
+Keep console access for recovery. A reset before the watchdog starts may
+need help from outside.
+
+Obtain the SHA-256 of `nos-x86_64.squashfs` from a trusted copy of
+`SHA256SUMS`. An attacker who controls both files can change both.
+Use the nos shell, either locally or over SSH. Check each reply before
+continuing. The SSH exit status alone is not sufficient.
+
+```sh
+wget https://github.com/irqlevel/nos/releases/download/<tag>/nos-x86_64.squashfs /update.sq
+bootctl install /update.sq <64-hex-digit-sha256>
+bootctl list
+rm /update.sq
+```
+
+Use the ID printed after a successful install. Two builds with one tag
+get distinct IDs. The installer holds the input against writes, checks
+the image digest and extracts a bounded set of files. It checks each
+module against the candidate kernel's ABI, allowing an ABI change across
+a complete upgrade. It syncs and reads back the files, then publishes
+the manifest last. The default and the live module paths stay unchanged.
+
+| Installed path | Content |
+| --- | --- |
+| `/boot/kernel64.<id>.elf` | Bootable x86-64 kernel |
+| `/boot/nos/<id>.manifest` | Complete version record |
+| `/lib/modules/<id>/*.ko` | Modules for this release |
+| `/lib/nos/<id>/` | VERSION, hvboot, CLOUDHV.fd, licenses and optional panel metadata |
+
+Drain VMs before rebooting. On one disk GRUB reads the chosen kernel
+from ext4. On an array, `try` copies it to an inactive slot on each ESP
+and verifies both. The ESP that started nos gets the one-shot flag.
+The firmware's boot order stays unchanged. GRUB consumes the flag and
+checks the result before attempting the trial.
+
+```sh
+bootctl try <id>
+reboot
+```
+
+Reconnect promptly. Check `trial=true`, the release ID, the network,
+storage and services. On RAID, include `raid status md0`. Run
+`bootctl commit` **within 120 seconds of the trial boot starting**.
+
+```sh
+version
+bootctl status
+cat /VERSION
+lsmod
+bootctl commit
+bootctl status
+```
+
+Rebooting without confirmation returns to the permanent selection. If
+the deadline expires, the kernel panics and resets ten seconds later.
+`bootctl cancel` clears an armed attempt. `bootctl rollback` selects the
+preceding confirmed system for the next reboot. `bootctl factory` clears
+the slot selections and returns to the original installation on reboot.
+The running, previous, staged and selected versions are protected from
+`bootctl remove <id>`. Leave enough space for both the download and
+the extracted files. Older versions can be tried again by ID.
+
+The running release determines `/VERSION`, module lookup and the paths
+to hvboot and CloudHv before the first boot script. Configuration under
+`/etc`, host keys, logs and VM data stay shared. A rollback does not
+undo configuration or data changes. The update also leaves GRUB, firmware,
+microcode and the original kernel in place.
+
 ### Kernel updates over SSH
 
 On an x86-64 RAID1 or RAID0 system, `bootctl status` shows the running
@@ -613,15 +689,18 @@ boot ESP has a `(boot)` marker. The installer kernel is `x`. Each ESP
 has two 48 MiB files, `a` and `b`, for kernel updates. The GRUB menu
 retains an independent entry for the original installer kernel.
 
-Older installations need one [update in rescue Linux](#boot-disk-maintenance)
+Older RAID installations without the reserved slots need one
+[update in rescue Linux](#boot-disk-maintenance)
 using the new image **and its nos-install**. Run `update` on the healthy
 assembled root array. This also installs the new GRUB entries and allocates
 the files on both ESPs. The image advertises `bootctl=1` in `/VERSION`.
-Keep additional kernel options to 76 bytes or less and leave `bootctl=`
+Keep additional kernel options to 66 bytes or less and leave `bootctl=` and `nosver=`
 to the installer. With longer options the installer warns and retains
 the original boot path. A full system update, rollback or boot disk
 replacement selects the installer kernel again.
 
+Kernel-only staging is available from the original RAID system.
+Use `bootctl install` when running a versioned release.
 Build the x86-64 kernel with `make nocheck` or `make image`. Use the
 resulting `kernel64.elf` unchanged. The system image also carries a
 smaller, stripped and stamped copy in `/boot/kernel64.elf`. Only install
@@ -681,7 +760,8 @@ require an external reset. Keep console or rescue access available.
 
 ### Boot disk maintenance
 
-For a full system update or disk replacement, shut down nos and use rescue Linux. Inspect both
+For disk replacement, older layouts or an offline reinstall of the factory
+system, shut down nos and use rescue Linux. Inspect both
 members with `mdadm --examine` and check `/proc/mdstat`. Use the MD
 device Linux assembled, or explicitly assemble the verified members of
 one healthy array. Names below are examples. Never mount or run a
@@ -841,7 +921,8 @@ reboot
 
 That boots the `nos (next)` entry once. It brings no modules: the ones in
 `/lib/modules` are the running kernel's, and the new one refuses them if
-their kernel interface differs. A whole image is updated from Linux.
+their kernel interface differs. A current installation can instead
+[install a complete release inside nos](#installing-a-complete-release-inside-nos).
 
 ## The network
 

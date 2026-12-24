@@ -133,6 +133,33 @@ pub fn test(r: &mut Input) {
         }
     }
     let mut env = [0; ENV_BYTES];
+    use bootfat::state::Release;
+    for bad in ["", "..", "/", "-bad", "a.ko", "1/b", "a b", "a\nother=bad", "$var", "a#"] {
+        assert!(Release::parse(bad).is_err());
+    }
+    let first = Release::parse("v0.1.0").unwrap();
+    let second = Release::parse("v0.2.0+build").unwrap();
+    let third = Release::parse("v0.3.0").unwrap();
+    let one = State::EMPTY.stage_version(1024, first).unwrap().commit('a', true).unwrap();
+    let two = one.stage_version(2048, second).unwrap().commit('b', true).unwrap();
+    let three = two.stage_version(4096, third).unwrap();
+    assert!(three.references(first) && three.references(second) && three.references(third));
+    assert!(three.restore().is_err());
+    three.encode(&mut env, "id", "gen").unwrap();
+    assert_eq!(State::parse(&env, "id", "gen"), Ok(three));
+    assert!(env[512..].iter().all(|&b| b == b'#'));
+    let expired = three.cancel();
+    assert!(!expired.references(third));
+    let restored = expired.stage_version(1024, first).unwrap().restore().unwrap();
+    assert_eq!(restored.version(restored.active), first);
+    assert_eq!(restored.version(restored.previous), second);
+    let after = three.commit('a', true).unwrap();
+    assert!(!after.references(first));
+    assert_eq!(after.version(after.previous), second);
+    let j = r.below(512) as usize;
+    env[j] ^= r.u8();
+    let _ = State::parse(&env, "id", "gen");
+    let _ = bootfat::release::Manifest::parse(&env);
     let a = State::EMPTY.stage(65536).unwrap();
     assert!(a.commit('a', false).is_err());
     assert!(a.commit('b', true).is_err());

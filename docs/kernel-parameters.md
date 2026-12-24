@@ -109,10 +109,11 @@ it took.
   wrong root or unknown generation leaves a ramfs shell.
 - `bootctl=<serial><mode><slot>` identifies the ESP selected by GRUB
   using its eight hexadecimal FAT volume ID digits, the boot mode
-  (`n` permanent or `t` trial) and kernel (`x` installer, `a` or `b`).
-  The [RAID installer](install.md#kernel-updates-over-ssh) supplies it
-  and adds `panic=10 deadman=120` on a trial. Only a valid trial slot
-  with an array ID and boot generation requires the trial timer.
+  and kernel (`x` installer, `a` or `b`). A single disk uses `local` for
+  the serial. Modes `N` (permanent) and `T` (trial) require `nosver=<id>`
+  or `nosver=-` for the original system. Older RAID loaders use `n` and
+  `t` without a version. GRUB supplies these options and sets
+  `panic=10 deadman=120` on a trial. See [native updates](install.md#installing-a-complete-release-inside-nos).
 - `raidstrict=on` — require both mirror members in sync for RAID root
   startup. Excludes single-member and recovering boots. A running
   mirror can still lose a disk and keep serving I/O.

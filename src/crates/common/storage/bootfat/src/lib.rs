@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 
 pub mod state;
 pub mod image;
+pub mod release;
 pub type Result<T> = core::result::Result<T, &'static str>;
 pub const SECTOR: usize = 512;
 pub const SLOT_BYTES: usize = 48 * 1024 * 1024;

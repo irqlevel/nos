@@ -8,7 +8,8 @@ a kernel change is a [separate project](05-live-update.md).
 
 ## Operator interface
 
-Proposed commands, pending implementation. Use a fresh download path.
+The [operator guide](../docs/install.md#installing-a-complete-release-inside-nos)
+describes the implemented commands. Use a fresh download path.
 The digest must come from a trusted copy of the release manifest.
 
 ```sh
@@ -156,7 +157,19 @@ supplied the file manifests, which the guest wrote last. Both firmware
 paths loaded `hello.ko` by its versioned path. The six boots after staging
 returned the expected versions in order (old, trial, old, trial, new,
 old). The shared file in `/etc` survived, and the base QCOW2 hash did
-not change. The release image itself has no such boot selector yet.
+not change. This experiment predates the native boot selector.
+
+## Native verification
+
+The [version update test](../tests/version-update-test.py) drives the
+real shell from QEMU. It uses overlays and a local HTTP server. The
+single-disk, QCOW2, RAID1 and RAID0 runs covered both GRUB targets. A
+separate RAID1 run changed the compiled ABI fingerprint. The old kernel
+refused a module by explicit path and the new kernel loaded it by name.
+An accelerated deadline test reset the trial and recovered the original
+installation. A three-release run confirmed the first two, left the
+third unconfirmed and restored the first from ext4 after its ESP slot
+had been reused. The new system then started from the other disk.
 
 ## Acceptance checks
 

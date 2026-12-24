@@ -21,6 +21,14 @@ use ffi::alloc::KernelAllocator;
 #[global_allocator]
 static ALLOCATOR: KernelAllocator = KernelAllocator;
 
+/// Bind the booted release before the boot scripts can open a module.
+#[no_mangle]
+pub extern "C" fn rust_mount_root_fs() {
+    fs::rootfs::rust_mount_root_fs();
+    #[cfg(target_arch = "x86_64")]
+    bootctl::mounted();
+}
+
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     ffi::panic::panic_handler(info)

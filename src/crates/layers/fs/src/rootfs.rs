@@ -205,7 +205,6 @@ fn data_arrays() {
 
 /// Mount what the kernel boots with. Called once, from C++, after the block
 /// devices are registered.
-#[no_mangle]
 pub extern "C" fn rust_mount_root_fs() {
     let mut value = [0u8; 48];
     let mut uuid = [0u8; 16];

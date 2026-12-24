@@ -1566,6 +1566,20 @@ ModuleTable::JobOutcome ModuleTable::start_load(const char* args, stdlib::Printe
     }
 
     char path[PATH_LEN_MAX + 1];
+    // A module name uses the running system's modules. Keep explicit
+    // paths (including a relative filename ending in .ko) unchanged.
+    bool name = path_len != 0 && path_len <= NAME_LEN_MAX;
+    for (ulong i = 0; name && i < path_len; ++i)
+        name = args[i] != '/' && args[i] != '.';
+    if (name)
+    {
+        constexpr char prefix[] = "/lib/modules/";
+        static_assert(sizeof(prefix) - 1 + NAME_LEN_MAX + sizeof(".ko") <= sizeof(path));
+        stdlib::mem_cpy(path, prefix, sizeof(prefix) - 1);
+        stdlib::mem_cpy(path + sizeof(prefix) - 1, args, path_len);
+        stdlib::mem_cpy(path + sizeof(prefix) - 1 + path_len, ".ko", sizeof(".ko"));
+        return start_job(false, path, params, out);
+    }
     stdlib::mem_cpy(path, args, path_len);
     path[path_len] = '\0';
     return start_job(false, path, params, out);

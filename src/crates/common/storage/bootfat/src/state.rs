@@ -8,6 +8,32 @@ const BAD: &str = "invalid boot environment";
 const NONE: char = '-';
 pub const BASE: char = 'x';
 
+/// Both a GRUB variable and one filesystem path component. The empty
+/// value refers to the original (unversioned) system.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Release([u8; 40]);
+
+impl Release {
+    pub const BASE: Self = Self([0; 40]);
+
+    pub fn parse(s: &str) -> Result<Self> {
+        let b = s.as_bytes();
+        let mut id = Self::BASE;
+        if !b.first().is_some_and(u8::is_ascii_alphanumeric) || b.len() > id.0.len()
+            || !b.iter().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(c))
+            || s.ends_with(".ko") {
+            return Err("invalid release ID");
+        }
+        id.0[..b.len()].copy_from_slice(b);
+        Ok(id)
+    }
+
+    pub fn name(&self) -> &str {
+        let len = self.0.iter().position(|&b| b == 0).unwrap_or(self.0.len());
+        core::str::from_utf8(&self.0[..len]).unwrap_or_default()
+    }
+}
+
 struct Env<'a>(&'a mut [u8], usize);
 impl Write for Env<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
@@ -52,10 +78,24 @@ pub struct State {
     pub staged: char,
     a: usize,
     b: usize,
+    versions: [Release; 2],
+    /// A trial can reuse the previous slot. Its files on ext4 can
+    /// still be staged again if that trial is cancelled or expires.
+    pub saved: Release,
 }
 
 impl State {
-    pub const EMPTY: Self = Self { active: BASE, previous: NONE, staged: NONE, a: 0, b: 0 };
+    pub const EMPTY: Self = Self { active: BASE, previous: NONE, staged: NONE, a: 0, b: 0,
+        versions: [Release::BASE; 2], saved: Release::BASE };
+
+    pub fn version(self, slot: char) -> Release {
+        match slot { 'a' => self.versions[0], 'b' => self.versions[1], _ => Release::BASE }
+    }
+
+    pub fn references(self, id: Release) -> bool {
+        self.saved == id || [self.active, self.previous, self.staged].iter().any(|&s| self.version(s) == id)
+    }
+
     pub fn parse(bytes: &[u8; ENV_BYTES], array: &str, generation: &str) -> Result<Self> {
         let mut lines = fields(bytes)?;
         if lines.next().and_then(|s| s.strip_prefix("nos_array=")) != Some(array)
@@ -67,7 +107,19 @@ impl State {
         let staged = slot(lines.next(), "nos_staged=")?;
         let mut size = |key: &str| lines.next().and_then(|s| s.strip_prefix(key))
             .and_then(|s| s.parse::<usize>().ok()).filter(|&n| n <= SLOT_BYTES).ok_or(BAD);
-        let state = Self { active, previous, staged, a: size("nos_a=")?, b: size("nos_b=")? };
+        let mut state = Self { active, previous, staged, a: size("nos_a=")?, b: size("nos_b=")?, ..Self::EMPTY };
+        if let Some(first) = lines.next() {
+            let version = |word: Option<&str>, key: &str| match word.and_then(|s| s.strip_prefix(key)) {
+                Some("-") => Ok(Release::BASE),
+                Some(name) => Release::parse(name),
+                None => Err(BAD),
+            };
+            state.versions = [version(Some(first), "nos_va=")?, version(lines.next(), "nos_vb=")?];
+            state.saved = version(lines.next(), "nos_saved=")?;
+            if (state.a == 0 && state.versions[0] != Release::BASE)
+                || (state.b == 0 && state.versions[1] != Release::BASE)
+                || (previous != NONE && state.saved != Release::BASE) { return Err(BAD); }
+        }
         if lines.next().is_some() || active == NONE || active == previous || active == staged
             || staged == BASE || (staged != NONE && previous == staged) { return Err(BAD); }
         for which in [active, previous, staged] {
@@ -81,9 +133,16 @@ impl State {
 
     pub fn encode(self, bytes: &mut [u8; ENV_BYTES], array: &str, generation: &str) -> Result<()> {
         bytes.fill(b'#');
-        write!(Env(&mut bytes[..512], 0),
+        let mut env = Env(&mut bytes[..512], 0);
+        write!(env,
             "{HEADER}nos_array={array}\nnos_gen={generation}\nnos_active={}\nnos_previous={}\nnos_staged={}\nnos_a={}\nnos_b={}\n",
-            self.active, self.previous, self.staged, self.a, self.b).map_err(|_| BAD)
+            self.active, self.previous, self.staged, self.a, self.b).map_err(|_| BAD)?;
+        if self.versions != [Release::BASE; 2] || self.saved != Release::BASE {
+            for (key, id) in [("nos_va", self.versions[0]), ("nos_vb", self.versions[1]), ("nos_saved", self.saved)] {
+                writeln!(env, "{}={}", key, if id == Release::BASE { "-" } else { id.name() }).map_err(|_| BAD)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn image(self, which: char) -> Result<(File, usize)> {
@@ -103,15 +162,24 @@ impl State {
         };
         if target == 'a' { self.a = 0; } else { self.b = 0; }
         self.staged = NONE;
-        if self.previous == target { self.previous = NONE; }
+        if self.previous == target {
+            self.saved = self.version(target);
+            self.previous = NONE;
+        }
+        self.versions[usize::from(target == 'b')] = Release::BASE;
         (self, target)
     }
 
     pub fn stage(self, bytes: usize) -> Result<Self> {
+        self.stage_version(bytes, Release::BASE)
+    }
+
+    pub fn stage_version(self, bytes: usize, id: Release) -> Result<Self> {
         if bytes == 0 || bytes > SLOT_BYTES { return Err("kernel exceeds slot"); }
         let (mut ready, target) = self.prepare();
         if target == 'a' { ready.a = bytes; } else { ready.b = bytes; }
         ready.staged = target;
+        ready.versions[usize::from(target == 'b')] = id;
         Ok(ready)
     }
 
@@ -120,6 +188,7 @@ impl State {
             return Err("commit requires the running trial kernel");
         }
         self.previous = self.active;
+        self.saved = Release::BASE;
         self.active = self.staged;
         self.staged = NONE;
         Ok(self)
@@ -130,6 +199,15 @@ impl State {
         core::mem::swap(&mut self.active, &mut self.previous);
         self.staged = NONE;
         Ok(self)
+    }
+
+    pub fn restore(mut self) -> Result<Self> {
+        if self.staged == NONE || self.saved == Release::BASE || self.saved != self.version(self.staged) {
+            return Err("missing previous release");
+        }
+        self.previous = self.staged;
+        self.saved = Release::BASE;
+        self.rollback()
     }
 
     pub fn cancel(mut self) -> Self {

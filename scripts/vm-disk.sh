@@ -18,6 +18,7 @@ case "$arch" in
         cp bin/kernel64.elf "$tree/boot/"
         mkdir -p "$tree/boot/grub"
         cp build/grub-disk.cfg "$tree/boot/grub/grub.cfg"
+        cp build/image/{nos,choose}.cfg "$tree/boot/grub/"
         cp -r /usr/lib/grub/{i386-pc,x86_64-efi} "$tree/boot/grub/"
         ;;
     aarch64)
@@ -72,6 +73,8 @@ if [ "$arch" = x86_64 ]; then
     cat > "$work/early.cfg" <<EOF
 search --no-floppy --fs-uuid --set=root $uuid
 set prefix=(\$root)/boot/grub
+set disk_uuid=$uuid
+export disk_uuid
 EOF
     common=(-c "$work/early.cfg" -p /boot/grub part_gpt ext2 search search_fs_uuid normal multiboot2 serial terminal)
     grub-mkimage -O i386-pc -o "$work/core.img" "${common[@]}" biosdisk

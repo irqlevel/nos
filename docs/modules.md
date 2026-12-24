@@ -201,6 +201,11 @@ $ insmod /blkload.ko
 ```
 
 The loader rejects a different [module interface](#what-a-module-may-call).
+An explicit path to another release's module works when the ABI matches.
+On a [versioned installation](install.md#installing-a-complete-release-inside-nos)
+`insmod sshd` and `insmod /lib/modules/sshd.ko` both use the running
+release's `/lib/modules/<id>/sshd.ko`. A trial or rollback selected for
+the next boot cannot change that mapping under the current kernel.
 
 ## Loading
 

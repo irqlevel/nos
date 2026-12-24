@@ -1,18 +1,19 @@
-//! Kernel-only updates of nos-install's paired RAID boot disks. No write
-//! to a live filesystem or to either MD member. The original boot kernel
-//! and its generation stay usable independently of the two update slots.
+//! Complete releases on ext4 and kernel-only updates of RAID boot disks.
+//! GRUB's installer entry remains independent of the two update slots.
+mod system;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use block::{Disk, PartKind};
 use bootfat::{Device, File, Volume, Result, ENV_BYTES, SLOT_BYTES, SECTOR, image,
-              state::{self, State, BASE}};
+              state::{self, State, Release, BASE}};
 use fs::vfs::{Open, OPEN_READ};
 use kcore::{cmd::{Command, Output}, dma::DmaBuffer, sync::TryLock};
 use sha2::{Digest, Sha256};
 
-const USAGE: &str = "bootctl status | stage <kernel.elf> | try | commit | cancel | rollback | factory";
+const USAGE: &str = "bootctl status | list | install <image> <sha256> | try [id] | commit | cancel | rollback | remove <id> | factory | stage <kernel.elf>";
 const ABI: &str = match option_env!("NOS_MODULE_ABI") { Some(v) => v, None => "" };
-const LEGACY: &str = "no bootctl layout, use nos-install update on the boot array in Linux rescue";
+const LEGACY: &str = "no supported bootctl loader on this boot";
+const LOCAL: u8 = u8::MAX;
 const OOM: &str = "out of memory";
 static BUSY: TryLock<()> = TryLock::new(());
 
@@ -38,6 +39,8 @@ struct Boot<'a> {
     serial: u32,
     running: char,
     trial: bool,
+    version: Release,
+    capable: bool,
 }
 
 impl<'a> Boot<'a> {
@@ -51,18 +54,35 @@ impl<'a> Boot<'a> {
             if found.next().is_some() { return Err("duplicate boot parameter"); }
             Ok(value)
         };
-        let (level, id) = arg("raid=")?.split_once(',').ok_or(LEGACY)?;
-        let level = match level { "1" => 1, "0" => 0, _ => return Err(LEGACY) };
-        let generation = arg("raidgen=")?;
         let token = arg("bootctl=")?;
-        if id.len() != 32 || generation.len() != 16 || token.len() != 10
-            || !id.bytes().chain(generation.bytes()).all(|b| b.is_ascii_hexdigit())
-            || !token.as_bytes()[..8].iter().all(u8::is_ascii_hexdigit) { return Err(LEGACY); }
-        let serial = u32::from_str_radix(&token[..8], 16).map_err(|_| LEGACY)?;
-        let trial = match token.as_bytes()[8] { b'n' => false, b't' => true, _ => return Err(LEGACY) };
-        let running = char::from(token.as_bytes()[9]);
+        let (level, id, generation, serial, mode) = if let Some(mode) = token.strip_prefix("local") {
+            if line.split_ascii_whitespace().any(|s| s.starts_with("raid=") || s.starts_with("raidgen=")) {
+                return Err(LEGACY);
+            }
+            (LOCAL, "local", "1", 0, mode)
+        } else {
+            let (level, id) = arg("raid=")?.split_once(',').ok_or(LEGACY)?;
+            let level = match level { "1" => 1, "0" => 0, _ => return Err(LEGACY) };
+            let generation = arg("raidgen=")?;
+            if id.len() != 32 || generation.len() != 16 || token.len() != 10
+                || !id.bytes().chain(generation.bytes()).all(|b| b.is_ascii_hexdigit())
+                || !token.as_bytes()[..8].iter().all(u8::is_ascii_hexdigit) { return Err(LEGACY); }
+            let serial = u32::from_str_radix(&token[..8], 16).map_err(|_| LEGACY)?;
+            (level, id, generation, serial, &token[8..])
+        };
+        let [mode, which] = *mode.as_bytes() else { return Err(LEGACY) };
+        let trial = match mode { b'n' | b'N' => false, b't' | b'T' => true, _ => return Err(LEGACY) };
+        let running = char::from(which);
+        let capable = mode.is_ascii_uppercase();
+        let version = if capable {
+            match arg("nosver=")? {
+                "-" => Release::BASE,
+                name => Release::parse(name)?,
+            }
+        } else { Release::BASE };
+        if running == BASE && version != Release::BASE { return Err(LEGACY); }
         if !matches!(running, 'a' | 'b' | BASE) || (trial && running == BASE) { return Err(LEGACY); }
-        Ok(Self { id, generation, level, serial, running, trial })
+        Ok(Self { id, generation, level, serial, running, trial, version, capable })
     }
 
     fn check_generation(&self) -> Result<()> {
@@ -139,7 +159,7 @@ fn buffer(n: usize) -> Result<Vec<u8>> {
 
 /// Check the candidate before withdrawing the old standby. Use the same
 /// verifier on readback, including the bytes past the ELF.
-fn scan(size: usize, mut read: impl FnMut(usize, &mut [u8]) -> Result<()>) -> Result<[u8; 32]> {
+fn scan(size: usize, abi: &str, mut read: impl FnMut(usize, &mut [u8]) -> Result<()>) -> Result<[u8; 32]> {
     if !(image::HEADER + image::FOOTER..=SLOT_BYTES).contains(&size) {
         return Err("unsupported image size (slot 48 MiB)");
     }
@@ -161,7 +181,7 @@ fn scan(size: usize, mut read: impl FnMut(usize, &mut [u8]) -> Result<()>) -> Re
         }
         at += n;
     }
-    image::validate(&header, size, &tail, ABI.as_bytes())?;
+    image::validate(&header, size, &tail, abi.as_bytes())?;
     let digest: [u8; 32] = hash.finalize().into();
     if digest != tail[image::FOOTER - 32..] { return Err("bad kernel SHA-256"); }
     Ok(digest)
@@ -172,11 +192,11 @@ fn source(src: &Open<'_>, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-fn verify(pair: &mut Pair, state: State, slot: char, mut expected: Option<[u8; 32]>) -> Result<()> {
+fn verify_copies(pair: &mut Pair, state: State, slot: char, abi: &str, mut expected: Option<[u8; 32]>) -> Result<()> {
     let (file, len) = state.image(slot)?;
     let mut temp = [0; SECTOR];
     for vol in pair {
-        let digest = scan(len, |at, buf| {
+        let digest = scan(len, abi, |at, buf| {
             let split = buf.len() / SECTOR * SECTOR;
             let (whole, rest) = buf.split_at_mut(split);
             if !whole.is_empty() { vol.read(file, at, whole)?; }
@@ -202,7 +222,12 @@ fn publish(vol: &mut Volume<Esp>, file: File, data: &[u8; ENV_BYTES]) -> Result<
     Ok(())
 }
 
-fn select(pair: &mut Pair, boot: &Boot<'_>, state: State) -> Result<()> {
+fn select(store: &mut Option<Pair>, boot: &Boot<'_>, state: State) -> Result<()> {
+    let Some(pair) = store else {
+        let mut block = [0; ENV_BYTES];
+        state.encode(&mut block, boot.id, boot.generation)?;
+        return local_write(SLOTS, &block);
+    };
     let mut block = [0; ENV_BYTES];
     let mut before = [State::EMPTY; 2];
     for (i, vol) in pair.iter_mut().enumerate() {
@@ -216,44 +241,123 @@ fn select(pair: &mut Pair, boot: &Boot<'_>, state: State) -> Result<()> {
     })
 }
 
-fn once(vol: &mut Volume<Esp>, which: char) -> Result<()> {
+fn once(store: &mut Option<Pair>, which: char) -> Result<()> {
     let mut block = [0; ENV_BYTES];
     state::set_once(&mut block, which)?;
-    publish(vol, File::Once, &block)
-}
-
-fn stage(pair: &mut Pair, boot: &Boot<'_>, state: State, path: &str) -> Result<char> {
-    let input = open(path)?;
-    let len = input.size();
-    let digest = scan(len, |_, data| source(&input, data))?;
-    let (safe, target) = state.prepare();
-    let ready = state.stage(len)?;
-    let (file, _) = ready.image(target)?;
-    if safe != state { select(pair, boot, safe)?; }
-    if !input.seek(0) { return Err("kernel seek failed"); }
-    let mut page = buffer(4096)?;
-    for at in (0..len).step_by(4096) {
-        let n = page.len().min(len - at);
-        source(&input, &mut page[..n])?;
-        let padded = n.next_multiple_of(SECTOR);
-        page[n..padded].fill(0);
-        for vol in pair.iter_mut() { vol.write(file, at, &page[..padded])?; }
+    match store {
+        None => local_write(ONCE, &block),
+        Some(pair) => {
+            publish(&mut pair[0], File::Once, &block)?;
+            if which == BASE { publish(&mut pair[1], File::Once, &block)?; }
+            Ok(())
+        }
     }
-    for vol in pair.iter_mut() { vol.flush()?; }
-    verify(pair, ready, target, Some(digest))?;
-    select(pair, boot, ready)?;
-    Ok(target)
 }
 
-fn command(args: &str, out: &mut Output) -> Result<()> {
-    let _guard = BUSY.try_lock().ok_or("boot update busy")?;
-    let mut args = args.split_ascii_whitespace();
-    let action = args.next().unwrap_or("status");
-    let path = args.next();
-    if args.next().is_some() || (action == "stage") != path.is_some() { return Err(USAGE); }
+const SLOTS: &str = "/boot/nos/slots.env";
+const ONCE: &str = "/boot/nos/once.env";
+
+fn local_read(path: &str) -> Result<[u8; ENV_BYTES]> {
+    let vfs = system::root()?;
+    if vfs.mount_id(path.as_bytes()) != vfs.mount_id(b"/") { return Err("wrong boot filesystem"); }
+    let file = open(path)?;
+    let mut block = [0; ENV_BYTES];
+    if file.size() != ENV_BYTES || file.read(&mut block) != Some(ENV_BYTES) { return Err("invalid boot record"); }
+    Ok(block)
+}
+
+fn local_write(path: &str, bytes: &[u8; ENV_BYTES]) -> Result<()> {
+    // All changed bytes live in the first sector. Preserve the inode and
+    // allocation GRUB's save_env expects. The other record is independent.
+    let before = local_read(path)?;
+    if before[SECTOR..] != bytes[SECTOR..] { return Err("unexpected environment padding"); }
+    let file = Open::new(system::root()?, path.as_bytes(), fs::vfs::OPEN_WRITE).ok_or("cannot open boot record")?;
+    if !file.write(&bytes[..SECTOR]) || !file.sync() || local_read(path)? != *bytes {
+        return Err("boot environment readback failed");
+    }
+    Ok(())
+}
+
+pub(super) fn mounted() {
     let mut line = [0; 256];
     let n = kcore::procinfo::cmdline(&mut line);
-    let boot = Boot::parse(&line[..n])?;
+    let Ok(boot) = Boot::parse(&line[..n]) else { return };
+    if boot.version == Release::BASE { return; }
+    // Never run the host's rc with modules from another release.
+    if let Err(why) = system::verify(boot.version, true) {
+        panic!("bootctl: {}: {}", boot.version.name(), why);
+    }
+    if !fs::vfs_instance().is_some_and(|v| v.bind_system(boot.version.name().as_bytes())) {
+        panic!("bootctl: cannot bind system files");
+    }
+    kcore::klog!(0, "bootctl: running release {}", boot.version.name());
+}
+
+fn stage(store: &mut Option<Pair>, boot: &Boot<'_>, state: State, path: &str, version: Release) -> Result<State> {
+    let input = open(path)?;
+    let len = input.size();
+    let checked = if version != Release::BASE { Some(system::verify(version, false)?) } else { None };
+    let abi = checked.as_ref().map_or(ABI, |v| v.abi.as_str());
+    let digest = scan(len, abi, |_, data| source(&input, data))?;
+    if checked.as_ref().is_some_and(|v| v.len != len || v.digest != digest) { return Err("kernel changed during staging"); }
+    let (safe, target) = state.prepare();
+    let ready = state.stage_version(len, version)?;
+    if store.is_some() && safe != state { select(store, boot, safe)?; }
+    if let Some(pair) = store {
+        let (file, _) = ready.image(target)?;
+        if !input.seek(0) { return Err("kernel seek failed"); }
+        let mut page = buffer(4096)?;
+        for at in (0..len).step_by(4096) {
+            let n = page.len().min(len - at);
+            source(&input, &mut page[..n])?;
+            let padded = n.next_multiple_of(SECTOR);
+            page[n..padded].fill(0);
+            for vol in pair.iter_mut() { vol.write(file, at, &page[..padded])?; }
+        }
+        for vol in pair.iter_mut() { vol.flush()?; }
+        verify_copies(pair, ready, target, abi, Some(digest))?;
+    }
+    select(store, boot, ready)?;
+    Ok(ready)
+}
+
+fn verify(store: &mut Option<Pair>, state: State, slot: char, running: bool) -> Result<()> {
+    let (_, len) = state.image(slot)?;
+    let id = state.version(slot);
+    if id != Release::BASE {
+        let checked = system::verify(id, running)?;
+        if len != checked.len { return Err("slot size differs from release"); }
+        if let Some(pair) = store { verify_copies(pair, state, slot, &checked.abi, Some(checked.digest))?; }
+    } else {
+        verify_copies(store.as_mut().ok_or("missing release ID")?, state, slot, ABI, None)?;
+    }
+    Ok(())
+}
+
+fn read_state(boot: &Boot<'_>, action: &str, out: &mut Output) -> Result<(Option<Pair>, State, bool)> {
+    let status = action == "status";
+    if boot.level == LOCAL {
+        let vfs = system::root()?;
+        if boot.running == BASE && vfs.stat(SLOTS.as_bytes()).is_none() {
+            if action != "install" && action != "factory" {
+                if matches!(action, "list" | "status") { return Ok((None, State::EMPTY, false)); }
+                return Err("no versions installed");
+            }
+            system::directory(vfs, "/boot/nos")?;
+            let mut env = [0; ENV_BYTES];
+            state::set_once(&mut env, BASE)?;
+            if vfs.stat(ONCE.as_bytes()).is_none() { system::create(vfs, ONCE, &env)?; }
+            if local_read(ONCE)? != env { return Err("inconsistent trial environment"); }
+            State::EMPTY.encode(&mut env, boot.id, boot.generation)?;
+            system::create(vfs, SLOTS, &env)?;
+        }
+        let state = State::parse(&local_read(SLOTS)?, boot.id, boot.generation)?;
+        let once = state::once(&local_read(ONCE)?)?;
+        if status {
+            let _ = writeln!(out, "  disk active={} previous={} staged={} once={}", state.active, state.previous, state.staged, once);
+        }
+        return Ok((None, state, once != BASE));
+    }
     boot.check_generation()?;
     let parents = boot.parents()?;
     let generation = boot.generation.as_bytes().try_into().map_err(|_| LEGACY)?;
@@ -270,59 +374,112 @@ fn command(args: &str, out: &mut Output) -> Result<()> {
         states[i] = State::parse(&bytes, boot.id, boot.generation)?;
         vol.read(File::Once, 0, &mut bytes)?;
         armed[i] = state::once(&bytes)?;
-        if action == "status" {
+        if status {
             let s = states[i];
             let _ = writeln!(out, "  ESP {:08x}{} active={} previous={} staged={} once={}",
                 vol.serial(), if i == 0 { " (boot)" } else { "" }, s.active, s.previous, s.staged, armed[i]);
         }
     }
+    if action != "factory" && states[0] != states[1] { return Err("ESP states differ, inspect both, bootctl factory selects the installer kernel"); }
+    Ok((Some(pair), states[0], armed != [BASE; 2]))
+}
+
+fn command(args: &str, out: &mut Output) -> Result<()> {
+    let _guard = BUSY.try_lock().ok_or("boot update busy")?;
+    let mut args = args.split_ascii_whitespace();
+    let action = args.next().unwrap_or("status");
+    let path = args.next();
+    let expected = args.next();
+    if args.next().is_some() || (action == "install") != expected.is_some()
+        || (action != "try" && matches!(action, "install" | "remove" | "stage") != path.is_some()) {
+        return Err(USAGE);
+    }
+    let mut line = [0; 256];
+    let n = kcore::procinfo::cmdline(&mut line);
+    let boot = Boot::parse(&line[..n])?;
+    if !boot.capable && (matches!(action, "install" | "list" | "remove") || (action == "try" && path.is_some())) {
+        return Err(LEGACY);
+    }
+    let (mut store, current, armed) = read_state(&boot, action, out)?;
+    let trial = boot.trial && boot.running != current.active;
+    if action == "status" {
+        if store.is_some() {
+            let _ = writeln!(out, "bootctl: RAID{} generation {} running={} trial={} (x = installer)",
+                boot.level, boot.generation, boot.running, trial);
+        } else {
+            let _ = writeln!(out, "bootctl: disk running={} trial={}", boot.running, trial);
+        }
+        let display = |id: Release| if id == Release::BASE { alloc::string::String::from("factory") }
+            else { alloc::string::String::from(id.name()) };
+        let _ = writeln!(out, "  release={} default={}", display(boot.version), display(current.version(current.active)));
+        return Ok(());
+    }
     if action == "factory" {
-        for vol in &mut pair { once(vol, BASE)?; }
-        select(&mut pair, &boot, State::EMPTY)?;
+        once(&mut store, BASE)?;
+        select(&mut store, &boot, State::EMPTY)?;
         let _ = writeln!(out, "bootctl: installer kernel selected for next boot");
         return Ok(());
     }
-    if states[0] != states[1] { return Err("ESP states differ, inspect both, bootctl factory selects the installer kernel"); }
-    let current = states[0];
-    let trial = boot.trial && boot.running != current.active;
-    if action == "status" {
-        let _ = writeln!(out, "bootctl: RAID{} generation {} running={} trial={} (x = installer)",
-            boot.level, boot.generation, boot.running, trial);
-        return Ok(());
-    }
+    if action == "list" { return system::list(current, boot.version, out); }
     if action == "cancel" {
-        for vol in &mut pair { once(vol, BASE)?; }
-        select(&mut pair, &boot, current.cancel())?;
+        once(&mut store, BASE)?;
+        select(&mut store, &boot, current.cancel())?;
         let _ = writeln!(out, "bootctl: trial cancelled, permanent kernel unchanged");
         return Ok(());
     }
-    if armed != [BASE; 2] { return Err("trial already armed, reboot or bootctl cancel"); }
+    if armed { return Err("trial already armed, reboot or bootctl cancel"); }
+    if current.version(boot.running) != boot.version { return Err("running release differs from boot slot"); }
     if action == "commit" {
         let confirmed = current.commit(boot.running, trial)?;
-        verify(&mut pair, current, boot.running, None)?;
-        crate::deadman::confirm_boot(|| select(&mut pair, &boot, confirmed))?;
-        let _ = writeln!(out, "bootctl: committed {} on both ESPs, deadman off", confirmed.active);
+        verify(&mut store, current, boot.running, true)?;
+        crate::deadman::confirm_boot(|| select(&mut store, &boot, confirmed))?;
+        let _ = writeln!(out, "bootctl: committed {} on {}, deadman off", confirmed.active,
+            if store.is_some() { "both ESPs" } else { "disk" });
         return Ok(());
     }
     if boot.running != current.active { return Err("boot the permanent kernel first"); }
     match action {
+        "install" => system::install(path.ok_or(USAGE)?, expected.ok_or(USAGE)?, out)?,
+        "remove" => {
+            let id = Release::parse(path.ok_or(USAGE)?)?;
+            system::remove(id, current, boot.version)?;
+            let _ = writeln!(out, "bootctl: removed {}", id.name());
+        }
         "stage" => {
-            let slot = stage(&mut pair, &boot, current, path.ok_or(USAGE)?)?;
-            let _ = writeln!(out, "bootctl: staged {} on both ESPs, verified", slot);
+            if store.is_none() || boot.version != Release::BASE {
+                return Err("standalone kernel staging requires the original RAID system, use install for a complete release");
+            }
+            let ready = stage(&mut store, &boot, current, path.ok_or(USAGE)?, Release::BASE)?;
+            let _ = writeln!(out, "bootctl: staged {} on both ESPs, verified", ready.staged);
         }
         "try" => {
-            verify(&mut pair, current, current.staged, None)?;
-            boot.parents()?;
-            if let Err(why) = once(&mut pair[0], current.staged) {
-                once(&mut pair[0], BASE).map_err(|_| "trial may be armed, check both ESPs before reboot")?;
+            let ready = if let Some(name) = path {
+                let id = Release::parse(name)?;
+                if id == boot.version { return Err("release already running"); }
+                // The trial adds the version token and deadman=120. Do
+                // not arm a candidate with a truncated command line.
+                if n.saturating_sub(boot.version.name().len()) + name.len() + 24 > 255 {
+                    return Err("kernel command line too long for trial");
+                }
+                stage(&mut store, &boot, current, &system::kernel(id), id)?
+            } else {
+                verify(&mut store, current, current.staged, false)?;
+                current
+            };
+            if store.is_some() { boot.parents()?; }
+            if let Err(why) = once(&mut store, ready.staged) {
+                once(&mut store, BASE).map_err(|_| "trial may be armed, check both ESPs before reboot")?;
                 return Err(why);
             }
-            let _ = writeln!(out, "bootctl: trial {} armed for one boot, reboot then bootctl commit within 120 s", current.staged);
+            let _ = writeln!(out, "bootctl: trial {} armed for one boot, reboot then bootctl commit within 120 s", ready.staged);
         }
         "rollback" => {
-            let back = current.rollback()?;
-            if back.active != BASE { verify(&mut pair, back, back.active, None)?; }
-            select(&mut pair, &boot, back)?;
+            let back = if current.saved != Release::BASE {
+                let id = current.saved;
+                stage(&mut store, &boot, current, &system::kernel(id), id)?.restore()?
+            } else { current.rollback()? };
+            if back.active != BASE { verify(&mut store, back, back.active, false)?; }
+            select(&mut store, &boot, back)?;
             let _ = writeln!(out, "bootctl: rollback to {} selected, reboot", back.active);
         }
         _ => return Err(USAGE),

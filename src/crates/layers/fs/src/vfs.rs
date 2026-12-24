@@ -360,7 +360,15 @@ struct Admin {
     next_id: u64,
 }
 
+/// Release name on the boot mount only. Resolve the release directory
+/// by name each time, so eviction cannot leave a stale destination.
+struct System {
+    name: [u8; NAME_MAX],
+    len: usize,
+}
+
 struct Mount {
+    system: Option<System>,
     /// Recovery boot only. Resolve the saved system files on this read-only root.
     previous: bool,
     /// Tells this mount from the one that takes its place: its entry's
@@ -735,7 +743,7 @@ impl Vfs {
         let commits_later = !read_only && fs.commits_later();
         let mut slot = self.mounts[index].lock();
         assert!(slot.mount.is_none(), "vfs: a slot the table has no entry for holds a mount");
-        slot.mount = Some(Mount { previous: false, id, fs, read_only, claim, open_files: 0, opens: BTreeMap::new() });
+        slot.mount = Some(Mount { previous: false, system: None, id, fs, read_only, claim, open_files: 0, opens: BTreeMap::new() });
         self.table.lock().entries[index] = Some(entry);
         drop(slot);
         drop(admin);
@@ -1024,6 +1032,22 @@ impl Vfs {
         true
     }
 
+    /// Once per mount, before rc. Selecting a future boot never changes
+    /// the namespace under a running kernel.
+    pub fn bind_system(&self, id: &[u8]) -> bool {
+        let Some((mut slot, _)) = self.locate_path(b"/") else { return false };
+        let Some(root) = slot.mount.as_mut() else { return false };
+        if root.previous || root.system.is_some() || id.len() >= NAME_MAX
+            || !id.first().is_some_and(u8::is_ascii_alphanumeric)
+            || !id.iter().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(c)) {
+            return false;
+        }
+        let mut system = System { name: [0; NAME_MAX], len: id.len() };
+        system.name[..id.len()].copy_from_slice(id);
+        root.system = Some(system);
+        true
+    }
+
     /// Walk what is left of a path past its mount point to what it names.
     fn resolve(mount: &mut Mount, rest: &[u8]) -> Option<Resolved> {
         let fs = &mut mount.fs;
@@ -1078,6 +1102,22 @@ impl Vfs {
 
             if mount.previous && at == fs.root()? && matches!(component, b"lib" | b"VERSION") {
                 at = fs.lookup(at, b".raid-previous")?;
+            }
+            if let Some(system) = &mount.system {
+                let id = &system.name[..system.len];
+                let root = fs.root()?;
+                let lib = |node| fs.tree().parent(node) == Some(root)
+                    && fs.tree().get(node).is_some_and(|n| n.name() == b"lib");
+                if (at == root && component == b"VERSION") ||
+                    (matches!(component, b"hvboot" | b"CLOUDHV.fd" | b"licenses" | b"panel") && lib(at)) {
+                    if at == root { at = fs.lookup(root, b"lib")?; }
+                    at = fs.lookup(at, b"nos")?;
+                    at = fs.lookup(at, id)?;
+                } else if last && component.ends_with(b".ko")
+                    && fs.tree().get(at).is_some_and(|n| n.name() == b"modules")
+                    && fs.tree().parent(at).is_some_and(lib) {
+                    at = fs.lookup(at, id)?;
+                }
             }
             let child = fs.lookup(at, component);
 
@@ -1997,11 +2037,12 @@ impl Vfs {
 pub struct Open<'a> {
     vfs: &'a Vfs,
     handle: Handle,
+    held: bool,
 }
 
 impl<'a> Open<'a> {
     pub fn new(vfs: &'a Vfs, path: &[u8], flags: usize) -> Option<Open<'a>> {
-        vfs.open(path, flags).map(|handle| Open { vfs, handle })
+        vfs.open(path, flags).map(|handle| Open { vfs, handle, held: flags & OPEN_HOLD != 0 })
     }
 
     pub fn read(&self, buf: &mut [u8]) -> Option<usize> {
@@ -2029,6 +2070,6 @@ impl<'a> Open<'a> {
 
 impl Drop for Open<'_> {
     fn drop(&mut self) {
-        self.vfs.close(self.handle);
+        if self.held { self.vfs.release(self.handle); } else { self.vfs.close(self.handle); }
     }
 }

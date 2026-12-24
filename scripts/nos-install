@@ -162,8 +162,8 @@ EXT4_FEATURES_OK=" has_journal ext_attr resize_inode dir_index filetype extent 6
 # is added here too. /lib/licenses
 # holds the notices of the code the kernel, its modules and the firmware
 # carry, and goes with them
-SYSTEM="boot/kernel64.elf lib/modules lib/hvboot lib/CLOUDHV.fd lib/panel lib/licenses VERSION"
-LAYOUT=" $SYSTEM lib/panel/bundle lib/licenses/CRYPTOGAMS lib/licenses/CLOUDHV lib/licenses/MLX4 lib/licenses/MLX4-NOTICE lib/licenses/MLX5 lib/licenses/MLX5-NOTICE boot/grub/nos.cfg etc/rc nos-install nos-setup boot boot/grub etc lib "
+SYSTEM="boot/kernel64.elf boot/nos.manifest lib/modules lib/hvboot lib/CLOUDHV.fd lib/panel lib/licenses VERSION"
+LAYOUT=" $SYSTEM boot/grub/choose.cfg lib/panel/bundle lib/licenses/CRYPTOGAMS lib/licenses/CLOUDHV lib/licenses/MLX4 lib/licenses/MLX4-NOTICE lib/licenses/MLX5 lib/licenses/MLX5-NOTICE boot/grub/nos.cfg etc/rc nos-install nos-setup boot boot/grub etc lib "
 # The management panel's lines of /etc/rc (--panel): hv and the host API,
 # then the panel's VM -- made at the first boot, started at every one after
 PANEL_RC=(
@@ -1201,6 +1201,22 @@ replace() {
     fi
 }
 
+# The flat modules belong to the factory installation. Carry the version
+# directories across a Linux-side update or rollback of that installation.
+keep_releases() {
+    local root=$1 dir name
+    for dir in "$root"/lib/modules.prev/*; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+        name=${dir##*/}
+        [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,39}$ ]] || continue
+        [ -f "$root/boot/nos/$name.manifest" ] || continue
+        mv -T "$dir" "$root/lib/modules/$name"
+    done
+    if [ -d "$root/boot/nos" ] && [ ! -L "$root/boot/nos" ]; then
+        rm -f "$root/boot/nos/slots.env" "$root/boot/nos/once.env"
+    fi
+}
+
 put_system() {
     local mnt=$1 line p before
     mkdir -p "$mnt/boot/grub" "$mnt/lib" "$mnt/etc/ssh"
@@ -1210,9 +1226,14 @@ put_system() {
     for p in $SYSTEM; do
         replace "$IMG/$p" "$mnt/$p"
     done
+    keep_releases "$mnt"
     rm -rf "$mnt/boot/grub/nos.cfg.new"
     cp "$IMG/boot/grub/nos.cfg" "$mnt/boot/grub/nos.cfg.new"
     mv -T "$mnt/boot/grub/nos.cfg.new" "$mnt/boot/grub/nos.cfg"
+    if [ -f "$IMG/boot/grub/choose.cfg" ]; then
+        cp "$IMG/boot/grub/choose.cfg" "$mnt/boot/grub/choose.cfg.new"
+        mv -T "$mnt/boot/grub/choose.cfg.new" "$mnt/boot/grub/choose.cfg"
+    fi
 
     # /etc is this machine's: the image's /etc/rc goes only where there is
     # none, and one that loads a module from elsewhere is said, since that
@@ -2234,40 +2255,14 @@ menuentry "nos RAID$RAID_LEVEL current" {
     insmod all_video
     set nos_cmdline=
     load_env -f /boot/raid-$gen/grubenv nos_cmdline
-    set nos_active=x
-    set nos_staged=-
-    set nos_once=x
-    set choice=x
-    set mode=n
-    set guard=
-    if load_env -f $ctl/slots.env nos_active nos_staged; then
-        if [ "\$nos_active" = a ]; then set choice=a; fi
-        if [ "\$nos_active" = b ]; then set choice=b; fi
-        if load_env -f $ctl/once.env nos_once; then
-            set attempt=x
-            if [ "\$nos_once" = a ]; then set attempt=a; fi
-            if [ "\$nos_once" = b ]; then set attempt=b; fi
-            if [ "\$attempt" != x ]; then
-                set nos_once=x
-                if save_env -f $ctl/once.env nos_once; then
-                    set nos_once=invalid
-                    if load_env -f $ctl/once.env nos_once; then
-                        if [ "\$nos_once" = x ]; then
-                            if [ "\$attempt" = "\$nos_staged" ]; then
-                                set choice=\$attempt
-                                set mode=t
-                                set guard="panic=10 deadman=120"
-                            fi
-                        fi
-                    fi
-                fi
-            fi
-        fi
-    fi
+    set ctl=$ctl
+EOF
+    cat "$MNT/boot/grub/choose.cfg"
+    cat <<EOF
     set image=/boot/raid-$gen/kernel64.elf
     if [ "\$choice" = a ]; then set image=$ctl/a.elf; fi
     if [ "\$choice" = b ]; then set image=$ctl/b.elf; fi
-    multiboot2 \$image raid=$RAID_LEVEL,$RAID_UUID raidgen=$gen root=UUID=$uuid dhcp=auto dns=on panic=10 bootctl=$serial\${mode}\${choice} \${nos_cmdline} \${guard}
+    multiboot2 \$image raid=$RAID_LEVEL,$RAID_UUID raidgen=$gen root=UUID=$uuid dhcp=auto dns=on panic=10 bootctl=$serial\${mode}\${choice} nosver=\${release} \${nos_cmdline} \${guard}
     if [ -f /boot/raid-$gen/ucode ]; then
         module2 /boot/raid-$gen/ucode ucode
     fi
@@ -2299,12 +2294,12 @@ raid_publish() {
     local install=$1 generation uuid esp fat dir i params previous= cfg slot controlled=0
     params=$(editenv "$MNT/grubenv" list | sed -n 's/^nos_cmdline=//p')
     raid_check_args "$params"
-    if [ "$(version_of "$MNT/VERSION" bootctl)" = 1 ]; then
-        if [ "${#params}" -le 76 ] && [[ " $params " != *" bootctl="* ]]; then
+    if [ "$(version_of "$MNT/VERSION" bootctl)" = 1 ] && [ -f "$MNT/boot/grub/choose.cfg" ]; then
+        if [ "${#params}" -le 66 ] && [[ " $params " != *" bootctl="* && " $params " != *" nosver="* ]]; then
             controlled=1
             if [ "$install" = replace ]; then warn "replacement returns both ESPs to the installer kernel"; fi
         else
-            warn "bootctl disabled: leave 76 characters or fewer and no bootctl= in kernel options"
+            warn "bootctl disabled: leave 66 characters or fewer and reserve bootctl= and nosver="
         fi
     fi
     uuid=$(blkid -p -o value -s UUID "$PART")
@@ -2859,6 +2854,7 @@ cmd_rollback() {
             mv -T "$m/$p.back" "$m/$p.prev"
         fi
     done
+    keep_releases "$m"
     if [ -n "$RAID_LEVEL" ]; then raid_publish rollback; fi
     say "$PART: $(describe "$m/VERSION"), and $(describe "$m/VERSION.prev") is the one to go back to"
     unmount_partition "$PART"

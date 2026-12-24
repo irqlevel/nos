@@ -47,11 +47,9 @@ under `/.raid-previous`. Any other mismatch or assembly failure leaves
 a ramfs shell and skips the fallback `/boot` scan. Only a verified,
 writable RAID root enables data arrays from `/etc/raid.conf`.
 
-Both shipped configs say `root=auto`: the ISO (`build/grub.cfg`) so that any
-disk labelled `nos` attached to QEMU becomes the root, and the disk image
-(`build/grub-disk.cfg`), whose ext4 partition carries that label. The label is
-what makes the same command line work whatever bus the disk is on — virtio
-on QEMU and the clouds, NVMe on the Hetzner boxes.
+The ISO uses `root=auto` to find an attached disk labelled `nos`. The
+x86-64 QCOW2 uses the UUID of its own ext4 partition. GRUB passes it
+to the kernel on both BIOS and UEFI boots.
 
 `fstest=on` runs the filesystem self-test (below) on `/` right after the
 mount; the smoke tests boot with it and assert `fstest: passed`.

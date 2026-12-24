@@ -1,12 +1,13 @@
 //! List a directory or copy a single regular file from a release image.
 use core::fmt::Write;
-use diskimage::{archive::{Image, Result}, Source};
+pub use diskimage::archive::Image;
+use diskimage::{archive::Result, Source};
 use kcore::cmd::Output;
 use crate::vfs::{Open, OPEN_EXCLUSIVE, OPEN_READ, OPEN_WRITE};
 
 pub const USAGE: &str = "image ls <image> [dir] | image extract <image> <file> <new-path>";
 
-struct Input<'a>(Open<'a>);
+pub struct Input<'a>(pub Open<'a>);
 
 impl Source for Input<'_> {
     type Error = &'static str;

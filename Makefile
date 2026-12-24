@@ -677,7 +677,7 @@ image:
 endif
 
 $(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc scripts/nos-install \
-		scripts/installer/nos-setup $(LICENSES) build/image/CLOUDHV.fd
+		scripts/installer/nos-setup scripts/system-manifest.py build/image/choose.cfg $(LICENSES) build/image/CLOUDHV.fd
 	rm -rf $(IMAGE_STAGE) $@.tmp
 	mkdir -p $(IMAGE_STAGE)/boot/grub $(IMAGE_STAGE)/lib/modules $(IMAGE_STAGE)/lib/licenses $(IMAGE_STAGE)/etc
 	install -m 0644 src/crates/base/crypto/cryptogams/LICENSE $(IMAGE_STAGE)/lib/licenses/CRYPTOGAMS
@@ -693,6 +693,7 @@ $(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc sc
 	install -m 0644 $(HVBOOT) $(IMAGE_STAGE)/lib/hvboot
 	install -m 0644 build/image/CLOUDHV.fd $(IMAGE_STAGE)/lib/CLOUDHV.fd
 	install -m 0644 build/image/nos.cfg $(IMAGE_STAGE)/boot/grub/nos.cfg
+	install -m 0644 build/image/choose.cfg $(IMAGE_STAGE)/boot/grub/choose.cfg
 	install -m 0644 build/image/rc $(IMAGE_STAGE)/etc/rc
 	install -m 0755 scripts/nos-install $(IMAGE_STAGE)/nos-install
 	install -m 0755 scripts/installer/nos-setup $(IMAGE_STAGE)/nos-setup
@@ -709,6 +710,7 @@ $(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc sc
 	    '$(ARCH)' '$(MODULE_ABI)' > $(IMAGE_STAGE)/VERSION
 	@grep -q '^revision=.' $(IMAGE_STAGE)/VERSION || { echo "$@: no revision in $(OUT)/version_gen.h"; exit 1; }
 	chmod 0644 $(IMAGE_STAGE)/VERSION
+	python3 scripts/system-manifest.py $(IMAGE_STAGE)
 	@if [ -n '$(RELEASE_FILES)' ]; then cp -r '$(RELEASE_FILES)' $(IMAGE_STAGE)/release; fi
 	find $(IMAGE_STAGE) -type d -exec chmod 0755 {} +
 	mksquashfs $(IMAGE_STAGE) $@.tmp -noappend -comp gzip -all-root -no-xattrs \
