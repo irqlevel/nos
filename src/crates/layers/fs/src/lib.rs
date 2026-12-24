@@ -27,6 +27,7 @@ pub mod find;
 pub mod format;
 pub mod image;
 pub mod logs;
+mod lsblk;
 pub mod paths;
 pub mod procfs;
 pub mod provider;

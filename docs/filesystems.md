@@ -54,6 +54,27 @@ to the kernel on both BIOS and UEFI boots.
 `fstest=on` runs the filesystem self-test (below) on `/` right after the
 mount; the smoke tests boot with it and assert `fstest: passed`.
 
+## Device tree
+
+Run `lsblk` to see the registered disks, their partitions, assembled
+RAID volumes and current mounts. The command uses the kernel's device
+and mount tables. It does not probe media or assemble new arrays.
+`FSTYPE` and the mount mode come from live mounts. Filesystems without a
+block device, such as procfs and ramfs, appear as separate virtual rows.
+
+`SIZE` is the capacity of that block device. For example, each of two
+301 MiB partitions can hold a 300 MiB RAID1 volume after a 1 MiB gap.
+The same volume appears under both members. Count its capacity once.
+Use `df` for space used and free inside mounted filesystems.
+
+`OFFSET` is relative to the parent. For a partition it measures from the
+beginning of its disk. For a RAID row it gives the start of array data
+within that particular member. A whole disk has no parent offset.
+The default units match `df`. Use `lsblk -b` for exact byte counts or
+`lsblk -m` for MiB. On a partition reserved for RAID, `STATE` identifies
+the active, excluded or rebuilding member. `reserved` means the partition
+has the RAID type and belongs to no currently assembled array.
+
 ## The file API
 
 Rust reaches files through `crate::vfs_instance()` (`src/crates/layers/fs/src/vfs.rs`),

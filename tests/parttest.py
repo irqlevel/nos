@@ -436,6 +436,33 @@ def shell_checks(sh, parts):
     mounted = sh.run("mount ext4 %s /mnt" % fs)
     check("mounting the ext4 on %s" % fs, "mounted ext4 on /mnt (rw)" in mounted, mounted)
 
+    # The filesystem occupies only 64 MiB inside a 72 MiB partition.
+    # lsblk reports block geometry, including the partition's real start.
+    tree = sh.run("lsblk -b")
+    parent = None
+    seen = {}
+    for line in tree.splitlines():
+        fields = line.split(None, 6)
+        if len(fields) != 7:
+            continue
+        name, kind, size, offset, state, fstype, path = fields
+        if kind == "disk":
+            parent = name
+            seen[name] = (size, offset)
+        elif kind == "part":
+            check("lsblk parent of " + name, name.startswith(("|-", "`-")) and parent is not None
+                  and name[2:].startswith(parent), line)
+            seen[name[2:]] = (size, offset)
+    wanted = {name: (str(count * SECTOR), str(parts[name][0] * SECTOR) if name in parts else "-")
+              for name, count in rows.items()}
+    check("lsblk shows all block sizes and relative offsets in bytes", seen == wanted, tree)
+    check("lsblk associates the mounted partition with /mnt", any(fs in line and "ext4" in line and
+          "/mnt (rw)" in line for line in tree.splitlines()), tree)
+    check("lsblk includes a virtual procfs mount", re.search(r"virtual.*procfs\s+/proc ", tree), tree)
+    mib = sh.run("lsblk -m")
+    check("lsblk geometry in MiB", re.search(r"\b%s\s+part\s+72\s+1\s" % fs, mib), mib)
+    check("lsblk rejects unknown arguments", "usage: lsblk" in sh.run("lsblk --unknown"))
+
     refused = sh.run("diskwrite %s %d 55" % (disk, parts[fs][0]))
     check("a write to the disk under a mounted partition is refused",
           "in use by" in refused, refused)
@@ -444,6 +471,9 @@ def shell_checks(sh, parts):
           "in use by" in refused, refused)
 
     sh.run("umount /mnt")
+    tree = sh.run("lsblk")
+    check("lsblk human units and unmount", "/mnt" not in tree and
+          re.search(r"\b%s\s+part\s+72\.0M\s+1\.0M\s" % fs, tree), tree)
     allowed = sh.run("diskwrite %s %d 55" % (disk, parts[fs][0]))
     check("and it is allowed again once unmounted", "in use by" not in allowed, allowed)
 

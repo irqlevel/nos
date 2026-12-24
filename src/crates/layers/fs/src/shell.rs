@@ -157,22 +157,30 @@ pub fn df(args: &str, out: &mut Output) {
         return;
     }
 
-    /* The first three columns to the left, the numbers to the right, each
-       as wide as its widest */
-    let mut width = DF_HEADER.map(str::len);
-    for row in &rows {
+    print_table(out, DF_HEADER, &rows, 3..DF_COLUMNS);
+}
+
+/// Size columns from the snapshot before writing. Right-align numeric cells.
+pub(crate) fn print_table<const N: usize>(out: &mut Output, header: [&str; N], rows: &[[String; N]],
+                                          numeric: core::ops::Range<usize>) {
+    let mut width = header.map(str::len);
+    for row in rows {
         for (w, cell) in width.iter_mut().zip(row.iter()) {
             *w = (*w).max(cell.len());
         }
     }
-    let header = DF_HEADER.map(String::from);
+    let header = header.map(String::from);
     for row in core::iter::once(&header).chain(rows.iter()) {
         let mut line = String::new();
         for (i, (cell, w)) in row.iter().zip(width).enumerate() {
             if i > 0 {
                 line.push_str("  ");
             }
-            let _ = if i < 3 { write!(line, "{:<w$}", cell, w = w) } else { write!(line, "{:>w$}", cell, w = w) };
+            let _ = if numeric.contains(&i) {
+                write!(line, "{:>w$}", cell, w = w)
+            } else {
+                write!(line, "{:<w$}", cell, w = w)
+            };
         }
         let _ = writeln!(out, "{}", line.trim_end());
     }
@@ -613,6 +621,7 @@ pub fn register_all() {
         ("mount", "mount <ramfs|ext2|ext4> ... - mount filesystem", mount),
         ("umount", "umount <path> - unmount filesystem", umount),
         ("mounts", "mounts - list mount points", mounts),
+        ("lsblk", crate::lsblk::HELP, crate::lsblk::command),
         ("image", crate::archive::USAGE, crate::archive::command),
         ("imgstat", "imgstat - held disk images, block maps and asynchronous requests", crate::image::stats),
         ("df", "df [path...] - each filesystem's size, used and free, or the one a path is on", df),

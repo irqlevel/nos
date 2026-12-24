@@ -176,6 +176,25 @@ pub fn raid(r: &mut Input) {
     }
     let array = result.unwrap().unwrap().disk;
     invariant!(array.sectors() == if mirror { CAP } else { 2 * CAP }, "capacity");
+    if matches!(scenario, 0 | 11 | 60 | 64) {
+        let ios = || (0..if solo { 1 } else { 2 }).map(|i| disk::with(i, |d| d.log.len())).sum::<usize>();
+        let before = ios();
+        let listing = machine::cmd::run("lsblk -b");
+        invariant!(ios() == before, "lsblk issued device I/O");
+        let volumes: Vec<_> = listing.lines().filter(|s| s.contains("md0")).collect();
+        invariant!(volumes.len() == if solo { 1 } else { 2 }, "wrong array edges: {}", listing);
+        for row in volumes {
+            let row = row.trim_start_matches(['|', ' ']);
+            let fields: Vec<_> = row.split_whitespace().collect();
+            let health = if solo || scenario == 60 { "degraded" } else { "healthy" };
+            invariant!(row.starts_with("`-md0 ") && fields.len() == 7
+                && fields[1] == if mirror { "raid1" } else { "raid0" }
+                && fields[2] == (array.sectors() * 512).to_string()
+                && fields[3] == (OFFSET * 512).to_string() && fields[4] == health, "bad volume: {}", row);
+        }
+        if scenario == 60 { invariant!(listing.contains("rebuilding"), "hidden recovery target"); }
+        if scenario == 64 { invariant!(listing.contains("reserved"), "blank RAID partition missing"); }
+    }
     let mut buf = kcore::dma::DmaBuffer::new(1).unwrap();
     let data = &mut buf.as_mut_slice()[..4096];
     for (i, chunk) in data.chunks_mut(512).enumerate() { chunk.fill(i as u8 + 1); }
@@ -299,6 +318,9 @@ pub fn raid(r: &mut Input) {
         if mirror && scenario == 19 {
             let name = if first == 0 { "vda1" } else { "vdb1" };
             invariant!(cmd::run(&format!("raid fail md0 {}", name)).contains("degraded"), "fail command");
+            let listing = cmd::run("lsblk");
+            invariant!(listing.lines().any(|row| row.contains(name) && row.contains("excluded"))
+                && listing.matches("degraded").count() == 2, "wrong failed leg: {}", listing);
             data.fill(123);
             array.write(0, data, true).unwrap();
             let start = cmd::run("raid rebuild md0");

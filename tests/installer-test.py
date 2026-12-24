@@ -936,6 +936,16 @@ def raid(tmp, image, level, large=False):
                     status, text = m.ssh(["raid", "status", "md0"])
             if name == "healthy":
                 check("bootctl sees both ESPs", "running=x trial=false" in m.ssh(["bootctl", "status"])[1])
+                rc, tree = m.ssh(["lsblk", "-b"])
+                check("lsblk shows both disks and RAID parents", rc == 0 and
+                      all(re.search(r"\b%s3\s+part\s+\d+\s+\d+\s+active.*\n\s*\| `-md0 " % disk, tree)
+                          and re.search(r"\b%s4\s+part\s+\d+\s+\d+\s+active.*\n\s*`-md1 " % disk, tree)
+                          for disk in ("vda", "vdb")), tree)
+                check("lsblk uses usable root size and member data offset",
+                      len(re.findall(r"md0\s+raid%d\s+%d\s+%d\s+healthy\s+ext4\s+/ \(rw\)" %
+                                     (level, 300 * MiB, MiB), tree)) == 2, tree)
+                check("lsblk identifies the other RAID level on md1",
+                      len(re.findall(r"md1\s+raid%d\s+\d+\s+%d\s+healthy" % (1 - level, MiB), tree)) == 2, tree)
                 device = "md1"
                 rc, listing = m.ssh(["raid", "status", device])
                 check("independent data array", rc == 0 and "md1 md-" in listing and

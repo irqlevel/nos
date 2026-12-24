@@ -81,6 +81,10 @@ impl State {
         self.drives.iter().flatten().filter(|d| d.active).count()
     }
 
+    fn health(&self) -> &'static str {
+        if self.failed { "failed" } else if self.active() < 2 { "degraded" } else { "healthy" }
+    }
+
     fn transfer_limit(&self) -> usize {
         // Include the rebuild target receiving shadow writes, but do
         // not let a retired member reduce the survivor to page I/O.
@@ -516,6 +520,38 @@ pub fn shutdown() {
     }
 }
 
+/// The array's data begins this many sectors into this particular member.
+pub struct MemberInfo {
+    pub disk: Disk,
+    pub data_offset: u64,
+    pub state: &'static str,
+}
+
+pub struct ArrayInfo {
+    pub disk: Disk,
+    pub level: u8,
+    pub health: &'static str,
+    pub members: [Option<MemberInfo>; 2],
+}
+
+/// Snapshot each assembled array under its own mutex. Neither VFS calls
+/// nor shell output (which may itself go to the array) hold that lock.
+pub fn arrays() -> impl Iterator<Item = ArrayInfo> {
+    ARRAYS.iter().filter_map(Once::get).filter_map(|array| {
+        let disk = Disk::open(NAMES[array.index])?;
+        let state = array.state.lock();
+        let members = state.drives.each_ref().map(|slot| slot.as_ref().map(|d| {
+            let rebuilding = matches!(state.job, Some(Job::Rebuild { target, .. }) if target == d.record.role);
+            MemberInfo {
+                disk: d.port.disk,
+                data_offset: d.record.offset,
+                state: if d.active { "active" } else if rebuilding { "rebuilding" } else { "excluded" },
+            }
+        }));
+        Some(ArrayInfo { disk, level: array.level.number(), health: state.health(), members })
+    })
+}
+
 pub(crate) fn status(args: &str, out: &mut Output) {
     if let Err(why) = admin::command(args, out) { let _ = writeln!(out, "raid: {}", why); }
 }
@@ -524,7 +560,7 @@ fn describe(array: &Array, out: &mut Output) {
     // A shell may itself write to this array. Snapshot before printing.
     let (health, roles, job, last, direct, issued, completed) = {
         let state = array.state.lock();
-        let health = if state.failed { "failed" } else if state.active() < 2 { "degraded" } else { "healthy" };
+        let health = state.health();
         let roles = state.drives.each_ref().map(|slot| {
             slot.as_ref().map(|d| (d.port.disk, d.active, d.record.events))
         });

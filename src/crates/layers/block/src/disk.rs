@@ -95,6 +95,12 @@ impl Disk {
         Disk::from_handle(table::parent(self.handle))
     }
 
+    /// First sector relative to the parent disk, or None for a whole device.
+    #[inline]
+    pub fn start_sector(&self) -> Option<u64> {
+        table::start(self.handle)
+    }
+
     /// Its size, in sectors
     pub fn sectors(&self) -> u64 {
         table::capacity(self.handle)

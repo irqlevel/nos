@@ -1296,6 +1296,11 @@ The test checks the untouched markers, reversed disk order, writable
 root, SSH, background recovery and resumption at the saved offset
 after a clean halt.
 
+On both layouts, `lsblk -b` must show each array under its two member
+partitions with the right level, usable size, data offset and root mount.
+The arm64 shell phase of `parttest.py` checks the disk and partition
+geometry, a mounted partition and the same tree after unmounting it.
+
 The RAID1 test also copies a candidate over OpenSSH SCP, stages it on
 both ESPs, confirms a BIOS trial, then starts the confirmed slot through
 UEFI on the other disk. It arms the other slot and lets the trial
