@@ -21,8 +21,7 @@ pub fn init() {
     // the trial guard was truncated or the kernel could not arm its timer.
     let mut line = [0; 256];
     let n = kcore::procinfo::cmdline(&mut line);
-    let trial = line[..n].split(u8::is_ascii_whitespace).filter_map(|s| s.strip_prefix(b"bootctl="))
-        .any(|token| token.len() == 10 && token[8] == b't');
+    let trial = Boot::parse(&line[..n]).is_ok_and(|boot| boot.trial);
     if trial && !crate::deadman::trial_armed() {
         panic!("bootctl: trial without a working deadline");
     }
@@ -42,6 +41,8 @@ struct Boot<'a> {
 }
 
 impl<'a> Boot<'a> {
+    // Shared by the early watchdog check and the command. The root
+    // filesystem is not available during the early check.
     fn parse(cmdline: &'a [u8]) -> Result<Self> {
         let line = core::str::from_utf8(cmdline).map_err(|_| LEGACY)?;
         let arg = |key: &str| {
@@ -56,17 +57,21 @@ impl<'a> Boot<'a> {
         let token = arg("bootctl=")?;
         if id.len() != 32 || generation.len() != 16 || token.len() != 10
             || !id.bytes().chain(generation.bytes()).all(|b| b.is_ascii_hexdigit())
-            || !token.is_ascii() { return Err(LEGACY); }
+            || !token.as_bytes()[..8].iter().all(u8::is_ascii_hexdigit) { return Err(LEGACY); }
         let serial = u32::from_str_radix(&token[..8], 16).map_err(|_| LEGACY)?;
         let trial = match token.as_bytes()[8] { b'n' => false, b't' => true, _ => return Err(LEGACY) };
         let running = char::from(token.as_bytes()[9]);
         if !matches!(running, 'a' | 'b' | BASE) || (trial && running == BASE) { return Err(LEGACY); }
+        Ok(Self { id, generation, level, serial, running, trial })
+    }
+
+    fn check_generation(&self) -> Result<()> {
         let marker = open("/boot/raid-generation")?;
         let mut buf = [0; 16];
-        if marker.size() != 16 || marker.read(&mut buf) != Some(16) || buf != generation.as_bytes() {
+        if marker.size() != 16 || marker.read(&mut buf) != Some(16) || buf != self.generation.as_bytes() {
             return Err("not the current installed boot generation");
         }
-        Ok(Self { id, generation, level, serial, running, trial })
+        Ok(())
     }
 
     fn parents(&self) -> Result<[Disk; 2]> { block::raid::boot_parents(self.id.as_bytes(), self.level) }
@@ -249,6 +254,7 @@ fn command(args: &str, out: &mut Output) -> Result<()> {
     let mut line = [0; 256];
     let n = kcore::procinfo::cmdline(&mut line);
     let boot = Boot::parse(&line[..n])?;
+    boot.check_generation()?;
     let parents = boot.parents()?;
     let generation = boot.generation.as_bytes().try_into().map_err(|_| LEGACY)?;
     let mut pair = [Volume::open(Esp::take(parents[0])?, generation)?,

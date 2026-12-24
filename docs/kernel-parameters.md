@@ -111,7 +111,8 @@ it took.
   using its eight hexadecimal FAT volume ID digits, the boot mode
   (`n` permanent or `t` trial) and kernel (`x` installer, `a` or `b`).
   The [RAID installer](install.md#kernel-updates-over-ssh) supplies it
-  and adds `panic=10 deadman=120` on a trial.
+  and adds `panic=10 deadman=120` on a trial. Only a valid trial slot
+  with an array ID and boot generation requires the trial timer.
 - `raidstrict=on` — require both mirror members in sync for RAID root
   startup. Excludes single-member and recovering boots. A running
   mirror can still lose a disk and keep serving I/O.

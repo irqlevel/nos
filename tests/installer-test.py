@@ -657,6 +657,9 @@ def run(tmp, image):
         # QEMU's user network as a static address: what a network with no
         # DHCP server needs
         f.write("ip=%s\ngw=%s\ndns=%s\n" % (STATIC_IP, STATIC_GW, STATIC_DNS))
+        # A ten-byte word with 't' at offset eight once caused a watchdog
+        # panic even on a single disk without a RAID boot generation.
+        f.write("cmdline=bootctl=badvalueta\n")
     iso = os.path.join(tmp, "installer.iso")
     print("--- build.sh --answers", flush=True)
     p = subprocess.run([os.path.join(ROOT, "scripts", "installer", "build.sh"), "--image", image,
@@ -709,6 +712,9 @@ def run(tmp, image):
         if version is not None:
             rc, out = m.ssh(["cat", "/proc/cmdline"])
             check("with the netconsole the answers asked for", rc == 0 and ("netconsole=" + NETCONSOLE) in out, out)
+            check("a malformed bootctl option leaves an ordinary boot usable",
+                  rc == 0 and "bootctl=badvalueta" in out.split() and
+                  "deadman: off" in m.ssh(["deadman"])[1], out)
             check("and none of the network's words", rc == 0 and " ip=" not in out and " gw=" not in out, out)
             rc, out = m.ssh(["net"])
             check("on the static address the answers gave, from /etc/net.toml",
