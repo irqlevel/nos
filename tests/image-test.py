@@ -526,9 +526,26 @@ sha256sum "$T/img/nos-setup" | cut -d' ' -f1 > img-setup.sum
 # for the disk, which nos-install makes, and puts right after PXE's -- the
 # install made by the one-line installer, from the release
 efi_state > efi-before
-EFI_STATE="$T/efi-before" NOS_FIRMWARE=uefi NOS_IN_VM=0 NOS_EFIBOOTMGR="$T/efibootmgr" \
+# Model a partition that existed at the sysfs stat but disappeared
+# before cat could open it, during the kernel's reread of the GPT.
+mkdir "$T/partscan"
+cat > "$T/partscan/cat" <<'CAT'
+#!/bin/sh
+case "$1" in
+    /sys/class/block/*/*/partition)
+        if [ ! -e "$0.once" ]; then
+            touch "$0.once"
+            exit 1
+        fi
+        touch "$0.retry" ;;
+esac
+exec /bin/cat "$@"
+CAT
+chmod +x "$T/partscan/cat"
+PATH="$T/partscan:$PATH" EFI_STATE="$T/efi-before" NOS_FIRMWARE=uefi NOS_IN_VM=0 NOS_EFIBOOTMGR="$T/efibootmgr" \
     script_install disk "$WHOLE" --wipe --root-size "$WHOLE_ROOT" --ssh-key id_test.pub \
     --netconsole 10.0.2.2:6666 > disk.out 2>&1 || { cat disk.out; exit 1; }
+test -e "$T/partscan/cat.retry" || { echo "missing partition rescan"; exit 1; }
 cat disk.out
 ls -d /tmp/nos-install.* 2>/dev/null && echo "script: left in /tmp"
 grep -q ' /tmp/nos-install\.' /proc/mounts && echo "script: left mounted"

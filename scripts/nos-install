@@ -1820,20 +1820,33 @@ partition_disk() {
     disk_partitions "$dev" "$DISK_PARTS"
 }
 
-# The partitions of $1 the kernel has, into PART_DEV by number -- waited for
-# until there are $2, the table read again once if they are slow to come
+# Replacing a GPT can tear down and recreate the same four sysfs paths.
+# A node found by the glob can disappear even between test and read.
+# Discard that entire pass, including any old nodes already collected.
 disk_partitions() {
-    local dev=$1 want=$2 name sys p n tries=0
+    local dev=$1 want=$2 name sys p n node tries=0 complete i
     name=$(basename "$(readlink -f "$dev")")
     sys=/sys/class/block/$name
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm settle --timeout=10 2>/dev/null || true
+    fi
     while :; do
         PART_DEV=()
+        complete=1
         for p in "$sys/$name"*; do
             [ -f "$p/partition" ] || continue
-            n=$(cat "$p/partition")
-            [ ! -b "/dev/$(basename "$p")" ] || PART_DEV[n]=/dev/$(basename "$p")
+            node=/dev/${p##*/}
+            if ! n=$(cat "$p/partition" 2>/dev/null) || ! [[ "$n" =~ ^[1-9][0-9]*$ ]] ||
+                    [ ! -b "$node" ] || [ ! -f "$p/partition" ]; then
+                complete=0
+                break
+            fi
+            PART_DEV[n]=$node
         done
-        [ "${#PART_DEV[@]}" -lt "$want" ] || break
+        for ((i=1; i<=want; i++)); do
+            if [ -z "${PART_DEV[i]:-}" ]; then complete=0; break; fi
+        done
+        [ "$complete" = 0 ] || break
         tries=$((tries + 1))
         [ "$tries" -le 100 ] ||
             die "the kernel shows ${#PART_DEV[@]} of the $want partitions written on $dev: reboot, and run this again"
@@ -1842,9 +1855,6 @@ disk_partitions() {
         fi
         sleep 0.1
     done
-    if command -v udevadm >/dev/null 2>&1; then
-        udevadm settle 2>/dev/null || true
-    fi
 }
 
 # $1 blank to whoever looks: its first and last MiB zeros, so that NBS and
