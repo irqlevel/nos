@@ -439,13 +439,17 @@ def shell_checks(sh, parts):
     # The filesystem occupies only 64 MiB inside a 72 MiB partition.
     # lsblk reports block geometry, including the partition's real start.
     tree = sh.run("lsblk -b")
+    check("lsblk ID is the last column", tree.splitlines()[0].split()[-2:] == ["MOUNTPOINT", "ID"], tree)
     parent = None
     seen = {}
+    ids = {}
     for line in tree.splitlines():
         fields = line.split(None, 6)
         if len(fields) != 7:
             continue
-        name, kind, size, offset, state, fstype, path = fields
+        name, kind, size, offset, state, fstype, path_and_id = fields
+        if kind in ("disk", "part"):
+            ids[name.lstrip("|`-")] = path_and_id.split()[-1]
         if kind == "disk":
             parent = name
             seen[name] = (size, offset)
@@ -456,9 +460,11 @@ def shell_checks(sh, parts):
     wanted = {name: (str(count * SECTOR), str(parts[name][0] * SECTOR) if name in parts else "-")
               for name, count in rows.items()}
     check("lsblk shows all block sizes and relative offsets in bytes", seen == wanted, tree)
+    expected_ids = {name: lines[name].partition("bytes/sector")[2].strip() or "-" for name in rows}
+    check("lsblk IDs match disks for whole disks, MBR and GPT partitions", ids == expected_ids, tree)
     check("lsblk associates the mounted partition with /mnt", any(fs in line and "ext4" in line and
           "/mnt (rw)" in line for line in tree.splitlines()), tree)
-    check("lsblk includes a virtual procfs mount", re.search(r"virtual.*procfs\s+/proc ", tree), tree)
+    check("lsblk shows no ID for procfs", re.search(r"virtual.*procfs\s+/proc \(ro\)\s+-$", tree, re.M), tree)
     mib = sh.run("lsblk -m")
     check("lsblk geometry in MiB", re.search(r"\b%s\s+part\s+72\s+1\s" % fs, mib), mib)
     check("lsblk rejects unknown arguments", "usage: lsblk" in sh.run("lsblk --unknown"))

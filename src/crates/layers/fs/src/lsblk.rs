@@ -13,7 +13,7 @@ use crate::shell::{human, print_table};
 use crate::vfs::MountInfo;
 
 pub const HELP: &str = "lsblk [-b|-m] - disks, partitions, RAID and mounts (size and offset in bytes or MiB)";
-const HEADER: [&str; 7] = ["NAME", "TYPE", "SIZE", "OFFSET", "STATE", "FSTYPE", "MOUNTPOINT"];
+const HEADER: [&str; 8] = ["NAME", "TYPE", "SIZE", "OFFSET", "STATE", "FSTYPE", "MOUNTPOINT", "ID"];
 type Row = [String; HEADER.len()];
 
 #[derive(Clone, Copy)]
@@ -60,10 +60,13 @@ impl Listing<'_> {
         let (fs, path) = mounts.next().map(mount_cells).unwrap_or_else(|| ("-".into(), "-".into()));
         let size = self.units.amount(disk.sectors(), disk);
         let start = offset.map_or_else(|| "-".into(), |n| self.units.amount(n, disk));
-        self.rows.push([format!("{}{}", prefix, disk.name()), kind.into(), size, start, state.into(), fs, path]);
+        let id = disk.ident().unwrap_or("-");
+        self.rows.push([format!("{}{}", prefix, disk.name()), kind.into(), size, start, state.into(), fs, path,
+                        id.into()]);
         for mount in mounts {
             let (fs, path) = mount_cells(mount);
-            self.rows.push([String::new(), String::new(), String::new(), String::new(), String::new(), fs, path]);
+            self.rows.push([String::new(), String::new(), String::new(), String::new(), String::new(), fs, path,
+                            id.into()]);
         }
     }
 
@@ -97,7 +100,7 @@ impl Listing<'_> {
         // ramfs and procfs have no block device to attach a path to.
         for mount in self.mounts.iter().flatten().filter(|m| m.device == 0) {
             let (fs, path) = mount_cells(mount);
-            self.rows.push(["-".into(), "virtual".into(), "-".into(), "-".into(), "-".into(), fs, path]);
+            self.rows.push(["-".into(), "virtual".into(), "-".into(), "-".into(), "-".into(), fs, path, "-".into()]);
         }
     }
 }

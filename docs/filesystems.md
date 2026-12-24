@@ -62,6 +62,11 @@ and mount tables. It does not probe media or assemble new arrays.
 `FSTYPE` and the mount mode come from live mounts. Filesystems without a
 block device, such as procfs and ramfs, appear as separate virtual rows.
 
+The last column, `ID`, shows the same identifier as `disks` in every
+display mode. Each occurrence of an array has the same `disk:md-…` ID.
+Its member partitions have their own `part:…` IDs. A dash means no
+identifier is available.
+
 `SIZE` is the capacity of that block device. For example, each of two
 301 MiB partitions can hold a 300 MiB RAID1 volume after a 1 MiB gap.
 The same volume appears under both members. Count its capacity once.

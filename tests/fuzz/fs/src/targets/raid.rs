@@ -181,13 +181,14 @@ pub fn raid(r: &mut Input) {
         let before = ios();
         let listing = machine::cmd::run("lsblk -b");
         invariant!(ios() == before, "lsblk issued device I/O");
+        let id = format!("disk:md-{}", "11".repeat(16));
         let volumes: Vec<_> = listing.lines().filter(|s| s.contains("md0")).collect();
         invariant!(volumes.len() == if solo { 1 } else { 2 }, "wrong array edges: {}", listing);
         for row in volumes {
             let row = row.trim_start_matches(['|', ' ']);
             let fields: Vec<_> = row.split_whitespace().collect();
             let health = if solo || scenario == 60 { "degraded" } else { "healthy" };
-            invariant!(row.starts_with("`-md0 ") && fields.len() == 7
+            invariant!(row.starts_with("`-md0 ") && fields.len() == 8 && fields[7] == id
                 && fields[1] == if mirror { "raid1" } else { "raid0" }
                 && fields[2] == (array.sectors() * 512).to_string()
                 && fields[3] == (OFFSET * 512).to_string() && fields[4] == health, "bad volume: {}", row);
