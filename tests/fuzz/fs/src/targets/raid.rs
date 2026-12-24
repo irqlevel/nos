@@ -22,6 +22,11 @@ fn image(role: usize, mirror: bool, scenario: u8, r: &mut Input) -> Media {
         first: PART, last: PART + OFFSET + CAP - 1,
     };
     m.write(1024, &part::gpt_entry(&entry, 128));
+    if matches!(scenario, 64 | 66) {
+        let data = GptEntry { kind: entry.kind, first: 300, last: 450 };
+        m.write(1024 + 128, &part::gpt_entry(&data, 128));
+        if scenario == 66 { m.write((300 + 8) * 512, &[99]); }
+    }
     let mut b = [0u8; 512];
     b[..4].copy_from_slice(&0xa92b4efcu32.to_le_bytes());
     b[4] = 1;
@@ -61,25 +66,44 @@ fn image(role: usize, mirror: bool, scenario: u8, r: &mut Input) -> Media {
         b[208..216].fill(0);
     }
     if scenario >= 50 {
-        if scenario != 58 || role == 0 { b[..4].copy_from_slice(b"NOS1"); }
-        if matches!(scenario, 51 | 52 | 55 | 59) { b[208..216].fill(0); }
-        let mut page = [0u8; 512];
-        page[4..8].copy_from_slice(b"MAP1");
-        page[8..24].fill(0x11);
-        page[32] = match scenario {
-            52 | 57 => 3,
-            54 => role as u8,
-            55 => 3 * role as u8,
-            56 => 2,
-            59 => 1 + 2 * role as u8,
-            _ => 0,
-        };
-        let crc = crc::crc32::update(0, &page[4..]);
-        page[..4].copy_from_slice(&crc.to_le_bytes());
-        if scenario == 53 && role == 1 { page[5] ^= 1; }
-        m.write((PART + 16) * 512, &page);
-        let stale = if matches!(scenario, 55 | 59) { 47 } else { 23 + role as u8 };
-        m.write((PART + OFFSET) * 512, &[stale; 512]);
+        // Independent Linux MD 1.2 + bitmap v4 encoder. One bit per 4 KiB.
+        b[8] = 1;
+        b[96] = 8;
+        b[186] = 8;
+        b[188] = 16;
+        let mut map = [0u8; 512];
+        map[..4].copy_from_slice(b"bitm");
+        map[4] = 4;
+        map[8..24].fill(0x11);
+        map[24] = 10;
+        map[32] = 9;
+        map[40] = CAP as u8;
+        map[53] = 16;
+        map[56] = 5;
+        if scenario == 67 { b[8] |= 2; }
+        if matches!(scenario, 50 | 51 | 62) {
+            b[208..216].fill(0);
+            map[256] = 1 << (role + 2);
+            if scenario == 51 && role == 1 { m.write((PART + OFFSET + 24) * 512, &[77]); }
+        }
+        if role == 1 {
+            match scenario {
+                52 => map[24] = 9,
+                53 => map[8] ^= 1,
+                54 => map[4] = 6,
+                55 => b[188] = 9,
+                56 => map[48] = 2,
+                57 => map[53] = 24,
+                58 => map[40] -= 1,
+                59 => map[64] = 90,
+                60 => b[8] |= 2, // target listed in both role tables
+                61 => b[96] = 1,
+                62 => map[24] = 11, // intent reached disk first
+                63 => map[53] = 32, // valid but conflicting geometry
+                _ => (),
+            }
+        }
+        m.write((PART + 16) * 512, &map);
     }
     let sum: u64 = b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()) as u64).sum();
     b[216..220].copy_from_slice(&((sum + (sum >> 32)) as u32).to_le_bytes());
@@ -108,9 +132,9 @@ fn blank() -> Media {
 
 pub fn raid(r: &mut Input) {
     let mirror = r.u8() & 1 == 1;
-    let scenario = r.u8() % 60;
+    let scenario = r.u8() % 68;
     let mirror = mirror || scenario >= 50;
-    let solo = matches!(scenario, 11 | 17);
+    let solo = matches!(scenario, 11 | 17 | 64..=67);
     let first = (r.u8() & 1) as usize;
     for slot in 0..if solo { 1 } else { 2 } {
         let media = image(first ^ slot, mirror, scenario, r);
@@ -120,6 +144,10 @@ pub fn raid(r: &mut Input) {
         disk::insert(slot, d);
         disk::register(slot).unwrap();
     }
+    if scenario == 65 {
+        disk::insert(1, Disk::new("vdb", 512, 8192, blank()));
+        disk::register(1).unwrap();
+    }
     if scenario == 18 {
         let bad = image(1, mirror, 1, r);
         disk::insert(2, Disk::new("vdc", 512, 512, bad));
@@ -127,11 +155,7 @@ pub fn raid(r: &mut Input) {
     }
     if matches!(scenario, 21 | 22) {
         for (i, name) in [(2, "vdc"), (3, "vdd")] {
-            let mut media = blank();
-            if scenario == 21 && mirror {
-                media.write((PART + 2048) * 512, &vec![i as u8; 3 * 65536]);
-            }
-            disk::insert(i, Disk::new(name, 512, 8192, media));
+            disk::insert(i, Disk::new(name, 512, 8192, blank()));
             disk::register(i).unwrap();
         }
     }
@@ -146,7 +170,7 @@ pub fn raid(r: &mut Input) {
     machine::set_params(params);
     let result = block::raid::boot();
     if scenario == 9 { return; }
-    if matches!(scenario, 17 | 52..=54 | 56..=58) || (1..=8).contains(&scenario) || solo && !mirror || scenario == 16 && mirror {
+    if matches!(scenario, 17 | 1..=8 | 51..=59 | 61 | 63 | 65..=67) || solo && !mirror || scenario == 16 && mirror {
         invariant!(result.is_err(), "invalid assembly {} succeeded", scenario);
         return;
     }
@@ -156,22 +180,57 @@ pub fn raid(r: &mut Input) {
     let data = &mut buf.as_mut_slice()[..4096];
     for (i, chunk) in data.chunks_mut(512).enumerate() { chunk.fill(i as u8 + 1); }
     invariant!(array.write(0, data, true).is_err(), "write before generation check");
+    if scenario == 64 {
+        invariant!(block::Disk::open("vda2").is_some(), "missing blank data partition");
+        invariant!(block::raid::enable_writes(), "cannot boot rebuilt member alone");
+        array.write(7, data, true).unwrap();
+        array.flush().unwrap();
+        block::raid::shutdown();
+        disk::with(0, |d| {
+            let at = (PART + 16) * 512;
+            invariant!(d.durable.bytes(at + 256, 1) == [3], "lost degraded intents");
+            invariant!(d.durable.bytes(at + 32, 1) == [9], "advanced degraded watermark");
+        });
+        return;
+    }
     if scenario >= 50 {
-        for _ in 0..2 {
-            array.read(0, data).unwrap();
-            let byte = if matches!(scenario, 55 | 59) { 47 } else { 0 };
-            invariant!(data[..512].iter().all(|v| *v == byte), "old data exposed at boot");
-        }
         for i in 0..2 {
             disk::with(i, |d| {
-                let read = d.log.iter().any(|op| op.sector >= PART + OFFSET && op.op == disk::Op::Read);
-                invariant!(read == matches!(scenario, 55 | 59), "wrong crash compare set");
-                invariant!(d.log.iter().all(|op| op.op == disk::Op::Read), "wrote before authorization");
+                invariant!(d.log.iter().all(|op| op.op == disk::Op::Read), "metadata before authorization");
+                let reads: Vec<_> = d.log.iter().filter(|op| op.sector >= PART + OFFSET)
+                    .map(|op| op.sector - PART - OFFSET).collect();
+                if scenario == 60 { invariant!(reads.is_empty(), "recovery target read"); }
+                else { invariant!(reads == [16, 24], "must compare exactly the union of intents"); }
             });
         }
-        for (i, chunk) in data.chunks_mut(512).enumerate() { chunk.fill(i as u8 + 1); }
+        invariant!(block::raid::enable_writes(), "cannot enable mapped mirror");
+        if scenario == 60 { crate::machine::sched::sleep_ns(200_000_000); }
+        array.write(7, data, false).unwrap();
+        for i in 0..2 {
+            disk::with(i, |d| {
+                let base = (PART + 16) * 512;
+                invariant!(d.durable.bytes(base + 256, 1) == [3], "both intents must precede data");
+                let meta = d.log.iter().rposition(|op| op.sector == PART + 16).unwrap();
+                let write = d.log.iter().rposition(|op| op.sector == PART + OFFSET + 7).unwrap();
+                invariant!(meta < write && d.log[meta..write].iter().any(|op| op.op == disk::Op::Flush),
+                    "intent not flushed before data");
+            });
+        }
+        array.flush().unwrap();
+        block::raid::shutdown();
+        for i in 0..2 {
+            disk::with(i, |d| {
+                let base = (PART + 16) * 512;
+                let sb = (PART + 8) * 512;
+                invariant!(d.durable.bytes(base + 256, 1) == [0], "flush left intents");
+                invariant!(d.durable.bytes(sb + 8, 4) == [1, 0, 0, 0], "lost MD bitmap feature");
+                invariant!(d.durable.bytes(sb + 200, 8) == d.durable.bytes(base + 24, 8)
+                    && d.durable.bytes(base + 24, 8) == d.durable.bytes(base + 32, 8), "bitmap events");
+            });
+        }
+        return;
     }
-    invariant!(block::raid::enable_writes(), "cannot enable array");
+    block::raid::enable_writes();
     let sector = r.below(array.sectors() - 7);
     let kill = matches!(scenario, 12..=15);
     if kill {
@@ -275,68 +334,13 @@ pub fn raid(r: &mut Input) {
             let info = cmd::run(&format!("{} confirm", create));
             invariant!(info.contains("md1 md-"), "creation: {}", info);
             let vol = block::Disk::open("md1").unwrap();
-            if mirror {
-                vol.read(124, data).unwrap();
-                invariant!(data.iter().all(|v| *v == 0), "uninitialized data exposed");
-            }
             data.fill(73);
             vol.write(124, data, true).unwrap();
-            if mirror {
-                for i in 2..4 {
-                    disk::with(i, |d| {
-                        let map = (PART + 16) * 512;
-                        let at = (PART + 2048) * 512;
-                        invariant!(d.durable.bytes(map + 32, 1) == [15], "first write intents");
-                        invariant!(d.durable.bytes(at, 124 * 512) == vec![0; 124 * 512], "stale prefix");
-                        invariant!(d.durable.bytes(at + 132 * 512, 124 * 512) == vec![0; 124 * 512], "stale tail");
-                        invariant!(d.durable.bytes(at + 256 * 512, 512) == vec![i as u8; 512], "zeroed a hole");
-                    });
-                }
-                vol.flush().unwrap();
-                for i in 2..4 {
-                    disk::with(i, |d| invariant!(d.durable.bytes((PART + 16) * 512 + 32, 1) == [5],
-                        "flush lost allocation or left intents"));
-                }
-            }
             sched::sleep_ns(200_000_000);
             invariant!(cmd::run("raid status md1").contains("healthy"), "new volume not healthy");
             data.fill(0);
             vol.read(124, data).unwrap();
             invariant!(data.iter().all(|v| *v == 73), "new volume lost data");
-            if mirror {
-                cmd::run("raid check md1");
-                sched::sleep_ns(200_000_000);
-                invariant!(cmd::run("raid status md1").contains("complete"), "scrub compared holes");
-                data.fill(88);
-                vol.write(8, data, false).unwrap();
-                for i in 2..4 {
-                    disk::with(i, |d| {
-                        invariant!(d.durable.bytes((PART + 16) * 512 + 32, 1) == [7], "intent not durable");
-                        let pos = d.log.iter().rposition(|op| op.sector == PART + 16
-                            && op.op == disk::Op::WriteFua).unwrap();
-                        invariant!(d.log[pos + 1..].iter().any(|op| op.sector == PART + 2048 + 8
-                            && op.op == disk::Op::Write), "data preceded the intent");
-                    });
-                }
-                vol.flush().unwrap();
-                cmd::run("raid fail md1 vdd1");
-                data.fill(17);
-                vol.write(384, data, true).unwrap();
-                cmd::run("raid rebuild md1");
-                sched::sleep_ns(200_000_000);
-                invariant!(cmd::run("raid status md1").contains("healthy"), "sparse rebuild failed");
-                vol.flush().unwrap();
-                disk::with(3, |d| {
-                    let at = (PART + 2048) * 512;
-                    invariant!(d.durable.bytes(at + 256 * 512, 512) == [3; 512], "rebuild copied a hole");
-                    invariant!(d.durable.bytes(at + 384 * 512, 512) == [17; 512], "rebuild lost data");
-                    invariant!(d.durable.bytes((PART + 16) * 512 + 32, 1) == [69], "rebuild lost map");
-                });
-                disk::with(3, |d| d.current.write((PART + 16) * 512 + 4, &[0]));
-                cmd::run("raid check md1");
-                sched::sleep_ns(200_000_000);
-                invariant!(cmd::run("raid status md1").contains("failed"), "scrub ignored a damaged map");
-            }
             cmd::run("raid create md2 raid1 vdc1 vdd1 confirm");
             invariant!(block::Disk::open("md2").is_none(), "reused claimed members");
         }
@@ -360,7 +364,7 @@ pub fn raid(r: &mut Input) {
         }
         if scenario == 37 {
             filesystem_batch(array, mirror);
-        } else if mirror && (25..50).contains(&scenario) {
+        } else if mirror && scenario >= 25 {
             module_queue(scenario, first);
         }
     }

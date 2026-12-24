@@ -50,10 +50,9 @@ struct Drive {
 }
 
 impl Drive {
-    fn persist(&mut self, clean: bool, degraded: bool) -> bool {
-        let raw = self.raw.as_mut_slice();
-        let Ok(len) = self.record.stamp(raw, clean, degraded) else { return false };
-        self.port.flush() && self.port.write(SUPER, &raw[..len], true)
+    fn persist(&mut self, clean: bool, exclude: bool, map: Option<&Map>) -> bool {
+        if self.record.stamp(self.raw.as_mut_slice(), clean, exclude).is_err() { return false; }
+        map.is_none_or(|m| m.stamp(self)) && self.save()
     }
 }
 
@@ -94,8 +93,14 @@ impl State {
     /// fence the peer even if its failed command actually reached disk.
     fn persist(&mut self, clean: bool) -> bool {
         let count = self.active();
+        let rebuilding = matches!(self.job, Some(Job::Rebuild { .. }));
+        if let Some(map) = &mut self.map {
+            let Some(events) = self.drives.iter().flatten().find(|d| d.active)
+                .and_then(|d| d.record.events.checked_add(1)) else { return self.stop() };
+            map.advance(events, count == 1);
+        }
         for d in self.drives.iter_mut().flatten().filter(|d| d.active) {
-            if !d.persist(clean, count == 1) {
+            if !d.persist(clean, count == 1 && !rebuilding, self.map.as_ref()) {
                 d.active = false;
                 klog!(0, "raid1: {} metadata write failed", d.port.disk.name());
             }
@@ -107,6 +112,12 @@ impl State {
             return self.persist(clean);
         }
         self.dirty = !clean;
+        if let Some(Job::Rebuild { target, at }) = self.job {
+            if let Err(why) = self.checkpoint(target, if clean { at } else { 0 }) {
+                self.abandon(why);
+                return self.persist(clean);
+            }
+        }
         true
     }
 
@@ -114,6 +125,7 @@ impl State {
     /// accepted command before publishing a membership change.
     fn write_pair(&mut self, sector: u64, buf: &[u8], fua: bool) -> bool {
         if !self.dirty && !self.persist(false) { return false; }
+        if !self.intent(sector, buf.len()) { return false; }
         let mut issued = [false; 2];
         for d in self.drives.iter_mut().flatten().filter(|d| d.active) {
             issued[d.record.role] = d.port.begin(d.record.offset + sector, buf, fua);
@@ -177,7 +189,7 @@ impl State {
     fn flush(&mut self, level: Level) -> bool {
         if self.failed { return false; }
         match level {
-            Level::Mirror => self.flush_data() && self.sync_map(true),
+            Level::Mirror => self.flush_data() && self.clear_map(),
             Level::Stripe { .. } => self.drives.iter_mut().flatten().all(|d| d.port.flush()) || self.stop(),
         }
     }
@@ -238,7 +250,7 @@ impl BlockDriver for Array {
         if state.failed { return false; }
         for page in buf.chunks_mut(state.transfer_limit()) {
             let ok = match self.level {
-                Level::Mirror => state.read_mirror(sector, page),
+                Level::Mirror => state.mirror(true, |d| d.port.read(d.record.offset + sector, page)),
                 level => state.stripes(level, sector, page.len(), |port, start, range| {
                     port.read(start, &mut page[range])
                 }),
@@ -254,7 +266,7 @@ impl BlockDriver for Array {
         if !state.writable || state.failed { return false; }
         for page in buf.chunks(state.transfer_limit()) {
             let ok = match self.level {
-                Level::Mirror => state.write_mirror(sector, page, fua),
+                Level::Mirror => state.write_pair(sector, page, fua),
                 level => state.stripes(level, sector, page.len(), |port, start, range| {
                     port.write(start, &page[range], fua)
                 }),
@@ -271,7 +283,7 @@ impl BlockDriver for Array {
 }
 
 /// A dirty pair can contain different uncommitted writes. Compare the
-/// intent set (all sectors for MD) before ext4 journal recovery.
+/// intent set (all sectors without a bitmap) before ext4 journal recovery.
 fn compare(drives: &mut [Option<Drive>; 2], capacity: u64, map: Option<&Map>) -> Result<()> {
     let mut a = DmaBuffer::new(1).ok_or("no compare buffer")?;
     let mut b = DmaBuffer::new(1).ok_or("no compare buffer")?;
@@ -279,9 +291,11 @@ fn compare(drives: &mut [Option<Drive>; 2], capacity: u64, map: Option<&Map>) ->
     let mut sector = 0;
     let mut compared = 0;
     while sector < capacity {
-        if map.is_some_and(|m| !m.needs_compare(sector)) {
-            sector += mdraid::REGION;
-            continue;
+        if let Some(map) = map {
+            if !map.needs_compare(sector) {
+                sector += map.layout.chunk;
+                continue;
+            }
         }
         let count = (capacity - sector).min((BYTES / SECTOR) as u64);
         let len = count as usize * SECTOR;
@@ -328,16 +342,25 @@ pub fn boot() -> Result<Option<Boot>> {
     let generation: [u8; 16] = generation.and_then(|v| v.try_into().ok()).ok_or("missing boot generation")?;
     if !generation.iter().all(u8::is_ascii_hexdigit) { return Err("bad boot generation"); }
     STRICT.store(strict, Ordering::Release);
-    let disk = discover(0, id, Some(level - b'0'), strict)?;
+    let policy = if strict { Admission::Strict } else { Admission::Degraded };
+    let disk = discover(0, id, Some(level - b'0'), policy)?;
     Ok(Some(Boot { disk, generation }))
 }
 
-fn discover(index: usize, id: mdraid::Id, level: Option<u8>, strict: bool) -> Result<Disk> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Strict,
+    Recover, // Both disks present, the second may still be rebuilding.
+    Degraded,
+}
+
+fn discover(index: usize, id: mdraid::Id, level: Option<u8>, policy: Admission) -> Result<Disk> {
     if ARRAYS[index].get().is_some() || ARRAYS.iter().filter_map(Once::get).any(|a| a.id == id) {
         return Err("array name or UUID in use");
     }
     let mut drives: [Option<Drive>; 2] = [None, None];
     let mut uncertain = INCOMPLETE.load(Ordering::Relaxed);
+    let mut blank_parent = None;
     for n in 0..crate::count() {
         let disk = crate::at(n).ok_or("incomplete device table")?;
         if disk.kind() != KIND || admin::taken(disk) { continue; }
@@ -349,6 +372,15 @@ fn discover(index: usize, id: mdraid::Id, level: Option<u8>, strict: bool) -> Re
             continue;
         }
         let bytes = raw.as_slice();
+        // A replacement boot disk may have a deliberately blank md1
+        // partition beside md0. A missing peer must be on another disk.
+        // Never waive a read error or a damaged nonempty header.
+        if bytes[..BYTES].iter().all(|b| *b == 0) {
+            if let Some(parent) = disk.parent() {
+                if blank_parent.replace(parent).is_some_and(|p| p != parent) { uncertain = true; }
+                continue;
+            }
+        }
         let found = match Member::identity(bytes) {
             Ok(found) => found,
             Err(why) => {
@@ -372,10 +404,13 @@ fn discover(index: usize, id: mdraid::Id, level: Option<u8>, strict: bool) -> Re
         if drives[record.role].is_some() { return Err("duplicate RAID role"); }
         drives[record.role] = Some(Drive { port, raw, record, active: true });
     }
-    publish(index, drives, strict, uncertain)
+    if blank_parent.is_some() && !drives.iter().flatten().any(|d| d.port.disk.parent() == blank_parent) {
+        uncertain = true;
+    }
+    publish(index, drives, policy, uncertain)
 }
 
-fn publish(index: usize, mut drives: [Option<Drive>; 2], strict: bool, uncertain: bool) -> Result<Disk> {
+fn publish(index: usize, mut drives: [Option<Drive>; 2], policy: Admission, uncertain: bool) -> Result<Disk> {
     let slot = &ARRAYS[index];
     if slot.get().is_some() || Disk::open(NAMES[index]).is_some() { return Err("array name in use"); }
     let records = drives.each_ref().map(|d| d.as_ref().map(|d| d.record));
@@ -383,7 +418,7 @@ fn publish(index: usize, mut drives: [Option<Drive>; 2], strict: bool, uncertain
     let assembly = mdraid::assemble(records)?;
     let id = record.id;
     let mut job = None;
-    if strict && matches!(assembly, Assembly::Single(_) | Assembly::Recover { .. }) {
+    if policy == Admission::Strict && matches!(assembly, Assembly::Single(_) | Assembly::Recover { .. }) {
         return Err("strict mode requires both members in sync");
     }
     match assembly {
@@ -394,14 +429,15 @@ fn publish(index: usize, mut drives: [Option<Drive>; 2], strict: bool, uncertain
             job = Some(Job::Rebuild { target, at: progress });
         }
         Assembly::Single(role) => {
+            if policy == Admission::Recover { return Err("both data members required"); }
             if uncertain { return Err("incomplete scan, refusing degraded boot"); }
             if let Some(stale) = &mut drives[1 - role] { stale.active = false; }
             klog!(0, "raid1: degraded, only role {} in service", role);
         }
         Assembly::Compare | Assembly::Healthy => (),
     }
-    let map = if record.sparse {
-        Some(Map::load(&mut drives, assembly == Assembly::Compare)?)
+    let map = if record.map_end.is_some() {
+        Some(Map::load(&mut drives)?)
     } else { None };
     if assembly == Assembly::Compare { compare(&mut drives, record.capacity, map.as_ref())?; }
     for drive in drives.iter_mut().flatten() { drive.port.widen(); }
@@ -429,9 +465,16 @@ impl Array {
         {
             let mut state = self.state.lock();
             state.writable = true;
-            if !state.sync_map(false) { return state.stop(); }
+            if !state.clear_map() { return state.stop(); }
         }
-        if !self.worker.start(self) { klog!(0, "raid: no worker, synchronous I/O only"); }
+        if !self.worker.start(self) {
+            let mut state = self.state.lock();
+            if state.job.is_some() {
+                klog!(0, "raid1: cannot start recovery worker");
+                return state.stop();
+            }
+            klog!(0, "raid: no worker, synchronous I/O only");
+        }
         true
     }
 }
@@ -467,8 +510,6 @@ pub fn shutdown() {
         if state.writable && state.flush(array.level) && state.dirty {
             if !state.persist(true) {
                 klog!(0, "raid: failed to mark mirror clean");
-            } else if let Some(Job::Rebuild { target, at }) = state.job {
-                if let Err(why) = state.checkpoint(target, at) { klog!(0, "raid: {}", why); }
             }
         }
         state.writable = false;
@@ -492,12 +533,17 @@ fn describe(array: &Array, out: &mut Output) {
     let _ = writeln!(out, "{} {} RAID{} {} {} sectors", NAMES[array.index], array.name,
         array.level.number(), health, array.capacity);
     match job {
-        Some(job) => { let _ = writeln!(out, "  {:?} of {} sectors", job, array.capacity); }
+        Some(job) => {
+            let at = match job { Job::Rebuild { at, .. } | Job::Check { at } => at };
+            let percent = u128::from(at) * 100 / u128::from(array.capacity);
+            let _ = writeln!(out, "  {:?} of {} sectors ({}%)", job, array.capacity, percent);
+        }
         None => { let _ = writeln!(out, "  background: {}", last); }
     }
     if array.level == Level::Mirror {
-        if array.state.lock().map.is_some() {
-            let _ = writeln!(out, "  nos mirror: lazy initialization, 64 KiB regions");
+        let chunk = array.state.lock().map.as_ref().map(|m| m.layout.chunk);
+        if let Some(sectors) = chunk {
+            let _ = writeln!(out, "  MD bitmap v4: {} KiB chunks", sectors / 2);
         }
         let _ = writeln!(out, "  direct: {}, issued {}, completed inline {}",
             match direct { Some(true) => "on", Some(false) => "off", None => "unavailable" }, issued, completed);

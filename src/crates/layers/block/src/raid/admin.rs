@@ -1,7 +1,7 @@
 //! Explicit data arrays and online maintenance. Only GPT partitions already
 //! reserved for Linux RAID can be provisioned. Neither an unverified root
 //! nor a drive held by another array is an eligible destination.
-use super::{Array, Drive, State, Port, Result, Job, ARRAYS, NAMES, KIND};
+use super::{Admission, Array, Drive, State, Port, Result, Job, ARRAYS, NAMES, KIND};
 use crate::Disk;
 use kcore::cmd::Output;
 use kcore::dma::DmaBuffer;
@@ -80,7 +80,7 @@ fn create(n: usize, level: &str, a: &str, b: &str) -> Result<()> {
         right.format_map()?;
     }
     if !right.save() || !left.save() { return Err("partial creation, inspect both members"); }
-    super::publish(n, [Some(left), Some(right)], false, false)?;
+    super::publish(n, [Some(left), Some(right)], Admission::Recover, false)?;
     Ok(())
 }
 
@@ -182,7 +182,8 @@ pub(super) fn command(args: &str, out: &mut Output) -> Result<()> {
             ("status", []) => (),
             ("assemble", [uuid] | [uuid, "degraded"]) => {
                 let id = mdraid::parse_id(uuid.as_bytes()).ok_or("expected 32 hex digits")?;
-                super::discover(data_slot(name)?, id, None, rest.len() == 1)?;
+                let policy = if rest.len() == 1 { Admission::Strict } else { Admission::Degraded };
+                super::discover(data_slot(name)?, id, None, policy)?;
             }
             ("create", [level, a, b, "confirm"]) => create(data_slot(name)?, level, a, b)?,
             _ => maintain(array(name)?, action, rest)?,
@@ -197,11 +198,12 @@ pub(super) fn assemble(line: &str) -> Result<()> {
     let mut words = line.split_ascii_whitespace();
     let name = words.next().ok_or("missing array name")?;
     let id = words.next().and_then(|v| mdraid::parse_id(v.as_bytes())).ok_or("bad array UUID")?;
-    let strict = match words.next() {
-        None => true,
-        Some("degraded") if words.next().is_none() => false,
-        _ => return Err("expected mdN UUID [degraded]"),
+    let policy = match (words.next(), words.next()) {
+        (None, None) => Admission::Strict,
+        (Some("recover"), None) => Admission::Recover,
+        (Some("degraded"), None) => Admission::Degraded,
+        _ => return Err("expected mdN UUID [recover|degraded]"),
     };
-    super::discover(data_slot(name)?, id, None, strict)?;
+    super::discover(data_slot(name)?, id, None, policy)?;
     Ok(())
 }

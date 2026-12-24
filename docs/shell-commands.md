@@ -64,7 +64,7 @@ suppressed while the shell is active (it still lands in `dmesg`).
 | `raid list`, `raid status [mdN]` | Array UUID, level, capacity, health, progress, member roles and events. See [recovery](install.md#operation-and-recovery). |
 | `raid direct mdN on`, `raid direct mdN off` | Allow or disable direct dispatch of compatible RAID1 requests from one queue until reboot. Use `raid status mdN` for issue and completion counts. |
 | `raid assemble mdN UUID [degraded]` | Attach a data array by 32-digit hex UUID. Require both in sync by default. |
-| `raid create mdN raid1 A B confirm`, also `raid0` | Create a lazy nos mirror or an MD stripe on two empty Linux RAID partitions. Destructive. Use md1 through md7. |
+| `raid create mdN raid1 A B confirm`, also `raid0` | Create on two empty Linux RAID partitions. Destructive. Use md1 through md7. |
 | `raid check mdN`, `raid rebuild mdN` | Compare an online mirror or overwrite its excluded member from the active one. |
 | `raid fail mdN PART`, `raid remove mdN PART`, `raid add mdN PART confirm` | Exclude a mirror member, detach an excluded member or overwrite a blank replacement and rebuild. Bootloader replacement requires rescue. |
 | `diskread <disk> <sector>` | Read and hex-dump a sector |

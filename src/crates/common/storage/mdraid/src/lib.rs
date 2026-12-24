@@ -1,4 +1,4 @@
-//! Linux MD 1.2 and nos sparse mirrors, two roles. Addresses are 512-byte
+//! Linux MD version 1.2, two active roles. All addresses are 512-byte
 //! sectors relative to a member partition. No implicit assembly by name.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -10,20 +10,12 @@ const ROLES: usize = 256;
 const CHECKSUM: usize = 216;
 const FAULTY: u16 = 0xfffe;
 const SPARE: u16 = 0xffff;
+const BITMAP: u32 = 1;
 const RECOVERY: u32 = 2;
+pub const MAP_START: u64 = 16;
+pub mod bitmap;
 const RAID0_LAYOUT: u32 = 4096;
 const CLEAN: u64 = u64::MAX;
-const MD: u32 = 0xa92b4efc;
-// Keep the MD role/event protocol, but never let Linux assemble physical
-// data without translating the uninitialized regions to logical zeros.
-const SPARSE: u32 = u32::from_le_bytes(*b"NOS1");
-pub const MAP_START: u64 = SUPER + (BYTES / SECTOR) as u64;
-pub const REGION: u64 = 128;
-pub const PER_PAGE: u64 = (SECTOR as u64 - 32) * 4;
-
-pub fn map_sectors(capacity: u64) -> u64 {
-    capacity.div_ceil(REGION * PER_PAGE)
-}
 
 pub type Id = [u8; 16];
 type Result<T> = core::result::Result<T, &'static str>;
@@ -68,13 +60,14 @@ pub struct Member {
     pub id: Id,
     pub device: Id,
     pub level: Level,
-    pub sparse: bool,
     pub offset: u64,
     pub capacity: u64,
     pub events: u64,
     pub clean: bool,
     pub role: usize,
     pub recovery: Option<u64>,
+    /// End of the space available for an internal bitmap, in sectors.
+    pub map_end: Option<u64>,
     number: u32,
     active: [Option<u32>; 2],
     slots: usize,
@@ -107,8 +100,8 @@ impl Member {
     /// Identify unrelated MD arrays before applying our narrow feature
     /// whitelist. A corrupted UUID cannot make a disk look absent.
     pub fn identity(b: &[u8]) -> Result<Id> {
-        if b.len() < BYTES || !matches!(word(b, 0), MD | SPARSE) || word(b, 4) != 1 || wide(b, 144) != SUPER {
-            return Err("expected MD 1.2 or nos mirror");
+        if b.len() < BYTES || word(b, 0) != 0xa92b4efc || word(b, 4) != 1 || wide(b, 144) != SUPER {
+            return Err("expected MD 1.2");
         }
         let slots = word(b, 220) as usize;
         if !(2..=(BYTES - ROLES) / 2).contains(&slots) || checksum(b, slots) != word(b, CHECKSUM) {
@@ -134,7 +127,7 @@ impl Member {
         }
         let at = ROLES + 2 * self.number as usize;
         b[at..at + 2].copy_from_slice(&FAULTY.to_le_bytes());
-        b[8..12].fill(0);
+        b[8] &= !RECOVERY as u8;
         b[152..160].fill(0);
         let sum = checksum(b, self.slots);
         b[CHECKSUM..CHECKSUM + 4].copy_from_slice(&sum.to_le_bytes());
@@ -157,8 +150,9 @@ impl Member {
             return Err("MD data outside partition");
         }
         let chunk = u64::from(word(b, 88));
-        let (level, capacity) = match (word(b, 72), word(b, 8), word(b, 76)) {
-            (1, 0 | RECOVERY, 0) if chunk == 0 && size != 0 && size <= data => (Level::Mirror, size),
+        let features = word(b, 8);
+        let (level, capacity) = match (word(b, 72), features, word(b, 76)) {
+            (1, f, 0) if f & !(BITMAP | RECOVERY) == 0 && chunk == 0 && size != 0 && size <= data => (Level::Mirror, size),
             // Equal-sized members only. No second strip zone or layout ambiguity.
             (0, RAID0_LAYOUT, 1 | 2) | (0, 0, 0) if size == 0 && chunk >= 8
                 && chunk.is_power_of_two() && data % chunk == 0 => {
@@ -166,11 +160,6 @@ impl Member {
             }
             _ => return Err("unsupported MD level, layout, features or size"),
         };
-        let sparse = word(b, 0) == SPARSE;
-        if sparse && (level != Level::Mirror || capacity % REGION != 0
-            || offset < MAP_START + map_sectors(capacity) || data != capacity) {
-            return Err("invalid nos mirror layout");
-        }
         let number = word(b, 160);
         let mut active = [None; 2];
         for (i, pair) in b[ROLES..ROLES + slots * 2].chunks_exact(2).enumerate() {
@@ -186,24 +175,33 @@ impl Member {
             0 if level == Level::Mirror => false,
             _ => return Err("incomplete MD recovery"),
         };
-        let recovery = (word(b, 8) == RECOVERY).then(|| wide(b, 152));
+        let map_end = if features & BITMAP != 0 {
+            // Only the aligned MD 1.2 profile. Keep the reserved bad
+            // block log out of the bitmap, even when it is inactive.
+            if u64::from(word(b, 96)) != MAP_START - SUPER { return Err("unsupported bitmap offset"); }
+            let log = u64::from(u16::from_le_bytes([b[186], b[187]]));
+            let end = if log != 0 {
+                let start = SUPER + u64::from(word(b, 188));
+                if start + log > offset { return Err("invalid bad block log offset"); }
+                start
+            } else { offset };
+            if end < MAP_START + 8 { return Err("no room for MD bitmap"); }
+            Some(end)
+        } else { None };
+        let recovery = (features & RECOVERY != 0).then(|| wide(b, 152));
         if recovery.is_some_and(|at| at > capacity) { return Err("invalid recovery offset"); }
-        Ok(Self { id, device, level, sparse, offset, capacity, recovery, events: wide(b, 200), clean, role, number, active, slots })
+        Ok(Self { id, device, level, offset, capacity, recovery, map_end, events: wide(b, 200), clean, role, number, active, slots })
     }
 
-    /// A new mirror is empty. Initialize the map on both disks and flush
-    /// before writing either header. Stripes retain the MD 1.2 layout.
+    /// A new data component with a 1 MiB gap before the data. A new
+    /// mirror's second copy is never advertised as complete before copy.
     pub fn create(b: &mut [u8], id: Id, device: Id, mirror: bool, role: usize, sectors: u64) -> Result<Self> {
         const OFFSET: u64 = 2048;
         const STRIPE: u64 = 128;
         if b.len() < BYTES || role > 1 || sectors <= OFFSET { return Err("invalid new member"); }
-        let offset = if mirror {
-            (MAP_START + map_sectors(sectors)).next_multiple_of(OFFSET)
-        } else { OFFSET };
-        let size = (sectors - offset) / STRIPE * STRIPE;
+        let size = (sectors - OFFSET) / STRIPE * STRIPE;
         b[..BYTES].fill(0);
-        let magic = if mirror { SPARSE } else { MD };
-        b[..4].copy_from_slice(&magic.to_le_bytes());
+        b[..4].copy_from_slice(&0xa92b4efcu32.to_le_bytes());
         b[4] = 1;
         b[16..32].copy_from_slice(&id);
         b[32..40].copy_from_slice(b"nos-data");
@@ -216,7 +214,7 @@ impl Member {
             b[88] = STRIPE as u8;
         }
         b[92] = 2;
-        b[128..136].copy_from_slice(&offset.to_le_bytes());
+        b[128..136].copy_from_slice(&OFFSET.to_le_bytes());
         b[136..144].copy_from_slice(&size.to_le_bytes());
         b[144] = SUPER as u8;
         b[160] = role as u8;
@@ -225,6 +223,11 @@ impl Member {
         b[208..216].fill(255);
         b[220] = 2;
         b[258] = 1;
+        if mirror {
+            b[8] = BITMAP as u8;
+            b[96] = (MAP_START - SUPER) as u8;
+            if role == 1 { b[8] |= RECOVERY as u8; }
+        }
         let sum = checksum(b, 2);
         b[216..220].copy_from_slice(&sum.to_le_bytes());
         Self::read(b, sectors)
@@ -239,7 +242,11 @@ impl Member {
         }
         let number = if self.number == 0 { 1u32 } else { 0u32 };
         b[..BYTES].copy_from_slice(&source[..BYTES]);
-        b[8..12].copy_from_slice(&RECOVERY.to_le_bytes());
+        b[8] |= RECOVERY as u8;
+        if let Some(old) = self.active[1 - self.role] {
+            let at = ROLES + 2 * old as usize;
+            b[at..at + 2].copy_from_slice(&FAULTY.to_le_bytes());
+        }
         b[136..144].copy_from_slice(&self.capacity.to_le_bytes());
         b[152..160].fill(0);
         b[160..164].copy_from_slice(&number.to_le_bytes());
@@ -270,7 +277,7 @@ impl Member {
         self.active[source.role] = Some(source.number);
         let slot = ROLES + 2 * source.number as usize;
         b[slot..slot + 2].copy_from_slice(&(source.role as u16).to_le_bytes());
-        b[8..12].copy_from_slice(&RECOVERY.to_le_bytes());
+        b[8] |= RECOVERY as u8;
         b[152..160].copy_from_slice(&at.to_le_bytes());
         self.recovery = Some(at);
         self.events = source.events;
@@ -279,6 +286,20 @@ impl Member {
         b[208..216].copy_from_slice(&if self.clean { CLEAN } else { 0 }.to_le_bytes());
         let sum = checksum(b, self.slots);
         b[216..220].copy_from_slice(&sum.to_le_bytes());
+        Ok(())
+    }
+
+    /// Linux lists the recovering disk in both role tables. Only its
+    /// own header carries the recovery flag and the durable prefix.
+    pub fn track_target(&mut self, b: &mut [u8], peer: &Self) -> Result<()> {
+        if self.level != Level::Mirror || peer.id != self.id || peer.recovery.is_none()
+            || self.role == peer.role || peer.number == self.number || peer.number as usize >= self.slots
+            || peer.role > 1 || b.len() < BYTES { return Err("invalid recovery target"); }
+        self.active[peer.role] = Some(peer.number);
+        let at = ROLES + 2 * peer.number as usize;
+        b[at..at + 2].copy_from_slice(&(peer.role as u16).to_le_bytes());
+        let sum = checksum(b, self.slots);
+        b[CHECKSUM..CHECKSUM + 4].copy_from_slice(&sum.to_le_bytes());
         Ok(())
     }
 
@@ -291,7 +312,7 @@ impl Member {
         self.active[peer.role] = Some(peer.number);
         let at = ROLES + 2 * peer.number as usize;
         b[at..at + 2].copy_from_slice(&(peer.role as u16).to_le_bytes());
-        b[8..12].fill(0);
+        b[8] &= !RECOVERY as u8;
         b[152..160].fill(0);
         self.recovery = None;
         self.stamp(b, false, false)?;
@@ -339,13 +360,14 @@ pub enum Assembly {
 pub fn assemble(slots: [Option<Member>; 2]) -> Result<Assembly> {
     match slots {
         [Some(a), Some(b)] => {
-            if a.id != b.id || a.level != b.level || a.sparse != b.sparse || a.capacity != b.capacity || a.device == b.device
+            if a.id != b.id || a.level != b.level || a.map_end.is_some() != b.map_end.is_some()
+                || a.capacity != b.capacity || a.device == b.device
                 || a.role != 0 || b.role != 1 || a.number == b.number {
                 return Err("conflicting MD members");
             }
             if a.recovery.is_some() || b.recovery.is_some() {
                 let (src, dst) = if a.recovery.is_some() { (b, a) } else { (a, b) };
-                if src.recovery.is_some() || src.active[dst.role].is_some()
+                if src.recovery.is_some() || src.active[dst.role].is_some_and(|n| n != dst.number)
                     || dst.active[src.role] != Some(src.number) || dst.events > src.events {
                     return Err("ambiguous recovery source");
                 }

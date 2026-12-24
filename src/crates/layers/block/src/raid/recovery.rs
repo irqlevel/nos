@@ -1,4 +1,4 @@
-//! Copy or compare at most one page under the same sleeping mutex as
+//! Copy a bounded run or compare one page under the same sleeping mutex as
 //! foreground writes. A recovering member takes writes but serves no reads.
 use super::{Array, Drive, State, BYTES, SECTOR, Result};
 use kcore::klog;
@@ -26,6 +26,9 @@ impl State {
     }
 
     pub(super) fn checkpoint(&mut self, target: usize, at: u64) -> Result<()> {
+        if let Some(map) = &self.map {
+            map.copy_to(self.drives[target].as_mut().ok_or("missing target")?)?;
+        }
         let (src, dst) = self.pair(target)?;
         if !src.active || dst.active || !src.port.flush() { return Err("cannot flush source"); }
         dst.record.checkpoint(dst.raw.as_mut_slice(), &src.record, at)?;
@@ -43,6 +46,9 @@ impl State {
         }
         if !self.persist(false) { return Err("cannot isolate rebuild target"); }
         self.checkpoint(target, 0)?;
+        let (src, dst) = self.pair(target)?;
+        src.record.track_target(src.raw.as_mut_slice(), &dst.record)?;
+        if !src.save() { self.stop(); return Err("cannot publish recovery role"); }
         self.job = Some(Job::Rebuild { target, at: 0 });
         Ok(())
     }
@@ -56,7 +62,7 @@ impl State {
         self.persist(false)
     }
 
-    fn abandon(&mut self, reason: &'static str) {
+    pub(super) fn abandon(&mut self, reason: &'static str) {
         klog!(0, "raid1: {:?} stopped: {}", self.job, reason);
         self.job = None;
         self.last = reason;
@@ -74,16 +80,23 @@ impl State {
     }
 
     fn promote(&mut self, target: usize, end: u64) -> Result<()> {
-        if let Some(map) = &self.map {
-            map.copy_to(self.drives[target].as_mut().ok_or("missing target")?)?;
-        }
         self.checkpoint(target, end)?;
+        if let Some(map) = &mut self.map {
+            let Some(events) = self.drives[1 - target].as_ref().and_then(|d| d.record.events.checked_add(1))
+                else { return Err("MD events exhausted") };
+            map.advance(events, false);
+            for drive in self.drives.iter_mut().flatten() {
+                if !map.stamp(drive) { return Err("cannot publish recovery bitmap"); }
+            }
+        }
         let (src, dst) = self.pair(target)?;
         let old = src.record;
         let peer = dst.record;
         dst.record.join(dst.raw.as_mut_slice(), &old)?;
         if !dst.save() {
-            // The final header may have landed. Advance the source past it.
+            // The final header may have landed. Advance the source past
+            // it without checkpointing a possibly promoted peer.
+            self.job = None;
             self.persist(false);
             self.persist(false);
             return Err("cannot promote replacement");
@@ -100,37 +113,31 @@ impl State {
     fn step(&mut self, job: Job, capacity: u64, page: &mut [u8]) -> Result<()> {
         if self.failed || !self.writable { return Err("array stopped"); }
         let at = match job { Job::Rebuild { at, .. } | Job::Check { at } => at };
-        if matches!(job, Job::Check { .. })
-            && self.map.as_ref().is_some_and(|m| !m.check(&mut self.drives, at, page)) {
-            self.stop();
-            return Err("mirror bitmap differs or cannot be read");
-        }
-        let hole = self.map.as_ref().is_some_and(|m| at < capacity && !m.initialized(at));
-        let next = if hole {
-            // Foreground first writes include the entire region on the
-            // shadow too, even when it is behind this cursor.
-            let mut end = at + mdraid::REGION - at % mdraid::REGION;
-            while end < capacity && end % CHECKPOINT != 0 && end % (mdraid::PER_PAGE * mdraid::REGION) != 0
-                && self.map.as_ref().is_some_and(|m| !m.initialized(end)) {
-                end += mdraid::REGION;
-            }
-            end
-        } else { at + (capacity - at).min((BYTES / SECTOR) as u64) };
-        let (a, b) = page.split_at_mut(BYTES);
-        let len = if hole { 0 } else { (next - at) as usize * SECTOR };
+        let limit = match job {
+            Job::Check { .. } => BYTES,
+            Job::Rebuild { .. } => self.transfer_limit().min(page.len()),
+        };
+        let next = at + (capacity - at).min((limit / SECTOR) as u64);
+        let len = (next - at) as usize * SECTOR;
         match job {
             Job::Rebuild { target, .. } => {
                 if !self.dirty && !self.persist(false) { return Err("cannot start recovery"); }
-                if len > 0 { self.copy(target, at, &mut a[..len])?; }
+                if self.job.is_none() { return Err("recovery target lost"); }
+                if len > 0 { self.copy(target, at, &mut page[..len])?; }
                 if next == capacity {
                     self.promote(target, next)?;
                 } else {
-                    if next % CHECKPOINT == 0 { self.checkpoint(target, next)?; }
+                    // Only a clean stop can certify that foreground writes
+                    // to the prefix reached both disks, including for Linux.
+                    if next % CHECKPOINT == 0 && !self.shadow(|d| d.port.flush()) {
+                        return Err("recovery flush failed");
+                    }
+                    if self.job.is_none() { return Err("recovery target lost"); }
                     self.job = Some(Job::Rebuild { target, at: next });
                 }
             }
-            Job::Check { .. } if hole => self.job = Some(Job::Check { at: next }),
             Job::Check { .. } => {
+                let (a, b) = page.split_at_mut(BYTES);
                 let (left, right) = self.pair(1)?;
                 if !left.active || !right.active { return Err("membership changed"); }
                 if !left.port.read(left.record.offset + at, &mut a[..len]) {
@@ -144,8 +151,7 @@ impl State {
                     return Err("check read failed");
                 }
                 if a[..len] != b[..len] {
-                    // Keep the mismatch in the next boot's compare set.
-                    if !self.intent(at) { klog!(0, "raid1: cannot record scrub mismatch"); }
+                    if !self.intent(at, len) { klog!(0, "raid1: cannot record scrub mismatch"); }
                     self.stop();
                     return Err("copies differ, no automatic repair");
                 }
@@ -166,7 +172,9 @@ impl Array {
         let mut state = self.state.lock();
         let Some(job) = state.job else { return false };
         if let Err(why) = state.step(job, self.capacity, page.as_mut_slice()) {
+            let fence = matches!(state.job, Some(Job::Rebuild { .. })) && !state.failed;
             state.abandon(why);
+            if fence && !state.persist(false) { klog!(0, "raid1: cannot fence recovery target"); }
         }
         state.job.is_some()
     }

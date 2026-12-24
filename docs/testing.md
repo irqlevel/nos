@@ -1274,9 +1274,7 @@ backpressure, a lost reader, loss of both members and late reads and
 writes after the caller has reused a buffer.
 
 `python3 tests/installer-test.py --raid 1` and `--raid 0` each build an
-ISO with two targets. They install a NOS1 mirror and a Linux MD stripe
-in QEMU with opposite root and data roles. They check the bitmap,
-untouched sectors on the empty mirror and
+ISO with two targets. They install through Linux MD in QEMU and check
 that a repeat unattended boot leaves both disks unchanged. The system
 must mount ext4 from md0, pass a filesystem test, accept SSH and retain
 a synced file between boots. RAID1 also boots from either disk alone
@@ -1287,6 +1285,17 @@ data array and refuses a missing root member. Each test checks the
 mounted root rejects raw queue access and runs asynchronous reads on
 the idle data volume. Both run in CI and for releases.
 
+The RAID0 root case requests MD write zeroes for md1 and checks that
+both prefilled markers read as zero. The RAID1 root case starts from
+a degraded source and an MD recovery target. It waits for the healthy
+pair before checking boot maintenance. To exercise automatic fallback,
+run `python3 tests/installer-test.py --raid 1 --raid-all` on a filesystem
+supporting sparse files. QEMU disables drive write zeroes for this case.
+The installer uses two 800 GB disks with distinct markers at 500 GB.
+The test checks the untouched markers, reversed disk order, writable
+root, SSH, background recovery and resumption at the saved offset
+after a clean halt.
+
 The RAID1 test also copies a candidate over OpenSSH SCP, stages it on
 both ESPs, confirms a BIOS trial, then starts the confirmed slot through
 UEFI on the other disk. It arms the other slot and lets the trial
@@ -1295,16 +1304,11 @@ deadline expire. The test shortens the timer after checking the initial
 must select the confirmed slot, restore SSH and allow rollback to the
 installer kernel. Each single-disk boot must refuse updates.
 
-Use `python3 tests/installer-test.py --raid 1 --raid-all` to install
-with `root_size=all` on two sparse 800 GB files. It checks the amount
-initialized, different untouched markers in the two members, ext4 and
-SSH. The host filesystem must support sparse files. Run
-`python3 tests/mirror-test.py` for sparse creation and rescue export
-across bitmap sector boundaries, including a bad checksum.
-
-On a Linux MD mirror (`md_mirror=yes`) in a disposable rescue VM
-also run [replacement and maintenance](install.md#operation-and-recovery),
-including an update followed by rollback. Check the stopped devices with
+In a disposable rescue VM also run [replacement and maintenance](install.md#operation-and-recovery),
+including an update followed by rollback. First let nos finish recovery
+and write a marker, then shut down cleanly. In Linux assemble both
+arrays, read the marker and check that `sync_action=check` gives zero
+mismatches on both devices. Check the stopped devices with
 `mdadm --examine`, run `e2fsck -fn` on the unmounted assembled array, and
 boot the replacement alone. Use disposable images for tests with a bad
 second target or a duplicate ID and compare both images to their inputs.

@@ -87,7 +87,7 @@ class Machine:
         self.qemu = None
         self.log = None
 
-    def boot(self, name, iso=None, firmware=None, disks=None):
+    def boot(self, name, iso=None, firmware=None, disks=None, large=False):
         """The disk, with the installer's ISO on a CD in front of it when
         given; UEFI's code and variables, or SeaBIOS."""
         self.log = os.path.join(self.tmp, "serial-%s.log" % name)
@@ -102,9 +102,11 @@ class Machine:
             argv += ["-drive", "file=%s,if=none,id=cd,media=cdrom,readonly=on" % iso,
                      "-device", "ide-cd,drive=cd,bootindex=0"]
         for i, (path, serial) in enumerate(disks or [(os.path.join(self.tmp, "disk.raw"), SERIAL)]):
-            argv += ["-drive", "file=%s,format=raw,if=none,id=d%d" % (path, i),
-                     "-device", "virtio-blk-pci,drive=d%d,serial=%s,bootindex=%d,disable-legacy=on,disable-modern=off"
-                     % (i, serial, i + 1)]
+            opts = ",discard=unmap,detect-zeroes=unmap" if large else ""
+            device = ",write-zeroes=off" if large else ""
+            argv += ["-drive", "file=%s,format=raw,if=none,id=d%d%s" % (path, i, opts),
+                     "-device", "virtio-blk-pci,drive=d%d,serial=%s,bootindex=%d,disable-legacy=on,disable-modern=off%s"
+                     % (i, serial, i + 1, device)]
         argv += ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:22" % self.ssh_port,
                  "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,disable-modern=off",
                  "-device", "virtio-rng-pci", "-serial", "file:" + self.log]
@@ -828,11 +830,12 @@ def raid(tmp, image, level, large=False):
                 "key=%s\ncmdline=fstest=on\nafter=poweroff\n" % (BY_ID, mode, size, open(key + ".pub").read().strip()))
         if not large:
             f.write("data_raid=%d\n" % (1 - level))
+            f.write("raid1_init=%s\n" % ("background" if level else "zero"))
     iso = os.path.join(tmp, "installer.iso")
     subprocess.run([os.path.join(ROOT, "scripts", "installer", "build.sh"), "--image", image,
                     "--answers", answers, "--out", iso], check=True)
     m = Machine(tmp, key)
-    m.boot("install", iso=iso, disks=disks)
+    m.boot("install", iso=iso, disks=disks, large=large)
     try:
         if not check(mode + " ISO installs both disks", m.wait_log("nos-setup: done: nos is on ", INSTALL_TIMEOUT)
                      and m.wait_exit(180), m.text()[-3000:]):
@@ -848,32 +851,53 @@ def raid(tmp, image, level, large=False):
             base = parts[3 - level]["first"] * SECTOR
             member.seek(base + 4096)
             header = member.read(4096)
-            check("native mirror signature", header[:4] == b"NOS1")
+            flags = struct.unpack_from("<I", header, 8)[0]
+            target = bool(level and path == disks[1][0])
+            check("MD 1.2 mirror with internal bitmap", header[:8] == struct.pack("<II", 0xa92b4efc, 1)
+                  and flags == (3 if target else 1) and struct.unpack_from("<I", header, 96)[0] == 8, flags)
+            if target:
+                check("target starts with an empty prefix", struct.unpack_from("<Q", header, 152)[0] == 0)
             size = struct.unpack_from("<Q", header, 80)[0]
             if large:
                 check("all uses the common space", 799 * 10**9 < size * SECTOR < 800 * 10**9)
             else:
                 check("mirror capacity", size == 300 * 2048 if level else size > 1024 * 2048)
             member.seek(base + 8192)
-            bitmap = member.read(((size + 245759) // 245760) * SECTOR)
-            payload = b"".join(bitmap[i + 32:i + SECTOR] for i in range(0, len(bitmap), SECTOR))
-            count = sum(bin(byte).count("1") for byte in payload)
-            check("sparse synchronized regions", not any(b & 0xaa for b in payload)
-                  and (0 < count < size // 128 if level else count == 0), count)
-            if large:
-                print(f"800 GB: {count} of {size // 128} regions initialized, {len(bitmap)} bitmap bytes")
-                check("bounded initial writes", count * 65536 < 1024 * MiB)
+            bitmap = member.read(256)
+            check("classic MD bitmap v4", bitmap[:8] == struct.pack("<II", 0x6d746962, 4)
+                  and bitmap[8:24] == header[16:32] and bitmap[24:32] == header[200:208]
+                  and struct.unpack_from("<Q", bitmap, 40)[0] == size)
             if not level or large:
                 member.seek(500 * 10**9 if large else 1800 * MiB)
                 marker = os.path.basename(path).encode()
-                check("untouched data region", member.read(len(marker)) == marker)
+                if large:
+                    check("background installation leaves unused area alone", member.read(len(marker)) == marker)
+                else:
+                    check("write-zeroes initialized data", member.read(len(marker)) == bytes(len(marker)))
     if large:
         # Never hash or copy a pair of 800 GB sparse files.
-        m.boot("large", disks=disks)
+        m.boot("large", disks=disks[::-1], large=True)
         try:
             if check("large mirror boots", m.wait_log("boot: complete", BOOT_TIMEOUT)
                      and "from md0 (rw)" in m.text() and "fstest: passed" in m.text(), m.text()[-1500:]):
-                check("large mirror SSH", m.wait_ssh(180))
+                if check("large mirror SSH", m.wait_ssh(180)):
+                    rc, text = m.ssh(["raid", "status", "md0"])
+                    check("large mirror rebuilding", rc == 0 and "Rebuild" in text and "degraded" in text, text)
+                    m.ssh(["poweroff"], timeout=60)
+                    check("large mirror clean halt", m.wait_exit(120))
+        finally:
+            m.stop()
+        with open(disks[1][0], "rb") as member:
+            member.seek(base + 4096)
+            target = member.read(4096)
+            progress = struct.unpack_from("<Q", target, 152)[0]
+            if not check("saved partial recovery offset", 0 < progress < size and target[8] == 3, progress):
+                return
+        m.boot("continue", disks=disks, large=True)
+        try:
+            resumed = "Recover { source: 0, progress: %d }" % progress
+            check("resumes the saved prefix", m.wait_log("boot: complete", BOOT_TIMEOUT)
+                  and resumed in m.text() and "from md0 (rw)" in m.text(), m.text()[-1500:])
         finally:
             m.stop()
         return
@@ -903,16 +927,15 @@ def raid(tmp, image, level, large=False):
             if not check(name + " SSH", m.wait_ssh(180)):
                 return
             status, text = m.ssh(["raid", "status", "md0"])
-            if name == "healthy":
-                check("bootctl sees both ESPs", "running=x trial=false" in m.ssh(["bootctl", "status"])[1])
             if name.startswith("solo-"):
                 check("no updates on a degraded mirror", "needs a healthy" in m.ssh(["bootctl", "try"])[1])
-            if name == "resume":
+            if name in ("resume", "healthy"):
                 until = time.monotonic() + BOOT_TIMEOUT
                 while "Rebuild" in text and time.monotonic() < until:
                     time.sleep(3)
                     status, text = m.ssh(["raid", "status", "md0"])
             if name == "healthy":
+                check("bootctl sees both ESPs", "running=x trial=false" in m.ssh(["bootctl", "status"])[1])
                 device = "md1"
                 rc, listing = m.ssh(["raid", "status", device])
                 check("independent data array", rc == 0 and "md1 md-" in listing and
