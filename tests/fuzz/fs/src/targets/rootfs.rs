@@ -193,7 +193,7 @@ pub fn rootfs(r: &mut Input) {
         want.push((b"/proc".to_vec(), "procfs"));
     }
 
-    fs::rootfs::rust_mount_root_fs();
+    fs::rootfs::mount_root_fs(&mut String::new());
 
     let vfs = fs::vfs_instance().expect("the VFS");
     let mut got: Vec<(Vec<u8>, &str)> = (0..vfs.mount_count()).filter_map(|i| vfs.mount_info(i))

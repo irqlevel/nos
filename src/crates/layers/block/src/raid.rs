@@ -19,6 +19,8 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 use kcore::cmd::Output;
 use kcore::dma::DmaBuffer;
+use kcore::consts::NS_PER_SEC;
+use kcore::time::boot_time_ns;
 use kcore::klog;
 use kcore::once::Once;
 use batch::Serialized;
@@ -286,12 +288,40 @@ impl BlockDriver for Array {
     }
 }
 
+// Speed is logical throughput, counting each matched sector once. Use
+// the same work estimate for percentage and ETA, even on a sparse bitmap.
+fn progress(out: &mut dyn Write, name: &str, done: u64, total: u64, elapsed: u64) {
+    let (unit, label) = if total % 2048 == 0 { (2048, "MiB") }
+        else if total % 2 == 0 { (2, "KiB") } else { (1, "sectors") };
+    let percent = u128::from(done) * 100 / u128::from(total);
+    let _ = write!(out, "{} RAID1 check: {}% ({}/{} {})", name, percent, done / unit, total / unit, label);
+    if done != 0 && elapsed != 0 {
+        let ns = u128::from(elapsed);
+        let speed = u128::from(done) * 10 * u128::from(NS_PER_SEC) / (2048 * ns);
+        let eta = (u128::from(total - done) * ns).div_ceil(u128::from(done) * u128::from(NS_PER_SEC));
+        let _ = write!(out, " {}.{} MiB/s ETA {:02}:{:02}:{:02}",
+            speed / 10, speed % 10, eta / 3600, eta / 60 % 60, eta % 60);
+    }
+    let _ = writeln!(out);
+}
+
 /// A dirty pair can contain different uncommitted writes. Compare the
 /// intent set (all sectors without a bitmap) before ext4 journal recovery.
-fn compare(drives: &mut [Option<Drive>; 2], capacity: u64, map: Option<&Map>) -> Result<()> {
+fn compare(drives: &mut [Option<Drive>; 2], capacity: u64, map: Option<&Map>,
+           name: &str, out: &mut dyn Write) -> Result<()> {
     let mut a = DmaBuffer::new(1).ok_or("no compare buffer")?;
     let mut b = DmaBuffer::new(1).ok_or("no compare buffer")?;
     let [Some(left), Some(right)] = drives else { return Err("missing member") };
+    let total = map.map_or(capacity, |m| m.marked_sectors(capacity));
+    let scope = if map.is_some() { "marked regions" } else { "full mirror" };
+    let _ = writeln!(out, "{} RAID1: checking {} after unclean shutdown", name, scope);
+    if total == 0 {
+        let _ = writeln!(out, "{} RAID1: no marked regions to check", name);
+    } else {
+        progress(out, name, 0, total, 0);
+    }
+    let start = boot_time_ns();
+    let mut last = start;
     let mut sector = 0;
     let mut compared = 0;
     while sector < capacity {
@@ -307,10 +337,16 @@ fn compare(drives: &mut [Option<Drive>; 2], capacity: u64, map: Option<&Map>) ->
         let y = &mut b.as_mut_slice()[..len];
         if !left.port.read(left.record.offset + sector, x)
             || !right.port.read(right.record.offset + sector, y) || x != y {
+            let _ = writeln!(out, "{} RAID1 check failed at sector {} (read error or mismatch)", name, sector);
             return Err("dirty copies differ or cannot be read, use rescue");
         }
         sector += count;
         compared += count;
+        let now = boot_time_ns();
+        if compared == total || now.saturating_sub(last) >= 2 * NS_PER_SEC {
+            progress(out, name, compared, total, now.saturating_sub(start));
+            last = now;
+        }
     }
     klog!(0, "raid1: compared {} of {} sectors after unclean shutdown", compared, capacity);
     Ok(())
@@ -322,7 +358,7 @@ pub struct Boot {
 }
 
 /// Called once from root selection, after the final partition probe.
-pub fn boot() -> Result<Option<Boot>> {
+pub fn boot(out: &mut dyn Write) -> Result<Option<Boot>> {
     let mut args = [0; 256];
     let len = kcore::procinfo::cmdline(&mut args);
     let mut spec = None;
@@ -347,7 +383,7 @@ pub fn boot() -> Result<Option<Boot>> {
     if !generation.iter().all(u8::is_ascii_hexdigit) { return Err("bad boot generation"); }
     STRICT.store(strict, Ordering::Release);
     let policy = if strict { Admission::Strict } else { Admission::Degraded };
-    let disk = discover(0, id, Some(level - b'0'), policy)?;
+    let disk = discover(0, id, Some(level - b'0'), policy, out)?;
     Ok(Some(Boot { disk, generation }))
 }
 
@@ -358,7 +394,8 @@ enum Admission {
     Degraded,
 }
 
-fn discover(index: usize, id: mdraid::Id, level: Option<u8>, policy: Admission) -> Result<Disk> {
+fn discover(index: usize, id: mdraid::Id, level: Option<u8>, policy: Admission,
+            out: &mut dyn Write) -> Result<Disk> {
     if ARRAYS[index].get().is_some() || ARRAYS.iter().filter_map(Once::get).any(|a| a.id == id) {
         return Err("array name or UUID in use");
     }
@@ -411,10 +448,11 @@ fn discover(index: usize, id: mdraid::Id, level: Option<u8>, policy: Admission) 
     if blank_parent.is_some() && !drives.iter().flatten().any(|d| d.port.disk.parent() == blank_parent) {
         uncertain = true;
     }
-    publish(index, drives, policy, uncertain)
+    publish(index, drives, policy, uncertain, out)
 }
 
-fn publish(index: usize, mut drives: [Option<Drive>; 2], policy: Admission, uncertain: bool) -> Result<Disk> {
+fn publish(index: usize, mut drives: [Option<Drive>; 2], policy: Admission, uncertain: bool,
+           out: &mut dyn Write) -> Result<Disk> {
     let slot = &ARRAYS[index];
     if slot.get().is_some() || Disk::open(NAMES[index]).is_some() { return Err("array name in use"); }
     let records = drives.each_ref().map(|d| d.as_ref().map(|d| d.record));
@@ -443,7 +481,7 @@ fn publish(index: usize, mut drives: [Option<Drive>; 2], policy: Admission, unce
     let map = if record.map_end.is_some() {
         Some(Map::load(&mut drives)?)
     } else { None };
-    if assembly == Assembly::Compare { compare(&mut drives, record.capacity, map.as_ref())?; }
+    if assembly == Assembly::Compare { compare(&mut drives, record.capacity, map.as_ref(), NAMES[index], out)?; }
     for drive in drives.iter_mut().flatten() { drive.port.widen(); }
     let mut name = alloc::string::String::new();
     name.try_reserve_exact(3 + 2 * id.len()).map_err(|_| "cannot allocate RAID identity")?;
@@ -558,13 +596,14 @@ pub(crate) fn status(args: &str, out: &mut Output) {
 
 fn describe(array: &Array, out: &mut Output) {
     // A shell may itself write to this array. Snapshot before printing.
-    let (health, roles, job, last, direct, issued, completed) = {
+    let (health, roles, job, last, bitmap, direct, issued, completed) = {
         let state = array.state.lock();
         let health = state.health();
         let roles = state.drives.each_ref().map(|slot| {
             slot.as_ref().map(|d| (d.port.disk, d.active, d.record.events))
         });
-        (health, roles, state.job, state.last, state.direct, state.issued, state.completed)
+        let bitmap = state.map.as_ref().map(|map| (map.layout.chunk, map.marked_sectors(array.capacity)));
+        (health, roles, state.job, state.last, bitmap, state.direct, state.issued, state.completed)
     };
     let _ = writeln!(out, "{} {} RAID{} {} {} sectors", NAMES[array.index], array.name,
         array.level.number(), health, array.capacity);
@@ -577,9 +616,11 @@ fn describe(array: &Array, out: &mut Output) {
         None => { let _ = writeln!(out, "  background: {}", last); }
     }
     if array.level == Level::Mirror {
-        let chunk = array.state.lock().map.as_ref().map(|m| m.layout.chunk);
-        if let Some(sectors) = chunk {
-            let _ = writeln!(out, "  MD bitmap v4: {} KiB chunks", sectors / 2);
+        if let Some((chunk, marked)) = bitmap {
+            let _ = writeln!(out, "  MD bitmap v4: enabled, {} KiB chunks, {}/{} marked",
+                chunk / 2, marked.div_ceil(chunk), array.capacity.div_ceil(chunk));
+        } else {
+            let _ = writeln!(out, "  MD bitmap: disabled");
         }
         let _ = writeln!(out, "  direct: {}, issued {}, completed inline {}",
             match direct { Some(true) => "on", Some(false) => "off", None => "unavailable" }, issued, completed);
@@ -594,6 +635,6 @@ fn describe(array: &Array, out: &mut Output) {
     }
 }
 
-pub fn assemble_data(line: &str) -> Result<()> {
-    admin::assemble(line)
+pub fn assemble_data(line: &str, out: &mut dyn Write) -> Result<()> {
+    admin::assemble(line, out)
 }

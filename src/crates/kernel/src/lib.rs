@@ -22,9 +22,13 @@ use ffi::alloc::KernelAllocator;
 static ALLOCATOR: KernelAllocator = KernelAllocator;
 
 /// Bind the booted release before the boot scripts can open a module.
+///
+/// # Safety
+/// `printer` is the boot console's stdlib::Printer*, valid for this call.
 #[no_mangle]
-pub extern "C" fn rust_mount_root_fs() {
-    fs::rootfs::rust_mount_root_fs();
+pub unsafe extern "C" fn rust_mount_root_fs(printer: *mut core::ffi::c_void) {
+    let mut out = unsafe { kcore::cmd::Output::from_raw(printer) };
+    fs::rootfs::mount_root_fs(&mut out);
     #[cfg(target_arch = "x86_64")]
     bootctl::mounted();
 }

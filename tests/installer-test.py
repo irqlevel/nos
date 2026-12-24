@@ -793,6 +793,9 @@ def bootctl_trials(m, disks, firmware):
             return
         if not start("fallback", peer=True):
             return
+        check("fallback reports RAID1 check before mounting root",
+              0 <= m.text().find("md0 RAID1: checking marked regions") < m.text().find("from md0 (rw)"),
+              m.text()[-2000:])
         expect("bootctl status", "running=a trial=false", "staged=b once=x")
         expect("deadman", "deadman: off")
         expect("bootctl cancel", "permanent kernel unchanged")
@@ -953,6 +956,10 @@ def raid(tmp, image, level, large=False):
                 check("load block test", m.ssh(["insmod", "/lib/modules/blkload.ko"])[0] == 0)
                 _, refusal = m.ssh(["blkload", "md0", "randread", "aio", "qd=8", "secs=1"])
                 check("mounted array rejects raw queue", "in use by a mounted filesystem" in refusal, refusal)
+                mirror, stripe = (text, listing) if level else (listing, text)
+                check("only RAID1 reports bitmap geometry and marked chunks",
+                      re.search(r"MD bitmap v4: enabled, \d+ KiB chunks, \d+/\d+ marked", mirror)
+                      and "MD bitmap" not in stripe, mirror + stripe)
                 if level == 1:
                     test = ["blkload", "scratch=/raid-aio", "randwrite", "aio", "qd=1", "secs=1"]
                     for invalid, problem in (("qd=0", "qd from 1"), ("secs=0", "secs from 1")):

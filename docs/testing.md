@@ -1266,6 +1266,8 @@ mirrored and striped I/O against independent volatile media, member errors,
 crossing stripe boundaries, dirty mismatches, strict assembly, malformed
 foreign metadata, a late DMA completion after failover, asynchronous
 reads and writes, creation, replacement, scrub and online rebuild.
+It checks the reported bitmap count before and after a flush, sparse
+and empty checks, the final partial chunk and failure before completion.
 Filesystem batches test contiguous runs with gaps in memory or on disk.
 The module queue cases observe the physical commands and DMA addresses.
 They check a shared 64 KiB write, splitting on a 4 KiB controller,
@@ -1306,8 +1308,9 @@ both ESPs, confirms a BIOS trial, then starts the confirmed slot through
 UEFI on the other disk. It arms the other slot and lets the trial
 deadline expire. The test shortens the timer after checking the initial
 120 seconds. QEMU exits at the reset. A fresh boot from the same ESP
-must select the confirmed slot, restore SSH and allow rollback to the
-installer kernel. Each single-disk boot must refuse updates.
+must report the RAID1 check on the console before mounting the root,
+select the confirmed slot, restore SSH and allow rollback to the installer
+kernel. Each single-disk boot must refuse updates.
 
 In a disposable rescue VM also run [replacement and maintenance](install.md#operation-and-recovery),
 including an update followed by rollback. First let nos finish recovery

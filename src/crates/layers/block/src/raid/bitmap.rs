@@ -72,6 +72,22 @@ impl Map {
         Ok(map)
     }
 
+    /// Count only bits covering the volume. The MD storage area is page
+    /// padded and the last marked chunk may extend past the last sector.
+    pub(super) fn marked_sectors(&self, capacity: u64) -> u64 {
+        let chunk = self.layout.chunk;
+        let full = capacity / chunk;
+        let bytes = (full / 8) as usize;
+        let bits = &self.bytes[HEADER..];
+        let mut count: u64 = bits[..bytes].iter().map(|b| u64::from(b.count_ones())).sum();
+        if full % 8 != 0 {
+            let mask = (1u8 << (full % 8)) - 1;
+            count += u64::from((bits[bytes] & mask).count_ones());
+        }
+        let tail = capacity % chunk;
+        count * chunk + if tail != 0 && self.needs_compare(capacity - tail) { tail } else { 0 }
+    }
+
     pub(super) fn needs_compare(&self, sector: u64) -> bool {
         let (byte, bit) = self.layout.position(sector);
         self.bytes[byte] & bit != 0

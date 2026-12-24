@@ -28,6 +28,7 @@
 #include <kernel/cpu.h>
 #include <kernel/preempt.h>
 #include <kernel/cmd.h>
+#include <kernel/console.h>
 #include <kernel/softirq.h>
 #include <kernel/simd.h>
 #include <kernel/stack_probe.h>
@@ -50,7 +51,7 @@ extern "C" void rust_net_stop_shell();
 extern "C" void rust_net_stop_netconsole();
 /* The filesystem layer is Rust (src/crates/layers/fs): what boot mounts where, and
    taking it all down again on the way out. */
-extern "C" void rust_mount_root_fs();
+extern "C" void rust_mount_root_fs(void* printer);
 /* The random pool's seed kept on the root filesystem (src/crates/kernel/src/seed.rs) */
 extern "C" void rust_random_seed_from_root();
 /* The file logs under /logs (src/crates/layers/fs/src/logs.rs): their writer
@@ -399,7 +400,7 @@ static void bp_startup_arm(void* ctx)
        IRQ, and the NVMe disks came up in rust_init (see kernel/main.cpp) */
     rust_ahci_start();
     rust_partitions_probe();
-    rust_mount_root_fs();
+    rust_mount_root_fs(static_cast<stdlib::Printer*>(&Console::get_instance()));
     /* The pool's sources asked again and the seed the last boot kept on
        the root (as kernel/main.cpp) */
     rust_random_seed_from_root();

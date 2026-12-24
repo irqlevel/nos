@@ -495,7 +495,7 @@ extern "C" void kernel_blockdev_set_interrupts_started();
 
 /* The filesystem layer is Rust (src/crates/layers/fs): what boot mounts where, and
    taking it all down again on the way out. */
-extern "C" void rust_mount_root_fs();
+extern "C" void rust_mount_root_fs(void* printer);
 /* The random pool's seed kept on the root filesystem (src/crates/kernel/src/seed.rs) */
 extern "C" void rust_random_seed_from_root();
 /* The file logs under /logs (src/crates/layers/fs/src/logs.rs): their writer
@@ -879,7 +879,7 @@ void bp_startup(void* ctx)
         rust_partitions_probe();
 
         /* The root filesystem may well be on one of those disks */
-        rust_mount_root_fs();
+        rust_mount_root_fs(static_cast<stdlib::Printer*>(&Console::get_instance()));
 
         /* The pool's sources asked again, every CPU up and interrupts
            coming, and the seed the last boot kept on the root: before

@@ -62,7 +62,7 @@ suppressed while the shell is active (it still lands in `dmesg`).
 | `bootctl stage <kernel.elf>`, `bootctl try` | Verify and copy to both inactive slots, then arm a single trial on the ESP that booted nos. Reboot separately. |
 | `bootctl commit`, `bootctl cancel` | Confirm a running trial within 120 seconds, or discard the staged selection. |
 | `bootctl rollback`, `bootctl factory` | Select the previous kernel or the original kernel of this installation for the next boot. |
-| `raid list`, `raid status [mdN]` | Array UUID, level, capacity, health, progress, member roles and events. See [recovery](install.md#operation-and-recovery). |
+| `raid list`, `raid status [mdN]` | Array UUID, level, capacity, health, progress, member roles and events. RAID1 also shows bitmap status, chunk size and the number of marked chunks. See [recovery](install.md#operation-and-recovery). |
 | `raid direct mdN on`, `raid direct mdN off` | Allow or disable direct dispatch of compatible RAID1 requests from one queue until reboot. Use `raid status mdN` for issue and completion counts. |
 | `raid assemble mdN UUID [degraded]` | Attach a data array by 32-digit hex UUID. Require both in sync by default. |
 | `raid create mdN raid1 A B confirm`, also `raid0` | Create on two empty Linux RAID partitions. Destructive. Use md1 through md7. |

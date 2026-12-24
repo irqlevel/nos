@@ -566,6 +566,19 @@ None of these modes securely erases an SSD.
 
 In nos, use `raid list` and `raid status md0` for the ID, level, sector
 count, recovery progress and each role's disk, state and MD event count.
+For RAID1 the bitmap line shows the chunk size and how many chunks have
+outstanding writes. For example, `2/102400 marked` means that two chunks
+may need comparison after a reset. A flush of both members clears these
+marks. The count is a snapshot of the in-memory map. RAID0 has no bitmap.
+
+When a dirty mirror needs comparison before mounting, nos reports progress
+on the boot console without requiring `trace=vga`. Every two seconds of
+work it shows the percentage, amount compared, average speed in MiB/s and
+estimated time left. Each range counts once even though both disks are
+read. The total covers only the marked ranges from either member, including
+a short last chunk. With the bitmap disabled the total is the entire volume.
+A read error or mismatch reports the starting sector of the failed read.
+
 RAID1 retries a failed read on the peer. It records a failure on the
 survivor before acknowledging further writes. For asynchronous member
 I/O the deadline is ten seconds including submission. Commands in one

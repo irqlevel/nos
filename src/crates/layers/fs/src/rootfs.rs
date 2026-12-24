@@ -13,6 +13,7 @@
 //! either way.
 
 use block::Disk;
+use core::fmt::Write;
 use kcore::procinfo::{self, Root};
 use kcore::klog;
 
@@ -181,7 +182,7 @@ fn generation(boot: &block::raid::Boot) -> Generation {
 
 /// Only explicitly configured data arrays are assembled, after verifying
 /// the root. A missing data disk must not prevent the host from booting.
-fn data_arrays() {
+fn data_arrays(out: &mut dyn Write) {
     use crate::vfs::{Open, OPEN_READ};
     let Some(vfs) = crate::vfs_instance() else { return };
     let Some(file) = Open::new(vfs, b"/etc/raid.conf", OPEN_READ) else { return };
@@ -197,7 +198,7 @@ fn data_arrays() {
         return;
     };
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        if let Err(why) = block::raid::assemble_data(line) {
+        if let Err(why) = block::raid::assemble_data(line, out) {
             klog!(0, "raid: {}: {}", line, why);
         }
     }
@@ -205,7 +206,7 @@ fn data_arrays() {
 
 /// Mount what the kernel boots with. Called once, from C++, after the block
 /// devices are registered.
-pub extern "C" fn rust_mount_root_fs() {
+pub fn mount_root_fs(out: &mut dyn Write) {
     let mut value = [0u8; 48];
     let mut uuid = [0u8; 16];
     let (mode, len) = procinfo::root_spec(&mut value, &mut uuid);
@@ -214,7 +215,7 @@ pub extern "C" fn rust_mount_root_fs() {
     }
 
     let value = &value[..len];
-    let array = match block::raid::boot() {
+    let array = match block::raid::boot(out) {
         Ok(array) => array,
         Err(reason) => {
             klog!(0, "raid: {} - root refused", reason);
@@ -233,7 +234,7 @@ pub extern "C" fn rust_mount_root_fs() {
                         Generation::Previous => mounted = true,
                         Generation::Current if ro || block::raid::enable_writes() => {
                             mounted = mount_root_on(&dev, ro);
-                            if mounted && !ro { data_arrays(); }
+                            if mounted && !ro { data_arrays(out); }
                         }
                         Generation::Current => klog!(0, "raid: strict mode refused degraded root"),
                         Generation::Refused => klog!(0, "raid: boot generation mismatch - use rescue"),

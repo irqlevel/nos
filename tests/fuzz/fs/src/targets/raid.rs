@@ -81,6 +81,12 @@ fn image(role: usize, mirror: bool, scenario: u8, r: &mut Input) -> Media {
         map[53] = 16;
         map[56] = 5;
         if scenario == 67 { b[8] |= 2; }
+        if scenario == 68 || scenario == 69 {
+            b[208..216].fill(0);
+            b[80] = 83;
+            map[40] = 83; // ten full chunks and three sectors
+            map[257] = if scenario == 68 { 0xfc } else { 0xf8 }; // padding must not count
+        }
         if matches!(scenario, 50 | 51 | 62) {
             b[208..216].fill(0);
             map[256] = 1 << (role + 2);
@@ -132,7 +138,7 @@ fn blank() -> Media {
 
 pub fn raid(r: &mut Input) {
     let mirror = r.u8() & 1 == 1;
-    let scenario = r.u8() % 68;
+    let scenario = r.u8() % 70;
     let mirror = mirror || scenario >= 50;
     let solo = matches!(scenario, 11 | 17 | 64..=67);
     let first = (r.u8() & 1) as usize;
@@ -168,17 +174,48 @@ pub fn raid(r: &mut Input) {
     params.cmdline = format!("raid={},{} raidgen=1234567890abcdef", u8::from(mirror), "11".repeat(16)).into_bytes();
     if scenario == 17 { params.cmdline.extend_from_slice(b" raidstrict=on"); }
     machine::set_params(params);
-    let result = block::raid::boot();
+    let mut progress = String::new();
+    let result = block::raid::boot(&mut progress);
+    if scenario == 51 || scenario == 16 && mirror {
+        invariant!(progress.contains("md0 RAID1 check failed at sector") && !progress.contains("100%"),
+            "misleading failed check: {}", progress);
+    }
     if scenario == 9 { return; }
     if matches!(scenario, 17 | 1..=8 | 51..=59 | 61 | 63 | 65..=67) || solo && !mirror || scenario == 16 && mirror {
         invariant!(result.is_err(), "invalid assembly {} succeeded", scenario);
         return;
     }
     let array = result.unwrap().unwrap().disk;
+    if scenario == 68 || scenario == 69 {
+        let status = machine::cmd::run("raid status md0");
+        if scenario == 68 {
+            invariant!(status.contains("1/11 marked") && progress.contains("100% (3/3 sectors)"),
+                "bad partial chunk: {} {}", status, progress);
+        } else {
+            invariant!(status.contains("0/11 marked") && progress.contains("no marked regions")
+                && !progress.contains("ETA"), "empty check: {} {}", status, progress);
+        }
+        return;
+    }
     invariant!(array.sectors() == if mirror { CAP } else { 2 * CAP }, "capacity");
+    if matches!(scenario, 50 | 62) {
+        invariant!(progress.contains("md0 RAID1 check: 0% (0/8 KiB)")
+            && progress.contains("100% (8/8 KiB)") && progress.contains("MiB/s ETA 00:00:00"),
+            "wrong bitmap progress: {}", progress);
+    } else if scenario == 10 && mirror {
+        invariant!(progress.contains("100% (64/64 KiB)"), "full check: {}", progress);
+    } else {
+        invariant!(progress.is_empty(), "unexpected check: {}", progress);
+    }
     if matches!(scenario, 0 | 11 | 60 | 64) {
         let ios = || (0..if solo { 1 } else { 2 }).map(|i| disk::with(i, |d| d.log.len())).sum::<usize>();
         let before = ios();
+        let status = machine::cmd::run("raid status md0");
+        let correct = if !mirror { !status.contains("MD bitmap") }
+            else if scenario >= 50 { status.contains("MD bitmap v4: enabled") }
+            else { status.contains("MD bitmap: disabled") };
+        invariant!(correct, "bitmap state: {}", status);
+        invariant!(ios() == before, "raid status issued device I/O");
         let listing = machine::cmd::run("lsblk -b");
         invariant!(ios() == before, "lsblk issued device I/O");
         let id = format!("disk:md-{}", "11".repeat(16));
@@ -226,6 +263,8 @@ pub fn raid(r: &mut Input) {
         invariant!(block::raid::enable_writes(), "cannot enable mapped mirror");
         if scenario == 60 { crate::machine::sched::sleep_ns(200_000_000); }
         array.write(7, data, false).unwrap();
+        let status = machine::cmd::run("raid status md0");
+        invariant!(status.contains("MD bitmap v4: enabled, 4 KiB chunks, 2/16 marked"), "intents: {}", status);
         for i in 0..2 {
             disk::with(i, |d| {
                 let base = (PART + 16) * 512;
@@ -237,6 +276,7 @@ pub fn raid(r: &mut Input) {
             });
         }
         array.flush().unwrap();
+        invariant!(machine::cmd::run("raid status md0").contains("0/16 marked"), "flush left marked chunks");
         block::raid::shutdown();
         for i in 0..2 {
             disk::with(i, |d| {

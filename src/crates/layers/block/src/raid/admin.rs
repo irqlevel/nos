@@ -63,7 +63,7 @@ fn blank(name: &str) -> Result<(Port, DmaBuffer)> {
     Ok((port, raw))
 }
 
-fn create(n: usize, level: &str, a: &str, b: &str) -> Result<()> {
+fn create(n: usize, level: &str, a: &str, b: &str, out: &mut dyn Write) -> Result<()> {
     let mirror = match level { "raid1" => true, "raid0" => false, _ => return Err(USAGE) };
     let (left, mut l) = blank(a)?;
     let (right, mut r) = blank(b)?;
@@ -80,7 +80,7 @@ fn create(n: usize, level: &str, a: &str, b: &str) -> Result<()> {
         right.format_map()?;
     }
     if !right.save() || !left.save() { return Err("partial creation, inspect both members"); }
-    super::publish(n, [Some(left), Some(right)], Admission::Recover, false)?;
+    super::publish(n, [Some(left), Some(right)], Admission::Recover, false, out)?;
     Ok(())
 }
 
@@ -183,9 +183,9 @@ pub(super) fn command(args: &str, out: &mut Output) -> Result<()> {
             ("assemble", [uuid] | [uuid, "degraded"]) => {
                 let id = mdraid::parse_id(uuid.as_bytes()).ok_or("expected 32 hex digits")?;
                 let policy = if rest.len() == 1 { Admission::Strict } else { Admission::Degraded };
-                super::discover(data_slot(name)?, id, None, policy)?;
+                super::discover(data_slot(name)?, id, None, policy, out)?;
             }
-            ("create", [level, a, b, "confirm"]) => create(data_slot(name)?, level, a, b)?,
+            ("create", [level, a, b, "confirm"]) => create(data_slot(name)?, level, a, b, out)?,
             _ => maintain(array(name)?, action, rest)?,
         }
     }
@@ -193,7 +193,7 @@ pub(super) fn command(args: &str, out: &mut Output) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn assemble(line: &str) -> Result<()> {
+pub(super) fn assemble(line: &str, out: &mut dyn Write) -> Result<()> {
     let _admin = ADMIN.try_lock().ok_or("RAID administration busy")?;
     let mut words = line.split_ascii_whitespace();
     let name = words.next().ok_or("missing array name")?;
@@ -204,6 +204,6 @@ pub(super) fn assemble(line: &str) -> Result<()> {
         (Some("degraded"), None) => Admission::Degraded,
         _ => return Err("expected mdN UUID [recover|degraded]"),
     };
-    super::discover(data_slot(name)?, id, None, policy)?;
+    super::discover(data_slot(name)?, id, None, policy, out)?;
     Ok(())
 }
