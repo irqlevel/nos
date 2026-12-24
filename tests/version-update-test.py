@@ -140,12 +140,17 @@ def run(work, args, server):
         ask("bootctl commit", "deadman off")
         ask("bootctl status", "default=" + release)
         ask("bootctl remove " + release, "still in use")
+        if args.immediate_rollback:
+            ask("rmmod hello", "hello unloaded")
+            confirmed(ask)
 
     def confirmed(ask):
         ask("version", "nos " + release)
         ask("bootctl status", "trial=false")
         ask("insmod /lib/modules/hello.ko", "hello loaded")
         ask("bootctl rollback", "rollback to x")
+        ask("bootctl status", "trial=false")
+        ask("deadman", "deadman: off")
         ask("cat /VERSION", "version=" + release)
 
     def fallback(ask):
@@ -160,7 +165,8 @@ def run(work, args, server):
     boot("trial", trial)
     boot("unconfirmed", retry)
     boot("confirm", commit, uefi=True)
-    boot("other disk", confirmed, uefi=True, peer=True)
+    if not args.immediate_rollback:
+        boot("other disk", confirmed, uefi=True, peer=True)
     boot("rollback", fallback)
     for path in disks:
         sp.run(["qemu-img", "check", "-q", path], check=True)
@@ -170,6 +176,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--changed-abi", action="store_true", help="the two builds have different module ABIs")
     parser.add_argument("--expire", action="store_true", help="let the first trial expire with a shortened deadline")
+    parser.add_argument("--immediate-rollback", action="store_true", help="select rollback right after commit")
     parser.add_argument("image", type=Path)
     parser.add_argument("version")
     parser.add_argument("disks", nargs="+", type=Path)

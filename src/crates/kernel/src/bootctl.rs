@@ -401,7 +401,9 @@ fn command(args: &str, out: &mut Output) -> Result<()> {
         return Err(LEGACY);
     }
     let (mut store, current, armed) = read_state(&boot, action, out)?;
-    let trial = boot.trial && boot.running != current.active;
+    // The boot command line is immutable. A rollback selected after
+    // commit changes the next default, but cannot reopen this trial.
+    let trial = boot.trial && boot.running == current.staged;
     if action == "status" {
         if store.is_some() {
             let _ = writeln!(out, "bootctl: RAID{} generation {} running={} trial={} (x = installer)",
@@ -425,6 +427,7 @@ fn command(args: &str, out: &mut Output) -> Result<()> {
         once(&mut store, BASE)?;
         select(&mut store, &boot, current.cancel())?;
         let _ = writeln!(out, "bootctl: trial cancelled, permanent kernel unchanged");
+        if trial { let _ = writeln!(out, "bootctl: reboot now, the trial timer is still armed"); }
         return Ok(());
     }
     if armed { return Err("trial already armed, reboot or bootctl cancel"); }
