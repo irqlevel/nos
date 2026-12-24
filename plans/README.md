@@ -43,7 +43,7 @@ a prerequisite for the next):
 | 4 | [04-control-plane.md](04-control-plane.md) | HTTP API creates/destroys/consoles VMs; host-side virtio; guest networking |
 | 5 | [05-live-update.md](05-live-update.md) | kexec-style live update of the host kernel under running guests, <100 ms downtime |
 
-[Versioned updates](versioned-updates.md) covers installing a complete nos
+[Versioned updates](versioned-updates.md) describes installing a complete nos
 release from a running host, trying it on the next boot and rolling back.
 
 Alongside the stages, [vm-performance.md](vm-performance.md) is the plan for

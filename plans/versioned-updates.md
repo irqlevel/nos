@@ -36,31 +36,36 @@ for replacements with the same module ABI. Report the running, default,
 previous, staged and one-shot selections separately. Installation alone
 must leave the default unchanged.
 
-## One immutable directory per version
+## Versioned kernel and module paths
 
-Use a fixed-length lowercase hex ID derived from the image digest, plus
-the full digest in the record. Check for collisions and refuse conflicts.
-A tag or version string is a display name. It never becomes a path.
+Use one validated release ID across all paths. For unique release tags the
+ID can be the version itself. To keep two builds of the same version,
+append a short build digest. Pin the full digest in the manifest and
+reject collisions. Allow only a bounded ASCII token beginning with a
+letter or digit, made of letters, digits, dots, pluses, underscores and
+hyphens. Reject untrusted path components and GRUB syntax.
 
 ```text
-/nos/versions/<id>/
-    VERSION
-    manifest
-    boot/kernel64.elf
-    lib/modules/*.ko
-    lib/hvboot
-    lib/CLOUDHV.fd
-    lib/licenses/
-    lib/panel/bundle       (when present)
+/boot/kernel64.<id>.elf
+/boot/nos/<id>.manifest
+/lib/modules/<id>/*.ko
+/lib/nos/<id>/VERSION
+/lib/nos/<id>/hvboot
+/lib/nos/<id>/CLOUDHV.fd
+/lib/nos/<id>/licenses/
+/lib/nos/<id>/panel/bundle       (when present)
 ```
 
-The booted version determines the meaning of `/lib` and `/VERSION` before
-the first module load and before `/etc/rc`. This preserves existing module
-paths and keeps the running system unchanged during installation. A change
-to the next boot must never redirect subsequent module loads in a running
+The booted version determines the module search path before the first
+module load and before `/etc/rc`. Keep `/lib/modules/<id>/` directly
+addressable. Resolve legacy `/lib/modules/<name>.ko` requests within
+the running version. Similarly resolve `/VERSION`, `/lib/hvboot`,
+`/lib/CLOUDHV.fd` and the other system assets under `/lib/nos/<id>/`.
+Keep other files under `/lib` accessible. A change to the next boot
+must never redirect subsequent module loads in a running
 kernel. Use the same ID for the kernel and the files, including on fallback.
 Keep `/etc`, host keys, network and RAID configuration, logs, VM disks,
-NBS data and local files outside this directory. Leave host microcode,
+NBS data and local files outside the versioned paths. Leave host microcode,
 the installer kernel and the firmware's boot order alone. Rollback restores
 system files only. It cannot undo incompatible changes to shared data.
 
@@ -76,16 +81,20 @@ each trial so even a failed flag write cannot erase the default.
    writes while hashing and extracting. Validate its digest, format,
    architecture, space requirements and boot protocol. A SHA-256 from
    the same untrusted download provides no publisher authentication.
-2. Extract only the system files in a bounded release manifest to a
-   fresh staging directory on the same ext4 filesystem. Reject aliases,
+2. Extract only the system files in a bounded release manifest to fresh
+   version-specific paths on the same ext4 filesystem. Reject aliases,
    path traversal, duplicate names, missing files and unexpected types.
    Verify the kernel footer, file sizes and digests, and each module
    against the **candidate's** ABI. A change of ABI between releases is
    valid when the whole set is installed. Preserve the running-ABI check
    on the existing kernel-only update path.
-3. Flush files and directories, verify the stored set and publish with
-   a same-filesystem rename and durable metadata. A power cut or full disk
-   must leave a completed version or an unreferenced staging tree.
+3. Keep the kernel and module directories immutable once published.
+   Flush files and directories and verify the stored set. Publish the
+   version by renaming the complete, flushed manifest into place **last**
+   and syncing metadata. This is the single publication point across
+   `/boot` and `/lib`. Incomplete files without a valid matching manifest
+   cannot be listed as ready, activated or automatically loaded. A power
+   cut or full disk leaves the last confirmed selection intact.
    No selected version may depend on the downloaded SquashFS.
 4. Stage the boot selection only after publication. Verify it by reading
    it back. The loader consumes and verifies the one-shot flag before
@@ -104,7 +113,7 @@ each trial so even a failed flag write cannot erase the default.
 
 | Layout | How GRUB gets the selected kernel |
 | --- | --- |
-| Single disk and QCOW2, BIOS or UEFI | GRUB reads the version directory on ext4. Keep a static loader with a validated selection and a fallback to the original kernel. |
+| Single disk and QCOW2, BIOS or UEFI | GRUB reads `/boot/kernel64.<id>.elf` on ext4. Keep a static loader with a validated selection and a fallback to the original kernel. |
 | RAID1 and RAID0 | Stage the selected kernel in the inactive preallocated slot on both EFI System Partitions. Keep the full set of versions on the assembled ext4 root. |
 
 For RAID, keep the [array and generation checks](../docs/install.md#boot-disk-maintenance).
@@ -128,7 +137,7 @@ design. Never improvise FAT allocations or edit live MD members directly.
 
 Use a disposable copy-on-write layer over a dual-firmware QCOW2. Start
 nos, fetch two SquashFS files over a local network and check their hashes.
-Use the nos shell to extract the two version trees and compare each file
+Use the nos shell to extract the two sets of files and compare each file
 to its build, then remove the downloaded archives. A test GRUB config
 knows both IDs and passes the chosen ID in `nosver=`. For this experiment
 the test driver reads that ID from `/proc/cmdline` and gives `insmod` the
@@ -140,6 +149,14 @@ confirm, reboot, then select the first version and reboot again. Check
 that a file under `/etc` survives every transition. This tests selection
 and coexistence. The native command, automatic module lookup, deadline
 and paired ESP updates need the acceptance tests below.
+
+The QEMU run used `v0.0.0-check` and `v0.0.1-test` with different kernels
+and the same module ABI. Each set contained 19 modules. The harness
+supplied the file manifests, which the guest wrote last. Both firmware
+paths loaded `hello.ko` by its versioned path. The six boots after staging
+returned the expected versions in order (old, trial, old, trial, new,
+old). The shared file in `/etc` survived, and the base QCOW2 hash did
+not change. The release image itself has no such boot selector yet.
 
 ## Acceptance checks
 
