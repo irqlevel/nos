@@ -38,7 +38,7 @@ left without either rather than on the guest's.
 
 With [software RAID](install.md#two-disks-for-the-system), the boot
 parameters name both the array and the ext4 volume. After the last
-partition probe, `block::raid` registers the array as `md0`. The MD
+partition probe, `block::raid` registers the array as `md0`. The RAID
 members, whole disks containing them and overlapping aliases stay
 reserved. Root selection checks the generation file on a read-only
 mount before allowing writes. A kernel matching the saved previous

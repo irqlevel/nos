@@ -166,7 +166,7 @@ nos_install() {
         NOS_CPUINFO="$T/cpuinfo" NOS_UCODE_DIR="$T/intel-ucode" "$T/${IMG_DIR:-img}/nos-install" "$@"
 }
 # same_as_image DIR WHEN [FILE...]: every file of the image is in DIR as it
-# is in the image -- nos-install, nos-setup and /release stay in it, and
+# is in the image -- nos-install, nos-setup, nos-mirror.py and /release stay in it, and
 # the FILEs named, which are the machine's by then -- or the ones that are
 # not are named. Not from nos-install's list of what goes where: a file it
 # leaves out is one that list does not have
@@ -180,7 +180,7 @@ same_as_image() {
     while IFS= read -r f; do
         case " $* " in *" $f "*) continue ;; esac
         cmp -s "img/$f" "$dir/$f" || { echo "$when: not on the partition as in the image: /$f"; bad=1; }
-    done < <(cd img && find . -type f ! -path ./nos-install ! -path ./nos-setup ! -path './release/*' | sed 's|^\./||' | sort)
+    done < <(cd img && find . -type f ! -path ./nos-install ! -path ./nos-setup ! -path ./nos-mirror.py ! -path './release/*' | sed 's|^\./||' | sort)
     [ "$bad" = 1 ] || echo "$when: every file of the image"
 }
 mount_at "$IMAGE" img loop,ro

@@ -6,6 +6,8 @@ pub(crate) mod port;
 mod worker;
 mod batch;
 mod recovery;
+mod bitmap;
+use bitmap::Map;
 mod admin;
 use recovery::Job;
 
@@ -56,6 +58,7 @@ impl Drive {
 }
 
 struct State {
+    map: Option<Map>,
     drives: [Option<Drive>; 2],
     job: Option<Job>,
     last: &'static str,
@@ -167,10 +170,14 @@ impl State {
         true
     }
 
+    fn flush_data(&mut self) -> bool {
+        self.mirror(false, |d| d.port.flush()) && self.shadow(|d| d.port.flush())
+    }
+
     fn flush(&mut self, level: Level) -> bool {
         if self.failed { return false; }
         match level {
-            Level::Mirror => self.mirror(false, |d| d.port.flush()) && self.shadow(|d| d.port.flush()),
+            Level::Mirror => self.flush_data() && self.sync_map(true),
             Level::Stripe { .. } => self.drives.iter_mut().flatten().all(|d| d.port.flush()) || self.stop(),
         }
     }
@@ -231,7 +238,7 @@ impl BlockDriver for Array {
         if state.failed { return false; }
         for page in buf.chunks_mut(state.transfer_limit()) {
             let ok = match self.level {
-                Level::Mirror => state.mirror(true, |d| d.port.read(d.record.offset + sector, page)),
+                Level::Mirror => state.read_mirror(sector, page),
                 level => state.stripes(level, sector, page.len(), |port, start, range| {
                     port.read(start, &mut page[range])
                 }),
@@ -247,7 +254,7 @@ impl BlockDriver for Array {
         if !state.writable || state.failed { return false; }
         for page in buf.chunks(state.transfer_limit()) {
             let ok = match self.level {
-                Level::Mirror => state.write_pair(sector, page, fua),
+                Level::Mirror => state.write_mirror(sector, page, fua),
                 level => state.stripes(level, sector, page.len(), |port, start, range| {
                     port.write(start, &page[range], fua)
                 }),
@@ -264,14 +271,18 @@ impl BlockDriver for Array {
 }
 
 /// A dirty pair can contain different uncommitted writes. Compare the
-/// complete range before exposing either copy to ext4 journal recovery.
-fn compare(drives: &mut [Option<Drive>; 2], capacity: u64) -> Result<()> {
+/// intent set (all sectors for MD) before ext4 journal recovery.
+fn compare(drives: &mut [Option<Drive>; 2], capacity: u64, map: Option<&Map>) -> Result<()> {
     let mut a = DmaBuffer::new(1).ok_or("no compare buffer")?;
     let mut b = DmaBuffer::new(1).ok_or("no compare buffer")?;
     let [Some(left), Some(right)] = drives else { return Err("missing member") };
-    klog!(0, "raid1: comparing {} sectors after unclean shutdown", capacity);
     let mut sector = 0;
+    let mut compared = 0;
     while sector < capacity {
+        if map.is_some_and(|m| !m.needs_compare(sector)) {
+            sector += mdraid::REGION;
+            continue;
+        }
         let count = (capacity - sector).min((BYTES / SECTOR) as u64);
         let len = count as usize * SECTOR;
         let x = &mut a.as_mut_slice()[..len];
@@ -281,7 +292,9 @@ fn compare(drives: &mut [Option<Drive>; 2], capacity: u64) -> Result<()> {
             return Err("dirty copies differ or cannot be read, use rescue");
         }
         sector += count;
+        compared += count;
     }
+    klog!(0, "raid1: compared {} of {} sectors after unclean shutdown", compared, capacity);
     Ok(())
 }
 
@@ -385,16 +398,19 @@ fn publish(index: usize, mut drives: [Option<Drive>; 2], strict: bool, uncertain
             if let Some(stale) = &mut drives[1 - role] { stale.active = false; }
             klog!(0, "raid1: degraded, only role {} in service", role);
         }
-        Assembly::Compare => compare(&mut drives, record.capacity)?,
-        Assembly::Healthy => (),
+        Assembly::Compare | Assembly::Healthy => (),
     }
+    let map = if record.sparse {
+        Some(Map::load(&mut drives, assembly == Assembly::Compare)?)
+    } else { None };
+    if assembly == Assembly::Compare { compare(&mut drives, record.capacity, map.as_ref())?; }
     for drive in drives.iter_mut().flatten() { drive.port.widen(); }
     let mut name = alloc::string::String::new();
     name.try_reserve_exact(3 + 2 * id.len()).map_err(|_| "cannot allocate RAID identity")?;
     name.push_str("md-");
     for byte in id { let _ = write!(name, "{:02x}", byte); }
     let state = Serialized::new(State {
-        drives, job, last: "idle", next_read: 0, writable: false,
+        map, drives, job, last: "idle", next_read: 0, writable: false,
         dirty: assembly == Assembly::Compare, failed: false,
         direct: None, issued: 0, completed: 0,
     }, record.level == Level::Mirror).ok_or("cannot allocate array mutex")?;
@@ -404,22 +420,26 @@ fn publish(index: usize, mut drives: [Option<Drive>; 2], strict: bool, uncertain
     let array = slot.get().ok_or("missing array")?;
     let disk = crate::register_driver(NAMES[index], array).ok_or("no device slot for array")?;
     klog!(0, "raid{}: {} {} {:?}", array.level.number(), NAMES[index], array.name, assembly);
-    if index != 0 { array.start(); }
+    if index != 0 && !array.start() { return Err("cannot commit mirror bitmap"); }
     Ok(disk)
 }
 
 impl Array {
-    fn start(&'static self) {
-        self.state.lock().writable = true;
+    fn start(&'static self) -> bool {
+        {
+            let mut state = self.state.lock();
+            state.writable = true;
+            if !state.sync_map(false) { return state.stop(); }
+        }
         if !self.worker.start(self) { klog!(0, "raid: no worker, synchronous I/O only"); }
+        true
     }
 }
 
 pub fn enable_writes() -> bool {
     let Some(array) = ARRAYS[0].get() else { return false };
     if STRICT.load(Ordering::Acquire) && array.state.lock().active() != 2 { return false; }
-    array.start();
-    true
+    array.start() && (!STRICT.load(Ordering::Acquire) || array.state.lock().active() == 2)
 }
 
 /// Only booted, writable md0 can authorize boot maintenance. Never
@@ -476,6 +496,9 @@ fn describe(array: &Array, out: &mut Output) {
         None => { let _ = writeln!(out, "  background: {}", last); }
     }
     if array.level == Level::Mirror {
+        if array.state.lock().map.is_some() {
+            let _ = writeln!(out, "  nos mirror: lazy initialization, 64 KiB regions");
+        }
         let _ = writeln!(out, "  direct: {}, issued {}, completed inline {}",
             match direct { Some(true) => "on", Some(false) => "off", None => "unavailable" }, issued, completed);
     }

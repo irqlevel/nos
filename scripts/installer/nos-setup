@@ -70,7 +70,7 @@ add_answer() {
     case "$k" in
         key) KEYS+=("$v") ;;
         key_url) KEY_URLS+=("$v") ;;
-        disk|raid1|raid0|data_raid|wipe|root_size|ip|gw|dns|netconsole|cmdline|panel|nbs|nbs_host|after) ANS[$k]=$v ;;
+        disk|raid1|raid0|data_raid|md_mirror|wipe|root_size|ip|gw|dns|netconsole|cmdline|panel|nbs|nbs_host|after) ANS[$k]=$v ;;
         *) say "answers: there is no answer called $k -- left out" ;;
     esac
 }
@@ -476,6 +476,7 @@ run_install() {
     local args=(disk "$DISK" --root-size "$ROOT_SIZE") line
     [ -z "${RAID:-}" ] || args+=("--$RAID" "$PEER")
     [ -z "${DATA_RAID:-}" ] || args+=(--data-raid "$DATA_RAID")
+    [ "${MD_MIRROR:-no}" != yes ] || args+=(--md-mirror)
     [ "$WIPE" = 0 ] || args+=(--wipe)
     [ ! -s "$KEYS_FILE" ] || args+=(--ssh-key "$KEYS_FILE")
     args+=(${NOS_NET[@]+"${NOS_NET[@]}"})
@@ -557,6 +558,11 @@ unattended() {
     KMSG_LEVEL=2
     say "installing $(image_version) as the answers say, asking nothing"
     DATA_RAID=${ANS[data_raid]:-}
+    MD_MIRROR=${ANS[md_mirror]:-no}
+    case "$MD_MIRROR" in
+        yes|no) ;;
+        *) say "FAILED: md_mirror takes yes or no"; return 1 ;;
+    esac
     DISK=${ANS[disk]}
     RAID=; PEER=
     local key prior=
@@ -725,14 +731,22 @@ ask_disk() {
 }
 
 ask_root_size() {
-    local v
+    local v format
     while :; do
         v=$(dialog_ --inputbox "Usable root size (M, G, T or all)\n\nChoose all to use all available space for the root." 14 76 "$ROOT_SIZE") || return 1
         if [[ "$v" = all || "$v" =~ ^[0-9]{1,9}[MmGgTt]$ ]]; then
             ROOT_SIZE=$v
+            DATA_RAID=
+            MD_MIRROR=no
             if [ -n "$RAID" ] && [ "$v" != all ]; then
                 DATA_RAID=$(dialog_ --menu "Space after the root partitions" 15 76 3 separate "Independent partitions" 1 "md1 mirror" 0 "md1 stripe, either failure loses all data") || return 1
                 [ "$DATA_RAID" != separate ] || DATA_RAID=
+            fi
+            if [ "$RAID" = raid1 ] || [ "$DATA_RAID" = 1 ]; then
+                format=$(dialog_ --menu "RAID1 format for all mirrors" 14 76 2 \
+                    nos "Fast initialization, no Linux mdadm access" \
+                    mdadm "Linux MD, full initial synchronization") || return 1
+                if [ "$format" = mdadm ]; then MD_MIRROR=yes; fi
             fi
             return 0
         fi

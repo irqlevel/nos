@@ -1274,7 +1274,9 @@ backpressure, a lost reader, loss of both members and late reads and
 writes after the caller has reused a buffer.
 
 `python3 tests/installer-test.py --raid 1` and `--raid 0` each build an
-ISO with two targets. They install through Linux MD in QEMU and check
+ISO with two targets. They install a NOS1 mirror and a Linux MD stripe
+in QEMU with opposite root and data roles. They check the bitmap,
+untouched sectors on the empty mirror and
 that a repeat unattended boot leaves both disks unchanged. The system
 must mount ext4 from md0, pass a filesystem test, accept SSH and retain
 a synced file between boots. RAID1 also boots from either disk alone
@@ -1293,7 +1295,15 @@ deadline expire. The test shortens the timer after checking the initial
 must select the confirmed slot, restore SSH and allow rollback to the
 installer kernel. Each single-disk boot must refuse updates.
 
-In a disposable rescue VM also run [replacement and maintenance](install.md#operation-and-recovery),
+Use `python3 tests/installer-test.py --raid 1 --raid-all` to install
+with `root_size=all` on two sparse 800 GB files. It checks the amount
+initialized, different untouched markers in the two members, ext4 and
+SSH. The host filesystem must support sparse files. Run
+`python3 tests/mirror-test.py` for sparse creation and rescue export
+across bitmap sector boundaries, including a bad checksum.
+
+On a Linux MD mirror (`md_mirror=yes`) in a disposable rescue VM
+also run [replacement and maintenance](install.md#operation-and-recovery),
 including an update followed by rollback. Check the stopped devices with
 `mdadm --examine`, run `e2fsck -fn` on the unmounted assembled array, and
 boot the replacement alone. Use disposable images for tests with a bad

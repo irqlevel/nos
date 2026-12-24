@@ -12,8 +12,9 @@ for reproducing the QEMU tests.
 
 ## Choices
 
-Linux already installs and maintains the system image. Use Linux MD 1.2
-so rescue Linux can mount the same root, check it and rebuild a mirror.
+Use NOS1 for new lazy mirrors. Keep Linux MD 1.2 for stripes and
+interoperable mirrors so rescue Linux can mount the same root, check
+it and rebuild a conventional mirror.
 Limit the writer to the two-disk profile made by the installer. Compare
 the [on-disk fields](https://github.com/torvalds/linux/blob/master/include/uapi/linux/raid/md_p.h)
 and [Linux transitions](https://github.com/torvalds/linux/blob/master/drivers/md/md.c)
@@ -43,16 +44,17 @@ Reject every other mismatch.
    Persist dirty state before the first write, fence a failed member on
    the survivor, and flush before marking clean after VFS unmount. An
    event count alone cannot identify the authoritative copy. Dirty
-   mirrors need a full comparison. A dirty singleton needs rescue.
+   MD mirrors need a full comparison. NOS1 compares outstanding regions.
+   A dirty singleton needs rescue.
 3. **Serve the stripe.** Reuse the same discovery, claims, root selection,
    status and installer. Require both roles and equal usable size. Linux
    stores zero in the RAID0 component size field on the tested profile,
    so derive the capacity from the two data areas. Split requests at
    chunk boundaries and stop the array on any I/O failure.
 4. **Install and maintain.** Preview both disks before writing either.
-   Create the array once and populate ext4 once. Keep maintenance on the
-   assembled device in Linux. Rebuild a replacement through Linux MD and
-   install GRUB on it before returning to service.
+   Create the array once and populate ext4 once. Use the assembled
+   device in Linux for MD maintenance. Upgrade a NOS1 boot pair with
+   `bootctl` inside nos.
 5. **Recover online.** Each array owns a bounded queue and a worker.
    A background job compares or rebuilds a page under the same mutex
    as foreground writes. Only the authoritative member serves reads
@@ -62,7 +64,7 @@ Reject every other mismatch.
 6. **Keep arrays separate.** Reserve md0 for the root and md1 through
    md7 for explicitly requested UUIDs. Include both boot and data
    volumes in the installer. Recovery of an entire boot disk also
-   requires GRUB and the ESP, handled by `nos-install replace`.
+   requires GRUB and the ESP, handled by `nos-install replace` for MD.
 7. **Queue independent mirror I/O.** The [worker](../src/crates/layers/block/src/raid/worker.rs)
    accepts up to 64 pending requests. The [pipeline](#pipelined-raid1)
    can run 32 reads or disjoint writes at once. A direction change,
@@ -84,6 +86,43 @@ pages and completion tag. Return the slot's spare to the caller, retry
 reads on the survivor, and switch to serial transfers. Device queue
 completions now carry the current address, so rebuild modules with the
 kernel. The MD format stays the same.
+
+## Lazy initialization
+
+The [installer](../scripts/nos-mirror.py) and [kernel](../src/crates/layers/block/src/raid/bitmap.rs)
+use a distinct `NOS1` magic at sector 8. Its role table, event counters
+and header checksum use the MD layout. Linux MD must never assemble
+these devices because it would bypass the map and return stale data.
+
+Starting at sector 16, each 512-byte sector contains a little-endian
+CRC-32 over bytes 4 through 511, `MAP1`, the 16-byte array UUID, a
+little-endian 64-bit sector index starting at zero and 480 bytes of
+region flags, four regions per byte, low pair first. Each covers
+64 KiB. Data begins at an aligned offset beyond the map. Only whole
+regions are supported. Both maps fit in the reserved gaps on the
+respective members. The live copy uses 32 KiB heap segments.
+
+| Bits | Read | Write |
+| --- | --- | --- |
+| 00 | Return zeros | Fill all 64 KiB, flush data on both, then publish 11 |
+| 01 | Serve either active member | Publish 11 durably before sending data |
+| 11 | Serve either active member | Use ordinary mirrored writes, including direct I/O |
+| 10 | Invalid | Reject the map |
+
+Set the array header dirty before changing either data or map. At a
+barrier drain outstanding I/O, flush data and only then return pending
+entries to 01. A reset during publication can leave 00 opposite 11,
+or 01 opposite 11. Take the union, compare those regions and make the
+merged intent durable on both before resuming writes. A torn map,
+unexplained allocation mismatch or unequal dirty data stops assembly.
+The boot generation check runs before any metadata repair. A rebuild
+copies initialized data only. Foreground first writes include all
+padding on the shadow. Under the array mutex copy the complete current
+map before flushing and promoting the target.
+
+The historical performance measurements below use Linux MD metadata.
+The NOS1 first-write and barrier costs have not been benchmarked on
+those drives.
 
 ## RAID1 measurements
 

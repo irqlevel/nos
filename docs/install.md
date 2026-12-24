@@ -503,7 +503,7 @@ flag. Have a backup and a working rescue console before changing disks.
 
 | Option | Usable space with `--root-size all` | Loss of one disk |
 | --- | --- | --- |
-| `--raid1 DISK_B` | The smaller disk after boot and MD space | A clean active survivor can boot and accept writes |
+| `--raid1 DISK_B` | The smaller disk after boot and array metadata | A clean active survivor can boot and accept writes |
 | `--raid0 DISK_B` | Twice that space, equal stripes of 64 KiB | The root is lost. Restore a backup on a new array |
 
 A fixed size is the usable size of the ext4 root, rounded up to an even
@@ -524,15 +524,35 @@ and one of `raid1=` or `raid0=`, each a disk by ID. Optionally add
 unattended boot skips an existing nos RAID layout on either disk, even
 a partial install. Inspect it in rescue before retrying.
 
-Rescue Linux needs mdadm, kernel MD support, GRUB for BIOS and UEFI,
-and the usual disk tools. Each disk has its own BIOS boot partition
-and FAT ESP containing GRUB, the kernel and any microcode. Set BIOS
-boot order to try both. UEFI gets both entries after PXE unless
-`--keep-boot-order` was given. The two local boot trees share one ext4
-root on Linux MD 1.2. The kernel supports the profile created here,
-with no write-intent bitmap, reshape or active bad-block list. Existing
-foreign arrays, hardware RAID and in-place conversion are outside this
-installer path.
+Each disk has its own BIOS boot partition and FAT ESP containing GRUB,
+the kernel and any microcode. Set BIOS boot order to try both. UEFI gets
+both entries after PXE unless `--keep-boot-order` was given.
+
+### Choosing the mirror format
+
+The RAID1 format choice applies to both root and data mirrors. A new
+mirror defaults to **nos lazy initialization** (`NOS1`). The installer
+builds ext4 on a sparse tmpfs file, checks it, then copies only touched
+64 KiB regions to both members. Empty data mirrors start with just the
+metadata. Python 3, loop mounts and tmpfs are required for a lazy root.
+The ISO includes these tools. Staging uses RAM for the populated data.
+
+The map uses about 3.1 MiB per 800 GB per disk and the same amount in
+kernel memory per array. Reads of untouched regions return zeros. The
+first partial write fills the remaining bytes of that region with zeros.
+Later writes log their intent before modifying data. Expect extra writes
+and flushes on first use and after barriers. **This does not securely
+erase either disk.** Physical sectors outside initialized regions can
+still contain old data. Never mount a member or use it as a raw disk.
+
+**Linux mdadm and older nos kernels cannot assemble NOS1.** Choose
+Linux MD in the dialog, add `--md-mirror` on the command line or use
+`md_mirror=yes` in the answers file to retain Linux MD maintenance,
+including `nos-install replace`. That format waits for a full initial
+synchronization. RAID0 and existing MD mirrors keep the previous Linux
+MD 1.2 layout with no bitmap, reshape or active bad-block list. Linux
+MD needs mdadm and the kernel RAID modules. No in-place conversion is
+performed. A new system image advertises `raid_sparse=1` in `VERSION`.
 
 ### Operation and recovery
 
@@ -562,13 +582,15 @@ runtime can still leave a writable degraded mirror.
 Keep an absent disk offline. A clean disk alone cannot tell whether its
 peer was run separately. Never let both halves accept independent writes.
 A stale disk explicitly excluded by a newer clean survivor stays excluded
-until rebuilt. After an unclean shutdown nos compares matching dirty
-mirrors in full before mounting, which can take time on a large root.
+until rebuilt. After an unclean shutdown nos validates both maps and
+compares the union of regions marked dirty before mounting a NOS1 pair.
+Linux MD mirrors still need a full comparison.
 A dirty single member, conflicting histories or mismatched data require
 rescue. Boot recovery may leave only a local ramfs shell. Do not select
 a source by disk order or force assembly.
 
-Use `raid check md0` to compare both copies online. A mismatch stops I/O
+Use `raid check md0` to compare both copies online. On NOS1 it checks
+the maps and initialized regions. A mismatch stops I/O
 for manual recovery. With one verified source and its excluded peer,
 `raid rebuild md0` overwrites the excluded member in the background.
 It takes concurrent writes but serves no reads until the copy is complete.
@@ -587,7 +609,7 @@ or a recovering pair. The file is limited to 512 bytes.
 
 For example, on **empty dedicated Linux RAID GPT partitions** of equal
 size on separate disks, `raid create md2 raid1 vdc1 vdd1 confirm`
-starts a mirror and a background copy. Use `raid0` for a stripe.
+starts an empty NOS1 mirror without a background copy. Use `raid0` for a stripe.
 Creation overwrites metadata and can overwrite all contents. Signature
 checks cannot detect arbitrary data. Record the UUID for the next boot.
 
@@ -603,8 +625,9 @@ raid status md2
 
 Skip `fail` for an already excluded member. If the disk cannot record
 its removal, disconnect it before rebooting. A missing slot needs only
-`add`. This procedure copies the MD data area. For replacement of an
-entire boot disk, including GRUB and the ESP, use rescue Linux.
+`add`. Rebuild copies initialized regions and the map on NOS1, or the
+whole data area on Linux MD. See [boot disk maintenance](#boot-disk-maintenance)
+for the separate boot partitions.
 
 ### Installing a complete release inside nos
 
@@ -746,8 +769,8 @@ A successful commit verifies the running trial's slot on both ESPs,
 selects it on both and releases the deadman timer. Leave the timer
 armed until commit. If SSH never comes up, the timer triggers a panic
 and a reset ten seconds later. GRUB then uses the permanent selection.
-After an unclean reset RAID1 may compare the whole root before SSH
-returns. A hang before timer initialization or a stopped CPU can still
+After an unclean reset RAID1 checks outstanding writes before SSH
+returns. Linux MD mirrors require a full comparison. A hang before timer initialization or a stopped CPU can still
 require an external reset. Keep console or rescue access available.
 
 - `bootctl cancel` clears the staged selection and any armed trial.
@@ -760,6 +783,29 @@ require an external reset. Keep console or rescue access available.
 
 ### Boot disk maintenance
 
+For **NOS1** use `bootctl` inside nos to install or roll back a release.
+Keep a working backup of the system, boot partitions and data. The
+in-kernel `raid add` rebuilds the member partition only. It does not
+recreate the disk's GPT, GRUB or ESP. Automated whole boot disk replacement
+in rescue is currently available only for Linux MD.
+
+For recovery from a known current, clean active NOS1 member, shut down
+nos and mount the release squashfs in Linux at `/mnt`. Export a sparse
+image to **another filesystem**. Use a new filename and allow space
+for all initialized regions. A stale member can also appear clean on
+its own. Check its history before choosing a source.
+
+```sh
+python3 /mnt/nos-mirror.py export /dev/disk/by-id/DISK_A-part3 /backup/root.ext4
+e2fsck -fn /backup/root.ext4
+```
+
+The exporter checks the superblock and map checksums and omits holes.
+It refuses a dirty, retired or rebuilding member. It cannot determine
+which disk is authoritative or verify the data against the peer.
+Discard an incomplete export after any error.
+
+The following commands are **for Linux MD only**.
 For disk replacement, older layouts or an offline reinstall of the factory
 system, shut down nos and use rescue Linux. Inspect both
 members with `mdadm --examine` and check `/proc/mdstat`. Use the MD

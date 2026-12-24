@@ -24,7 +24,8 @@
 #                         the whole disk). The rest of the disk is left as a
 #                         partition with nothing on it, nos-data: for the
 #                         VMs' disks and NBS
-#   --raid1 DISK          mirror the root onto a second whole disk
+#   --raid1 DISK          mirror the root onto a second disk (nos lazy mirror)
+#   --md-mirror           use Linux MD with full synchronization for new mirrors
 #   --data-raid 0|1       use remaining space for a second raw array, md1
 #   --raid0 DISK          stripe the root, losing either disk loses the root
 #   --wipe                erase what the disk holds -- a partition table, a
@@ -154,7 +155,7 @@ EXT4_FEATURES_OK=" has_journal ext_attr resize_inode dir_index filetype extent 6
 # guest's own kernel with (docs/hypervisor.md) -- and the CloudHv firmware,
 # which an image older than them does not have, and the VERSION that names
 # them, last. GRUB's entries are
-# replaced, /etc/rc goes in the first time only, and nos-install and
+# replaced, /etc/rc goes in the first time only, and nos-install, nos-mirror.py and
 # nos-setup (the installer's dialog, run from the image in a provider's
 # rescue system) stay in the image. An image holding anything else is
 # refused: poured, that part would be left out without a word, as
@@ -163,7 +164,7 @@ EXT4_FEATURES_OK=" has_journal ext_attr resize_inode dir_index filetype extent 6
 # holds the notices of the code the kernel, its modules and the firmware
 # carry, and goes with them
 SYSTEM="boot/kernel64.elf boot/nos.manifest lib/modules lib/hvboot lib/CLOUDHV.fd lib/panel lib/licenses VERSION"
-LAYOUT=" $SYSTEM boot/grub/choose.cfg lib/panel/bundle lib/licenses/CRYPTOGAMS lib/licenses/CLOUDHV lib/licenses/MLX4 lib/licenses/MLX4-NOTICE lib/licenses/MLX5 lib/licenses/MLX5-NOTICE boot/grub/nos.cfg etc/rc nos-install nos-setup boot boot/grub etc lib "
+LAYOUT=" $SYSTEM boot/grub/choose.cfg lib/panel/bundle lib/licenses/CRYPTOGAMS lib/licenses/CLOUDHV lib/licenses/MLX4 lib/licenses/MLX4-NOTICE lib/licenses/MLX5 lib/licenses/MLX5-NOTICE boot/grub/nos.cfg etc/rc nos-install nos-setup nos-mirror.py boot boot/grub etc lib "
 # The management panel's lines of /etc/rc (--panel): hv and the host API,
 # then the panel's VM -- made at the first boot, started at every one after
 PANEL_RC=(
@@ -1789,7 +1790,11 @@ type=$GPT_LINUX, name=\"$LABEL\""
         if [ -n "$RAID_LEVEL" ]; then
             DISK_TABLE="$DISK_TABLE
 size=$((root * per)), type=$RAID_TYPE, name=\"nos-raid$RAID_LEVEL\""
-            plan_line "$root" "RAID$RAID_LEVEL" "Linux MD member"
+            if sparse_mirror "$RAID_LEVEL"; then
+                plan_line "$root" "RAID1" "nos lazy mirror member"
+            else
+                plan_line "$root" "RAID$RAID_LEVEL" "Linux MD member"
+            fi
         else
             DISK_TABLE="$DISK_TABLE
 size=$((root * per)), type=$GPT_LINUX, name=\"$LABEL\""
@@ -2158,7 +2163,39 @@ RAID_DISKS=()
 RAID_ESPS=()
 RAID_MEMBERS=()
 RAID_TYPE=A19D880F-05FC-4D3B-A006-743F0F84911E
-RAID_RESERVE=1   # --data-offset, MiB. Both members have the same size.
+RAID_RESERVE=1   # Linux MD --data-offset, MiB.
+MD_MIRROR=0
+
+sparse_mirror() {
+    [ "$1" = 1 ] && [ "$MD_MIRROR" = 0 ]
+}
+
+# One 512-byte map sector covers 1920 regions of 64 KiB (120 MiB).
+# Round the gap including the superblock up to a whole MiB.
+mirror_reserve() {
+    echo "$(((16 + ($1 + 119) / 120 + 2047) / 2048))"
+}
+
+# Build ext4 on zero-backed sparse storage. Only touched regions will
+# reach the disks. Do this before repartitioning either target.
+mirror_stage() {
+    local dir
+    dir=$(mktemp -d /tmp/nos-mirror.XXXXXX)
+    mount -t tmpfs -o mode=0700,nosuid,nodev,noexec tmpfs "$dir" ||
+        { rmdir "$dir"; die "cannot mount mirror staging tmpfs"; }
+    MOUNT_DIRS+=("$dir")
+    PART=$dir/root.ext4
+    truncate -s "$(($1 * MIB))" "$PART"
+    python3 -c 'import os, sys
+with open(sys.argv[1], "rb") as f:
+    if os.lseek(f.fileno(), 0, os.SEEK_HOLE) != 0:
+        sys.exit("staging filesystem cannot report holes")' "$PART"
+    mkfs.ext4 -F -q -L "$LABEL" -b 4096 -m 0 -O "$EXT4_FEATURES" \
+        -E lazy_itable_init=1,lazy_journal_init=1,nodiscard "$PART"
+    check_fs "$PART" ext4
+    mount_partition "$PART" rw,loop,noinit_itable
+    RAID_UUID=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+}
 RAID_ALL=0
 RAID_ARGS_MAX=112
 
@@ -2414,6 +2451,15 @@ raid_firmware() {
 raid_data_create() {
     local RAID_LEVEL=$DATA_RAID RAID_UUID=
     local -a options=(--bitmap=none)
+    if sparse_mirror "$DATA_RAID"; then
+        local reserve
+        reserve=$(mirror_reserve "$DATA_SIZE")
+        DATA_ID=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+        python3 "$IMG/nos-mirror.py" create "$DATA_ID" "$(((DATA_SIZE - reserve) * MIB))" \
+            "$((reserve * MIB))" "${DATA_MEMBERS[@]}"
+        say "md1 RAID1 $DATA_ID, unformatted nos lazy mirror"
+        return
+    fi
     if [ "$DATA_RAID" = 0 ]; then options=(--chunk=64); fi
     mdadm --create "$PART" --name=nos-data --run --level="$DATA_RAID" --raid-devices=2 --metadata=1.2 \
         --data-offset="${RAID_RESERVE}M" "${options[@]}" "${DATA_MEMBERS[@]}" || die "data array creation failed"
@@ -2432,22 +2478,32 @@ raid_data_create() {
 # Plan both disks first. A fixed --root-size is the usable size of
 # the array, so each stripe member takes half and each mirror the whole.
 raid_install() {
-    local root=$1 disk dev i free member size min=0 held real ids
+    local root=$1 disk dev i free member size min=0 held real ids gap=$RAID_RESERVE md_device
     local -a tables parts nodes options
-    need mdadm cmp modprobe stat
+    need cmp stat
     raid_image "$IMG/VERSION"
+    if sparse_mirror "$RAID_LEVEL" || sparse_mirror "$DATA_RAID"; then
+        need python3 truncate
+        [ "$(version_of "$IMG/VERSION" raid_sparse)" = 1 ] && [ -f "$IMG/nos-mirror.py" ] ||
+            die "this image lacks nos lazy mirrors, use --md-mirror"
+        say "RAID1 uses the nos lazy format (no mdadm assembly). Use --md-mirror for Linux MD."
+    fi
     raid_check_args "$CMDLINE"
-    modprobe "raid$RAID_LEVEL" || die "this Linux lacks raid$RAID_LEVEL"
-    [ -r /proc/mdstat ] || die "no Linux MD driver"
-    local md
+    local md level
     PART=
-    for ((md=127; md>=0; md--)); do
-        if [ ! -e "/sys/class/block/md$md" ] && [ ! -e "/dev/md$md" ]; then
-            PART=/dev/md$md
-            break
-        fi
+    for level in "$RAID_LEVEL" "$DATA_RAID"; do
+        if [ -z "$level" ] || sparse_mirror "$level"; then continue; fi
+        need mdadm modprobe
+        modprobe "raid$level" || die "this Linux lacks raid$level"
+        [ -r /proc/mdstat ] || die "no Linux MD driver"
+        for ((md=127; md>=0; md--)); do
+            if [ ! -e "/sys/class/block/md$md" ] && [ ! -e "/dev/md$md" ]; then
+                PART=/dev/md$md
+                break
+            fi
+        done
+        [ -n "$PART" ] || die "no free MD device"
     done
-    [ -n "$PART" ] || die "no free MD device"
     [ "$GRUB_BIOS$GRUB_EFI" = 11 ] || die "RAID needs GRUB for BIOS and UEFI"
     [ "$root" = all ] || [ "$root" -ge "$ROOT_MIN_MIB" ] || die "root is too small"
     for dev in "$DISK" "$RAID_PEER"; do
@@ -2469,11 +2525,14 @@ raid_install() {
     else
         size=$(((root + 1) / 2))
     fi
-    member=$((size + RAID_RESERVE))
+    if sparse_mirror "$RAID_LEVEL"; then
+        gap=$(mirror_reserve "$size")
+        if [ "$RAID_ALL" = 1 ]; then size=$((min + RAID_RESERVE - gap)); fi
+    fi
+    member=$((size + gap))
     if [ -n "$DATA_RAID" ]; then
-        DATA_SIZE=$((min - size))
+        DATA_SIZE=$((min + RAID_RESERVE - member))
         [ "$DATA_SIZE" -ge "$DATA_MIN_MIB" ] || die "md1 needs a fixed root size and at least 1 GiB left per disk"
-        modprobe "raid$DATA_RAID" || die "this Linux lacks raid$DATA_RAID"
         if [ "$DATA_RAID" = 0 ]; then warn "md1 is RAID0. Either disk failing loses all data on md1."; fi
     fi
     if [ "$RAID_LEVEL" = 1 ]; then
@@ -2495,9 +2554,11 @@ raid_install() {
         say "$disk ($ids): erase ${held:-blank disk}, GPT and local boot files"
         printf '%s' "$DISK_PLAN"
     done
-    if [ -z "$DATA_RAID" ]; then say "nos-data partitions are independent"; fi
+    if [ -z "$DATA_RAID" ] && [ "$RAID_ALL" = 0 ]; then say "nos-data partitions are independent"; fi
     say "Both boot entries follow PXE unless --keep-boot-order"
     [ "$DRY_RUN" = 0 ] || return 0
+    md_device=$PART
+    if sparse_mirror "$RAID_LEVEL"; then mirror_stage "$size"; fi
     for i in 0 1; do
         disk=${RAID_DISKS[i]}
         check_disk "$disk"
@@ -2509,23 +2570,28 @@ raid_install() {
         partition_disk "${RAID_DISKS[i]}"
         RAID_ESPS+=("${PART_DEV[2]}")
         RAID_MEMBERS+=("${PART_DEV[3]}")
-        [ -z "${PART_DEV[4]:-}" ] || blank_partition "${PART_DEV[4]}"
+        if sparse_mirror "$RAID_LEVEL"; then
+            dd if=/dev/zero of="${PART_DEV[3]}" bs=1M count=1 conv=fsync status=none
+        fi
+        if [ -n "${PART_DEV[4]:-}" ] && ! sparse_mirror "$DATA_RAID"; then blank_partition "${PART_DEV[4]}"; fi
         if [ -n "$DATA_RAID" ]; then DATA_MEMBERS+=("${PART_DEV[4]}"); fi
         "$MKFS_FAT" -F 32 -n "$ESP_LABEL" "${PART_DEV[2]}" >/dev/null
     done
-    if [ -n "$DATA_RAID" ]; then raid_data_create; fi
-    mdadm --create "$PART" --run --level="$RAID_LEVEL" --raid-devices=2 --metadata=1.2 \
-        --data-offset="${RAID_RESERVE}M" "${options[@]}" "${RAID_MEMBERS[@]}" || die "MD creation failed"
-    RAID_OWN=$PART
-    raid_wait
-    raid_id
-    [ "$(blockdev --getsize64 "$PART")" = "$((size * MIB * (2 - RAID_LEVEL)))" ] ||
-        die "unexpected MD capacity"
-    mkfs.ext4 -F -q -L "$LABEL" -b 4096 -m 0 -O "$EXT4_FEATURES" \
-        -E lazy_itable_init=0,lazy_journal_init=0,nodiscard "$PART"
-    check_fs "$PART" ext4
+    if [ -n "$DATA_RAID" ]; then PART=$md_device raid_data_create; fi
+    if ! sparse_mirror "$RAID_LEVEL"; then
+        mdadm --create "$PART" --run --level="$RAID_LEVEL" --raid-devices=2 --metadata=1.2 \
+            --data-offset="${RAID_RESERVE}M" "${options[@]}" "${RAID_MEMBERS[@]}" || die "MD creation failed"
+        RAID_OWN=$PART
+        raid_wait
+        raid_id
+        [ "$(blockdev --getsize64 "$PART")" = "$((size * MIB * (2 - RAID_LEVEL)))" ] ||
+            die "unexpected MD capacity"
+        mkfs.ext4 -F -q -L "$LABEL" -b 4096 -m 0 -O "$EXT4_FEATURES" \
+            -E lazy_itable_init=0,lazy_journal_init=0,nodiscard "$PART"
+        check_fs "$PART" ext4
+        mount_partition "$PART"
+    fi
     SET_CMDLINE=1
-    mount_partition "$PART"
     put_system "$MNT"
     printf '%s\n# RAID%s %s\n' "$STANDALONE_MARK" "$RAID_LEVEL" "$RAID_UUID" > "$MNT/boot/grub/grub.cfg"
     if [ -n "$DATA_ID" ]; then
@@ -2534,9 +2600,15 @@ raid_install() {
     raid_publish install
     unmount_partition "$PART"
     fsck_partition "$PART" "after RAID install"
-    raid_wait
-    mdadm --stop "$PART" || die "could not stop $PART cleanly"
-    RAID_OWN=
+    if sparse_mirror "$RAID_LEVEL"; then
+        say "copying initialized RAID1 regions"
+        python3 "$IMG/nos-mirror.py" create "$RAID_UUID" "$((size * MIB))" "$((gap * MIB))" \
+            "${RAID_MEMBERS[@]}" --image "$PART"
+    else
+        raid_wait
+        mdadm --stop "$PART" || die "could not stop $PART cleanly"
+        RAID_OWN=
+    fi
     [ "$KEEP_BOOT_ORDER" = 1 ] || raid_firmware
     say "installed nos on RAID$RAID_LEVEL $RAID_UUID, root on ${RAID_MEMBERS[*]}"
     [ "$REBOOT" = 0 ] || reboot_now
@@ -2550,6 +2622,11 @@ raid_existing() {
     node=$(basename "$(readlink -f "$PART")")
     sys=/sys/class/block/$node
     if [ ! -d "$sys/md" ]; then
+        # blkid does not know NOS1. Never offer to format a member as
+        # a plain root, including a member whose header is damaged.
+        local kind
+        kind=$(lsblk -dnro PARTTYPE "$PART" 2>/dev/null || true)
+        [ "${kind^^}" != "$RAID_TYPE" ] || die "$PART is reserved for RAID. Name the assembled array in nos."
         [ "$(blkid -p -s TYPE -o value "$PART" 2>/dev/null || true)" != linux_raid_member ] ||
             die "$PART is a RAID member. Assemble the array and name its MD device."
         return 0
@@ -2622,6 +2699,7 @@ cmd_replace() {
     [ -n "$PART" ] && [ -n "$REPLACEMENT" ] || die "replace /dev/mdN --new-disk DISK"
     raid_existing
     [ "$RAID_LEVEL" = 1 ] || die "not a nos RAID1"
+    MD_MIRROR=1  # Replacement operates on an assembled Linux MD device.
     target=$(readlink -f "$REPLACEMENT")
     check_disk "$target"
     check_hardware "$target" disk
@@ -2715,6 +2793,7 @@ parse_options() {
             --root-size) [ $# -ge 2 ] || usage; ROOT_SIZE=$2; shift ;;
             --root-size=*) ROOT_SIZE=${1#*=} ;;
             --new-disk) [ $# -ge 2 ] && [ -z "$REPLACEMENT" ] || usage; REPLACEMENT=$2; shift ;;
+            --md-mirror) MD_MIRROR=1 ;;
             --data-raid)
                 [ -z "$DATA_RAID" ] && [ $# -ge 2 ] && [[ "$2" =~ ^[01]$ ]] || die "--data-raid takes 0 or 1"
                 DATA_RAID=$2; shift ;;
@@ -3013,6 +3092,7 @@ cmd_disk() {
     need_grub_install
     [ -n "$PART" ] || die "onto which disk? (nos-install disk /dev/nvme0n1)"
     [ -z "$DATA_RAID" ] || [ -n "$RAID_LEVEL" ] || die "--data-raid requires two disks"
+    [ "$MD_MIRROR" = 0 ] || [ "$RAID_LEVEL" = 1 ] || [ "$DATA_RAID" = 1 ] || die "--md-mirror requires RAID1"
     DISK=$PART
     PART=
     root=$(parse_root_size "$ROOT_SIZE")
@@ -3115,7 +3195,7 @@ case "$COMMAND" in
         cmd_install "$COMMAND" ;;
     disk)
         only_options --image --ssh-key --udpshell --netconsole --cmdline --network-here --ip --gw --dns \
-            --dhcp --panel --no-panel --nbs --nbs-host --no-nbs --root-size --wipe --dry-run --keep-boot-order --reboot --raid1 --raid0 --data-raid
+            --dhcp --panel --no-panel --nbs --nbs-host --no-nbs --root-size --wipe --dry-run --keep-boot-order --reboot --raid1 --raid0 --data-raid --md-mirror
         cmd_disk ;;
     replace) only_options --new-disk --dry-run --wipe --keep-boot-order; cmd_replace ;;
     disks)

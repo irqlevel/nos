@@ -103,7 +103,8 @@ impl Direct {
         if limit == 0 { return false; }
         let start = boot_time_ns();
         let worker = &self.0.worker;
-        while let Some(req) = worker.take_direct(entry, |r| pipe.accepts(r, limit, state.dirty)) {
+        while let Some(req) = worker.take_direct(entry, |r| pipe.accepts(r, limit, state.dirty)
+            && state.mapped(r.sector, r.len, r.op == IO_WRITE)) {
             if pipe.live == 0 {
                 pipe.window.relay(Some(entry));
                 gate.owner.store(entry + 1, Ordering::Release);
@@ -159,6 +160,7 @@ impl Array {
         let Inner { state, pipe } = &mut *inner;
         let Some(pipe) = pipe.as_mut() else { return false };
         if state.limit() < requests.iter().map(|r| r.len).max().unwrap_or(0) { return false; }
+        if requests.iter().any(|r| !state.mapped(r.sector, r.len, r.op == IO_WRITE)) { return false; }
         if requests[0].op == IO_WRITE && !state.dirty && !state.persist(false) { return true; }
         // A temporary conflict (e.g. overlapping writes) can send the
         // next kick to the worker. Hand the last compatible group back

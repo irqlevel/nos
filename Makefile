@@ -677,7 +677,7 @@ image:
 endif
 
 $(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc scripts/nos-install \
-		scripts/installer/nos-setup scripts/system-manifest.py build/image/choose.cfg $(LICENSES) build/image/CLOUDHV.fd
+		scripts/installer/nos-setup scripts/nos-mirror.py scripts/system-manifest.py build/image/choose.cfg $(LICENSES) build/image/CLOUDHV.fd
 	rm -rf $(IMAGE_STAGE) $@.tmp
 	mkdir -p $(IMAGE_STAGE)/boot/grub $(IMAGE_STAGE)/lib/modules $(IMAGE_STAGE)/lib/licenses $(IMAGE_STAGE)/etc
 	install -m 0644 src/crates/base/crypto/cryptogams/LICENSE $(IMAGE_STAGE)/lib/licenses/CRYPTOGAMS
@@ -697,6 +697,7 @@ $(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc sc
 	install -m 0644 build/image/rc $(IMAGE_STAGE)/etc/rc
 	install -m 0755 scripts/nos-install $(IMAGE_STAGE)/nos-install
 	install -m 0755 scripts/installer/nos-setup $(IMAGE_STAGE)/nos-setup
+	install -m 0644 scripts/nos-mirror.py $(IMAGE_STAGE)/nos-mirror.py
 	@if [ -n '$(PANEL_BUNDLE)' ] || [ -n '$(PANEL_BUNDLE_URL)' ]; then \
 	    [ -f '$(PANEL_BUNDLE)' ] && [ -n '$(PANEL_BUNDLE_URL)' ] || \
 	        { echo "$@: PANEL_BUNDLE (a file) and PANEL_BUNDLE_URL go together" >&2; exit 1; }; \
@@ -705,7 +706,7 @@ $(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc sc
 	        "$$(sha256sum '$(PANEL_BUNDLE)' | cut -d' ' -f1)" > $(IMAGE_STAGE)/lib/panel/bundle; \
 	    chmod 0644 $(IMAGE_STAGE)/lib/panel/bundle; \
 	fi
-	printf 'version=%s\nrevision=%s\narch=%s\nmodule_abi=%s\nraid_boot=1\nbootctl=1\n' '$(VERSION)' \
+	printf 'version=%s\nrevision=%s\narch=%s\nmodule_abi=%s\nraid_boot=1\nraid_sparse=1\nbootctl=1\n' '$(VERSION)' \
 	    "$$(sed -n 's/^#define KERNEL_GIT_REV "\(.*\)"$$/\1/p' $(OUT)/version_gen.h)" \
 	    '$(ARCH)' '$(MODULE_ABI)' > $(IMAGE_STAGE)/VERSION
 	@grep -q '^revision=.' $(IMAGE_STAGE)/VERSION || { echo "$@: no revision in $(OUT)/version_gen.h"; exit 1; }

@@ -61,7 +61,7 @@ nos_lacks() {
     nos_tools="lsblk:util-linux blkid:util-linux e2fsck:e2fsprogs debugfs:e2fsprogs grub-editenv:grub2-common ip:iproute2 unsquashfs:squashfs-tools"
     if [ "$1" != other ]; then
         nos_tools="$nos_tools sfdisk:fdisk mkfs.ext4:e2fsprogs mkfs.vfat:dosfstools grub-install:grub2-common udevadm:udev"
-        if [ "$1" = dialog ] || [ "${nos_raid:-0}" = 1 ]; then nos_tools="$nos_tools mdadm:mdadm"; fi
+        if [ "$1" = dialog ] || [ "${nos_raid:-0}" = 1 ]; then nos_tools="$nos_tools mdadm:mdadm python3:python3"; fi
         [ -d /usr/lib/grub/i386-pc ] || nos_p="$nos_p grub-pc-bin"
         [ -d /usr/lib/grub/x86_64-efi ] || nos_p="$nos_p grub-efi-amd64-bin"
     fi

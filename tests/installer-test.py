@@ -805,7 +805,7 @@ def bootctl_trials(m, disks, firmware):
         m.stop()
 
 
-def raid(tmp, image, level):
+def raid(tmp, image, level, large=False):
     """Boot the two-disk ISO, then each independent firmware path."""
     mode = "raid%d" % level
     key = os.path.join(tmp, "key")
@@ -813,12 +813,21 @@ def raid(tmp, image, level):
     disks = [(os.path.join(tmp, name + ".raw"), name) for name in (SERIAL, "NOSPEER")]
     for path, _ in disks:
         with open(path, "wb") as disk:
-            disk.truncate(2048 * MiB)
+            disk.truncate(800 * 10**9 if large else 2048 * MiB)
+            if large:
+                # The two members disagree deep inside an unused region.
+                disk.seek(500 * 10**9)
+                disk.write(os.path.basename(path).encode())
+            if not level:
+                disk.seek(1800 * MiB)
+                disk.write(os.path.basename(path).encode())
     answers = os.path.join(tmp, "answers")
     with open(answers, "w") as f:
-        f.write("disk=%s\n%s=/dev/disk/by-id/virtio-NOSPEER\nwipe=yes\nroot_size=300M\n"
-                "key=%s\ncmdline=fstest=on\nafter=poweroff\n" % (BY_ID, mode, open(key + ".pub").read().strip()))
-        f.write("data_raid=%d\n" % (1 - level))
+        size = "all" if large else "300M"
+        f.write("disk=%s\n%s=/dev/disk/by-id/virtio-NOSPEER\nwipe=yes\nroot_size=%s\n"
+                "key=%s\ncmdline=fstest=on\nafter=poweroff\n" % (BY_ID, mode, size, open(key + ".pub").read().strip()))
+        if not large:
+            f.write("data_raid=%d\n" % (1 - level))
     iso = os.path.join(tmp, "installer.iso")
     subprocess.run([os.path.join(ROOT, "scripts", "installer", "build.sh"), "--image", image,
                     "--answers", answers, "--out", iso], check=True)
@@ -835,6 +844,39 @@ def raid(tmp, image, level):
         if not check("RAID member GPT", parts and len(parts) >= 3 and parts[2]["name"] == "nos-" + mode and
                      parts[2]["type"] == "A19D880F-05FC-4D3B-A006-743F0F84911E", parts):
             return
+        with open(path, "rb") as member:
+            base = parts[3 - level]["first"] * SECTOR
+            member.seek(base + 4096)
+            header = member.read(4096)
+            check("native mirror signature", header[:4] == b"NOS1")
+            size = struct.unpack_from("<Q", header, 80)[0]
+            if large:
+                check("all uses the common space", 799 * 10**9 < size * SECTOR < 800 * 10**9)
+            else:
+                check("mirror capacity", size == 300 * 2048 if level else size > 1024 * 2048)
+            member.seek(base + 8192)
+            bitmap = member.read(((size + 245759) // 245760) * SECTOR)
+            payload = b"".join(bitmap[i + 32:i + SECTOR] for i in range(0, len(bitmap), SECTOR))
+            count = sum(bin(byte).count("1") for byte in payload)
+            check("sparse synchronized regions", not any(b & 0xaa for b in payload)
+                  and (0 < count < size // 128 if level else count == 0), count)
+            if large:
+                print(f"800 GB: {count} of {size // 128} regions initialized, {len(bitmap)} bitmap bytes")
+                check("bounded initial writes", count * 65536 < 1024 * MiB)
+            if not level or large:
+                member.seek(500 * 10**9 if large else 1800 * MiB)
+                marker = os.path.basename(path).encode()
+                check("untouched data region", member.read(len(marker)) == marker)
+    if large:
+        # Never hash or copy a pair of 800 GB sparse files.
+        m.boot("large", disks=disks)
+        try:
+            if check("large mirror boots", m.wait_log("boot: complete", BOOT_TIMEOUT)
+                     and "from md0 (rw)" in m.text() and "fstest: passed" in m.text(), m.text()[-1500:]):
+                check("large mirror SSH", m.wait_ssh(180))
+        finally:
+            m.stop()
+        return
     firmware = ovmf()
     if not check("OVMF available", firmware):
         return
@@ -937,7 +979,10 @@ def main():
     p.add_argument("--image", default=os.path.join(ROOT, "nos-x86_64.squashfs"))
     p.add_argument("--keep", action="store_true", help="keep the scratch directory: the ISO, the disk, the logs")
     p.add_argument("--raid", type=int, choices=(0, 1), help="exercise a two-disk installation")
+    p.add_argument("--raid-all", action="store_true", help="test all on two sparse 800 GB disks with --raid 1")
     args = p.parse_args()
+    if args.raid_all and args.raid != 1:
+        p.error("--raid-all needs --raid 1")
     if not os.path.exists(args.image):
         sys.exit("no %s: make image, or scripts/build-image.sh" % args.image)
     for tool in ("qemu-system-x86_64", "ssh", "ssh-keygen", "docker"):
@@ -950,7 +995,7 @@ def main():
         if args.raid is None:
             run(tmp, os.path.abspath(args.image))
         else:
-            raid(tmp, os.path.abspath(args.image), args.raid)
+            raid(tmp, os.path.abspath(args.image), args.raid, args.raid_all)
     finally:
         if args.keep or failures:
             print("installer-test: kept %s" % tmp, flush=True)

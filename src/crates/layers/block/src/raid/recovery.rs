@@ -74,6 +74,9 @@ impl State {
     }
 
     fn promote(&mut self, target: usize, end: u64) -> Result<()> {
+        if let Some(map) = &self.map {
+            map.copy_to(self.drives[target].as_mut().ok_or("missing target")?)?;
+        }
         self.checkpoint(target, end)?;
         let (src, dst) = self.pair(target)?;
         let old = src.record;
@@ -97,9 +100,24 @@ impl State {
     fn step(&mut self, job: Job, capacity: u64, page: &mut [u8]) -> Result<()> {
         if self.failed || !self.writable { return Err("array stopped"); }
         let at = match job { Job::Rebuild { at, .. } | Job::Check { at } => at };
-        let next = at + (capacity - at).min((BYTES / SECTOR) as u64);
+        if matches!(job, Job::Check { .. })
+            && self.map.as_ref().is_some_and(|m| !m.check(&mut self.drives, at, page)) {
+            self.stop();
+            return Err("mirror bitmap differs or cannot be read");
+        }
+        let hole = self.map.as_ref().is_some_and(|m| at < capacity && !m.initialized(at));
+        let next = if hole {
+            // Foreground first writes include the entire region on the
+            // shadow too, even when it is behind this cursor.
+            let mut end = at + mdraid::REGION - at % mdraid::REGION;
+            while end < capacity && end % CHECKPOINT != 0 && end % (mdraid::PER_PAGE * mdraid::REGION) != 0
+                && self.map.as_ref().is_some_and(|m| !m.initialized(end)) {
+                end += mdraid::REGION;
+            }
+            end
+        } else { at + (capacity - at).min((BYTES / SECTOR) as u64) };
         let (a, b) = page.split_at_mut(BYTES);
-        let len = (next - at) as usize * SECTOR;
+        let len = if hole { 0 } else { (next - at) as usize * SECTOR };
         match job {
             Job::Rebuild { target, .. } => {
                 if !self.dirty && !self.persist(false) { return Err("cannot start recovery"); }
@@ -111,6 +129,7 @@ impl State {
                     self.job = Some(Job::Rebuild { target, at: next });
                 }
             }
+            Job::Check { .. } if hole => self.job = Some(Job::Check { at: next }),
             Job::Check { .. } => {
                 let (left, right) = self.pair(1)?;
                 if !left.active || !right.active { return Err("membership changed"); }
@@ -125,6 +144,8 @@ impl State {
                     return Err("check read failed");
                 }
                 if a[..len] != b[..len] {
+                    // Keep the mismatch in the next boot's compare set.
+                    if !self.intent(at) { klog!(0, "raid1: cannot record scrub mismatch"); }
                     self.stop();
                     return Err("copies differ, no automatic repair");
                 }

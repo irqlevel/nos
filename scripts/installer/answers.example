@@ -13,6 +13,9 @@ disk=/dev/disk/by-id/ata-TOSHIBA_MG04ACA400E_69P3KB9HFJKA
 #raid0=/dev/disk/by-id/ata-SECOND_DISK
 # Optional raw md1 with a fixed root_size. 0 stripes, 1 mirrors.
 #data_raid=0
+# Use standard Linux MD and full synchronization for every RAID1
+# instead of the default lazy nos mirror (incompatible with mdadm).
+#md_mirror=yes
 
 # Erase what it holds. Without this, a disk that is not blank is refused.
 wipe=yes

@@ -74,7 +74,11 @@ fn create(n: usize, level: &str, a: &str, b: &str) -> Result<()> {
     let src = Member::create(l.as_mut_slice(), id, random_id()?, mirror, 0, left.disk.sectors())?;
     let dst = Member::create(r.as_mut_slice(), id, random_id()?, mirror, 1, right.disk.sectors())?;
     let mut left = Drive { port: left, raw: l, record: src, active: true };
-    let mut right = Drive { port: right, raw: r, record: dst, active: !mirror };
+    let mut right = Drive { port: right, raw: r, record: dst, active: true };
+    if mirror {
+        left.format_map()?;
+        right.format_map()?;
+    }
     if !right.save() || !left.save() { return Err("partial creation, inspect both members"); }
     super::publish(n, [Some(left), Some(right)], false, false)?;
     Ok(())

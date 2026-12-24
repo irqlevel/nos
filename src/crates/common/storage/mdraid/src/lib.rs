@@ -1,4 +1,4 @@
-//! Linux MD version 1.2, two active roles. All addresses are 512-byte
+//! Linux MD 1.2 and nos sparse mirrors, two roles. Addresses are 512-byte
 //! sectors relative to a member partition. No implicit assembly by name.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -13,6 +13,17 @@ const SPARE: u16 = 0xffff;
 const RECOVERY: u32 = 2;
 const RAID0_LAYOUT: u32 = 4096;
 const CLEAN: u64 = u64::MAX;
+const MD: u32 = 0xa92b4efc;
+// Keep the MD role/event protocol, but never let Linux assemble physical
+// data without translating the uninitialized regions to logical zeros.
+const SPARSE: u32 = u32::from_le_bytes(*b"NOS1");
+pub const MAP_START: u64 = SUPER + (BYTES / SECTOR) as u64;
+pub const REGION: u64 = 128;
+pub const PER_PAGE: u64 = (SECTOR as u64 - 32) * 4;
+
+pub fn map_sectors(capacity: u64) -> u64 {
+    capacity.div_ceil(REGION * PER_PAGE)
+}
 
 pub type Id = [u8; 16];
 type Result<T> = core::result::Result<T, &'static str>;
@@ -57,6 +68,7 @@ pub struct Member {
     pub id: Id,
     pub device: Id,
     pub level: Level,
+    pub sparse: bool,
     pub offset: u64,
     pub capacity: u64,
     pub events: u64,
@@ -95,8 +107,8 @@ impl Member {
     /// Identify unrelated MD arrays before applying our narrow feature
     /// whitelist. A corrupted UUID cannot make a disk look absent.
     pub fn identity(b: &[u8]) -> Result<Id> {
-        if b.len() < BYTES || word(b, 0) != 0xa92b4efc || word(b, 4) != 1 || wide(b, 144) != SUPER {
-            return Err("expected MD 1.2");
+        if b.len() < BYTES || !matches!(word(b, 0), MD | SPARSE) || word(b, 4) != 1 || wide(b, 144) != SUPER {
+            return Err("expected MD 1.2 or nos mirror");
         }
         let slots = word(b, 220) as usize;
         if !(2..=(BYTES - ROLES) / 2).contains(&slots) || checksum(b, slots) != word(b, CHECKSUM) {
@@ -154,6 +166,11 @@ impl Member {
             }
             _ => return Err("unsupported MD level, layout, features or size"),
         };
+        let sparse = word(b, 0) == SPARSE;
+        if sparse && (level != Level::Mirror || capacity % REGION != 0
+            || offset < MAP_START + map_sectors(capacity) || data != capacity) {
+            return Err("invalid nos mirror layout");
+        }
         let number = word(b, 160);
         let mut active = [None; 2];
         for (i, pair) in b[ROLES..ROLES + slots * 2].chunks_exact(2).enumerate() {
@@ -171,18 +188,22 @@ impl Member {
         };
         let recovery = (word(b, 8) == RECOVERY).then(|| wide(b, 152));
         if recovery.is_some_and(|at| at > capacity) { return Err("invalid recovery offset"); }
-        Ok(Self { id, device, level, offset, capacity, recovery, events: wide(b, 200), clean, role, number, active, slots })
+        Ok(Self { id, device, level, sparse, offset, capacity, recovery, events: wide(b, 200), clean, role, number, active, slots })
     }
 
-    /// A new data component with a 1 MiB gap before the data. A new
-    /// mirror's second copy is never advertised as complete before copy.
+    /// A new mirror is empty. Initialize the map on both disks and flush
+    /// before writing either header. Stripes retain the MD 1.2 layout.
     pub fn create(b: &mut [u8], id: Id, device: Id, mirror: bool, role: usize, sectors: u64) -> Result<Self> {
         const OFFSET: u64 = 2048;
         const STRIPE: u64 = 128;
         if b.len() < BYTES || role > 1 || sectors <= OFFSET { return Err("invalid new member"); }
-        let size = (sectors - OFFSET) / STRIPE * STRIPE;
+        let offset = if mirror {
+            (MAP_START + map_sectors(sectors)).next_multiple_of(OFFSET)
+        } else { OFFSET };
+        let size = (sectors - offset) / STRIPE * STRIPE;
         b[..BYTES].fill(0);
-        b[..4].copy_from_slice(&0xa92b4efcu32.to_le_bytes());
+        let magic = if mirror { SPARSE } else { MD };
+        b[..4].copy_from_slice(&magic.to_le_bytes());
         b[4] = 1;
         b[16..32].copy_from_slice(&id);
         b[32..40].copy_from_slice(b"nos-data");
@@ -195,7 +216,7 @@ impl Member {
             b[88] = STRIPE as u8;
         }
         b[92] = 2;
-        b[128..136].copy_from_slice(&OFFSET.to_le_bytes());
+        b[128..136].copy_from_slice(&offset.to_le_bytes());
         b[136..144].copy_from_slice(&size.to_le_bytes());
         b[144] = SUPER as u8;
         b[160] = role as u8;
@@ -204,10 +225,6 @@ impl Member {
         b[208..216].fill(255);
         b[220] = 2;
         b[258] = 1;
-        if mirror {
-            if role == 0 { b[258..260].copy_from_slice(&FAULTY.to_le_bytes()); }
-            else { b[8] = RECOVERY as u8; }
-        }
         let sum = checksum(b, 2);
         b[216..220].copy_from_slice(&sum.to_le_bytes());
         Self::read(b, sectors)
@@ -322,7 +339,7 @@ pub enum Assembly {
 pub fn assemble(slots: [Option<Member>; 2]) -> Result<Assembly> {
     match slots {
         [Some(a), Some(b)] => {
-            if a.id != b.id || a.level != b.level || a.capacity != b.capacity || a.device == b.device
+            if a.id != b.id || a.level != b.level || a.sparse != b.sparse || a.capacity != b.capacity || a.device == b.device
                 || a.role != 0 || b.role != 1 || a.number == b.number {
                 return Err("conflicting MD members");
             }
