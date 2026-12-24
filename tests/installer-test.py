@@ -37,6 +37,8 @@ import tempfile
 import time
 import uuid
 
+from ovmf import ovmf
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
@@ -75,21 +77,6 @@ def free_port():
     port = s.getsockname()[1]
     s.close()
     return port
-
-
-def ovmf():
-    """UEFI for QEMU's two flash chips, as this host has it (image-test's
-    list): None where there is none."""
-    qemu = shutil.which("qemu-system-x86_64")
-    share = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(qemu))), "share", "qemu")
-    for code, variables in ((os.path.join(share, "edk2-x86_64-code.fd"), os.path.join(share, "edk2-i386-vars.fd")),
-                            ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
-                            ("/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"),
-                            ("/usr/share/qemu/edk2-x86_64-code.fd", "/usr/share/qemu/edk2-i386-vars.fd"),
-                            ("/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd")):
-        if os.path.exists(code) and os.path.exists(variables):
-            return code, variables
-    return None
 
 
 class Machine:

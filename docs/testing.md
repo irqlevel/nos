@@ -319,7 +319,7 @@ swallowing panic messages whole.
 | `hv-distro-test.py --iso <alpine-virt.iso> [--debian <nocloud.raw>] [--ubuntu <cloudimg.raw>] [--internet] [--cpus N [--ioapic]] [--hvboot]` | x86-64, by hand | a distribution as it ships -- Alpine's kernel, initramfs and packages, its ISO a read-only disk: login, clock, reboot, network and the way out through NAT, and its own sshd reached from outside; Debian's cloud image, systemd provisioned by credentials, networkd by DHCP, its root written to and kept across a reboot -- both on their ACPI (`--acpi-off`: without), Debian shut down by `hv stop`'s power button; with `--hvboot`, Debian's and Ubuntu's booted by hvboot off their own /boot, nothing taken out of them; with `--create <url>`, a VM made by `hv create` of a cloud image nos fetches itself, booted and provisioned by cloud-init from nos's seed |
 | `idle-wait-test.py [--smp N]` | x86-64 | a wait primitive, the scheduler's choice of the idle task |
 | `trace-test.py [--arch aarch64\|x86_64]` | arm64 (x86-64 where grub-mkrescue is) | the tracepoints and the `trace` command: a boot's `tracepoints=`, records shown merged and in order, the rings made again, wrapped, cleared, frozen, freed; the scheduler's events, and the interrupts' and soft IRQs' -- [Tracepoints](tracing.md) |
-| `release-images-test.py <dist>` | x86-64 and ARM64 before publication | [Boot both release disks and read the ISO and SquashFS](#release-images). |
+| `release-images-test.py <dist>` | x86-64 and ARM64 before publication | [Boot via SeaBIOS, OVMF and U-Boot and read the ISO and SquashFS](#release-images). |
 | `image-test.py [--image FILE]` | x86-64 (CI) | the system image and what pours and boots it: `make image`, `build/image/`, `nos-install` and its `--panel`/`--nbs`, `nos-install disk`, `root=UUID=` |
 | `installer-test.py [--image FILE]` | x86-64 (CI; and every release, before its ISO is published) | the installer ISO: `scripts/installer/` -- its build, its Linux, `nos-setup` with answers -- and `nos-install disk` as it runs it, by BIOS and UEFI |
 | `web-test.py` | host (CI) | the host API's wire: `src/crates/common/net/web`, `src/crates/common/ipc/mgmtwire`, a provider's descriptor |
@@ -1222,10 +1222,16 @@ TCG.
 ### Release images
 
 Run `python3 tests/release-images-test.py dist` on the five staged release
-files. The test checks the manifest, boots each QCOW2 in a disposable
-snapshot and requires a writable root on the disk. ARM64 needs the QEMU
-virt firmware from `u-boot-qemu` or `--firmware PATH`. Inside each VM,
-nos lists both formats, rejects a parent component and an existing
+files. After checking the manifest, the test boots the same x86-64 QCOW2
+under OVMF and SeaBIOS. OVMF is required. It gets a fresh copy of the
+variable store and only the system disk, so the boot must work without
+a saved nos entry. ARM64 boots with QEMU virt firmware from `u-boot-qemu`
+or `--firmware PATH`. Each boot uses a disposable disk snapshot, checks
+the ext4 root (partition 3 on x86-64, 1 on ARM64), writes a file, syncs
+and reads it back. Both x86-64 boots check the kernel's SHA-256.
+
+In the SeaBIOS and U-Boot runs, nos reads the ISO and SquashFS from a
+second disk, lists both formats, rejects a parent component and an existing
 destination, verifies the extracted module against the build and loads it.
 The x86-64 VM compares the ISO's copy of the complete system image with
 the standalone download. The ARM64 VM checks the flat Linux Image.

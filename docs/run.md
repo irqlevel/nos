@@ -11,10 +11,24 @@ Use a copy or add `-snapshot` for a disposable run. Both QCOW2 disks
 have an ext4 root labelled `nos`, their kernel in `/boot` and modules
 in `/lib/modules`. Verify the downloads against `SHA256SUMS`.
 
-For x86-64, boot with BIOS and a virtio disk.
+The same x86-64 QCOW2 boots with BIOS or UEFI. For BIOS, use a virtio disk.
 
 ```sh
 qemu-system-x86_64 -cpu max -smp 4 -m 1536 -nographic \
+    -drive file=nos-x86_64.qcow2,format=qcow2,if=virtio
+```
+
+For UEFI, leave Secure Boot off. With the Debian or Ubuntu `ovmf` package,
+give each VM its own writable copy of the matching variables template.
+Copy it once when creating the VM and reuse it across reboots. OVMF can
+find `\EFI\BOOT\BOOTX64.EFI` on the EFI System Partition without a saved
+nos boot entry.
+
+```sh
+cp -n /usr/share/OVMF/OVMF_VARS_4M.fd nos-vars.fd
+qemu-system-x86_64 -machine q35 -cpu max -smp 4 -m 1536 -nographic \
+    -drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,unit=1,format=raw,file=nos-vars.fd \
     -drive file=nos-x86_64.qcow2,format=qcow2,if=virtio
 ```
 

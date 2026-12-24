@@ -1,10 +1,7 @@
 #!/bin/bash
-# Build a bootable MBR disk image: GRUB in the boot sector, one ext4
-# partition labelled "nos" holding /boot/kernel64.elf, /boot/grub and the
-# root filesystem the kernel mounts read-write at boot (root=auto finds it
-# by the label). Everything runs inside Docker, and nothing needs root:
-# mke2fs populates the filesystem from a directory (-d) and writes it at an
-# offset inside the image (-E offset=), GRUB's boot code is dd'ed in.
+# Build a GPT image for BIOS and UEFI. Both GRUBs load /boot/kernel64.elf
+# from the same ext4 partition labelled "nos". The builder uses regular
+# files throughout, without privileged Docker or host loop devices.
 #
 # Usage from host: scripts/build-disk.sh
 #   SIZE_MB   image size (default 1024)

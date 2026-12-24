@@ -12,7 +12,7 @@ jobs:
       VERSION: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build x86-64 kernel, modules and BIOS disk
+      - name: Build x86-64 kernel, modules and dual BIOS/UEFI disk
         run: ./scripts/build-disk.sh
 
       - name: Build the panel for the system image
@@ -33,7 +33,7 @@ jobs:
           ./scripts/installer/build.sh --out nos-installer-x86_64.iso
           scripts/stage-release.sh dist
 
-      - name: Check both VM disks and extract files inside nos
+      - name: Boot the same x86-64 QCOW2 under SeaBIOS and OVMF, then boot ARM64
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-system-arm ovmf u-boot-qemu
@@ -81,8 +81,9 @@ jobs:
 
             ### Virtual machines
 
-            Use `nos-x86_64.qcow2` with BIOS or `nos-arm64.qcow2` with QEMU
-            virt, U-Boot and virtio-mmio. See the [launch commands](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/run.md#release-disks).
+            Use `nos-x86_64.qcow2` with BIOS or UEFI (Secure Boot off).
+            Use `nos-arm64.qcow2` with QEMU virt, U-Boot and virtio-mmio.
+            See the [launch commands](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/run.md#release-disks).
 
             ### Kernels and modules
 

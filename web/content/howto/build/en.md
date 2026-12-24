@@ -57,13 +57,13 @@ docker run --platform linux/amd64 --rm -v "$PWD:/src" -w /src nos-builder \
 ./scripts/build-disk.sh
 ```
 
-This builds the kernel in the container (`make clean && make nocheck`) and then writes `nos.qcow2`. It's an MBR disk with GRUB in the boot sector and one ext4 partition labelled `nos`. That partition holds `/boot/kernel64.elf`, and nos mounts it read-write as its root filesystem. The script doesn't need `--privileged`. Two variables change what it builds:
+This builds the kernel in the container (`make clean && make nocheck`) and then writes `nos.qcow2`. The GPT disk has a 1 MiB BIOS boot partition, a 64 MiB FAT32 EFI System Partition and an ext4 root labelled `nos`. Both versions of GRUB load `/boot/kernel64.elf` from ext4. The script runs without `--privileged`. You can customize the image with two variables.
 
 ```sh
 SIZE_MB=4096 ROOTFS=my-root ./scripts/build-disk.sh
 ```
 
-`SIZE_MB` sets the disk size in MB (default 1024). `ROOTFS` names a directory to copy into the root filesystem next to `/boot`: for example, modules under `lib/modules`, an `/etc/rc` or SSH keys. The disk boots under BIOS only, the way the KVM clouds boot it (see [Run: Google Cloud](/docs/run#google-cloud)). Because the script builds the kernel too, the same run also produces `nos.iso` and `bin/kernel64.elf`.
+`SIZE_MB` sets the disk size in MiB (default 1024). `ROOTFS` names a directory to copy into the root filesystem next to `/boot`: for example, modules under `lib/modules`, an `/etc/rc` or SSH keys. The same disk boots with [BIOS or UEFI](/docs/run#release-disks) with Secure Boot off. Because the script builds the kernel too, the same run also produces `nos.iso` and `bin/kernel64.elf`.
 
 ### Build the system image
 

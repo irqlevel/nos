@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import time
 
+from ovmf import ovmf
+
 ROOT = Path(__file__).resolve().parents[1]
 ISO = "nos-installer-x86_64.iso"
 SYSTEM = "nos-x86_64.squashfs"
@@ -25,14 +27,23 @@ def digest(path):
     return h.hexdigest()
 
 
-def boot(arch, dist, media, firmware):
+def boot(arch, dist, media, firmware=None, uefi=None):
     arm = arch == "arm64"
+    mode = "U-Boot" if arm else ("OVMF" if uefi else "SeaBIOS")
+    label = f"{arch} {mode}"
     cmd = (["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a72",
             "-bios", firmware, "-global", "virtio-mmio.force-legacy=false"] if arm
            else ["qemu-system-x86_64", "-cpu", "max"])
     cmd += ["-accel", "tcg", "-m", "1536", "-smp", "4", "-nic", "none", "-display", "none",
-            "-monitor", "none", "-serial", "stdio", "-no-reboot", "-snapshot"]
-    disks = [(dist / f"nos-{arch}.qcow2", "qcow2"), (media, "raw")]
+            "-monitor", "none", "-serial", "stdio", "-no-reboot"]
+    if uefi:
+        code, variables = uefi
+        cmd += ["-machine", "q35",
+                "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code}",
+                "-drive", f"if=pflash,unit=1,format=raw,file={variables}"]
+    disks = [(dist / f"nos-{arch}.qcow2", "qcow2")]
+    if media is not None:
+        disks.append((media, "raw"))
     # QEMU hands out virtio-mmio slots in descending address order.
     # U-Boot scans upwards and boots the first device.
     for i, (path, fmt) in enumerate(reversed(disks) if arm else disks):
@@ -55,25 +66,34 @@ def boot(arch, dist, media, firmware):
                 if not chunk:
                     break
                 log.extend(chunk)
-                if b"PANIC:" in log or (arm and log.endswith(b"\n=> ")):
+                if b"PANIC:" in log or (arm and log.endswith(b"\n=> ")) or (uefi and b"Shell>" in log):
                     break
                 if log.endswith(b"\n$") and (line or b"boot: complete" in log):
                     return log.decode(errors="replace").replace("\r", "")
-            raise RuntimeError(f"{arch} {line}: {log[-1600:]!r}")
+            raise RuntimeError(f"{label} {line}: {log[-1600:]!r}")
 
         def expect(line, marker):
             reply = ask(line)
             if marker not in reply:
-                raise RuntimeError(f"{arch} {line}: expected {marker!r}, got {reply[-1000:]!r}")
-            print(f"PASS {arch} {line}", flush=True)
+                raise RuntimeError(f"{label} {line}: expected {marker!r}, got {reply[-1000:]!r}")
+            print(f"PASS {label} {line}", flush=True)
 
         try:
             log = ask()
-            root = re.search(r"mounted ext4 on / from (vd[ab])1 \(rw\)", log)
+            part = 1 if arm else 3
+            root = re.search(rf"mounted ext4 on / from (vd[ab]){part} \(rw\)", log)
             if not root:
-                raise RuntimeError(f"{arch} failed to mount the QCOW2 root: {log[-2000:]}")
+                raise RuntimeError(f"{label} failed to mount the QCOW2 root: {log[-2000:]}")
+            print(f"PASS {label} booted from the QCOW2 root {root[1]}{part}", flush=True)
+            expect("write /boot-check nos-disk-ok", "wrote")
+            expect("sync", "synced")
+            expect("cat /boot-check", "nos-disk-ok")
+            if not arm:
+                expect("sha256 /boot/kernel64.elf", digest(ROOT / "bin/kernel64.elf"))
+            if media is None:
+                expect("insmod /lib/modules/hello.ko", "loaded")
+                return
             other = "vdb" if root[1] == "vda" else "vda"
-            print(f"PASS {arch} booted from the QCOW2 root {root[1]}1", flush=True)
             ask("mkdir /media")
             expect(f"mount ext4 {other} /media ro", "mounted ext4 on /media (ro)")
             expect("image ls /media/install.iso", "f " + SYSTEM)
@@ -113,8 +133,16 @@ def main():
     sums = (dist / "SHA256SUMS").read_text().splitlines()
     if sorted(sums) != sorted(f"{digest(dist / name)}  {name}" for name in FILES):
         raise SystemExit("incorrect release manifest")
+    pair = ovmf()
+    if not pair:
+        raise SystemExit("OVMF is required to test the x86-64 release disk")
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
+        # No ISO, installer or firmware entry left over from an earlier boot.
+        # OVMF has to find the ESP's default EFI application by itself.
+        variables = tmp / "OVMF_VARS.fd"
+        shutil.copyfile(pair[1], variables)
+        boot("x86_64", dist, None, uefi=(pair[0], variables))
         stage = tmp / "media"
         stage.mkdir()
         shutil.copyfile(dist / ISO, stage / "install.iso")
@@ -122,8 +150,8 @@ def main():
         media = tmp / "media.raw"
         subprocess.run([ROOT / "scripts/mkrootfs.sh", media, "768", stage],
                        env=dict(os.environ, LABEL="media"), check=True)
-        for arch in ("x86_64", "arm64"):
-            boot(arch, dist, media, args.firmware)
+        boot("x86_64", dist, media)
+        boot("arm64", dist, media, args.firmware)
 
 
 if __name__ == "__main__":

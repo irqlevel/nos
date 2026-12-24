@@ -49,7 +49,7 @@ writable RAID root enables data arrays from `/etc/raid.conf`.
 
 Both shipped configs say `root=auto`: the ISO (`build/grub.cfg`) so that any
 disk labelled `nos` attached to QEMU becomes the root, and the disk image
-(`build/grub-disk.cfg`), whose one partition carries that label. The label is
+(`build/grub-disk.cfg`), whose ext4 partition carries that label. The label is
 what makes the same command line work whatever bus the disk is on — virtio
 on QEMU and the clouds, NVMe on the Hetzner boxes.
 
@@ -856,13 +856,11 @@ qemu-system-x86_64 -smp 2 -m 1G -cdrom nos.iso -serial file:nos.log \
     -drive file=root.img,format=raw,if=virtio
 ```
 
-`scripts/build-disk.sh` makes `nos.qcow2` the same way — one MBR partition,
-ext4 labelled `nos`, `/boot/kernel64.elf` and `/boot/grub` inside it, GRUB's
-boot code in the boot sector, `ROOTFS=dir` to add content (modules under
-`lib/modules`) — and fails on anything `e2fsck -fn` finds in the result
-(given the partition as `image?offset=`; it has no `-E offset=`, which it
-refused while its exit code was ignored). Nothing in it needs
-`--privileged`.
+`scripts/build-disk.sh` puts that ext4 filesystem on partition 3 of the
+[GPT disk](build.md#disk-image), after the BIOS boot and EFI System
+partitions. Both GRUB loaders share `/boot/kernel64.elf` and `/boot/grub`
+on ext4. Use `ROOTFS=dir` to add files. The builder checks the filesystem
+with `e2fsck -fn "image?offset=..."` and fails on any error.
 
 On a machine that dual-boots Ubuntu (the Hetzner boxes) the root is a
 partition `nos-install` made an ext4 under Ubuntu ([Install](install.md)),

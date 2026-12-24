@@ -5,7 +5,7 @@ Everything the kernel does today, by subsystem. For where the code lives see
 [Shell commands](shell-commands.md).
 
 - **virtio, entirely in Rust** — the split virtqueue, the transport contract and both buses (virtio-pci modern *and* legacy, virtio-mmio v2) are `src/crates/drivers/virtio`, and every device on them — **blk**, **net**, **scsi**, **rng** — is a Rust driver in `src/crates/drivers/`. No virtio code is left in C++
-- **Two architectures** — x86-64 (Multiboot2/GRUB, ISO or MBR disk boot, **legacy BIOS and UEFI firmware**) and arm64 (QEMU `virt` board, Linux `Image` boot protocol); portable code goes through a HAL layer (`src/base/hal/`), arch backends live in `src/base/arch/`
+- **Two architectures** — x86-64 (Multiboot2/GRUB, ISO or GPT disk boot, **legacy BIOS and UEFI firmware**) and arm64 (QEMU `virt` board, Linux `Image` boot protocol); portable code goes through a HAL layer (`src/base/hal/`), arch backends live in `src/base/arch/`
 - **SMP** — up to 256 logical CPUs on x86-64 with dense numbering and x2APIC, AP bootstrap via INIT/SIPI on x86-64 and PSCI `CPU_ON` on arm64, `maxcpus=N` to cap them
 - **Preemptive multitasking** — per-CPU task queues, EEVDF scheduling (a weight from each task's nice, a slice of its own, lag kept across sleeps and moves, a slice's end on the one-shot local timer), load-balanced task placement
 - **Virtual memory** — 4-level paging (4 KB pages), high-half kernel at `0xFFFF800001000000`, TLB shootdown across CPUs via IPI

@@ -18,7 +18,7 @@ case "$arch" in
         cp bin/kernel64.elf "$tree/boot/"
         mkdir -p "$tree/boot/grub"
         cp build/grub-disk.cfg "$tree/boot/grub/grub.cfg"
-        cp -r /usr/lib/grub/i386-pc "$tree/boot/grub/"
+        cp -r /usr/lib/grub/{i386-pc,x86_64-efi} "$tree/boot/grub/"
         ;;
     aarch64)
         output=nos-arm64.qcow2
@@ -43,27 +43,75 @@ done
 cp build/image/CLOUDHV.license "$tree/lib/licenses/CLOUDHV"
 
 truncate -s "${size}M" "$disk"
-parted -s "$disk" mklabel msdos
-parted -s "$disk" mkpart primary ext4 1MiB 100%
-parted -s "$disk" set 1 boot on
-features=none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum
-mkfs.ext4 -q -F -L nos -b 4096 -O "$features" -E offset=1048576,lazy_itable_init=0,lazy_journal_init=0 \
-    -d "$tree" "$disk" "$((size - 1))M"
 if [ "$arch" = x86_64 ]; then
-    cat > "$work/early.cfg" <<'EOF'
-serial --unit=0 --speed=115200
-terminal_input serial console
-terminal_output serial console
-set root=(hd0,msdos1)
-set prefix=(hd0,msdos1)/boot/grub
+    # 512-byte sectors. Leave the backup GPT and round ext4 down to 4 KiB.
+    bios=2048
+    esp=4096
+    root=$((esp + 64 * 2048))
+    blocks=$(((size * 2048 - root - 33) / 8))
+    sfdisk --no-reread --no-tell-kernel "$disk" <<EOF
+label: gpt
+start=$bios, size=2048, type=21686148-6449-6E6F-744E-656564454649, name="BIOS boot"
+start=$esp, size=131072, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
+start=$root, size=$((blocks * 8)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="nos"
 EOF
-    grub-mkimage -O i386-pc -o "$work/core.img" -c "$work/early.cfg" \
-        -p "(hd0,msdos1)/boot/grub" biosdisk part_msdos ext2 normal multiboot2 serial terminal
-    test "$(stat -c %s "$work/core.img")" -le 1048064
-    dd if=/usr/lib/grub/i386-pc/boot.img of="$disk" bs=440 count=1 conv=notrunc status=none
-    dd if="$work/core.img" of="$disk" bs=512 seek=1 conv=notrunc status=none
+else
+    parted -s "$disk" mklabel msdos
+    parted -s "$disk" mkpart primary ext4 1MiB 100%
+    parted -s "$disk" set 1 boot on
+    root=2048
+    blocks=$(((size - 1) * 256))
 fi
-e2fsck -f -n "$disk?offset=1048576"
+offset=$((root * 512))
+features=none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum
+mkfs.ext4 -q -F -L nos -b 4096 -O "$features" -E offset="$offset",lazy_itable_init=0,lazy_journal_init=0 \
+    -d "$tree" "$disk" "$blocks"
+if [ "$arch" = x86_64 ]; then
+    uuid=$(blkid -p -O "$offset" -s UUID -o value "$disk")
+    [[ "$uuid" =~ ^[0-9a-f-]{36}$ ]]
+    cat > "$work/early.cfg" <<EOF
+search --no-floppy --fs-uuid --set=root $uuid
+set prefix=(\$root)/boot/grub
+EOF
+    common=(-c "$work/early.cfg" -p /boot/grub part_gpt ext2 search search_fs_uuid normal multiboot2 serial terminal)
+    grub-mkimage -O i386-pc -o "$work/core.img" "${common[@]}" biosdisk
+    # grub-mkimage assumes boot.img and core.img at LBAs 0 and 1.
+    # Move the two sector pointers to the BIOS partition, leaving both
+    # the protective MBR's partition table and all GPT sectors intact.
+    python3 - "$disk" "$work/core.img" "$bios" <<'PY'
+import struct
+import sys
+from pathlib import Path
+
+disk, core_file, lba = sys.argv[1:]
+start = int(lba)
+boot = bytearray(Path("/usr/lib/grub/i386-pc/boot.img").read_bytes())
+core = bytearray(Path(core_file).read_bytes())
+sectors = (len(core) + 511) // 512
+# GRUB_BOOT_MACHINE_KERNEL_SECTOR and the last 12-byte blocklist
+# entry in diskboot.img. Refuse an unfamiliar GRUB layout.
+if (len(boot) != 512 or not 2 <= sectors <= 2048 or
+        struct.unpack_from("<Q", boot, 0x5c)[0] != 1 or
+        struct.unpack_from("<QHH", core, 500) != (2, sectors - 1, 0x820)):
+    sys.exit("unsupported GRUB BIOS image layout or size")
+struct.pack_into("<Q", boot, 0x5c, start)
+struct.pack_into("<Q", core, 500, start + 1)
+with open(disk, "r+b") as image:
+    image.write(boot[:440])
+    image.seek(start * 512)
+    image.write(core)
+PY
+    grub-mkimage -O x86_64-efi -o "$work/BOOTX64.EFI" "${common[@]}" fat all_video
+    grub-file --is-x86_64-efi "$work/BOOTX64.EFI"
+    truncate -s 64M "$work/esp.fat"
+    mkfs.fat -F 32 -n NOS-EFI "$work/esp.fat"
+    mmd -i "$work/esp.fat" ::/EFI ::/EFI/BOOT
+    mcopy -i "$work/esp.fat" "$work/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+    fsck.fat -n "$work/esp.fat"
+    dd if="$work/esp.fat" of="$disk" bs=512 seek="$esp" conv=notrunc status=none
+    sfdisk --verify "$disk"
+fi
+e2fsck -f -n "$disk?offset=$offset"
 qemu-img convert -f raw -O qcow2 "$disk" "$work/disk.qcow2"
 qemu-img check "$work/disk.qcow2"
 mv "$work/disk.qcow2" "$output"

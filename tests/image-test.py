@@ -76,6 +76,8 @@ import sys
 import tempfile
 import time
 
+from ovmf import ovmf
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
@@ -858,22 +860,6 @@ def in_order(lines, wanted):
         if at < len(wanted) and line.strip() == wanted[at]:
             at += 1
     return at == len(wanted)
-
-
-def ovmf():
-    """UEFI for QEMU's two flash chips -- its code, and the variables a copy
-    of which each boot takes -- as this host has it: QEMU's own (Homebrew's
-    among them), or a distribution's ovmf package. None where there is none."""
-    qemu = shutil.which("qemu-system-x86_64")
-    share = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(qemu))), "share", "qemu")
-    for code, variables in ((os.path.join(share, "edk2-x86_64-code.fd"), os.path.join(share, "edk2-i386-vars.fd")),
-                            ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
-                            ("/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd"),
-                            ("/usr/share/qemu/edk2-x86_64-code.fd", "/usr/share/qemu/edk2-i386-vars.fd"),
-                            ("/usr/share/edk2/ovmf/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd")):
-        if os.path.exists(code) and os.path.exists(variables):
-            return code, variables
-    return None
 
 
 def gpt_layout(dump):

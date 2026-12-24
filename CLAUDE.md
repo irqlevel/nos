@@ -42,7 +42,7 @@ On macOS / Apple Silicon you almost always build inside Docker, which packages t
 
 ```sh
 ./scripts/build-iso-docker.sh   # produces nos.iso + bin/kernel64.elf (GDB symbols)
-./scripts/build-disk.sh         # produces nos.qcow2 (MBR disk image)
+./scripts/build-disk.sh         # produces nos.qcow2 (GPT disk for BIOS and UEFI)
 ```
 
 Native (Linux with the toolchain installed), or inside the container:

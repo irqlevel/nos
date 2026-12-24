@@ -301,16 +301,26 @@ longer than its buffer was dropped whole rather than truncated
 
 ## Disk image
 
-Build a bootable qcow2 disk image (MBR, one ext4 partition labelled `nos`
-that is both where GRUB finds `/boot/kernel64.elf` and the root filesystem
-the kernel mounts read-write):
+Build one x86-64 QCOW2 disk for both legacy BIOS and UEFI with Secure Boot off.
 
 ```sh
-./scripts/build-disk.sh                      # nos.qcow2, 1 GB
+./scripts/build-disk.sh                      # nos.qcow2, 1 GiB
 SIZE_MB=4096 ROOTFS=my-root ./scripts/build-disk.sh   # bigger, with my-root/ copied in (e.g. lib/modules)
 ```
 
-This produces `nos.qcow2` (MBR, virtio-blk compatible, suitable for KVM-based public clouds including Google Cloud Compute Engine). It runs entirely inside Docker and needs no `--privileged`: the filesystem is populated by `mke2fs -d` and GRUB's boot code is written with `dd`. See [Run](run.md#google-cloud) for deploying it and [Filesystems](filesystems.md) for the root filesystem itself.
+The builder creates `nos.qcow2` in Docker using regular files, without
+loop devices or `--privileged`. The GPT has three partitions.
+
+| Partition | Size | Contents |
+|---|---|---|
+| BIOS boot | 1 MiB | GRUB core image for legacy BIOS |
+| EFI System | 64 MiB | FAT32 with `/EFI/BOOT/BOOTX64.EFI` |
+| Linux filesystem | Remaining space | ext4 labelled `nos`, including `/boot/kernel64.elf`, the shared GRUB configuration and the modules |
+
+Both GRUB loaders find the ext4 filesystem by UUID. The kernel mounts it
+read-write as [its root](filesystems.md) with `root=auto`. See
+[Release disks](run.md#release-disks) for both QEMU commands and
+[Google Cloud](run.md#google-cloud) for deployment.
 
 For a local ARM64 disk, run `bash scripts/vm-disk.sh aarch64` in the
 Linux builder after `make ARCH=aarch64 nocheck`. The output is
@@ -412,9 +422,8 @@ Two limits worth knowing:
   runner both install them, so `scripts/build-iso-docker.sh`, a native `make`
   and the release artifacts all produce the hybrid ISO; a bare host missing
   those two packages silently gets a BIOS-only ISO instead.
-- `nos.qcow2` from `scripts/build-disk.sh` is MBR with `i386-pc` GRUB in the
-  boot code — BIOS-only by design, since that is how the KVM clouds boot it.
-  There is no ESP on that image.
+- The [QCOW2 disk](#disk-image) includes both GRUB targets. The build
+  checks the GPT, FAT32, ext4 and QCOW2 structures before publishing the file.
 
 Booting the ISO under OVMF to exercise the UEFI path is described in
 [Run](run.md#uefi-boot-ovmf).
