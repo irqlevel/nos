@@ -422,6 +422,24 @@ pub fn enable_writes() -> bool {
     true
 }
 
+/// Only booted, writable md0 can authorize boot maintenance. Never
+/// infer membership from device names, inactive members or a data array.
+pub fn boot_parents(id: &[u8], level: u8) -> Result<[Disk; 2]> {
+    let array = ARRAYS[0].get().ok_or("no boot array")?;
+    if Some(array.id) != mdraid::parse_id(id) || array.level.number() != level {
+        return Err("wrong boot array");
+    }
+    let state = array.state.lock();
+    if !state.writable || state.failed || state.active() != 2 || state.job.is_some() {
+        return Err("boot maintenance needs a healthy idle writable pair");
+    }
+    let parent = |drive: &Option<Drive>| drive.as_ref().and_then(|d| d.port.disk.parent())
+        .ok_or("missing boot disk");
+    let disks = [parent(&state.drives[0])?, parent(&state.drives[1])?];
+    if disks[0] == disks[1] { return Err("duplicate boot disk"); }
+    Ok(disks)
+}
+
 pub fn shutdown() {
     for array in ARRAYS.iter().filter_map(Once::get) {
         array.worker.stop();

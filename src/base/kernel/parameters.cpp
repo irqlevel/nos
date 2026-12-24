@@ -532,9 +532,9 @@ bool Parameters::parse_parameter(const char *cmdline, size_t start, size_t end)
 
     klog(0, "Key %s value %s", key, value);
 
-    // Parsed together from the retained command line by block::raid.
+    // Parsed from the retained command line by block::raid and bootctl.
     if (stdlib::str_cmp(key, "raid") == 0 || stdlib::str_cmp(key, "raidgen") == 0 ||
-        stdlib::str_cmp(key, "raidstrict") == 0)
+        stdlib::str_cmp(key, "raidstrict") == 0 || stdlib::str_cmp(key, "bootctl") == 0)
         return true;
 
     if (stdlib::str_cmp(key, "trace") == 0)

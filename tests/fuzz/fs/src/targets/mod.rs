@@ -2,6 +2,7 @@
 //! asked to do with them, and holds what comes of it to what the format,
 //! and the layer's own documentation, say.
 
+mod bootfat;
 mod disklog;
 mod ext2;
 mod ext2bad;
@@ -47,6 +48,7 @@ macro_rules! audited {
 }
 
 pub static ALL: &[Target] = &[
+    Target { name: "bootfat", run: audited!(bootfat::test), max_len: 96, gate: 500 },
     Target { name: "raid", run: audited!(raid::raid), max_len: 32, gate: 5000 },
     Target { name: "part", run: audited!(part::part), max_len: 2048, gate: 20000 },
     Target { name: "disklog", run: audited!(disklog::disklog), max_len: 1024, gate: 5000 },

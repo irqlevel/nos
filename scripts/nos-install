@@ -2195,15 +2195,94 @@ raid_slot() {
     if [ -f "$base/boot/ucode" ]; then cmp "$base/boot/ucode" "$slot/ucode"; fi
 }
 
+# Reserve ordinary FAT files in a private short-name subtree. The kernel
+# updates their contents only. GRUB and the installer kernel remain intact.
+raid_slots() {
+    # Uppercase 8.3 names avoid VFAT long-name aliases even on mounts
+    # that preserve lowercase with an extra directory entry.
+    local dir=$1 gen=$2 upper=${2^^} file
+    local path=$dir/NOSCTL/${upper:0:8}/${upper:8:8}
+    mkdir -p "$path"
+    for file in A.ELF B.ELF; do
+        if [ ! -f "$path/$file" ]; then
+            dd if=/dev/zero of="$path/$file.new" bs=1M count=48 status=none
+            mv -T "$path/$file.new" "$path/$file"
+        fi
+        [ "$(stat -c %s "$path/$file")" = 50331648 ] || die "bad bootctl slot"
+    done
+    if [ ! -f "$path/SLOTS.ENV" ] || [ "$3" = replace ]; then
+        printf '# GRUB Environment Block\nnos_array=%s\nnos_gen=%s\nnos_active=x\nnos_previous=-\nnos_staged=-\nnos_a=0\nnos_b=0\n' "$RAID_UUID" "$gen" > "$path/SLOTS.ENV.new"
+        printf '# GRUB Environment Block\nnos_once=x\n' > "$path/ONCE.ENV.new"
+        for file in SLOTS.ENV ONCE.ENV; do
+            printf '%*s' "$((1024 - $(stat -c %s "$path/$file.new")))" '' | tr ' ' '#' >> "$path/$file.new"
+            editenv "$path/$file.new" list >/dev/null
+            mv -T "$path/$file.new" "$path/$file"
+        done
+    fi
+    sync -f "$dir"
+}
+
+# Arm only the booting ESP. A failed save or re-read always takes the
+# permanent selection. Never interpolate unchecked environment data as a path.
+raid_controlled_entry() {
+    local gen=$1 uuid=$2 serial=${3/-/} ctl=/nosctl/${1:0:8}/${1:8:8}
+    cat <<EOF
+menuentry "nos RAID$RAID_LEVEL current" {
+    insmod multiboot2
+    insmod all_video
+    set nos_cmdline=
+    load_env -f /boot/raid-$gen/grubenv nos_cmdline
+    set nos_active=x
+    set nos_staged=-
+    set nos_once=x
+    set choice=x
+    set mode=n
+    set guard=
+    if load_env -f $ctl/slots.env nos_active nos_staged; then
+        if [ "\$nos_active" = a ]; then set choice=a; fi
+        if [ "\$nos_active" = b ]; then set choice=b; fi
+        if load_env -f $ctl/once.env nos_once; then
+            set attempt=x
+            if [ "\$nos_once" = a ]; then set attempt=a; fi
+            if [ "\$nos_once" = b ]; then set attempt=b; fi
+            if [ "\$attempt" != x ]; then
+                set nos_once=x
+                if save_env -f $ctl/once.env nos_once; then
+                    set nos_once=invalid
+                    if load_env -f $ctl/once.env nos_once; then
+                        if [ "\$nos_once" = x ]; then
+                            if [ "\$attempt" = "\$nos_staged" ]; then
+                                set choice=\$attempt
+                                set mode=t
+                                set guard="panic=10 deadman=120"
+                            fi
+                        fi
+                    fi
+                fi
+            fi
+        fi
+    fi
+    set image=/boot/raid-$gen/kernel64.elf
+    if [ "\$choice" = a ]; then set image=$ctl/a.elf; fi
+    if [ "\$choice" = b ]; then set image=$ctl/b.elf; fi
+    multiboot2 \$image raid=$RAID_LEVEL,$RAID_UUID raidgen=$gen root=UUID=$uuid dhcp=auto dns=on panic=10 bootctl=$serial\${mode}\${choice} \${nos_cmdline} \${guard}
+    if [ -f /boot/raid-$gen/ucode ]; then
+        module2 /boot/raid-$gen/ucode ucode
+    fi
+    boot
+}
+EOF
+}
+
 raid_entry() {
-    local gen=$1 title=$2 uuid=$3
+    local gen=$1 title=$2 uuid=$3 control=${4:-}
     cat <<EOF
 menuentry "nos RAID$RAID_LEVEL $title" {
     insmod multiboot2
     insmod all_video
     set nos_cmdline=
     load_env -f /boot/raid-$gen/grubenv nos_cmdline
-    multiboot2 /boot/raid-$gen/kernel64.elf raid=$RAID_LEVEL,$RAID_UUID raidgen=$gen root=UUID=$uuid dhcp=auto dns=on panic=10 \${nos_cmdline}
+    multiboot2 /boot/raid-$gen/kernel64.elf raid=$RAID_LEVEL,$RAID_UUID raidgen=$gen root=UUID=$uuid dhcp=auto dns=on panic=10 ${control:+$control }\${nos_cmdline}
     if [ -f /boot/raid-$gen/ucode ]; then
         module2 /boot/raid-$gen/ucode ucode
     fi
@@ -2215,9 +2294,17 @@ EOF
 # Each ESP retains two self-contained generations. The newly staged
 # generation becomes the default only after the root marker is durable.
 raid_publish() {
-    local install=$1 generation uuid esp fat dir i params previous= cfg slot
+    local install=$1 generation uuid esp fat dir i params previous= cfg slot controlled=0
     params=$(editenv "$MNT/grubenv" list | sed -n 's/^nos_cmdline=//p')
     raid_check_args "$params"
+    if [ "$(version_of "$MNT/VERSION" bootctl)" = 1 ]; then
+        if [ "${#params}" -le 76 ] && [[ " $params " != *" bootctl="* ]]; then
+            controlled=1
+            if [ "$install" = replace ]; then warn "replacement returns both ESPs to the installer kernel"; fi
+        else
+            warn "bootctl disabled: leave 76 characters or fewer and no bootctl= in kernel options"
+        fi
+    fi
     uuid=$(blkid -p -o value -s UUID "$PART")
     [[ "$uuid" =~ ^[0-9a-f-]{36}$ ]] || die "missing ext4 UUID"
     if [ "$install" = replace ]; then
@@ -2244,6 +2331,7 @@ raid_publish() {
         fi
         [ -z "$previous" ] || raid_slot "$MNT/.raid-previous" "$dir" "$previous"
         raid_slot "$MNT" "$dir" "$generation"
+        if [ "$controlled" = 1 ]; then raid_slots "$dir" "$generation" "$install"; fi
         cfg=$dir/boot/grub/grub.cfg
         cat > "$cfg.new" <<EOF
 # nos RAID$RAID_LEVEL $RAID_UUID $generation
@@ -2256,8 +2344,17 @@ EOF
         if [ -n "$previous" ]; then
             echo "if [ ! -f /boot/raid-$generation/active ]; then set default=1; fi" >> "$cfg.new"
         fi
-        raid_entry "$generation" current "$uuid" >> "$cfg.new"
+        if [ "$controlled" = 1 ]; then
+            if [ -z "$previous" ]; then echo "set fallback=1"; else echo "set fallback=2"; fi >> "$cfg.new"
+            raid_controlled_entry "$generation" "$uuid" "$fat" >> "$cfg.new"
+        else
+            raid_entry "$generation" current "$uuid" >> "$cfg.new"
+        fi
         if [ -n "$previous" ]; then raid_entry "$previous" "previous (read-only)" "$uuid" >> "$cfg.new"; fi
+        if [ "$controlled" = 1 ]; then
+            # Keep factory recovery available from the manual GRUB entry.
+            raid_entry "$generation" "installer kernel" "$uuid" "bootctl=${fat/-/}nx" >> "$cfg.new"
+        fi
         sync -f "$dir"
         mv -f "$cfg.new" "$cfg"
         sync -f "$dir"
@@ -2279,6 +2376,18 @@ EOF
             [[ "${slot##*/}" =~ ^raid-[0-9a-f]{16}$ ]] || continue
             [ "$slot" = "$dir/boot/raid-$generation" ] || [ "$slot" = "$dir/boot/raid-$previous" ] ||
                 rm -rf "$slot"
+        done
+        # A previous installation boots its own stock kernel. Its
+        # A/B slots are no longer reachable after publication.
+        for slot in "$dir"/NOSCTL/????????/????????; do
+            [ -d "$slot" ] || continue
+            [[ "${slot,,}" =~ /nosctl/[0-9a-f]{8}/[0-9a-f]{8}$ ]] || continue
+            grep -Fxq "nos_array=$RAID_UUID" "$slot/SLOTS.ENV" 2>/dev/null || continue
+            if [ "${slot,,}" != "${dir,,}/nosctl/${generation:0:8}/${generation:8:8}" ]; then
+                rm -f "$slot/A.ELF" "$slot/B.ELF" "$slot/SLOTS.ENV" "$slot/ONCE.ENV"
+                rmdir "$slot" 2>/dev/null || true
+                rmdir "$(dirname "$slot")" 2>/dev/null || true
+            fi
         done
         umount "$dir"
         rmdir "$dir"

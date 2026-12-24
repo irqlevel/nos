@@ -55,6 +55,10 @@ suppressed while the shell is active (it still lands in `dmesg`).
 | `memsites [on\|off\|dump\|tags\|N]` | Who holds Rust's heap: `on` gives every block Rust allocates from then on its site -- the stack that asked, past the allocator's own frames -- and `memsites` reads the heap by them: the N sites (20 by default) holding the most, merged by the frame that is the code's own, with what each takes and asked for, its blocks and the two frames that called it, and what of the heap has no site; `tags`, the heap's pool blocks by their owners' tags, C++'s and Rust's; `dump`, every site's frames as addresses, which `scripts/memsites.py` names to files and lines; `off` stops giving sites, and those given stay. `memsites=on` at boot starts it with the first allocation. See [memsites](memsites.md) |
 | `pci` | Show PCI devices |
 | `disks` | List block devices, each with the id a VM's vm.toml finds it by from boot to boot where it has one: `part:` and a partition's GPT unique GUID, or its MBR's signature and number; `disk:nvme-` and a whole NVMe disk's model and serial |
+| `bootctl status` | On a healthy x86-64 boot array, show the running kernel, trial state and both ESPs. See [kernel updates over SSH](install.md#kernel-updates-over-ssh). |
+| `bootctl stage <kernel.elf>`, `bootctl try` | Verify and copy to both inactive slots, then arm a single trial on the ESP that booted nos. Reboot separately. |
+| `bootctl commit`, `bootctl cancel` | Confirm a running trial within 120 seconds, or discard the staged selection. |
+| `bootctl rollback`, `bootctl factory` | Select the previous kernel or the original kernel of this installation for the next boot. |
 | `raid list`, `raid status [mdN]` | Array UUID, level, capacity, health, progress, member roles and events. See [recovery](install.md#operation-and-recovery). |
 | `raid direct mdN on`, `raid direct mdN off` | Allow or disable direct dispatch of compatible RAID1 requests from one queue until reboot. Use `raid status mdN` for issue and completion counts. |
 | `raid assemble mdN UUID [degraded]` | Attach a data array by 32-digit hex UUID. Require both in sync by default. |

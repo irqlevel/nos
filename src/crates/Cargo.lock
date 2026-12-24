@@ -99,6 +99,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bootfat"
+version = "0.1.0"
+
+[[package]]
 name = "bzimage"
 version = "0.1.0"
 
@@ -594,6 +598,7 @@ dependencies = [
  "ahci",
  "ata",
  "block",
+ "bootfat",
  "crc",
  "crypto",
  "e1000e",

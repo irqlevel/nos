@@ -18,6 +18,7 @@ events = { path = "../base/events" }
 ipc = { path = "../layers/ipc" }
 mgmtwire = { path = "../common/ipc/mgmtwire" }
 block = { path = "../layers/block" }
+bootfat = { path = "../common/storage/bootfat" }
 fs = { path = "../layers/fs" }
 net = { path = "../layers/net" }
 hello = { path = "../base/hello" }

@@ -733,6 +733,85 @@ def run(tmp, image):
     check("the disk is as it was, byte for byte", digest(disk) == before)
 
 
+def bootctl_trials(m, disks, firmware):
+    """Use the installed ABI, copy via OpenSSH, boot each ESP and let a trial expire."""
+    def expect(command, *markers):
+        rc, output = m.ssh(command.split(), timeout=240)
+        return check(command + " -> " + ", ".join(markers),
+                     rc == 0 and all(s in output for s in markers), output)
+
+    def transfer(src, dst):
+        proc = subprocess.run(["scp", "-s", "-q", "-P", str(m.ssh_port), "-i", m.key,
+                               "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+                               "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                               src, dst], capture_output=True, timeout=600)
+        return check("scp " + dst, proc.returncode == 0, proc.stderr)
+
+    def start(name, peer=False):
+        m.boot("bootctl-" + name, firmware=firmware if peer else None, disks=disks[::-1] if peer else disks)
+        return check(name + " online", m.wait_log("boot: complete", BOOT_TIMEOUT)
+                     and m.wait_ssh(180), m.text()[-2000:])
+
+    def halt():
+        m.ssh(["poweroff"], timeout=60)
+        return check("clean halt", m.wait_exit(120))
+
+    try:
+        if not start("stage"):
+            return
+        expect("bootctl status", "running=x trial=false")
+        expect("bootctl commit", "requires the running trial")
+        expect("bootctl stage /VERSION", "unsupported image size")
+        local = os.path.join(m.tmp, "candidate.elf")
+        if not transfer("root@127.0.0.1:/boot/kernel64.elf", local):
+            return
+        if not transfer(local, "root@127.0.0.1:/candidate.elf"):
+            return
+        if not expect("bootctl stage /candidate.elf", "staged a on both ESPs, verified"):
+            return
+        if not expect("bootctl try", "trial a armed"):
+            return
+        expect("bootctl stage /candidate.elf", "trial already armed")
+        expect("bootctl status", "(boot) active=x previous=- staged=a once=a", "staged=a once=x")
+        if not halt() or not start("confirm"):
+            return
+        expect("bootctl status", "running=a trial=true", "staged=a once=x")
+        expect("deadman", "120 s into the boot")
+        if not expect("bootctl commit", "committed a on both ESPs"):
+            return
+        expect("deadman", "deadman: off")
+        if not halt() or not start("other-esp", peer=True):
+            return
+        expect("bootctl status", "running=a trial=false", "active=a previous=x")
+        if not expect("bootctl stage /candidate.elf", "staged b on both ESPs, verified"):
+            return
+        if not expect("bootctl try", "trial b armed") or not halt() or not start("expire", peer=True):
+            return
+        if not expect("bootctl status", "running=b trial=true"):
+            return
+        expect("deadman", "120 s into the boot")
+        expect("deadman 10", "panic in")
+        # QEMU -no-reboot exits at the guest's reset. Restart from the
+        # same ESP so a flag left armed by GRUB would repeat the trial.
+        if not check("unconfirmed trial resets", m.wait_exit(120)
+                     and "past its deadline" in m.text() and "panic=10" in m.text(), m.text()[-1600:]):
+            return
+        if not start("fallback", peer=True):
+            return
+        expect("bootctl status", "running=a trial=false", "staged=b once=x")
+        expect("deadman", "deadman: off")
+        expect("bootctl cancel", "permanent kernel unchanged")
+        expect("bootctl rollback", "rollback to x selected")
+        m.ssh(["rm", "/candidate.elf"])
+        if not halt() or not start("rollback"):
+            return
+        expect("bootctl status", "running=x trial=false", "active=x previous=a")
+        expect("bootctl factory", "installer kernel selected")
+        halt()
+    finally:
+        m.stop()
+
+
 def raid(tmp, image, level):
     """Boot the two-disk ISO, then each independent firmware path."""
     mode = "raid%d" % level
@@ -789,6 +868,10 @@ def raid(tmp, image, level):
             if not check(name + " SSH", m.wait_ssh(180)):
                 return
             status, text = m.ssh(["raid", "status", "md0"])
+            if name == "healthy":
+                check("bootctl sees both ESPs", "running=x trial=false" in m.ssh(["bootctl", "status"])[1])
+            if name.startswith("solo-"):
+                check("no updates on a degraded mirror", "needs a healthy" in m.ssh(["bootctl", "try"])[1])
             if name == "resume":
                 until = time.monotonic() + BOOT_TIMEOUT
                 while "Rebuild" in text and time.monotonic() < until:
@@ -840,6 +923,7 @@ def raid(tmp, image, level):
 
     boot("healthy", disks[::-1], firmware, "healthy")
     if level == 1:
+        bootctl_trials(m, disks, firmware)
         # Never fork the history of the actual pair. Test removal of
         # either side on an independent copy of the clean baseline.
         for i, fw in enumerate((None, firmware)):

@@ -1220,6 +1220,10 @@ TCG.
 
 ### Bootable RAID arrays
 
+Run `python3 tests/fs-fuzz.py --target bootfat` for the FAT32 boot
+files, fragmented chains, cycles, cross-links, disagreeing FATs, slot
+bounds, malformed ELF headers, ABI checks and selector write failures.
+
 Run `python3 tests/fs-fuzz.py --target raid` for crafted MD records, claims,
 mirrored and striped I/O against independent volatile media, member errors,
 crossing stripe boundaries, dirty mismatches, strict assembly, malformed
@@ -1243,6 +1247,14 @@ recovery and boots the rebuilt member alone. RAID0 uses a mirrored
 data array and refuses a missing root member. Each test checks the
 mounted root rejects raw queue access and runs asynchronous reads on
 the idle data volume. Both run in CI and for releases.
+
+The RAID1 test also copies a candidate over OpenSSH SCP, stages it on
+both ESPs, confirms a BIOS trial, then starts the confirmed slot through
+UEFI on the other disk. It arms the other slot and lets the trial
+deadline expire. The test shortens the timer after checking the initial
+120 seconds. QEMU exits at the reset. A fresh boot from the same ESP
+must select the confirmed slot, restore SSH and allow rollback to the
+installer kernel. Each single-disk boot must refuse updates.
 
 In a disposable rescue VM also run [replacement and maintenance](install.md#operation-and-recovery),
 including an update followed by rollback. Check the stopped devices with

@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+#[cfg(target_arch = "x86_64")]
+mod bootctl;
 mod crc32;
 mod deadman;
 mod frames;
@@ -62,6 +64,8 @@ pub extern "C" fn rust_init() {
     fs::init();
     net::init();
     sha256::init();
+    #[cfg(target_arch = "x86_64")]
+    bootctl::init();
     crc32::init();
     nvme::init();
     ata::init();

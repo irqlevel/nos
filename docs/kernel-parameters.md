@@ -107,6 +107,11 @@ it took.
   generation as 16. A matching previous generation opens the root
   read-only with its saved libraries. A missing or ambiguous array,
   wrong root or unknown generation leaves a ramfs shell.
+- `bootctl=<serial><mode><slot>` identifies the ESP selected by GRUB
+  using its eight hexadecimal FAT volume ID digits, the boot mode
+  (`n` permanent or `t` trial) and kernel (`x` installer, `a` or `b`).
+  The [RAID installer](install.md#kernel-updates-over-ssh) supplies it
+  and adds `panic=10 deadman=120` on a trial.
 - `raidstrict=on` — require both mirror members in sync for RAID root
   startup. Excludes single-member and recovering boots. A running
   mirror can still lose a disk and keep serving I/O.

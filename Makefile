@@ -454,7 +454,7 @@ rust:
 # the image does not load -- so that a frame of the kernel's Rust is a file
 # and a line to the host's tools: scripts/memsites.py, GDB, llvm-symbolizer.
 $(RUST_LIB): $(RUST_SRC) $(FLAVOR_STAMP)
-	cd src/crates && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+	cd src/crates && NOS_MODULE_ABI=$(MODULE_ABI) CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
 	    cargo build --offline --release --target $(RUST_TARGET) $(RUST_UB_CFG)
 
 # Loadable kernel modules (docs/modules.md): the crates under src/crates/modules,
@@ -681,6 +681,7 @@ $(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc sc
 	install -m 0644 src/crates/drivers/net/mlx5/LICENSE $(IMAGE_STAGE)/lib/licenses/MLX5
 	install -m 0644 src/crates/drivers/net/mlx5/NOTICE $(IMAGE_STAGE)/lib/licenses/MLX5-NOTICE
 	$(OBJCOPY) --strip-debug $(KERNEL) $(IMAGE_STAGE)/boot/kernel64.elf
+	python3 scripts/bootstamp.py $(IMAGE_STAGE)/boot/kernel64.elf $(MODULE_ABI)
 	chmod 0644 $(IMAGE_STAGE)/boot/kernel64.elf
 	install -m 0644 $(MODULE_KO) $(IMAGE_STAGE)/lib/modules/
 	install -m 0644 $(HVBOOT) $(IMAGE_STAGE)/lib/hvboot
@@ -697,7 +698,7 @@ $(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc sc
 	        "$$(sha256sum '$(PANEL_BUNDLE)' | cut -d' ' -f1)" > $(IMAGE_STAGE)/lib/panel/bundle; \
 	    chmod 0644 $(IMAGE_STAGE)/lib/panel/bundle; \
 	fi
-	printf 'version=%s\nrevision=%s\narch=%s\nmodule_abi=%s\nraid_boot=1\n' '$(VERSION)' \
+	printf 'version=%s\nrevision=%s\narch=%s\nmodule_abi=%s\nraid_boot=1\nbootctl=1\n' '$(VERSION)' \
 	    "$$(sed -n 's/^#define KERNEL_GIT_REV "\(.*\)"$$/\1/p' $(OUT)/version_gen.h)" \
 	    '$(ARCH)' '$(MODULE_ABI)' > $(IMAGE_STAGE)/VERSION
 	@grep -q '^revision=.' $(IMAGE_STAGE)/VERSION || { echo "$@: no revision in $(OUT)/version_gen.h"; exit 1; }
@@ -743,7 +744,7 @@ $(OUT)/symtab_data.cpp: $(OUT)/pass2.elf
 $(OUT)/symtab_data.o: $(OUT)/symtab_data.cpp src/base/kernel/symtab.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
-$(KERNEL): $(LDSCRIPT) $(OBJS) $(OUT)/modtest_blob.o $(OUT)/symtab_data.o $(OUT)/module_exports.o $(RUST_LIB) $(FLAVOR_STAMP) $(OUT)/ffi_keep.rsp
+$(KERNEL): $(LDSCRIPT) $(OBJS) $(OUT)/modtest_blob.o $(OUT)/symtab_data.o $(OUT)/module_exports.o $(RUST_LIB) $(FLAVOR_STAMP) $(OUT)/ffi_keep.rsp scripts/bootstamp.py
 	$(LD) $(LDFLAGS) -T $< -o $@ @$(OUT)/ffi_keep.rsp $(OBJS) $(OUT)/modtest_blob.o $(OUT)/module_exports.o $(RUST_LIB) $(OUT)/symtab_data.o
 	$(call symtab,$@,$(OUT)/symtab_final.cpp)
 	@cmp -s $(OUT)/symtab_final.cpp $(OUT)/symtab_data.cpp || { \
@@ -751,6 +752,9 @@ $(KERNEL): $(LDSCRIPT) $(OBJS) $(OUT)/modtest_blob.o $(OUT)/symtab_data.o $(OUT)
 	    diff $(OUT)/symtab_data.cpp $(OUT)/symtab_final.cpp | head -5; \
 	    rm -f $@; exit 1; }
 	@$(SIMD_CHECK) $@ || { rm -f $@; exit 1; }
+ifeq ($(ARCH),x86_64)
+	python3 scripts/bootstamp.py $@ $(MODULE_ABI) || { rm -f $@; exit 1; }
+endif
 
 clean:
 	rm -rf out kernel64.elf kernel-arm64.elf nos-arm64.img *.bin *.iso iso nos-*.squashfs

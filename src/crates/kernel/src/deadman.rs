@@ -57,6 +57,33 @@ impl Deadman {
 }
 
 static DEADMAN: Deadman = Deadman { deadline_ns: AtomicU64::new(0) };
+
+#[cfg(target_arch = "x86_64")]
+pub fn trial_armed() -> bool {
+    DEADMAN.deadline_ns.load(Ordering::Acquire) == 120 * NS_PER_SEC
+}
+
+/// Claim an unexpired trial after verification. Keep the watchdog running
+/// during the two selector writes, with a bounded grace period. A concurrent
+/// manual change to the deadline always takes precedence.
+#[cfg(target_arch = "x86_64")]
+pub fn confirm_boot(publish: impl FnOnce() -> Result<(), &'static str>) -> Result<(), &'static str> {
+    let timer = &DEADMAN.deadline_ns;
+    let old = timer.load(Ordering::Acquire);
+    let now = time::boot_time_ns();
+    if old == FIRING || old <= now {
+        return Err("trial deadline expired or disarmed");
+    }
+    let held = old.max(now.saturating_add(30 * NS_PER_SEC).min(FIRING - 1));
+    timer.compare_exchange(old, held, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| "trial deadline changed")?;
+    let result = publish();
+    let target = if result.is_ok() { 0 } else { old };
+    timer.compare_exchange(held, target, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| "deadline changed during publication, check bootctl status and deadman")?;
+    result
+}
+
 /// The timer that looks at it, once a deadline was first set: it runs for
 /// as long as the kernel does.
 static TIMER: OnceBox<Timer> = OnceBox::new();

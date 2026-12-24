@@ -565,9 +565,83 @@ its removal, disconnect it before rebooting. A missing slot needs only
 `add`. This procedure copies the MD data area. For replacement of an
 entire boot disk, including GRUB and the ESP, use rescue Linux.
 
+### Kernel updates over SSH
+
+On an x86-64 RAID1 or RAID0 system, `bootctl status` shows the running
+kernel and the selections on both EFI System Partitions (ESPs). The
+boot ESP has a `(boot)` marker. The installer kernel is `x`. Each ESP
+has two 48 MiB files, `a` and `b`, for kernel updates. The GRUB menu
+retains an independent entry for the original installer kernel.
+
+Older installations need one [update in rescue Linux](#boot-disk-maintenance)
+using the new image **and its nos-install**. Run `update` on the healthy
+assembled root array. This also installs the new GRUB entries and allocates
+the files on both ESPs. The image advertises `bootctl=1` in `/VERSION`.
+Keep additional kernel options to 76 bytes or less and leave `bootctl=`
+to the installer. With longer options the installer warns and retains
+the original boot path. A full system update, rollback or boot disk
+replacement selects the installer kernel again.
+
+Build the x86-64 kernel with `make nocheck` or `make image`. Use the
+resulting `kernel64.elf` unchanged. The system image also carries a
+smaller, stripped and stamped copy in `/boot/kernel64.elf`. Only install
+trusted builds. The SHA-256 footer detects corruption and identifies the
+module ABI. It provides no publisher authentication. Changes to the
+module ABI or updates to the installed modules require a system image
+update. The kernel-only path leaves `/VERSION`, modules and data alone.
+
+With a healthy idle pair, copy the file to a fresh path on the root
+filesystem. Run the following commands individually, checking each
+reply before proceeding. The SSH shell can return success even when a
+command prints a refusal.
+
+```sh
+ssh root@HOST 'bootctl status'
+scp kernel64.elf root@HOST:/candidate.elf
+ssh root@HOST 'bootctl stage /candidate.elf'
+ssh root@HOST 'bootctl try'
+ssh root@HOST reboot
+```
+
+Staging checks the ELF, Multiboot2 header, size, ABI and digest. It writes
+the inactive slot on each ESP, flushes both and reads both back. Reusing
+a slot discards any rollback point in it. The permanent selection stays
+in place. `try` verifies both copies again and arms only the ESP that
+booted the machine. Keep the firmware disk order unchanged. GRUB clears
+and reads back that flag before trying the candidate once.
+
+Reconnect promptly. Check `trial=true`, the version, the network and
+the host's services. **Commit within 120 seconds of the start of the
+trial boot**, including the time taken to reach SSH.
+
+```sh
+ssh root@HOST 'bootctl status'
+ssh root@HOST version
+ssh root@HOST 'raid status md0'
+ssh root@HOST 'bootctl commit'
+ssh root@HOST 'bootctl status'
+ssh root@HOST 'rm /candidate.elf'
+```
+
+A successful commit verifies the running trial's slot on both ESPs,
+selects it on both and releases the deadman timer. Leave the timer
+armed until commit. If SSH never comes up, the timer triggers a panic
+and a reset ten seconds later. GRUB then uses the permanent selection.
+After an unclean reset RAID1 may compare the whole root before SSH
+returns. A hang before timer initialization or a stopped CPU can still
+require an external reset. Keep console or rescue access available.
+
+- `bootctl cancel` clears the staged selection and any armed trial.
+  A running trial still needs a reboot to leave it.
+- `bootctl rollback` selects the preceding kernel for the next boot.
+- `bootctl factory` selects the installed generation's original kernel
+  on both disks and clears the slot history. Use it if a power cut
+  left two valid selectors that disagree. Corrupt metadata or a failed
+  disk requires rescue. Repair the disk before attempting further updates.
+
 ### Boot disk maintenance
 
-For maintenance, shut down nos and use rescue Linux. Inspect both
+For a full system update or disk replacement, shut down nos and use rescue Linux. Inspect both
 members with `mdadm --examine` and check `/proc/mdstat`. Use the MD
 device Linux assembled, or explicitly assemble the verified members of
 one healthy array. Names below are examples. Never mount or run a

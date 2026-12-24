@@ -16,6 +16,7 @@ edition = "2021"
 ffi = { path = "../../../src/crates/base/ffi" }
 kcore = { path = "../../../src/crates/base/kcore" }
 block = { path = "../../../src/crates/layers/block" }
+bootfat = { path = "../../../src/crates/common/storage/bootfat" }
 fs = { path = "../../../src/crates/layers/fs" }
 # The events tasks wait on, which an image's queue may be made on
 # (plans/ipc.md I2).

@@ -105,7 +105,7 @@ pub enum PartKind {
 
 impl PartKind {
     /// GPT's EFI System partition, and MBR's.
-    const ESP_GPT: [u8; 16] = guid_bytes(0xC12A7328, 0xF81F, 0x11D2, [0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B]);
+    pub const ESP_GPT: [u8; 16] = guid_bytes(0xC12A7328, 0xF81F, 0x11D2, [0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B]);
     const ESP_MBR: u8 = 0xEF;
     /// GPT's BIOS boot partition: where GRUB puts its core on a GPT disk a
     /// BIOS boots.
