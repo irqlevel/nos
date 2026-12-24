@@ -505,6 +505,64 @@ fn contents(path: &str) -> i32 {
     0
 }
 
+struct ArchiveSource<B: Bytes>(Image<B>);
+
+fn fuzz_archive(path: &str, member: &str, seed: u64, iterations: u64) -> i32 {
+    let original = std::fs::read(path).unwrap();
+    let mut rng = Rng(seed | 1);
+    SEED.store(seed, Ordering::Relaxed);
+    for iteration in 0..iterations {
+        ITERATION.store(iteration, Ordering::Relaxed);
+        let mut bytes = original.clone();
+        if rng.below(4) == 0 { bytes.truncate(rng.below(bytes.len() as u64) as usize); }
+        for _ in 0..=rng.below(6) {
+            let first = if bytes.starts_with(b"hsqs") { 0 } else { 32768 };
+            if first >= bytes.len() { break; }
+            let n = (bytes.len() - first).min(if rng.below(2) == 0 { 20480 } else { bytes.len() });
+            let pos = first + rng.below(n as u64) as usize;
+            bytes[pos] ^= rng.next() as u8;
+        }
+        let mut src = ArchiveSource(Image(Memory(&bytes)));
+        if let Ok(mut image) = diskimage::archive::Image::open(&mut src) {
+            let _ = image.list("/", |_, _| Ok(()));
+            let mut size = 0;
+            let result = image.extract(member, |block| {
+                assert!(block.len() <= 262144);
+                size += block.len() as u64;
+                if size > 2 << 20 { return Err("stop"); }
+                Ok(())
+            });
+            if let Ok(n) = result { assert_eq!(size, n); }
+        }
+    }
+    0
+}
+
+impl<B: Bytes> Source for ArchiveSource<B> {
+    type Error = &'static str;
+    fn len(&self) -> u64 { self.0.len() }
+    fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.read_at(offset, bytes).map_err(|_| "read error")
+    }
+}
+
+fn archive(args: &[String]) -> Result<(), &'static str> {
+    let file = File::open(&args[2]).map_err(|_| "open error")?;
+    let len = file.metadata().map_err(|_| "stat error")?.len();
+    let mut src = ArchiveSource(Image(HostFile { file, len }));
+    let mut image = diskimage::archive::Image::open(&mut src)?;
+    if args[1] == "ls" {
+        image.list(&args[3], |n, dir| {
+            println!("{} {}", if dir { "d" } else { "f" }, n);
+            Ok(())
+        })
+    } else {
+        let mut out = io::stdout().lock();
+        image.extract(&args[3], |b| out.write_all(b).map_err(|_| "write error"))?;
+        Ok(())
+    }
+}
+
 fn main() {
     std::panic::set_hook({
         let default = std::panic::take_hook();
@@ -528,6 +586,13 @@ fn main() {
         })
     };
     let code = match args.get(1).map(String::as_str) {
+        Some("fuzz-archive") if args.len() >= 4 => {
+            fuzz_archive(&args[2], &args[3], flag("--seed", 1), flag("--iterations", 1000))
+        }
+        Some("ls" | "extract") if args.len() == 4 => match archive(&args) {
+            Ok(()) => 0,
+            Err(why) => { eprintln!("{why}"); 1 }
+        },
         Some("convert") if args.len() == 4 => convert(&args[2], &args[3]),
         Some("inflate") if args.len() == 4 => inflate(&args[2], &args[3]),
         Some("iso") if args.len() >= 4 => iso(&args[2], &args[3], &args[4..]),

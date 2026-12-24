@@ -810,6 +810,12 @@ def gate_iso(tmp):
         if not check("an ISO made: %s" % what, r.returncode == 0, r.stdout + r.stderr):
             continue
         got, why = read_back(iso, os.path.join(d, "out"))
+        for name, payload in files.items():
+            r = subprocess.run([BIN, "extract", iso, name], capture_output=True, timeout=30)
+            check("  nos extracts " + name, r.returncode == 0 and r.stdout == payload, r.stderr.decode())
+        if "user-data" in files and len(files) == 2:
+            r = sh([BIN, "fuzz-archive", iso, "user-data"], timeout=60)
+            check("  bounded reads on damaged ISO records", r.returncode == 0, r.stderr)
         check("  read back by Rock Ridge's names, every byte its own", got == files,
               why or "got %s" % sorted(got or {}))
         with open(iso, "rb") as f:
@@ -844,6 +850,48 @@ def gate_iso(tmp):
         f.write(bytes((1 << 20) + 1))
     r = sh([BIN, "iso", os.path.join(tmp, "refused.iso"), "cidata", "big=" + big_file])
     check("an ISO refused: more than 1 MiB of files", r.returncode == 2 and "bytes of files" in r.stdout, r.stdout)
+
+
+def gate_squashfs(tmp):
+    """A small SquashFS 4 fixture with stored, sparse and zlib blocks and a shared tail."""
+    def meta(data):
+        compressed = zlib.compress(data)
+        return struct.pack("<H", len(compressed)) + compressed
+
+    pack = struct.pack
+    content = b"abcd" * 1024
+    packed = zlib.compress(content)
+    plain = b"p" * 4096
+    tail = zlib.compress(b"skipthis-tail")
+    data = packed + plain + tail
+    inode_start = 96 + len(data)
+    expected = content + plain + bytes(4096) + b"this-tail"
+    regular = pack("<H14xIIIIIII", 2, 96, 0, 4, len(expected), len(packed), 4096 | (1 << 24), 0)
+    directory = pack("<IIIHHHH", 0, 0, 1, 0, 0, 2, 3) + b"file"
+    root = pack("<H14xIIHHI", 1, 0, 2, len(directory) + 3, 0, 1)
+    inodes = meta(regular + root)
+    dirs = meta(directory)
+    fragment = meta(pack("<QII", 96 + len(packed) + len(plain), len(tail), 0))
+    directory_start = inode_start + len(inodes)
+    page = directory_start + len(dirs)
+    index = page + len(fragment)
+    header = pack("<4sIIIIHHHHHHQQQQQQQQ", b"hsqs", 2, 0, 4096, 1, 1, 12, 0, 1, 4, 0,
+                  len(regular), index + 8, 0, 0, inode_start, directory_start, index, 0)
+    image = header + data + inodes + dirs + fragment + pack("<Q", page)
+    path = os.path.join(tmp, "small.squashfs")
+    with open(path, "wb") as f:
+        f.write(image)
+    r = subprocess.run([BIN, "extract", path, "/file"], capture_output=True, timeout=30)
+    check("SquashFS block forms and fragment", r.returncode == 0 and r.stdout == expected, r.stderr.decode())
+    r = sh([BIN, "fuzz-archive", path, "file"], timeout=60)
+    check("bounded reads on damaged SquashFS metadata", r.returncode == 0, r.stderr)
+    for at in (0, 20, 96 + len(packed) - 1, inode_start + 2, page + 2, index + 7):
+        damaged = bytearray(image)
+        damaged[at] ^= 0x80
+        with open(path, "wb") as f:
+            f.write(damaged)
+        r = subprocess.run([BIN, "extract", path, "/file"], capture_output=True, timeout=30)
+        check("SquashFS refuses damage at %d" % at, r.returncode == 1, r.stderr.decode())
 
 
 # ---- fuzzing ----
@@ -1060,6 +1108,7 @@ def main():
             compressed = next(p for p in made if p.endswith("v3-64k-c.qcow2"))
             gate_refusals(tmp, plain, compressed)
             gate_iso(tmp)
+            gate_squashfs(tmp)
             gate_contents(tmp)
             gate_inflate(args, tmp)
             fuzzed = [p for p in made if os.path.basename(p) in

@@ -417,6 +417,50 @@ impl Inflater {
         Ok(())
     }
 
+    /// Decode one complete zlib stream, including its Adler-32. SquashFS
+    /// metadata blocks give an upper bound on the output. Unlike qcow2,
+    /// they must have an end marker and no trailing compressed bytes.
+    pub(crate) fn zlib(&mut self, encoded: &[u8], dst: &mut [u8]) -> Option<usize> {
+        struct Bytes<'a>(&'a [u8]);
+        impl Input for Bytes<'_> {
+            type Error = ();
+            fn byte(&mut self) -> Result<Option<u8>, ()> {
+                let Some((&b, rest)) = self.0.split_first() else { return Ok(None) };
+                self.0 = rest;
+                Ok(Some(b))
+            }
+        }
+        if encoded.len() < 6 || encoded[0] & 15 != 8 || encoded[0] >> 4 > 7
+            || encoded[1] & 32 != 0 || u16::from_be_bytes([encoded[0], encoded[1]]) % 31 != 0 {
+            return None;
+        }
+        let (stream, check) = encoded.split_at(encoded.len() - 4);
+        let mut input = Bytes(&stream[2..]);
+        let mut bits = Bits::new(&mut input);
+        self.at = 0;
+        self.out.clear();
+        self.produced = 0;
+        // A byte beyond the limit distinguishes overflow from a clean
+        // end-of-block exactly at the end of the output buffer.
+        self.limit = dst.len() as u64 + 1;
+        let mut used = 0;
+        let mut emit = |part: &[u8]| {
+            let end = used + part.len();
+            dst.get_mut(used..end).ok_or(())?.copy_from_slice(part);
+            used = end;
+            Ok(())
+        };
+        self.blocks(&mut bits, &mut emit).ok()?;
+        if bits.count >= 8 || !bits.input.0.is_empty() { return None; }
+        emit(&self.out).ok()?;
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in &dst[..used] {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (check == (b << 16 | a).to_be_bytes()).then_some(used)
+    }
+
     /// Block after block, to the end of the last, or as far as zlib reads
     /// once the output is whole.
     fn blocks<I: Input>(&mut self, bits: &mut Bits<I>,

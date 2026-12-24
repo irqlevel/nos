@@ -26,6 +26,7 @@
 
 extern crate alloc;
 
+pub mod archive;
 pub mod contents;
 pub mod detect;
 pub mod inflate;

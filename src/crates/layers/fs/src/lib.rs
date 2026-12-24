@@ -18,6 +18,7 @@
 extern crate alloc;
 
 pub mod committer;
+mod archive;
 pub mod ext2;
 pub mod ext4;
 pub mod extfs;
