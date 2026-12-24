@@ -1073,18 +1073,7 @@ pub mod ipv6 {
         }
         sum += msg.len() as u64;
         sum += u64::from(protocol);
-        let mut at = 0;
-        while at + 1 < msg.len() {
-            sum += u64::from(u16::from_be_bytes([msg[at], msg[at + 1]]));
-            at += 2;
-        }
-        if at < msg.len() {
-            sum += u64::from(msg[at]) << 8;
-        }
-        while sum >> 16 != 0 {
-            sum = (sum & 0xFFFF) + (sum >> 16);
-        }
-        !(sum as u16)
+        super::finish_checksum(sum, msg)
     }
 
     /// The 40-byte header, for a payload of `len` bytes.
@@ -1152,45 +1141,38 @@ pub mod icmpv6 {
 /// segment whose own checksum is right.
 #[inline]
 pub fn transport_checksum(protocol: u8, src_ip: u32, dst_ip: u32, segment: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-
-    /* The pseudo-header, as 16-bit words */
-    sum += (src_ip >> 16) & 0xFFFF;
-    sum += src_ip & 0xFFFF;
-    sum += (dst_ip >> 16) & 0xFFFF;
-    sum += dst_ip & 0xFFFF;
-    sum += protocol as u32;
-    sum += segment.len() as u32;
-
-    let mut at = 0;
-    while at + 1 < segment.len() {
-        sum += ((segment[at] as u32) << 8) | segment[at + 1] as u32;
-        at += 2;
-    }
-    if at < segment.len() {
-        sum += (segment[at] as u32) << 8;
-    }
-
-    while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-
-    !(sum as u16)
+    // Both halves of each address are folded into the sum below.
+    let seed = u64::from(src_ip) + u64::from(dst_ip) + u64::from(protocol) + segment.len() as u64;
+    finish_checksum(seed, segment)
 }
 
 /// The internet checksum (RFC 1071): the one's complement of the one's
 /// complement sum of the 16-bit words, with an odd last byte padded.
 #[inline]
 pub fn checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
+    finish_checksum(0, data)
+}
 
-    let mut at = 0;
-    while at + 1 < data.len() {
-        sum += ((data[at] as u32) << 8) | data[at + 1] as u32;
-        at += 2;
+/// RFC 1071, section 2. Add four words at once. A carry past bit 63
+/// contributes one at bit zero, just as a carry past bit 15 would.
+/// The byte order can be restored once after adding all complete words.
+/// Array loads also work on unaligned slices (e.g. behind Ethernet).
+#[inline]
+fn finish_checksum(mut sum: u64, data: &[u8]) -> u16 {
+    let (words, tail) = data.as_chunks::<8>();
+    let mut wide = 0u64;
+    for &word in words {
+        let (part, carry) = wide.overflowing_add(u64::from_ne_bytes(word));
+        wide = part + u64::from(carry); // a carry leaves at most MAX - 1
     }
-    if at < data.len() {
-        sum += (data[at] as u32) << 8;
+    let network = wide.to_be();
+    sum += (network >> 32) + (network & 0xffff_ffff);
+    let (pairs, odd) = tail.as_chunks::<2>();
+    for &pair in pairs {
+        sum += u64::from(u16::from_be_bytes(pair));
+    }
+    if let Some(&byte) = odd.first() {
+        sum += u64::from(byte) << 8;
     }
 
     while sum >> 16 != 0 {

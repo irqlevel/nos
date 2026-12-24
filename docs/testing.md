@@ -2490,6 +2490,11 @@ than it had.
 
 ### `net-fuzz.py` -- everything the network hands the kernel, fuzzed
 
+The `checksum` target compares the shared Internet checksum with a
+byte-wise reference. It checks IPv4 and IPv6 pseudo-headers, unaligned
+inputs, partial words and long carry chains independently of the stack's
+packet constructors.
+
 Everything the network hands the kernel is somebody else's to choose --
 every frame on the wire, every answer a server gives the HTTP client, the
 DHCP client and the resolver, every byte an SSH client sends the server --
