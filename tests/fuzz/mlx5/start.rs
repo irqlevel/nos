@@ -119,7 +119,7 @@ extern "C" fn kernel_task_put(handle: usize) {
 }
 
 #[no_mangle]
-extern "C" fn kernel_task_wait(_: usize) { note("unexpected join"); }
+extern "C" fn kernel_task_wait(_: usize) -> u32 { note("unexpected join"); 0 }
 
 mod sync { pub use std::sync::Mutex as TryLock; }
 mod device { pub const ETH_NAME_MAX: usize = 8; }

@@ -95,6 +95,25 @@ Boot commands are appended once to `/etc/rc`. Check membership and
 wait for replication after changes. Two voters require both nodes for
 quorum. Use three voters to tolerate losing one.
 
+## Exit codes
+
+An SSH command reports the task's exit code. `run` and `expect` stop
+the script on a nonzero result and propagate it through remote steps.
+A failed expectation is itself an error. For example, a missing command
+on the second host returns 127 on the administrator's machine.
+
+| Code | Meaning |
+|---|---|
+| 0 | Success or a legacy handler that only prints diagnostics |
+| 1 | Operation failed, including an unmet expectation |
+| 2 | Invalid arguments on commands that distinguish usage errors |
+| 125 | Could not start the task or allocate its output buffer |
+| 127 | Unknown command |
+
+Handlers can return other codes. Text-only legacy handlers still need
+an explicit `expect` when their output determines success. Boot continues
+through failures in `/etc/rc` so later services can still start.
+
 ## Writing a script
 
 Save this as `/check.nos` and run `script /check.nos lan` on the first

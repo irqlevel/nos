@@ -315,7 +315,7 @@ pub fn udpsend(args: &str, out: &mut Output) {
 
     let dev = match DEVICES.route(dst) {
         Some(dev) => dev,
-        None => { let _ = writeln!(out, "no route to {}", Ip(dst)); return; }
+        None => { out.set_status(1); let _ = writeln!(out, "no route to {}", Ip(dst)); return; }
     };
 
     let arp = match abi::arp_table() { Some(arp) => arp, None => return };
@@ -348,21 +348,21 @@ pub fn ping(args: &str, out: &mut Output) {
 
     let host = match args.split_whitespace().next() {
         Some(host) if host.len() <= MAX_DOMAIN_LEN => host,
-        _ => { let _ = writeln!(out, "usage: ping <ip|hostname>"); return; }
+        _ => { out.set_status(2); let _ = writeln!(out, "usage: ping <ip|hostname>"); return; }
     };
 
     let dst = match parse_ip(host) {
         Some(dst) => dst,
         None => match resolve(host) {
             Some(dst) => dst,
-            None => { let _ = writeln!(out, "cannot resolve '{}'", host); return; }
+            None => { out.set_status(1); let _ = writeln!(out, "cannot resolve '{}'", host); return; }
         },
     };
 
     /* The connected or additional route to it, else the configured default. */
     let dev = match DEVICES.route(dst) {
         Some(dev) => dev,
-        None => { let _ = writeln!(out, "no route to {}", Ip(dst)); return; }
+        None => { out.set_status(1); let _ = writeln!(out, "no route to {}", Ip(dst)); return; }
     };
     let (icmp, arp) = match (abi::icmp(), abi::arp_table()) {
         (Some(icmp), Some(arp)) => (icmp, arp),
@@ -398,6 +398,7 @@ pub fn ping(args: &str, out: &mut Output) {
         }
     }
 
+    if received == 0 { out.set_status(1); }
     let _ = writeln!(out, "{}/{} received", received, ROUNDS);
 }
 

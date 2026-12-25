@@ -49,7 +49,7 @@ pub struct CmdTerminal {
     pub changes: u32,
 }
 
-/// Where kernel_cmd_dispatch hands what a command prints: the ctx it was
+/// Where kernel_cmd_dispatch_io hands what a command prints: the ctx it was
 /// given, and a piece of the output.
 pub type CmdSink = unsafe extern "C" fn(ctx: *mut c_void, buf: *const u8, len: usize);
 
@@ -64,14 +64,11 @@ pub type CmdSource = unsafe extern "C" fn(ctx: *mut c_void, buf: *mut u8, len: u
 pub type CmdTerminalOf = unsafe extern "C" fn(ctx: *mut c_void, term: *mut CmdTerminal) -> bool;
 
 unsafe extern "C" {
-    /// Runs a shell command line as the console would, handing what it
-    /// prints to the sink, a piece at a time. Sleeps as long as the command
-    /// runs.
-    pub fn kernel_cmd_dispatch(line: *const u8, len: usize, sink: CmdSink, ctx: *mut c_void);
+    /// Start a command task in the kernel, drain output on this caller and join it.
+    pub fn kernel_cmd_dispatch(line: *const u8, len: usize, sink: CmdSink, ctx: *mut c_void) -> u32;
 
-    /// The same, with what is typed while it runs read from the source, and
-    /// the terminal it runs on from `terminal`, when the command asks
-    /// (`kernel_printer_read`, `kernel_printer_terminal`).
+    /// Invoke a handler on the command task and return its exit code.
+    /// The callbacks connect the task's two channels and its terminal.
     pub fn kernel_cmd_dispatch_io(
         line: *const u8,
         len: usize,
@@ -79,5 +76,5 @@ unsafe extern "C" {
         source: CmdSource,
         terminal: CmdTerminalOf,
         ctx: *mut c_void,
-    );
+    ) -> u32;
 }

@@ -272,7 +272,7 @@ void Task::exec(void *task)
 /* Waits that Wait has reported (get_join_report_count) */
 static Atomic join_reports;
 
-void Task::wait(ulong report_ns)
+unsigned int Task::wait(ulong report_ns)
 {
     const ulong start = get_boot_time().get_value();
     ulong report_at = report_ns;
@@ -288,6 +288,7 @@ void Task::wait(ulong report_ns)
         report_join(waited);
         report_at = waited + stdlib::min(waited, JOIN_REPORT_MAX_NS);
     }
+    return exit_code();
 }
 
 long Task::get_join_report_count()

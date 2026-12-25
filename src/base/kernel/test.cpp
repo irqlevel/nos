@@ -3370,8 +3370,11 @@ stdlib::Error test_modules()
         }
 
         out.reset();
-        Cmd::dispatch("modtest 1 2", out);
-        if (stdlib::str_str(out.get(), ROUND_ANSWERS[round]) == nullptr)
+        if (Cmd::dispatch("modtest status", out) != 73 || out.get()[0] != '\0')
+            return make_error(stdlib::Error::UNSUCCESSFUL);
+
+        if (Cmd::dispatch("modtest 1 2", out) != 0 ||
+            stdlib::str_str(out.get(), ROUND_ANSWERS[round]) == nullptr)
         {
             klog(0, "test_modules: the module's command answered: %s", out.get());
             return make_error(stdlib::Error::UNSUCCESSFUL);
@@ -3398,8 +3401,7 @@ stdlib::Error test_modules()
         }
 
         out.reset();
-        Cmd::dispatch("modtest", out);
-        if (stdlib::str_str(out.get(), "not found") == nullptr)
+        if (Cmd::dispatch("modtest", out) != 127 || stdlib::str_str(out.get(), "not found") == nullptr)
         {
             klog(0, "test_modules: the command outlived its module: %s", out.get());
             return make_error(stdlib::Error::UNSUCCESSFUL);
@@ -3498,6 +3500,11 @@ stdlib::Error test_modules()
    provider off the bus -- telling the job to stop and waiting it out. */
 bool test_module_bus()
 {
+    /* The loader check invokes commands too. Both architectures reach
+       this phase after the scheduler and the command channels are usable. */
+    if (!test_modules().ok())
+        return false;
+
     static const ulong OUTPUT_SIZE = 1024;
 
     auto& modules = ModuleTable::get_instance();
@@ -4021,10 +4028,6 @@ stdlib::Error test()
         return err;
 
     err = test_vfs();
-    if (!err.ok())
-        return err;
-
-    err = test_modules();
     if (!err.ok())
         return err;
 

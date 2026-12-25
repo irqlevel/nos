@@ -39,6 +39,7 @@
 /* The network layer is Rust (src/crates/layers/net); its commands register
    themselves. These two are boot's, run by the shell's own task. */
 extern "C" {
+unsigned int rust_cmd_dispatch(const unsigned char* line, unsigned long len, void* printer);
 void rust_net_dhcp_auto(void* printer);
 void rust_net_dhcp_stop();
 }
@@ -162,6 +163,7 @@ static void dmesg_save(const char* args, stdlib::Printer& con)
     const char* tok = stdlib::next_token(args, end);
     if (tok == nullptr || static_cast<ulong>(end - tok) >= MAX_PATH)
     {
+        Cmd::set_status(2);
         con.printf("usage: dmesg save <path> [lines] [filter]\n");
         return;
     }
@@ -208,6 +210,7 @@ static void dmesg_save(const char* args, stdlib::Printer& con)
     mm::free(buf);
     if (result != 0)
     {
+        Cmd::set_status(1);
         con.printf("dmesg: cannot save to %s\n", path);
         return;
     }
@@ -268,6 +271,7 @@ static void cmd_loglevel(const char* args, stdlib::Printer& con)
     ulong level;
     if (!stdlib::parse_ulong(buf, level) || level > (ulong)MAX_LOG_LEVEL)
     {
+        Cmd::set_status(2);
         con.printf("usage: loglevel [0-%lu]\n", (ulong)MAX_LOG_LEVEL);
         return;
     }
@@ -292,6 +296,7 @@ static void cmd_mark(const char* args, stdlib::Printer& con)
         args++;
     if (*args == '\0')
     {
+        Cmd::set_status(2);
         con.printf("usage: mark <text>\n");
         return;
     }
@@ -434,6 +439,7 @@ static void cmd_cpufreq(const char* args, stdlib::Printer& con)
         ulong value;
         if (!stdlib::parse_ulong(buf, value) || value == 0 || value > MAX_MS)
         {
+            Cmd::set_status(2);
             con.printf("usage: cpufreq [ms, 1-%lu]\n", MAX_MS);
             return;
         }
@@ -530,6 +536,7 @@ static void cmd_top(const char* args, stdlib::Printer& con)
         ulong ms;
         if (!stdlib::parse_ulong(buf, ms) || ms == 0 || ms > MAX_INTERVAL_MS)
         {
+            Cmd::set_status(2);
             con.printf("usage: top [interval-ms, 1-%lu]\n", MAX_INTERVAL_MS);
             return;
         }
@@ -917,6 +924,7 @@ static void cmd_sched_probe(const char* args, stdlib::Printer& con)
 
         if (!ok)
         {
+            Cmd::set_status(2);
             con.printf("usage: sched probe [spinners=0-%lu] [ms=1-%lu] [cpu=N]\n",
                 SCHED_PROBE_MAX_SPINNERS, SCHED_PROBE_MAX_MS);
             return;
@@ -1062,6 +1070,7 @@ static void cmd_sched_queue(const char* args, stdlib::Printer& con)
         stdlib::token_copy(tok, end, buf, sizeof(buf));
         if (!stdlib::parse_ulong(buf, cpu) || cpu >= MAX_CPUS || !mask.contains(cpu))
         {
+            Cmd::set_status(2);
             con.printf("usage: sched queue [cpu]\n");
             return;
         }
@@ -1121,6 +1130,7 @@ static void cmd_sched_set(const char* args, stdlib::Printer& con, bool nice)
     if (!ok || (nice && (value < SchedEntity::NICE_MIN || value > SchedEntity::NICE_MAX)) ||
         (!nice && (value < slice_min_us || value > slice_max_us)))
     {
+        Cmd::set_status(2);
         con.printf("usage: sched nice <pid> <%ld..%ld> | sched slice <pid> <%ld..%ld us>\n",
             SchedEntity::NICE_MIN, SchedEntity::NICE_MAX, slice_min_us, slice_max_us);
         return;
@@ -1129,6 +1139,7 @@ static void cmd_sched_set(const char* args, stdlib::Printer& con, bool nice)
     ObjectPtr<Task> task(TaskTable::get_instance().lookup(pid));
     if (!task)
     {
+        Cmd::set_status(1);
         con.printf("task %lu not found\n", pid);
         return;
     }
@@ -1286,6 +1297,7 @@ static void cmd_sched_affinity(const char* args, stdlib::Printer& con)
     }
     if (!ok)
     {
+        Cmd::set_status(2);
         con.printf("usage: sched affinity <pid> [<cpus>] -- cpus as a list, 8,9,24-25, or a hex mask, "
             "0x3000300, each below %lu\n", (ulong)MAX_CPUS);
         return;
@@ -1294,6 +1306,7 @@ static void cmd_sched_affinity(const char* args, stdlib::Printer& con)
     ObjectPtr<Task> task(TaskTable::get_instance().lookup(pid));
     if (!task)
     {
+        Cmd::set_status(1);
         con.printf("task %lu not found\n", pid);
         return;
     }
@@ -1399,6 +1412,7 @@ static void cmd_sched(const char* args, stdlib::Printer& con)
         ulong ms;
         if (!stdlib::parse_ulong(buf, ms) || ms == 0 || ms > MAX_INTERVAL_MS)
         {
+            Cmd::set_status(2);
             con.printf("usage: sched [interval-ms, 1-%lu] | sched probe [spinners=N] [ms=M] [cpu=N] | "
                 "sched queue [cpu] | sched nice <pid> <n> | sched slice <pid> <us> | sched affinity <pid> [<cpus>]\n",
                 MAX_INTERVAL_MS);
@@ -1699,6 +1713,7 @@ static void cmd_memsites(const char* args, stdlib::Printer& con)
     }
     if (word[0] != '\0' && (!stdlib::parse_ulong(word, top) || top == 0 || top > MAX_TOP))
     {
+        Cmd::set_status(2);
         con.printf("usage: memsites [on|off|dump|tags|N, 1-%lu]\n", MAX_TOP);
         return;
     }
@@ -1881,6 +1896,7 @@ static char* grubenv_read_file(const char* path, ulong& size, stdlib::Printer& c
     RustFile* file = file_open(path, FILE_READ);
     if (file == nullptr)
     {
+        Cmd::set_status(1);
         con.printf("open failed\n");
         return nullptr;
     }
@@ -1896,6 +1912,7 @@ static char* grubenv_read_file(const char* path, ulong& size, stdlib::Printer& c
     char* block = (char*)mm::alloc(size, 0);
     if (block == nullptr)
     {
+        Cmd::set_status(1);
         con.printf("alloc failed\n");
         kernel_vfs_close(file);
         return nullptr;
@@ -1913,6 +1930,7 @@ static char* grubenv_read_file(const char* path, ulong& size, stdlib::Printer& c
 
     if (total != size)
     {
+        Cmd::set_status(1);
         con.printf("read failed\n");
         mm::free(block);
         return nullptr;
@@ -1931,6 +1949,7 @@ static void cmd_grubenv(const char* args, stdlib::Printer& con)
     const char* path_start = stdlib::next_token(args, end);
     if (path_start == nullptr)
     {
+        Cmd::set_status(2);
         con.printf("usage: grubenv <path> [name=value ...]  (name= removes it)\n");
         return;
     }
@@ -1998,6 +2017,7 @@ static void cmd_grubenv(const char* args, stdlib::Printer& con)
         }
         else
         {
+            Cmd::set_status(1);
             con.printf("cannot set %s: not a name GRUB takes, or no room in %lu bytes\n",
                 name, size);
             mm::free(block);
@@ -2023,6 +2043,7 @@ static void cmd_grubenv(const char* args, stdlib::Printer& con)
 
     if (!ok)
     {
+        Cmd::set_status(1);
         con.printf("%s: write failed\n", path);
         return;
     }
@@ -2055,6 +2076,7 @@ static void cmd_bt(const char* args, stdlib::Printer& con)
     const char* pid_start = stdlib::next_token(args, end);
     if (!pid_start)
     {
+        Cmd::set_status(2);
         con.printf("usage: bt <pid>\n");
         return;
     }
@@ -2065,6 +2087,7 @@ static void cmd_bt(const char* args, stdlib::Printer& con)
     ulong pid = 0;
     if (!stdlib::parse_ulong(pid_buf, pid))
     {
+        Cmd::set_status(2);
         con.printf("invalid pid\n");
         return;
     }
@@ -2072,6 +2095,7 @@ static void cmd_bt(const char* args, stdlib::Printer& con)
     ObjectPtr<Task> task(TaskTable::get_instance().lookup(pid));
     if (!task)
     {
+        Cmd::set_status(1);
         con.printf("task %lu not found\n", pid);
         return;
     }
@@ -2174,6 +2198,7 @@ static void cmd_panic(const char* args, stdlib::Printer& con)
     }
     else
     {
+        Cmd::set_status(2);
         con.printf("usage: panic [pf|div0|ud|df|offstack|overflow|splitlock]\n");
         con.printf("  (no arg) - direct panic\n");
         con.printf("  pf       - page fault (null deref)\n");
@@ -2192,22 +2217,26 @@ static void cmd_insmod(const char* args, stdlib::Printer& con)
 {
     if (args[0] == '\0')
     {
+        Cmd::set_status(2);
         con.printf("usage: insmod <path> [parameters]\n");
         return;
     }
 
-    ModuleTable::get_instance().start_load(args, con);
+    if (ModuleTable::get_instance().start_load(args, con) != ModuleTable::JobOutcome::Done)
+        Cmd::set_status(1);
 }
 
 static void cmd_rmmod(const char* args, stdlib::Printer& con)
 {
     if (args[0] == '\0')
     {
+        Cmd::set_status(2);
         con.printf("usage: rmmod <name>\n");
         return;
     }
 
-    ModuleTable::get_instance().start_unload(args, con);
+    if (ModuleTable::get_instance().start_unload(args, con) != ModuleTable::JobOutcome::Done)
+        Cmd::set_status(1);
 }
 
 static void cmd_lsmod(const char* args, stdlib::Printer& con)
@@ -2580,23 +2609,36 @@ static void cmd_rc(const char* args, stdlib::Printer& con)
     {
         ulong len = stdlib::str_len(rest);
         if (len == 0)
+        {
+            Cmd::set_status(2);
             con.printf("usage: rc add <command line>\n");
+        }
         else if (len > SCRIPT_LINE_MAX)
+        {
+            Cmd::set_status(2);
             con.printf("rc: at most %lu characters a line\n", SCRIPT_LINE_MAX);
+        }
         else if (rc_rewrite(0, rest, con))
         {
             con.printf("rc: added to %s: ", RC_PATH);
             con.print_string(rest);
             con.print_string("\n");
         }
+        else
+            Cmd::set_status(1);
     }
     else if (stdlib::str_cmp(verb, "del") == 0)
     {
         ulong number = 0;
         if (!stdlib::parse_ulong(rest, number) || number == 0)
+        {
+            Cmd::set_status(2);
             con.printf("usage: rc del <n> -- n as rc numbers the lines\n");
+        }
         else if (rc_rewrite(number, nullptr, con))
             rc_show(con);
+        else
+            Cmd::set_status(1);
     }
     else if (stdlib::str_cmp(verb, "clear") == 0)
     {
@@ -2613,15 +2655,18 @@ static void cmd_rc(const char* args, stdlib::Printer& con)
         }
         else
         {
+            Cmd::set_status(1);
             con.printf("rc: cannot remove %s\n", RC_PATH);
         }
     }
     else if (stdlib::str_cmp(verb, "run") == 0)
     {
-        Cmd::get_instance().run_script(RC_PATH, con);
+        if (!Cmd::get_instance().run_script(RC_PATH, con))
+            Cmd::set_status(1);
     }
     else
     {
+        Cmd::set_status(2);
         con.printf("usage: rc [add <command line> | del <n> | clear | run]\n");
     }
 }
@@ -2706,8 +2751,14 @@ Cmd::~Cmd()
     }
 }
 
-void Cmd::dispatch(const char *cmd, stdlib::Printer& out)
+unsigned int Cmd::dispatch(const char *cmd, stdlib::Printer& out)
 {
+    return rust_cmd_dispatch(reinterpret_cast<const unsigned char*>(cmd), stdlib::str_len(cmd), &out);
+}
+
+unsigned int Cmd::execute(const char *cmd, stdlib::Printer& out)
+{
+    set_status(0);
     bool found = false;
     for (ulong i = 0; COMMANDS[i].name != nullptr; i++)
     {
@@ -2730,7 +2781,11 @@ void Cmd::dispatch(const char *cmd, stdlib::Printer& out)
         found = get_instance().dispatch_dynamic(cmd, out);
 
     if (!found)
+    {
         out.printf("command '%s' not found\n", cmd);
+        set_status(127);
+    }
+    return Task::get_current_task()->exit_code();
 }
 
 bool Cmd::dispatch_dynamic(const char* cmd, stdlib::Printer& out)
@@ -3096,13 +3151,16 @@ bool Cmd::run_script(const char* path, stdlib::Printer& out, ScriptStep step, vo
                 continue;
             if (len > SCRIPT_LINE_MAX)
             {
+                ok = false;
                 out.printf("rc: line %lu is longer than %lu characters, skipped\n", number, SCRIPT_LINE_MAX);
                 continue;
             }
             stdlib::mem_cpy(cmd, line, len);
             cmd[len] = '\0';
             out.printf("> %s\n", cmd);
-            dispatch(cmd, out);
+            /* Boot must still reach sshd if an earlier service fails. */
+            if (dispatch(cmd, out) != 0)
+                ok = false;
             if (step != nullptr)
                 step(step_ctx);
         }

@@ -22,6 +22,7 @@ pub(super) fn validate(cmd: &str, index: usize) -> Outcome<()> {
             };
             let (command, _) = split(line);
             if command.is_empty()
+                || (command == "sshd" && split(line).1.trim() == "stop")
                 || matches!(command, "script" | "setup" | "ssh" | "rc" | "rmmod" | "reboot" | "shutdown")
             {
                 return Err("missing or recursive command".into());
@@ -36,7 +37,7 @@ pub(super) fn validate(cmd: &str, index: usize) -> Outcome<()> {
         ("network", [net, ip]) if name(net) && script::subnet(ip) => (),
         ("disk", [id, "confirm"]) if device(id) => (),
         ("panel" | "panel-files", []) => (),
-        _ => return Err(format!("invalid step '{}'", op)),
+        _ => return Err(format!("invalid step '{}'", op).into()),
     }
     Ok(())
 }
@@ -44,7 +45,7 @@ pub(super) fn validate(cmd: &str, index: usize) -> Outcome<()> {
 pub(super) fn shell(line: &str) -> Outcome<String> {
     let mut bytes = Vec::new();
     let mut overflow = false;
-    kcore::cmd::dispatch(line, &mut |data| {
+    let code = kcore::cmd::dispatch(line, &mut |data| {
         if bytes.len() + data.len() > 65536 {
             overflow = true;
         } else {
@@ -55,8 +56,8 @@ pub(super) fn shell(line: &str) -> Outcome<String> {
         return Err("command output too long".into());
     }
     let out = String::from_utf8_lossy(&bytes).into_owned();
-    if out.starts_with("command '") && out.contains("not found") {
-        return Err(out);
+    if code != 0 {
+        return Err(Failure { code, message: format!("exit {}: {}", code, out.trim()) });
     }
     Ok(out)
 }
@@ -65,7 +66,7 @@ pub(super) fn expect(out: String, text: &str) -> Outcome<String> {
     if out.contains(text) {
         Ok(out)
     } else {
-        Err(format!("expected '{}', got {}", text, out.trim()))
+        Err(format!("expected '{}', got {}", text, out.trim()).into())
     }
 }
 
@@ -87,7 +88,7 @@ fn module(m: &str) -> Outcome<String> {
             }
         });
         if !matches!(result, system::ModuleOutcome::Done) {
-            return Err(format!("cannot load {}: {}", path, String::from_utf8_lossy(&reply)));
+            return Err(format!("cannot load {}: {}", path, String::from_utf8_lossy(&reply)).into());
         }
     }
     persist(&format!("insmod {}", path))?;
@@ -128,7 +129,7 @@ fn panel() -> Outcome<String> {
     persist("api start")?;
     let out = shell("api panel create")?;
     if !out.contains("api: the panel's VM is being made: job ") && !out.contains("api: the panel's VM is there") {
-        return Err(out);
+        return Err(out.into());
     }
     persist("api panel create")?;
     Ok(out)
@@ -147,7 +148,7 @@ pub(super) fn local(cmd: &str) -> Outcome<String> {
         "check" => {
             let nic = Nic::find(a).ok_or("no such interface")?;
             if nic.ip() == 0 || Ipv4Addr::from(nic.ip()).to_string() != b {
-                return Err(format!("{} does not have {}", a, b));
+                return Err(format!("{} does not have {}", a, b).into());
             }
             Ok("address verified\n".into())
         }
@@ -188,7 +189,7 @@ pub(super) fn local(cmd: &str) -> Outcome<String> {
         "panel-files" => {
             for path in ["/etc/api/panel.pass", "/lib/panel/bundle"] {
                 if fs::size(path).unwrap_or(0) == 0 {
-                    return Err(format!("missing {}, see docs/deploy.md", path));
+                    return Err(format!("missing {}, see docs/deploy.md", path).into());
                 }
             }
             Ok("panel files ready\n".into())

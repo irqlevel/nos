@@ -323,7 +323,8 @@ fn judge(c: &Conn, lossless: bool) {
             }
             match &p.run {
                 Run::Exec(cmd, Some(want)) => {
-                    invariant!(cl.output == *want && cl.exit_status == Some(0),
+                    let status = if cmd == "frob" { 127 } else { 0 };
+                    invariant!(cl.output == *want && cl.exit_status == Some(status),
                                "'{}' came back {} bytes {:?}..., status {:?}, it printing {} {:?}...", cmd,
                                cl.output.len(), String::from_utf8_lossy(&cl.output[..cl.output.len().min(40)]),
                                cl.exit_status, want.len(), String::from_utf8_lossy(&want[..want.len().min(40)]));

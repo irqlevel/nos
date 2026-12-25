@@ -141,8 +141,10 @@ separate agent channel. There is no shared socket.
 
 ## The shell behind it
 
-A command line goes to `Cmd::dispatch`, as the console's and the UDP shell's
-do. What it prints waits in a 64 KiB buffer and goes out on the channel where
+SSH, console, boot and UDP shell commands share the
+[command task runner](rust.md#command-tasks). SSH returns the command's
+exit code in `exit-status`. A script reports its first failing step.
+What a handler prints waits in a 64 KiB buffer and goes out on the channel where
 that may be done: a command that prints a line now and then is seen as it
 prints, one that prints everything at once goes out when it returns, in
 pieces of 64 KiB when there is more -- a `dmesg` comes out whole rather than
@@ -339,10 +341,10 @@ said done. As a session ends its line in `/logs/net.log` says what it did:
   the ssh crate's `Primitives` -- the crypto crate's, CRYPTOGAMS' assembly in
   the kernel's SIMD sections, its integer code where none can be had --
   a listener task, a task for each connection, and one for each command a
-  connection runs, with 16 KiB of its output and 4 KiB of typing between the
-  two (`run_beside`); with no memory for those, the command runs on the
-  session's task as it used to, and nothing reads the connection until it
-  returns.
+  connection runs. `kcore::task::stdio` supplies 16 KiB for output and
+  4 KiB for input. A failure to start returns 125. The session services
+  forwarded requests on the original connection and drains the command's
+  last output before joining its task.
 - What the kernel exports for it: `kernel_tcp_listen`, `kernel_tcp_accept`
   (with a timeout, returning once the listener is closed), `kernel_tcp_close`,
   `kernel_tcp_abort`, `kernel_tcp_send_timeout`, `kernel_tcp_peer`,

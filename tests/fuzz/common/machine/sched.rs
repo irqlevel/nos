@@ -93,6 +93,7 @@ pub struct Task {
     pub woke: Woke,
     thread: Option<std::thread::Thread>,
     pub stopping: bool,
+    exit_code: u32,
     pub cpu: u32,
     /// The spawn's handle, until `kernel_task_put`.
     pub refs: u32,
@@ -304,13 +305,13 @@ pub fn boot() {
         until: u64::MAX,
         woke: Woke::Kicked,
         thread: None,
-        stopping: false,
+        stopping: false, exit_code: 0,
         cpu: 0,
         refs: 1,
         holds: Vec::new(),
     };
     let placeholder = Task { name: "none".into(), kind: Kind::World, st: St::Done, until: u64::MAX, woke: Woke::Kicked,
-                             thread: None, stopping: false, cpu: 0, refs: 0, holds: Vec::new() };
+                             thread: None, stopping: false, exit_code: 0, cpu: 0, refs: 0, holds: Vec::new() };
     *lock() = Some(Sched {
         tasks: vec![placeholder, world],
         current: WORLD,
@@ -587,7 +588,7 @@ pub fn spawn(name: &str, kind: Kind, cpu: u32, entry: Box<dyn FnOnce() + Send>) 
             until: u64::MAX,
             woke: Woke::Kicked,
             thread: None,
-            stopping: false,
+            stopping: false, exit_code: 0,
             cpu,
             refs: 1,
             holds: Vec::new(),
@@ -681,6 +682,17 @@ pub fn join(task: usize) {
     }
     check_may_wait("waits for a task");
     block(Wait::Join(task), u64::MAX);
+}
+
+pub fn set_exit_code(code: u32) {
+    let task = me();
+    let mut g = lock();
+    sched!(g).tasks[task].exit_code = code;
+}
+
+pub fn exit_code(task: usize) -> u32 {
+    let mut g = lock();
+    sched!(g).tasks[task].exit_code
 }
 
 pub fn set_stopping(task: usize) {

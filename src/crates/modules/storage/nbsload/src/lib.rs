@@ -82,6 +82,7 @@ impl kmod::Module for NbsLoad {
 fn init() -> kcore::error::Result<Box<dyn kmod::Module>> {
     let cmd = Command::register("nbsload", HELP, |args, out| {
         if let Err(problem) = run(args, out) {
+            out.set_status(1);
             let _ = writeln!(out, "nbsload: {}", problem);
         }
     })?;

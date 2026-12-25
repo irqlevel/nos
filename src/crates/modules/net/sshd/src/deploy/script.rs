@@ -28,7 +28,7 @@ fn expand(line: &str, vars: &[(&str, &str)], node: Option<&Node>) -> Outcome<Str
                 out.push_str(vars.iter().find(|(k, _)| *k == key).ok_or_else(|| format!("unknown variable {}", key))?.1)
             }
         }
-        if out.len() > 1024 {
+        if out.len() > 1023 {
             return Err("line too long".into());
         }
         rest = tail;
@@ -54,8 +54,8 @@ fn plan(source: &str, args: &[&str]) -> Outcome<Plan> {
         if text.is_empty() || text.starts_with('#') {
             continue;
         }
-        if text.len() > 1024 || !text.bytes().all(|c| (32..127).contains(&c)) {
-            return Err(format!("line {}: expected printable ASCII, at most 1024 bytes", line));
+        if text.len() > 1023 || !text.bytes().all(|c| (32..127).contains(&c)) {
+            return Err(format!("line {}: expected printable ASCII, at most 1023 bytes", line).into());
         }
         let (op, rest) = split(text);
         if op == "args" && vars.is_empty() && steps.is_empty() {
@@ -76,7 +76,7 @@ fn plan(source: &str, args: &[&str]) -> Outcome<Plan> {
                     || matches!(key, "host" | "nic" | "ip" | "disk")
                     || vars.iter().any(|(k, _)| *k == key)
                 {
-                    return Err(format!("line {}: invalid argument {}", line, field));
+                    return Err(format!("line {}: invalid argument {}", line, field).into());
                 }
                 vars.push((key, val));
             }
@@ -91,7 +91,7 @@ fn plan(source: &str, args: &[&str]) -> Outcome<Plan> {
         }
         let (selector, command) = if op == "on" { split(rest) } else { ("local", text) };
         if op == "on" && hosts.is_empty() {
-            return Err(format!("line {}: use hosts first", line));
+            return Err(format!("line {}: use hosts first", line).into());
         }
         let mut matched = false;
         for index in 0..hosts.len().max(1) {
@@ -106,16 +106,16 @@ fn plan(source: &str, args: &[&str]) -> Outcome<Plan> {
                 continue;
             }
             matched = true;
-            let command = expand(command, &vars, node).map_err(|e| format!("line {}: {}", line, e))?;
-            steps::validate(&command, index).map_err(|e| format!("line {}: {}", line, e))?;
+            let command = expand(command, &vars, node).map_err(|e| e.at(format!("line {}", line)))?;
+            steps::validate(&command, index).map_err(|e| e.at(format!("line {}", line)))?;
             size += command.len();
-            if command.len() > 1024 || steps.len() >= 256 || size > 65536 {
+            if command.len() > 1023 || steps.len() >= 256 || size > 65536 {
                 return Err("script too large".into());
             }
             steps.push(Step { line, node: index, command });
         }
         if !matched && selector != "peers" {
-            return Err(format!("line {}: unknown host {}", line, selector));
+            return Err(format!("line {}: unknown host {}", line, selector).into());
         }
     }
     if steps.is_empty() {
@@ -150,8 +150,7 @@ impl Runner<'_> {
             return Err("another script is running".into());
         }
         let _guard = Guard;
-        let plan = plan(&read(&path)?, &args.split_whitespace().collect::<Vec<_>>())
-            .map_err(|e| format!("{}: {}", path, e))?;
+        let plan = plan(&read(&path)?, &args.split_whitespace().collect::<Vec<_>>()).map_err(|e| e.at(path.clone()))?;
         let hosts = &plan.hosts;
         if !dry {
             // Check every SSH login, host pin and underlay address before
@@ -160,22 +159,22 @@ impl Runner<'_> {
                 let cmd = format!("check {} {}", n.nic, n.ip);
                 self.step(hosts, i, &cmd)
                     .and_then(|s| steps::expect(s, "address verified"))
-                    .map_err(|e| format!("{}: {}", n.name, e))?;
+                    .map_err(|e| e.at(n.name.clone()))?;
             }
         }
         for step in plan.steps {
             let label = hosts.get(step.node).map_or("local", |n| n.name.as_str());
-            self.io.write(format!("{}:{} [{}] {}\n", path, step.line, label, step.command).as_bytes());
+            self.write(format!("{}:{} [{}] {}\n", path, step.line, label, step.command).as_bytes());
             if dry {
                 continue;
             }
-            if !self.io.idle(1) {
+            if self.closed() {
                 return Err("session closed".into());
             }
             let out = self
                 .step(hosts, step.node, &step.command)
-                .map_err(|e| format!("{}:{} [{}] {}", path, step.line, label, e))?;
-            self.io.write(out.as_bytes());
+                .map_err(|e| e.at(format!("{}:{} [{}]", path, step.line, label)))?;
+            self.write(out.as_bytes());
         }
         Ok(if dry { "preview only\n" } else { "done\n" }.into())
     }

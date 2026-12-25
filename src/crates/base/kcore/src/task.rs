@@ -1,3 +1,5 @@
+pub mod stdio;
+
 use alloc::boxed::Box;
 use crate::time::Duration;
 use ffi::task;
@@ -63,10 +65,17 @@ impl TaskHandle {
         unsafe { task::kernel_task_put(handle) };
     }
 
-    pub fn wait(&self) {
-        unsafe {
-            task::kernel_task_wait(self.handle);
-        }
+    /// Wait for completion. Repeated waits observe the same exit code.
+    pub fn wait(&self) -> u32 {
+        // SAFETY: this handle keeps the task alive through the wait.
+        unsafe { task::kernel_task_wait(self.handle) }
+    }
+
+    /// Wait once and release this handle.
+    pub fn join(self) -> u32 {
+        let code = self.wait();
+        self.detach();
+        code
     }
 
     pub fn request_stop(&self) {
@@ -79,6 +88,11 @@ impl TaskHandle {
     pub fn id(&self) -> usize {
         self.handle
     }
+}
+
+/// Record the result to publish when this task returns. Defaults to zero.
+pub fn set_exit_code(code: u32) {
+    task::kernel_task_set_exit_code(code);
 }
 
 /// Whether the calling task has been asked to stop -- what a loop that runs

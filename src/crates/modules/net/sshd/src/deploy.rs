@@ -7,23 +7,63 @@ use kcore::fs;
 mod script;
 mod steps;
 
-type Outcome<T> = Result<T, String>;
+type Outcome<T> = Result<T, Failure>;
+
+struct Failure {
+    code: u32,
+    message: String,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self { code: 1, message }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        String::from(message).into()
+    }
+}
+
+impl Failure {
+    fn at(self, context: String) -> Self {
+        Self { code: self.code, message: format!("{}: {}", context, self.message) }
+    }
+}
 const HOSTS: &str = "/etc/setup/hosts";
-const SSH: &str = "ssh <node> <command> | ssh [nic=eth0] root@<ip>[:port] SHA256:<pin> <command> (login with ssh -A)";
+const SSH: &str = "ssh <node> <command> | ssh [nic=eth0] root@<ip>[:port] SHA256:<pin> <command> (ssh -A)";
 const SCRIPT: &str = "script [--dry-run] <path> [args...]";
 const SETUP: &str = "setup [--dry-run] cluster <name> | vnet <name> <subnet> | nbs <name> | disks confirm | panel";
 const COMMANDS: &[(&str, &str)] = &[("ssh", SSH), ("script", SCRIPT), ("setup", SETUP)];
 
-struct Console<'a>(&'a mut Output);
-impl ssh::Io for Console<'_> {
-    fn write(&mut self, data: &[u8]) {
-        self.0.write_bytes(data);
-    }
-    fn read(&mut self, _: &mut [u8], _: u64) -> Option<usize> {
-        None
-    }
-    fn idle(&mut self, _: u64) -> bool {
-        true
+// The session owns the agent and both encrypted transports. A command
+// worker may ask its own session to run a pinned command, never to sign
+// arbitrary data. No locks are held over network operations.
+pub(super) struct Request {
+    nic: String,
+    addr: SocketAddrV4,
+    key: String,
+    command: String,
+}
+
+pub(super) type Reply = Result<(u32, String), String>;
+
+impl Request {
+    pub(super) fn execute(self, shared: &Shared, io: &mut dyn ssh::Io) -> Reply {
+        if !io.forwarded() {
+            return Err("connect with ssh -A first".into());
+        }
+        let nic = Nic::find(&self.nic).ok_or("no such SSH interface")?;
+        let addr = self.addr;
+        let stream = TcpStream::connect(&nic, u32::from(*addr.ip()), addr.port())
+            .ok_or_else(|| format!("cannot connect to {}", addr))?;
+        let mut link = KernelLink { stream, shared };
+        let (status, data) =
+            io.exec(&mut link, &self.key, "root", &self.command).map_err(|e| format!("{}: {}", addr, e))?;
+        let output =
+            String::from_utf8_lossy(&data).chars().filter(|&c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+        Ok((status, output))
     }
 }
 
@@ -32,38 +72,53 @@ pub(super) fn register() -> kcore::error::Result<Vec<Command>> {
         .iter()
         .map(|&(name, help)| {
             Command::register(name, help, move |args, out| {
-                run(None, name, args, &mut Console(out));
+                let code = Runner::Console(out).run(name, args);
+                out.set_status(code);
             })
         })
         .collect()
 }
 
-pub(super) fn handle(shared: &Shared, line: &str, io: &mut dyn ssh::Io) -> bool {
+pub(super) fn handle(side: &mut CommandSide, line: &str) -> Option<u32> {
     let (name, args) = split(line);
     if !COMMANDS.iter().any(|&(n, _)| n == name) {
-        return false;
+        return None;
     }
-    run(Some(shared), name, args, io);
-    true
+    Some(Runner::Session(side).run(name, args))
 }
 
-struct Runner<'a> {
-    shared: Option<&'a Shared>,
-    io: &'a mut dyn ssh::Io,
+enum Runner<'a> {
+    Console(&'a mut Output),
+    Session(&'a mut CommandSide),
 }
 
-fn run(shared: Option<&Shared>, name: &str, args: &str, io: &mut dyn ssh::Io) {
-    let mut runner = Runner { shared, io };
-    let result = match name {
-        "ssh" => runner.ssh(args),
-        "setup" if args.starts_with("step ") => steps::local(&args[5..]),
-        _ => runner.script(name, args),
-    };
-    match result {
-        Ok(text) => runner.io.write(text.as_bytes()),
-        Err(problem) => {
-            runner.io.set_status(1);
-            runner.io.write(format!("{}: {}\n", name, problem).as_bytes());
+impl Runner<'_> {
+    fn write(&mut self, data: &[u8]) {
+        match self {
+            Self::Console(out) => out.write_bytes(data),
+            Self::Session(side) => kcore::cmd::Session::write(*side, data),
+        }
+    }
+
+    fn closed(&self) -> bool {
+        matches!(self, Self::Session(side) if side.disconnected())
+    }
+
+    fn run(&mut self, name: &str, args: &str) -> u32 {
+        let result = match name {
+            "ssh" => self.ssh(args),
+            "setup" if args.starts_with("step ") => steps::local(&args[5..]),
+            _ => self.script(name, args),
+        };
+        match result {
+            Ok(text) => {
+                self.write(text.as_bytes());
+                0
+            }
+            Err(problem) => {
+                self.write(format!("{}: {}\n", name, problem.message).as_bytes());
+                problem.code
+            }
         }
     }
 }
@@ -75,7 +130,7 @@ fn split(line: &str) -> (&str, &str) {
 
 fn read(path: &str) -> Outcome<String> {
     let data = fs::read(path, 32768).map_err(|e| format!("{}: {}", path, e))?;
-    String::from_utf8(data).map_err(|_| format!("{}: invalid UTF-8", path))
+    String::from_utf8(data).map_err(|_| format!("{}: invalid UTF-8", path).into())
 }
 
 fn name(s: &str) -> bool {
@@ -91,7 +146,7 @@ fn endpoint(s: &str) -> Outcome<SocketAddrV4> {
     s.parse::<Ipv4Addr>()
         .map(|ip| SocketAddrV4::new(ip, 22))
         .or_else(|_| s.parse())
-        .map_err(|_| format!("invalid SSH endpoint {}", s))
+        .map_err(|_| format!("invalid SSH endpoint {}", s).into())
 }
 
 struct Node {
@@ -132,33 +187,26 @@ fn inventory() -> Outcome<Vec<Node>> {
                     || n.target.as_ref().zip(target.as_ref()).is_some_and(|(a, b)| a.0 == b.0 || a.1 == b.1)
             })
         {
-            return Err(bad());
+            return Err(bad().into());
         }
         nodes.push(Node { name: host.into(), nic: nic.into(), ip, target, disk: disk.map(String::from) });
     }
     if nodes.is_empty() {
-        return Err(format!("{}: local host first", HOSTS));
+        return Err(format!("{}: local host first", HOSTS).into());
     }
     Ok(nodes)
 }
 
 impl Runner<'_> {
     fn remote(&mut self, nic: &str, addr: SocketAddrV4, key: &str, cmd: &str) -> Outcome<String> {
-        if !self.io.forwarded() {
-            return Err("connect with ssh -A first".into());
+        let Self::Session(side) = self else { return Err("connect with ssh -A first".into()) };
+        let (code, text) = side
+            .request(Request { nic: nic.into(), addr, key: key.into(), command: cmd.into() })
+            .ok_or("session closed")??;
+        if code == 0 {
+            return Ok(text);
         }
-        let shared = self.shared.ok_or("no SSH session")?;
-        let nic = Nic::find(nic).ok_or("no such SSH interface")?;
-        let stream = TcpStream::connect(&nic, u32::from(*addr.ip()), addr.port())
-            .ok_or_else(|| format!("cannot connect to {}", addr))?;
-        let mut link = KernelLink { stream, shared };
-        let (status, data) = self.io.exec(&mut link, key, "root", cmd).map_err(|e| format!("{}: {}", addr, e))?;
-        let output: String =
-            String::from_utf8_lossy(&data).chars().filter(|&c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
-        if status != 0 {
-            return Err(format!("{}: exit {}: {}", addr, status, output.trim()));
-        }
-        Ok(output)
+        Err(Failure { code, message: format!("{}: exit {}: {}", addr, code, text.trim()) })
     }
 
     fn ssh(&mut self, args: &str) -> Outcome<String> {

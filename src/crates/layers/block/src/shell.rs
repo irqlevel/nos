@@ -24,6 +24,7 @@ pub fn diskread(args: &str, out: &mut Output) {
     let (name, sector) = match (tokens.next(), tokens.next()) {
         (Some(name), Some(sector)) => (name, sector),
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "usage: diskread <disk> <sector>");
             return;
         }
@@ -32,6 +33,7 @@ pub fn diskread(args: &str, out: &mut Output) {
     let sector: u64 = match sector.parse() {
         Ok(sector) => sector,
         Err(_) => {
+            out.set_status(2);
             let _ = writeln!(out, "invalid sector number");
             return;
         }
@@ -40,6 +42,7 @@ pub fn diskread(args: &str, out: &mut Output) {
     let disk = match Disk::open(name) {
         Some(disk) => disk,
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "disk '{}' not found", name);
             return;
         }
@@ -51,12 +54,14 @@ pub fn diskread(args: &str, out: &mut Output) {
     let mut buf = match DmaBuffer::new(1) {
         Some(buf) => buf,
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "alloc failed");
             return;
         }
     };
 
     if disk.read(sector, &mut buf.as_mut_slice()[..DUMP_BYTES]).is_err() {
+        out.set_status(1);
         let _ = writeln!(out, "read error");
         return;
     }
@@ -76,6 +81,7 @@ pub fn diskwrite(args: &str, out: &mut Output) {
     let (name, sector, hex) = match (tokens.next(), tokens.next(), tokens.next()) {
         (Some(name), Some(sector), Some(hex)) => (name, sector, hex),
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "usage: diskwrite <disk> <sector> <hex>");
             return;
         }
@@ -84,6 +90,7 @@ pub fn diskwrite(args: &str, out: &mut Output) {
     let sector: u64 = match sector.parse() {
         Ok(sector) => sector,
         Err(_) => {
+            out.set_status(2);
             let _ = writeln!(out, "usage: diskwrite <disk> <sector> <hex>");
             return;
         }
@@ -92,6 +99,7 @@ pub fn diskwrite(args: &str, out: &mut Output) {
     let disk = match Disk::open(name) {
         Some(disk) => disk,
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "disk '{}' not found", name);
             return;
         }
@@ -100,6 +108,7 @@ pub fn diskwrite(args: &str, out: &mut Output) {
     let mut buf = match DmaBuffer::new(1) {
         Some(buf) => buf,
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "alloc failed");
             return;
         }
@@ -108,6 +117,7 @@ pub fn diskwrite(args: &str, out: &mut Output) {
     let written = match hex_decode(hex, &mut buf.as_mut_slice()[..DUMP_BYTES]) {
         Some(written) => written,
         None => {
+            out.set_status(2);
             let _ = writeln!(out, "invalid hex data");
             return;
         }
@@ -121,12 +131,14 @@ pub fn diskwrite(args: &str, out: &mut Output) {
     let claim = match block::claim_as(disk.handle(), DISKWRITE_HOLDER) {
         Ok(claim) => claim,
         Err(held_by) => {
+            out.set_status(1);
             let _ = writeln!(out, "disk '{}' is in use by {}", name, held_by);
             return;
         }
     };
 
     if disk.write(sector, &buf.as_slice()[..DUMP_BYTES], false).is_err() {
+        out.set_status(1);
         let _ = writeln!(out, "write error");
     } else {
         let _ = writeln!(out, "wrote {} bytes to sector {}", written, sector);

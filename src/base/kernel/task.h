@@ -138,7 +138,12 @@ public:
        shutdown that never ends, and one that says nothing is the worst
        outcome there is: the report is the TLB shootdown's naming of the
        CPUs that never answered, for the tasks every stop path waits on. */
-    void wait(ulong report_ns = JOIN_REPORT_NS);
+    unsigned int wait(ulong report_ns = JOIN_REPORT_NS);
+
+    /* Written only by the task itself. A task which simply returns
+       succeeds. Every holder of a reference gets the same result. */
+    void set_exit_code(unsigned int code) { __atomic_store_n(&exit_code_, code, __ATOMIC_RELEASE); }
+    unsigned int exit_code() const { return __atomic_load_n(&exit_code_, __ATOMIC_ACQUIRE); }
 
     static const ulong JOIN_REPORT_NS = 10 * consts::NANO_SECS_IN_SEC;
     static const ulong JOIN_REPORT_MAX_NS = 300 * consts::NANO_SECS_IN_SEC;
@@ -410,6 +415,7 @@ private:
 
     void release();
     void exit();
+    unsigned int exit_code_ = 0;
     void exec_callback();
     static void exec(void *task);
 

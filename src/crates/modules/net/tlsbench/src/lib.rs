@@ -435,6 +435,7 @@ impl kmod::Module for TlsBench {}
 fn init() -> kcore::error::Result<Box<dyn kmod::Module>> {
     let cmd = Command::register("tlsbench", HELP, |args, out| {
         if let Err(problem) = run(args, out) {
+            out.set_status(1);
             let _ = writeln!(out, "tlsbench: {}", problem);
         }
     })?;

@@ -1212,6 +1212,7 @@ fn switch(state: &State, which: Option<&str>, on: bool, out: &mut Output) {
         Some(word) => match word.parse::<usize>() {
             Ok(cpu) if online.contains(cpu) => CpuSet::one(cpu),
             _ => {
+                out.set_status(2);
                 let _ = writeln!(out, "hv: \"{}\" is not a CPU -- an online number under {}, or all",
                                  word, MAX_CPUS);
                 return;
@@ -1226,6 +1227,7 @@ fn switch(state: &State, which: Option<&str>, on: bool, out: &mut Output) {
     #[cfg(target_arch = "x86_64")]
     if !on {
         if let Some((id, cpu)) = state.vms.running_on(mask) {
+            out.set_status(1);
             let _ = writeln!(out, "hv: vm {} is running on cpu {} -- hv stop it first", id, cpu);
             return;
         }
@@ -1235,6 +1237,7 @@ fn switch(state: &State, which: Option<&str>, on: bool, out: &mut Output) {
         match machine.enable(mask) {
             Ok(changed) => changed,
             Err(refused) => {
+                out.set_status(1);
                 let _ = match refused.cpu {
                     Some(cpu) => writeln!(out, "hv: cpu {} would not take it -- {}", cpu, refused.error),
                     None => writeln!(out, "hv: cannot turn it on -- {}", refused.error),
@@ -1248,6 +1251,7 @@ fn switch(state: &State, which: Option<&str>, on: bool, out: &mut Output) {
     } else {
         let was = machine.disable(mask);
         if !was.busy.is_empty() {
+            out.set_status(1);
             /* What the courtesy check above did not see -- an `hv boot` or
              * `hv run` in another shell, a guest started since: the CPU
              * itself refused, and stays on. */

@@ -108,7 +108,7 @@ pub fn printer_terminal(out: usize) -> Option<ffi::cmd::CmdTerminal> {
 pub fn dispatch(
     line: &[u8], sink: ffi::cmd::CmdSink, source: Option<ffi::cmd::CmdSource>,
     terminal: Option<ffi::cmd::CmdTerminalOf>, ctx: usize,
-) {
+) -> u32 {
     let printer = Printer { sink, source, terminal, ctx };
     let out = &printer as *const Printer as usize;
     let text = String::from_utf8_lossy(line).into_owned();
@@ -118,8 +118,13 @@ pub fn dispatch(
         None => (trimmed, ""),
     };
     if name.is_empty() {
-        return;
+        return 127;
     }
+    let previous = sched::harness(|| {
+        let old = sched::exit_code(sched::me());
+        sched::set_exit_code(0);
+        old
+    });
 
     let found = sched::harness(|| {
         let mut t = table();
@@ -140,6 +145,11 @@ pub fn dispatch(
         }
         None => builtin(name, args, out),
     }
+    sched::harness(|| {
+        let code = sched::exit_code(sched::me());
+        sched::set_exit_code(previous);
+        code
+    })
 }
 
 /// A command line run as the console runs one, on the task this is called
@@ -220,6 +230,7 @@ fn builtin(name: &str, args: &str, out: usize) {
             say(b"\n");
         }
         _ => {
+            sched::harness(|| sched::set_exit_code(127));
             say(b"unknown command: ");
             say(name.as_bytes());
             say(b"\n");

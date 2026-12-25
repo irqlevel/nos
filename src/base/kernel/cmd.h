@@ -40,7 +40,11 @@ public:
     void stop();
     void stop_dhcp();
 
-    static void dispatch(const char *cmd, stdlib::Printer& out);
+    /* dispatch starts a task, pumps its I/O and waits for its exit code.
+       execute is the handler lookup on that task, called by kcore. */
+    static unsigned int dispatch(const char *cmd, stdlib::Printer& out);
+    static unsigned int execute(const char *cmd, stdlib::Printer& out);
+    static void set_status(unsigned int code) { Task::get_current_task()->set_exit_code(code); }
 
     typedef void (*ScriptStep)(void* ctx);
 

@@ -151,6 +151,7 @@ fn init(params: &kmod::Params, out: &mut Output) -> kcore::error::Result<Box<dyn
     let st = state.clone();
     let cmd = ShellCommand::register("vnet", HELP, move |args, out| {
         if let Err(problem) = shell::run(&st, args, out) {
+            out.set_status(1);
             let _ = writeln!(out, "vnet: {}", problem);
         }
     })?;

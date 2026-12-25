@@ -363,7 +363,7 @@ impl<'s, 'a> Session<'s, 'a> {
                 }
                 /* EOF from a shell's client is its ^D */
                 if self.channel.as_ref().map_or(false, |c| c.eof_in) {
-                    self.finish(0)?;
+                    self.finish(self.status)?;
                 }
             }
             /* A subsystem's client sends EOF once it is done -- everything
@@ -661,7 +661,7 @@ impl<'s, 'a> Session<'s, 'a> {
                     echo.clear();
                     let command = line.trim();
                     if command == "exit" || command == "logout" {
-                        return self.finish(0);
+                        return self.finish(self.status);
                     }
                     if !command.is_empty() {
                         self.run_line(shell, command)?;
@@ -675,7 +675,7 @@ impl<'s, 'a> Session<'s, 'a> {
                     if pty {
                         self.send_data(b"logout\r\n")?;
                     }
-                    return self.finish(0);
+                    return self.finish(self.status);
                 }
             }
         }
@@ -802,6 +802,7 @@ impl<'s, 'a> Session<'s, 'a> {
     /// Runs a command line, its output going out as it comes and the
     /// client's typing there for it to read.
     fn run_line(&mut self, shell: &mut dyn Shell, line: &str) -> Result<()> {
+        self.status = 0;
         let mut io = CommandIo { session: self, failed: None };
         shell.run(line, &mut io);
         match io.failed {

@@ -491,5 +491,8 @@ fn command(args: &str, out: &mut Output) -> Result<()> {
 }
 
 fn cmd(args: &str, out: &mut Output) {
-    if let Err(why) = command(args, out) { let _ = writeln!(out, "bootctl: {why}"); }
+    if let Err(why) = command(args, out) {
+        out.set_status(1);
+        let _ = writeln!(out, "bootctl: {why}");
+    }
 }

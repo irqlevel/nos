@@ -23,14 +23,17 @@ pub fn init() {
 
 fn crc32(args: &str, out: &mut Output) {
     let Some(path) = args.split_whitespace().next() else {
+        out.set_status(2);
         let _ = writeln!(out, "usage: crc32 <path>");
         return;
     };
     let Some(file) = fs::vfs_instance().and_then(|vfs| Open::new(vfs, path.as_bytes(), OPEN_READ)) else {
+        out.set_status(1);
         let _ = writeln!(out, "open failed");
         return;
     };
     let Some(mut buf) = fs::files::buffer(CHUNK_SIZE) else {
+        out.set_status(1);
         let _ = writeln!(out, "alloc failed");
         return;
     };
@@ -44,6 +47,7 @@ fn crc32(args: &str, out: &mut Output) {
                 total += got as u64;
             }
             None => {
+                out.set_status(1);
                 let _ = writeln!(out, "read failed");
                 return;
             }

@@ -268,6 +268,32 @@ able to say why.
 | `fs` | **for a module.** `read(path, max)`, `write(path, data)` (replaces, then syncs), `create` (never over a file: Busy when there is one, IoError and no file for anything else), `create_dir`, `append`, `rename`, `remove`, `size`, `space` (a filesystem's room), `list(path)` (at most 4096 entries, said) — its configuration files; `read_at(path, ..)` — a file too large to read whole, a guest's kernel; `File` — a file held open: `read_at`, `write_at` (within the file's size, never growing it), `set_len` (cut or grown, with a hole where the filesystem has them; open for writing only), `sync` (the file's filesystem) and `identity` (which file it is, under any name); `Image` — a file held as a guest's disk: reads and writes off the VFS's lock, `extent`, `discard`, `write_zeroes`, and `into_queue[_on]` → `ImageQueue`, its requests asynchronous through buffers the kernel keeps (`lend`, `start`, `reap`, `wait`). Every handle looked up by the kernel on every call, the file closed on drop and unremovable while open. The image opens files through the `fs` crate itself: `fs::vfs::Open::new(fs::vfs_instance()?, path, flags)` |
 | `logs` | **for a module.** A file log under `/logs` ([File logs](logs.md)): `Log::new(name)` / `with_limits(name, file, total)` in a `static`, a line written with `flog!(LOG, "fmt {}", arg)` -- formatted into `LineBuf` on the stack and queued, from anywhere, nothing waited for -- its handle opened at the first line and kept; a name the kernel refuses has its lines go to the kernel log. `flog!` takes the image's `fs::logs::Log` as well, which the image's crates write through directly |
 
+## Command tasks
+
+The console and boot script enter through `Cmd::dispatch`. The UDP shell
+and a script use `kcore::cmd::dispatch`. Both start the worker from the
+kernel so that even a module's stop hook can run a command while new
+tasks in the departing module are refused. SSH uses `cmd::run_with`
+to add per-session commands and a request channel to the same runner.
+The handler lookup (`Cmd::execute`) runs once on the worker.
+
+For a task with input and output use `kcore::task::stdio::run`. Give it
+a context, an entry function returning `u32` and an implementation of
+`stdio::Io`. The child receives `&mut Channels` and can read and write
+bytes using the same trait. Only the parent touches the terminal.
+The two bounded channels take 4 KiB of input and 16 KiB of output.
+The parent reads input on demand, handles terminal resizes and drains
+output while the task runs. EOF ends reads after any buffered input.
+Disconnecting wakes a blocked writer and reader. The parent drains any
+final output before joining. Tasks without I/O allocate no channels.
+
+A task succeeds by default. Rust code can call `task::set_exit_code`
+or a command can use `out.set_status(code)`. C++ commands use
+`Cmd::set_status(code)`. The task publishes its code on exit.
+`Task::wait()` and `TaskHandle::wait()` return it, including on repeated
+waits. `TaskHandle::join()` also releases the caller's reference.
+See [deployment scripts](deploy.md) for what the caller sees.
+
 ## Writing a driver
 
 The traits' own comments (`layers/block/src/table.rs`, `layers/net/src/device.rs`,

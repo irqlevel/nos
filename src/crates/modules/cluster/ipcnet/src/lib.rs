@@ -125,6 +125,7 @@ fn init(params: &kmod::Params, out: &mut Output) -> kcore::error::Result<Box<dyn
     let st = state.clone();
     let cmd = Command::register("ipcnet", HELP, move |args, out| {
         if let Err(problem) = run(&st, args, out) {
+            out.set_status(1);
             let _ = writeln!(out, "ipcnet: {}", problem);
         }
     })?;

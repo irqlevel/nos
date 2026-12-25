@@ -21,6 +21,54 @@ use ffi::alloc::KernelAllocator;
 #[global_allocator]
 static ALLOCATOR: KernelAllocator = KernelAllocator;
 
+/// Dispatch with an output callback on the calling task. The worker's
+/// entry must live in the kernel even when a module calls this during unload.
+///
+/// # Safety
+/// The line, sink and context are borrowed until the command returns.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_cmd_dispatch(
+    line: *const u8, len: usize, sink: ffi::cmd::CmdSink, ctx: *mut core::ffi::c_void,
+) -> u32 {
+    struct Sink(ffi::cmd::CmdSink, *mut core::ffi::c_void);
+    impl kcore::cmd::Session for Sink {
+        fn write(&mut self, data: &[u8]) {
+            // SAFETY: the caller lent this callback for the duration of dispatch.
+            unsafe { (self.0)(self.1, data.as_ptr(), data.len()) }
+        }
+
+        fn read(&mut self, _: &mut [u8], _: u64) -> Option<usize> { None }
+    }
+
+    // SAFETY: the caller provides len readable bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(line, len) };
+    match core::str::from_utf8(bytes) {
+        Ok(text) => kcore::cmd::dispatch_session(text, &mut Sink(sink, ctx)),
+        Err(_) => 2,
+    }
+}
+
+/// Dispatch console and boot-script lines through the same task and
+/// channels as commands from Rust callers.
+///
+/// # Safety
+/// The shell lends the line and the printer until this call returns.
+/// Only the calling task touches either object.
+#[no_mangle]
+pub unsafe extern "C" fn rust_cmd_dispatch(line: *const u8, len: usize, printer: *mut core::ffi::c_void) -> u32 {
+    // SAFETY: the C++ caller measured the live command line.
+    let bytes = unsafe { core::slice::from_raw_parts(line, len) };
+    // SAFETY: dispatch joins before the caller can release its printer.
+    let mut out = unsafe { kcore::cmd::Output::from_raw(printer) };
+    match core::str::from_utf8(bytes) {
+        Ok(text) => kcore::cmd::dispatch_session(text, &mut out),
+        Err(_) => {
+            out.write_bytes(b"cmd: invalid UTF-8\n");
+            2
+        }
+    }
+}
+
 /// Bind the booted release before the boot scripts can open a module.
 ///
 /// # Safety

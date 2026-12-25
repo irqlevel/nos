@@ -70,6 +70,8 @@ def main(tmp):
     (first / "custom.nos").write_text(
         "args item:name\nexpect ${item} | version\nexpect missing | version\nrun net\n")
     (first / "invalid.nos").write_text("module cluster\ninvalid\n")
+    (first / "fail.nos").write_text("run missingcommand\nrun touch /should-not-exist\n")
+    (first / "peer.nos").write_text("hosts\non peers run missingcommand\nrun touch /should-not-exist\n")
 
     def ssh(i, cmd, expect="", status=0, forward=True):
         result = sp.run(["ssh", "-F", "/dev/null", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
@@ -108,6 +110,12 @@ def main(tmp):
             ssh(0, "ssh b version", "ssh -A", 1, False)
             ssh(0, "ssh root@10.0.2.2:%s %s version" % (guest[1], pins[0]), "host key verification failed", 1)
             ssh(0, "ssh b version", "nos ")
+            ssh(0, "cat", "usage:", 2)
+            ssh(0, "stat /absent", "not found", 1)
+            ssh(0, "ssh b missingcommand", "exit 127", 127)
+            ssh(0, "script /fail.nos", "/fail.nos:1", 127)
+            ssh(0, "script /peer.nos", "/peer.nos:2", 127)
+            ssh(0, "stat /should-not-exist", "not found", 1)
             ssh(0, "script /invalid.nos", "line 2", 1)
             assert "eth0" not in ssh(0, "script /custom.nos nos", "/custom.nos:3", 1)
             ssh(0, "setup --dry-run cluster lab", "preview only", forward=False)

@@ -318,7 +318,7 @@ class Test:
         rc, out, _ = self.ssh(["help"])
         check("a longer command, the module's own command in it", rc == 0 and "sshd" in out, out[-300:])
         rc, out, _ = self.ssh(["nosuchcommand"])
-        check("a command the kernel does not have", rc == 0 and "not found" in out, out)
+        check("a command the kernel does not have", rc == 127 and "not found" in out, out)
 
         rc, out, _ = self.ssh([], stdin=b"uptime\rversion\rexit\r", tty=True)
         check("a shell with a terminal: prompt, commands, exit", rc == 0 and uptime_like(out) and "$ " in out,
@@ -690,7 +690,7 @@ def aarch64(t):
 
         # From one of its own sessions a stop would wait for itself
         rc, out, _ = t.ssh(["sshd", "stop"])
-        check("sshd stop from its own session is refused", rc == 0 and "wait for itself" in out, out)
+        check("sshd stop from its own session is refused", rc == 1 and "wait for itself" in out, out)
 
         # A stop from the UDP shell, with a session open
         session = t.ssh_background([], tty=True)

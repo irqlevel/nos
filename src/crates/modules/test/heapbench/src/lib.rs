@@ -521,6 +521,7 @@ impl kmod::Module for HeapBench {}
 fn init() -> kcore::error::Result<Box<dyn kmod::Module>> {
     let cmd = Command::register("heapbench", HELP, |args, out| {
         if let Err(problem) = run(args, out) {
+            out.set_status(1);
             let _ = writeln!(out, "heapbench: {}", problem);
         }
     })?;

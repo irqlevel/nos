@@ -100,6 +100,7 @@ impl kmod::Module for BlkLoad {}
 fn init() -> kcore::error::Result<Box<dyn kmod::Module>> {
     let cmd = Command::register("blkload", HELP, |args, out| {
         if let Err(problem) = run(args, out) {
+            out.set_status(1);
             let _ = writeln!(out, "blkload: {}", problem);
         }
     })?;

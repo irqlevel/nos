@@ -305,6 +305,50 @@ fn answer_given(params: &kmod::Params, out: &mut Output) -> Result<Option<u32>> 
     Ok(answer)
 }
 
+/// Exercise both directions, including a write larger than the channel,
+/// EOF on input and a final binary write immediately before exit.
+fn task_io() -> Result<()> {
+    use kcore::task::stdio::{self, Io};
+
+    struct Parent {
+        input: bool,
+        count: usize,
+        good: bool,
+    }
+
+    impl Io for Parent {
+        fn write(&mut self, data: &[u8]) {
+            for b in data {
+                self.good &= *b == (self.count & 255) as u8;
+                self.count += 1;
+            }
+        }
+
+        fn read(&mut self, buf: &mut [u8], _: u64) -> Option<usize> {
+            if !self.input { return None; }
+            self.input = false;
+            buf[..3].copy_from_slice(b"a\0b");
+            Some(3)
+        }
+    }
+
+    let mut parent = Parent { input: true, count: 0, good: true };
+    let code = stdio::run("modtest/io", kcore::task::current_id(), |caller, io| {
+        if caller == kcore::task::current_id() { return 1; }
+        let mut buf = [0; 256];
+        if io.read(&mut buf, 2_000_000_000) != Some(3) || &buf[..3] != b"a\0b" { return 2; }
+        for (i, b) in buf.iter_mut().enumerate() { *b = i as u8; }
+        for _ in 0..80 { io.write(&buf); }
+        if io.read(&mut buf, 2_000_000_000).is_some() { return 3; }
+        io.write(&[0, 1, 2]);
+        73
+    }, &mut parent);
+    check(code == Some(73) && parent.good && parent.count == 80 * 256 + 3, "task channels and exit code")?;
+
+    let task = kcore::task::spawn("modtest/wait", || kcore::task::set_exit_code(19)).ok_or(Error::NoMemory)?;
+    check(task.wait() == 19 && task.join() == 19, "repeated waits")
+}
+
 fn init(params: &kmod::Params, out: &mut Output) -> Result<Box<dyn kmod::Module>> {
     let given = answer_given(params, out)?;
 
@@ -341,6 +385,10 @@ fn init(params: &kmod::Params, out: &mut Output) -> Result<Box<dyn kmod::Module>
     let ipc_kept = Arc::new(Mutex::new(None).ok_or(Error::NoMemory)?);
     let ipc_cmd = ipc_kept.clone();
     let cmd = Command::register("modtest", "modtest - the loader self-test module's command", move |args, out| {
+        if args.trim() == "status" {
+            out.set_status(if task_io().is_ok() { 73 } else { 1 });
+            return;
+        }
         if args.trim() == "ipc" {
             match ipc(&ipc_cmd) {
                 Ok(()) => {

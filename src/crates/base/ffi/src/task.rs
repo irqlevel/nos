@@ -19,7 +19,8 @@ unsafe extern "C" {
         ctx: *mut u8,
         affinity_mask: *const u64,
     ) -> usize;
-    pub fn kernel_task_wait(handle: usize);
+    pub fn kernel_task_wait(handle: usize) -> u32;
+    pub safe fn kernel_task_set_exit_code(code: u32);
     pub fn kernel_task_set_stopping(handle: usize);
     pub fn kernel_task_put(handle: usize);
     /// Whether the calling task has been asked to stop.

@@ -696,6 +696,14 @@ exit time, removes the task from the table, sets `STATE_EXITED` and calls
 
 ### Waiting for one to end
 
+Each task starts with exit code zero. Its entry can set a different
+unsigned 32-bit result before returning. Once `wait()` observes
+`STATE_EXITED`, it returns that result to every waiter holding a reference.
+The result stays with the task even after its pid has been reused.
+[Command tasks](rust.md#command-tasks) also have input and output channels.
+The caller continues to service them until the last output has been read,
+then joins the task.
+
 `Task::wait()` is the join every stop path makes -- a Rust `TaskHandle`
 dropped or waited on among them: `hv stop` waiting for a guest's task, the
 guest's disk waiting for its own, `rmmod`, the host's shutdown. It never

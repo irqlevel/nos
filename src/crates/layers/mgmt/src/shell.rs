@@ -48,6 +48,7 @@ fn run(args: &str, out: &mut Output) {
                 let _ = writeln!(out);
             }
             None => {
+                out.set_status(1);
                 let _ = writeln!(out, "mgmt: no provider {}", rest);
             }
         },
@@ -55,6 +56,7 @@ fn run(args: &str, out: &mut Output) {
             let (provider, rest) = word(rest);
             let (method, params) = word(rest);
             if provider.is_empty() || method.is_empty() {
+                out.set_status(2);
                 let _ = writeln!(out, "usage: {}", HELP);
                 return;
             }
@@ -70,6 +72,7 @@ fn run(args: &str, out: &mut Output) {
                     let _ = writeln!(out);
                 }
                 if status != crate::Status::Ok {
+                    out.set_status(1);
                     let _ = writeln!(out, "mgmt: {}", status.name());
                 }
             } else {
@@ -78,6 +81,7 @@ fn run(args: &str, out: &mut Output) {
                         let _ = writeln!(out, "mgmt: job {} started", id);
                     }
                     Err(s) => {
+                        out.set_status(1);
                         let _ = writeln!(out, "mgmt: {}", s.name());
                     }
                 }
@@ -94,14 +98,18 @@ fn run(args: &str, out: &mut Output) {
         }
         "job" | "cancel" => {
             let Ok(id) = rest.parse::<u64>() else {
+                out.set_status(2);
                 let _ = writeln!(out, "usage: {}", HELP);
                 return;
             };
             if verb == "cancel" {
-                let _ = writeln!(out, "mgmt: {}", if job_cancel(id) { "told to stop" } else { "no such job running" });
+                let cancelled = job_cancel(id);
+                if !cancelled { out.set_status(1); }
+                let _ = writeln!(out, "mgmt: {}", if cancelled { "told to stop" } else { "no such job running" });
                 return;
             }
             let Some(info) = job_info(id) else {
+                out.set_status(1);
                 let _ = writeln!(out, "mgmt: no job {}", id);
                 return;
             };
@@ -122,6 +130,7 @@ fn run(args: &str, out: &mut Output) {
             }
         }
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "usage: {}", HELP);
         }
     }
@@ -130,6 +139,7 @@ fn run(args: &str, out: &mut Output) {
 fn list(out: &mut Output) {
     let all = providers();
     if all.is_empty() {
+        out.set_status(1);
         let _ = writeln!(out, "mgmt: no providers");
     }
     for p in &all {

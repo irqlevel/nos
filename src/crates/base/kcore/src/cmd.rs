@@ -22,6 +22,11 @@ impl core::fmt::Write for Output {
 }
 
 impl Output {
+    /// Set the exit status of this command's task, independent of output.
+    pub fn set_status(&mut self, status: u32) {
+        crate::task::set_exit_code(status);
+    }
+
     /// A printer the kernel passed in, for code that is not a command
     /// handler but prints where one would -- the boot's DHCP, on the shell's
     /// console.
@@ -64,17 +69,7 @@ impl Output {
     }
 }
 
-/// A terminal, as its client last said: its width in columns and its height
-/// in rows -- 0 where it did not say -- and how many times it has said they
-/// changed. A command that draws on it draws everything again when that
-/// count moves, even to the size it had: a terminal made smaller and then as
-/// large again has lost what was on its screen.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Terminal {
-    pub cols: u32,
-    pub rows: u32,
-    pub changes: u32,
-}
+pub use crate::task::stdio::{Io as Session, Terminal};
 
 type Handler = dyn Fn(&str, &mut Output) + Send + Sync;
 
@@ -127,31 +122,36 @@ impl Drop for Command {
     }
 }
 
-/// What a session gives a command it runs: where its output goes, and what is
-/// typed at it while it runs, for a command that asks (`Output::read_input`).
-pub trait Session {
-    fn write(&mut self, bytes: &[u8]);
-    /// Up to `buf.len()` bytes typed, waiting up to `timeout_ns` for some:
-    /// `Some(0)` when the time passed with nothing, `None` when no more
-    /// will come.
-    fn read(&mut self, buf: &mut [u8], timeout_ns: u64) -> Option<usize>;
-    /// The terminal typed at, for a command that asks (`Output::terminal`):
-    /// `None` without one.
-    fn terminal(&mut self) -> Option<Terminal> {
-        None
-    }
+/// Run on a new command task, with bounded input and output channels.
+pub fn dispatch_session(line: &str, session: &mut dyn Session) -> u32 {
+    run_with("cmd/exec", line, session, |_, _| None, |_, ()| ())
 }
 
-/// Runs a shell command line as the console would, its output going to
-/// `session` as it prints it and what is typed at it read from `session`
-/// when it asks -- how an SSH session runs the shell's commands. Returns when
-/// the command does, so task context only.
-pub fn dispatch_session(line: &str, session: &mut dyn Session) {
+/// Like dispatch_session, with per-session commands and a request channel
+/// for work only the parent can perform (SSH agent forwarding).
+pub fn run_with<Q: Send + 'static, A: Send + 'static, I: Session + ?Sized>(
+    name: &str, line: &str, session: &mut I,
+    handle: fn(&mut crate::task::stdio::Channels<Q, A>, &str) -> Option<u32>,
+    service: fn(&mut I, Q) -> A,
+) -> u32 {
+    let mut copy = alloc::string::String::new();
+    if copy.try_reserve_exact(line.len()).is_ok() {
+        copy.push_str(line);
+        let result = crate::task::stdio::run_with(name, (copy, handle), |(line, handle), channels| {
+            handle(channels, &line).unwrap_or_else(|| execute(&line, channels))
+        }, session, service);
+        if let Some(code) = result { return code; }
+    }
+    session.write(b"cmd: cannot start command task\n");
+    125
+}
+
+fn execute(line: &str, session: &mut dyn Session) -> u32 {
     let mut session = session;
     let ctx = &mut session as *mut &mut dyn Session as *mut c_void;
     unsafe {
         cmd::kernel_cmd_dispatch_io(line.as_ptr(), line.len(), session_sink, session_source, session_terminal, ctx)
-    };
+    }
 }
 
 /// # Safety
@@ -195,15 +195,28 @@ unsafe extern "C" fn session_terminal(ctx: *mut c_void, term: *mut cmd::CmdTermi
 /// prints to `sink` a piece at a time as it prints it -- how an SSH session
 /// puts the shell's output on its channel. Returns when the command does,
 /// so task context only.
-pub fn dispatch(line: &str, sink: &mut dyn FnMut(&[u8])) {
+pub fn dispatch(line: &str, sink: &mut dyn FnMut(&[u8])) -> u32 {
+    // Start from kernel code even when called from a module's stop
+    // hook. New tasks may no longer enter a module being unloaded.
     let mut sink = sink;
     let ctx = &mut sink as *mut &mut dyn FnMut(&[u8]) as *mut c_void;
-    unsafe { cmd::kernel_cmd_dispatch(line.as_ptr(), line.len(), dispatch_sink, ctx) };
+    // SAFETY: the kernel pumps output on this caller and joins before
+    // returning, so it only borrows the sink for this call.
+    unsafe { cmd::kernel_cmd_dispatch(line.as_ptr(), line.len(), dispatch_sink, ctx) }
 }
 
 unsafe extern "C" fn dispatch_sink(ctx: *mut c_void, buf: *const u8, len: usize) {
+    // SAFETY: dispatch lent this sink and the kernel lends len readable bytes.
     let sink = unsafe { &mut *(ctx as *mut &mut dyn FnMut(&[u8])) };
     sink(unsafe { core::slice::from_raw_parts(buf, len) });
+}
+
+impl Session for Output {
+    fn write(&mut self, bytes: &[u8]) { self.write_bytes(bytes); }
+    fn read(&mut self, buf: &mut [u8], timeout_ns: u64) -> Option<usize> {
+        self.read_input(buf, Duration::from_nanos(timeout_ns))
+    }
+    fn terminal(&mut self) -> Option<Terminal> { Output::terminal(self) }
 }
 
 unsafe extern "C" fn trampoline(ctx: *mut c_void, args: *const u8, args_len: usize, out: *mut c_void) {

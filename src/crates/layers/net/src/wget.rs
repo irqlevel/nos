@@ -222,6 +222,7 @@ impl http::Sink for MemSink<'_> {
 /* ---- why a request produced nothing ---- */
 
 fn report_failure(resp: &Response, out: &mut Output) {
+    out.set_status(1);
     /* TLS gets its own line: "failed" for a rejected certificate would send
      * the reader looking in the wrong place. */
     if resp.tls_failed != 0 {
@@ -236,6 +237,7 @@ protocol in common (dmesg has the reason)");
 }
 
 fn report_head(resp: &Response, location: &[u8], out: &mut Output) {
+    if !(200..300).contains(&resp.status) || resp.truncated != 0 { out.set_status(1); }
     let _ = writeln!(out, "HTTP {}, {} bytes", resp.status, resp.body_len);
 
     let len = location.iter().position(|b| *b == 0).unwrap_or(location.len());
@@ -258,12 +260,12 @@ pub fn wget(args: &str, out: &mut Output) {
         if token == "-o" {
             match tokens.next() {
                 Some(next) => path = next,
-                None => { let _ = writeln!(out, "wget: -o needs a path"); return; }
+                None => { out.set_status(2); let _ = writeln!(out, "wget: -o needs a path"); return; }
             }
         } else if url.is_empty() {
             /* A cut-down URL would fetch some other resource. */
             if token.len() >= MAX_ARG_URL {
-                let _ = writeln!(out, "wget: URL longer than {} characters", MAX_ARG_URL - 1);
+                out.set_status(2); let _ = writeln!(out, "wget: URL longer than {} characters", MAX_ARG_URL - 1);
                 return;
             }
             url = token;
@@ -273,12 +275,12 @@ pub fn wget(args: &str, out: &mut Output) {
     }
 
     if url.is_empty() {
-        let _ = writeln!(out, "usage: wget [-o <path>] <url> [path]");
+        out.set_status(2); let _ = writeln!(out, "usage: wget [-o <path>] <url> [path]");
         return;
     }
 
     if DEVICES.count() == 0 {
-        let _ = writeln!(out, "no network device");
+        out.set_status(1); let _ = writeln!(out, "no network device");
         return;
     }
 
@@ -356,16 +358,16 @@ fn to_file(url: &str, path: &str, out: &mut Output) {
      * the kernel image with it. */
     let vfs = match fs::vfs_instance() {
         Some(vfs) if !path.is_empty() && path.len() < MAX_PATH => vfs,
-        _ => { let _ = writeln!(out, "wget: cannot open {} for writing", path); return; }
+        _ => { out.set_status(1); let _ = writeln!(out, "wget: cannot open {} for writing", path); return; }
     };
     let file = match Open::new(vfs, path.as_bytes(), OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE) {
         Some(file) => file,
-        None => { let _ = writeln!(out, "wget: cannot open {} for writing", path); return; }
+        None => { out.set_status(1); let _ = writeln!(out, "wget: cannot open {} for writing", path); return; }
     };
 
     let got = download(url, &file, &mut Printed { out: &mut *out, who: "wget", reported: None });
     let Some(got) = got else {
-        let _ = writeln!(out, "wget: out of memory");
+        out.set_status(1); let _ = writeln!(out, "wget: out of memory");
         return;
     };
     let Download { resp, location, written, flushed, ns, .. } = got;
@@ -388,6 +390,7 @@ fn to_file(url: &str, path: &str, out: &mut Output) {
     report_head(&resp, &location, out);
 
     if !flushed {
+        out.set_status(1);
         return;
     }
 

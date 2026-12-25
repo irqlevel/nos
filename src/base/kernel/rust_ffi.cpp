@@ -47,7 +47,7 @@
 
 static const ulong RUST_ALLOC_TAG = 'rust';
 
-/* kernel_cmd_dispatch: the longest command line it runs -- as long as a line
+/* kernel_cmd_dispatch_io: the longest command line it runs -- as long as a line
    of /etc/rc (cmd.cpp's SCRIPT_LINE_MAX): a guest's `hv start` over SSH with a
    distribution's kernel command line runs past two hundred characters before
    it says anything of its own, and was refused here at 255 on the AX41. The
@@ -56,7 +56,7 @@ static const ulong RUST_ALLOC_TAG = 'rust';
    shell's own datagrams stay at its CMD_MAX. */
 static const unsigned long DISPATCH_LINE_MAX = 1023;
 
-/* kernel_cmd_dispatch: how much of a command's output waits in memory for a
+/* kernel_cmd_dispatch_io: how much of a command's output waits in memory for a
    moment it may be sent */
 static const unsigned long SINK_BUFFER_SIZE = 64 * 1024;
 
@@ -582,9 +582,14 @@ unsigned long kernel_task_spawn_on(const unsigned char* name, unsigned long name
     return (unsigned long)t;
 }
 
-void kernel_task_wait(unsigned long handle)
+unsigned int kernel_task_wait(unsigned long handle)
 {
-    reinterpret_cast<kernel::Task*>(handle)->wait();
+    return reinterpret_cast<kernel::Task*>(handle)->wait();
+}
+
+void kernel_task_set_exit_code(unsigned int code)
+{
+    kernel::Task::get_current_task()->set_exit_code(code);
 }
 
 void kernel_task_set_stopping(unsigned long handle)
@@ -2425,17 +2430,13 @@ void kernel_printer_write(void* out, const unsigned char* buf, unsigned long len
     static_cast<stdlib::Printer*>(out)->write(reinterpret_cast<const char*>(buf), len);
 }
 
-/* kernel_cmd_dispatch and kernel_cmd_dispatch_io: a command line run as the
-   console would run it, what it prints handed to sink(ctx, ...) as
-   SinkPrinter passes it on, and -- given a source -- what is typed while it
-   runs read from source(ctx, ...), and the terminal it is typed at from
-   term(ctx, ...). Sleeps as long as the command runs: task context only,
-   with no lock held. */
-static void dispatch_to(const unsigned char* line, unsigned long len,
+/* Inside a command task. Buffer writes made under kernel locks before
+   sending them over the task's output channel. */
+unsigned int kernel_cmd_dispatch_io(const unsigned char* line, unsigned long len,
     SinkPrinter::SinkFn sink, SinkPrinter::SourceFn source, SinkPrinter::TerminalFn term, void* ctx)
 {
     if (line == nullptr || sink == nullptr)
-        return;
+        return 2;
 
     if (len > DISPATCH_LINE_MAX)
     {
@@ -2443,7 +2444,7 @@ static void dispatch_to(const unsigned char* line, unsigned long len,
         stdlib::BufferPrinter bp(note, sizeof(note));
         bp.printf("command too long: %lu characters, the most is %lu\n", len, DISPATCH_LINE_MAX);
         sink(ctx, reinterpret_cast<const unsigned char*>(note), stdlib::str_len(note));
-        return;
+        return 2;
     }
 
     /* Before the command runs: the one moment sure to be allowed to */
@@ -2452,7 +2453,7 @@ static void dispatch_to(const unsigned char* line, unsigned long len,
     {
         static const char NO_MEMORY[] = "no memory for the command's output\n";
         sink(ctx, reinterpret_cast<const unsigned char*>(NO_MEMORY), sizeof(NO_MEMORY) - 1);
-        return;
+        return 125;
     }
 
     char cmd[DISPATCH_LINE_MAX + 1];
@@ -2460,26 +2461,10 @@ static void dispatch_to(const unsigned char* line, unsigned long len,
     cmd[len] = '\0';
 
     SinkPrinter out(sink, source, term, ctx, buf, SINK_BUFFER_SIZE);
-    kernel::Cmd::dispatch(cmd, out);
+    const unsigned int status = kernel::Cmd::execute(cmd, out);
     out.finish();
     kernel::mm::free(buf);
-}
-
-/* A shell command line run for Rust -- an SSH session's -- with nobody to
-   type at it */
-void kernel_cmd_dispatch(const unsigned char* line, unsigned long len,
-    SinkPrinter::SinkFn sink, void* ctx)
-{
-    dispatch_to(line, len, sink, nullptr, nullptr, ctx);
-}
-
-/* The same with someone to type: an SSH session's command can read what the
-   client types while it runs (kernel_printer_read), and ask what terminal
-   it is typed at (kernel_printer_terminal) */
-void kernel_cmd_dispatch_io(const unsigned char* line, unsigned long len,
-    SinkPrinter::SinkFn sink, SinkPrinter::SourceFn source, SinkPrinter::TerminalFn term, void* ctx)
-{
-    dispatch_to(line, len, sink, source, term, ctx);
+    return status;
 }
 
 /* What is typed at a command, for one that asks: see Printer::read_input */

@@ -160,6 +160,7 @@ fn init() -> kcore::error::Result<Box<dyn kmod::Module>> {
     let reg = registry.clone();
     let cmd = Command::register("netblk", HELP, move |args, out| {
         if let Err(problem) = run(&reg, args, out) {
+            out.set_status(1);
             let _ = writeln!(out, "netblk: {}", problem);
         }
     })?;

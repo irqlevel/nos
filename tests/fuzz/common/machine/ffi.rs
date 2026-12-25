@@ -357,8 +357,16 @@ pub unsafe extern "C" fn kernel_task_spawn_near(
 }
 
 #[no_mangle]
-pub extern "C" fn kernel_task_wait(handle: usize) {
-    sched::harness(|| sched::join(handle))
+pub extern "C" fn kernel_task_wait(handle: usize) -> u32 {
+    sched::harness(|| {
+        sched::join(handle);
+        sched::exit_code(handle)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn kernel_task_set_exit_code(code: u32) {
+    sched::harness(|| sched::set_exit_code(code))
 }
 
 #[no_mangle]
@@ -897,22 +905,21 @@ pub unsafe extern "C" fn kernel_printer_terminal(out: *mut c_void, term: *mut ff
 }
 
 /// # Safety
-/// `line` is `len` bytes; `sink(ctx, ...)` is sound to call while this runs.
+/// The caller lends the line and the sink for the duration of dispatch.
 #[no_mangle]
-pub unsafe extern "C" fn kernel_cmd_dispatch(line: *const u8, len: usize, sink: ffi::cmd::CmdSink, ctx: *mut c_void) {
+pub unsafe extern "C" fn kernel_cmd_dispatch(line: *const u8, len: usize, sink: ffi::cmd::CmdSink, ctx: *mut c_void) -> u32 {
     // SAFETY: the caller's line.
     let line = unsafe { core::slice::from_raw_parts(line, len) }.to_vec();
     cmd::dispatch(&line, sink, None, None, ctx as usize)
 }
 
 /// # Safety
-/// As `kernel_cmd_dispatch`, and `source(ctx, ...)` and `terminal(ctx, ...)`
-/// too.
+/// The caller lends the line and all callbacks for the duration of dispatch.
 #[no_mangle]
 pub unsafe extern "C" fn kernel_cmd_dispatch_io(
     line: *const u8, len: usize, sink: ffi::cmd::CmdSink, source: ffi::cmd::CmdSource,
     terminal: ffi::cmd::CmdTerminalOf, ctx: *mut c_void,
-) {
+) -> u32 {
     // SAFETY: the caller's line.
     let line = unsafe { core::slice::from_raw_parts(line, len) }.to_vec();
     cmd::dispatch(&line, sink, Some(source), Some(terminal), ctx as usize)

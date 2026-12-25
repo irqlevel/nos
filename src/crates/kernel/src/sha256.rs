@@ -30,6 +30,7 @@ fn sha256(args: &str, out: &mut Output) {
     let path = match args.split_whitespace().next() {
         Some(path) => path,
         None => {
+            out.set_status(2);
             let _ = writeln!(out, "usage: sha256 <path>");
             return;
         }
@@ -38,6 +39,7 @@ fn sha256(args: &str, out: &mut Output) {
     let file = match fs::vfs_instance().and_then(|vfs| Open::new(vfs, path.as_bytes(), OPEN_READ)) {
         Some(file) => file,
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "open failed");
             return;
         }
@@ -45,6 +47,7 @@ fn sha256(args: &str, out: &mut Output) {
 
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact(CHUNK_SIZE).is_err() {
+        out.set_status(1);
         let _ = writeln!(out, "alloc failed");
         return;
     }
@@ -56,6 +59,7 @@ fn sha256(args: &str, out: &mut Output) {
             Some(0) => break,
             Some(got) => hash.update(&buf[..got]),
             None => {
+                out.set_status(1);
                 let _ = writeln!(out, "read failed");
                 return;
             }
