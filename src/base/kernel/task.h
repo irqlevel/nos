@@ -123,6 +123,9 @@ public:
     static bool run_stdio(const char* name, Func func, void* ctx, TaskSession& session, unsigned int& code);
     /* Child end, for use by this task alone. Null on an ordinary start(). */
     TaskStdio* stdio() { return stdio_; }
+    /* Does this task, or any task synchronously servicing its streams,
+       have this identity? The argument is compared, never dereferenced. */
+    static bool in_stdio_chain(ulong id);
 
     static Task* get_current_task();
     static Task* try_get_current_task();

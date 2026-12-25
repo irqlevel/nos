@@ -177,7 +177,9 @@ own task and nothing read the connection until it returned. A command may
 also read what is typed while it runs: the session hands it the channel's
 data raw, as the keys are pressed, and flushes what it has printed before
 each wait, a prompt with no line end included. `hv attach` is one such command: the console of a
-guest, typed at through `ssh -t`. What a command does not read is the line
+guest, typed at through `ssh -t`. Input after Enter stays available to
+the running command even if it arrived in the same packet as the command
+line. What a command does not read is the line
 editor's once it returns. A command may ask for the terminal too
 (`Output::terminal`): the width and height the client gave in its pty-req and
 in each window-change since -- taken in as the session tends the connection,
@@ -306,7 +308,8 @@ said done. As a session ends its line in `/logs/net.log` says what it did:
   up; a stop meanwhile is not held up by it.
 - A command still running holds up `sshd stop`, `rmmod sshd` and `poweroff`
   until it returns, as a module's command does. `sshd stop` from a session --
-  its own task, or its command's -- is refused: it would wait for itself.
+  including a nested command started by `rc run` -- is refused because it
+  would wait for itself.
 - **What a transfer runs at, and what holds it.** `ssh nos cat` of 48 MiB
   over QEMU's user network, arm64 under HVF (2026-11-16): 27 MB/s, on
   RustCrypto's cipher and on CRYPTOGAMS' alike -- the cipher is a few per

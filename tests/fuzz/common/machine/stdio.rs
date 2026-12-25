@@ -15,6 +15,8 @@ enum Call {
 }
 
 struct Pipe {
+    caller: usize,
+    outer: Option<Arc<Pipe>>,
     parent: usize,
     child: usize,
     call: Mutex<Option<Call>>,
@@ -65,6 +67,7 @@ pub unsafe extern "C" fn kernel_task_run_stdio(
         // SAFETY: name is readable until this call returns.
         let name = String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(name, name_len) });
         let p = Arc::new(Pipe {
+            caller: sched::me(), outer: CURRENT.with(|s| s.borrow().clone()),
             parent: sched::event_create(), child: sched::event_create(), call: Mutex::new(None),
             result: Mutex::new(-1), gone: Mutex::new(false),
         });
@@ -142,6 +145,20 @@ pub unsafe extern "C" fn kernel_task_terminal(out: *mut CmdTerminal) -> bool {
     let Some(t) = terminal() else { return false };
     unsafe { out.write(t) };
     true
+}
+
+#[no_mangle]
+pub extern "C" fn kernel_task_in_stdio_chain(id: usize) -> bool {
+    if sched::me() == id { return true; }
+    CURRENT.with(|slot| {
+        let binding = slot.borrow();
+        let mut next = binding.as_deref();
+        while let Some(pipe) = next {
+            if pipe.caller == id { return true; }
+            next = pipe.outer.as_deref();
+        }
+        false
+    })
 }
 
 #[no_mangle]

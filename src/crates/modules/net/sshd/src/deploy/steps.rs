@@ -20,10 +20,10 @@ pub(super) fn validate(cmd: &str, index: usize) -> Outcome<()> {
             } else {
                 rest
             };
-            let (command, _) = split(line);
+            let (command, args) = split(line);
             if command.is_empty()
-                || (command == "sshd" && split(line).1.trim() == "stop")
-                || matches!(command, "script" | "setup" | "ssh" | "rc" | "rmmod" | "reboot" | "shutdown")
+                || (command == "sshd" && split(args).0 == "stop")
+                || matches!(command, "script" | "setup" | "ssh" | "rc" | "rmmod" | "reboot" | "shutdown" | "poweroff")
             {
                 return Err("missing or recursive command".into());
             }

@@ -3502,23 +3502,34 @@ class StdioProbe final : public TaskSession
 public:
     void output(const u8* data, ulong len, bool error) override
     {
-        static constexpr char EXPECT[] = "out\0err!";
+        static constexpr char EXPECT[] = "out\0err!Z#q";
         for (ulong i = 0; i < len; ++i, ++count)
         {
             if (count >= sizeof(EXPECT) - 1 || data[i] != EXPECT[count] ||
-                error != (count >= 4 && count < 7))
+                error != ((count >= 4 && count < 7) || count == 9))
                 valid = false;
         }
     }
 
-    long input(u8* data, ulong len, unsigned long long) override
+    long input(u8* data, ulong len, unsigned long long ns) override
     {
-        if (typed || len < 2)
+        if (ns == 0)
+        {
+            if (typed || len < 2)
+                return -1;
+            data[0] = 0;
+            data[1] = '!';
+            typed = true;
+            return 2;
+        }
+        /* Simulate the parent getting descheduled after it consumes a
+           byte. The child must take this result even past its deadline. */
+        if (!typed || late || len != 1 || ns > 3 * consts::NANO_SECS_IN_MS)
             return -1;
-        data[0] = 0;
-        data[1] = '!';
-        typed = true;
-        return 2;
+        late = true;
+        data[0] = 'q';
+        sleep(5 * consts::NANO_SECS_IN_MS);
+        return 1;
     }
 
     static void run(void*)
@@ -3530,18 +3541,29 @@ public:
             return;
         io->printf("out");
         u8 buf[2];
-        constexpr ulong TIMEOUT = 2 * consts::NANO_SECS_IN_SEC;
-        if (io->read_input(buf, sizeof(buf), TIMEOUT) != 2 ||
+        if (io->read_input(buf, sizeof(buf), 0) != 2 ||
             !io->write_stdout(buf, 1) ||
             !io->write_stderr(reinterpret_cast<const u8*>("err"), 3) ||
-            !io->write_stdout(buf + 1, 1) ||
-            io->read_input(buf, sizeof(buf), TIMEOUT) != -1)
+            !io->write_stdout(buf + 1, 1))
+            return;
+        {
+            SpinLock spin;
+            stdlib::AutoLock guard(spin);
+            io->write("Z", 1);
+            io->write_error("#", 1);
+        }
+        /* A busy parent may miss a deadline before it starts a read. */
+        long n = 0;
+        for (ulong i = 0; i < 10 && n == 0; i++)
+            n = io->read_input(buf, 1, 3 * consts::NANO_SECS_IN_MS);
+        if (n != 1 || !io->write_stdout(buf, 1) || io->read_input(buf, sizeof(buf), 0) != -1)
             return;
         task->set_exit_code(73);
     }
 
     bool valid = true;
     bool typed = false;
+    bool late = false;
     ulong count = 0;
 };
 
@@ -3555,7 +3577,7 @@ bool test_module_bus()
     StdioProbe probe;
     unsigned int code;
     if (!Task::run_stdio("test/stdio", StdioProbe::run, nullptr, probe, code) ||
-        code != 73 || !probe.valid || probe.count != 8)
+        code != 73 || !probe.valid || !probe.late || probe.count != 11)
     {
         klog(0, "test_module_bus: native task streams failed");
         return false;

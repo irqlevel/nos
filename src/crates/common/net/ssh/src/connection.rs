@@ -4,6 +4,7 @@
 mod client;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -250,7 +251,7 @@ struct Session<'s, 'a> {
     /// Channel data not yet given to the line editor -- or to the
     /// subsystem, for which it never grows past the window it was given
     /// room for.
-    input: Vec<u8>,
+    input: VecDeque<u8>,
     /// The subsystem the channel was given over to, and where its answers
     /// are made, one at a time.
     subsystem: Option<Box<dyn Subsystem>>,
@@ -350,7 +351,7 @@ impl<'s, 'a> Session<'s, 'a> {
             key,
             agent: None,
             status: 0,
-            input: Vec::new(),
+            input: VecDeque::new(),
             subsystem: None,
             answer: Vec::new(),
             editor: Editor::new(),
@@ -456,7 +457,7 @@ impl<'s, 'a> Session<'s, 'a> {
                     .checked_sub(data.len() as u32)
                     .ok_or(Error::Protocol("more data than the window allows"))?;
                 if !channel.eof_in {
-                    self.input.extend_from_slice(data);
+                    self.input.extend(data.iter().copied());
                 }
             }
             MSG_CHANNEL_EXTENDED_DATA => {
@@ -656,12 +657,15 @@ impl<'s, 'a> Session<'s, 'a> {
     /// Gives what the client typed to the line editor, running each line it
     /// finishes.
     fn take_input(&mut self, shell: &mut dyn Shell) -> Result<()> {
-        let input = core::mem::take(&mut self.input);
+        // Consume only what the line editor actually saw. The remainder
+        // belongs to the command while it runs, even in the same packet.
+        let mut consumed = 0;
         let pty = self.pty();
         let prompt = self.cfg.prompt;
         let mut echo = Vec::new();
 
-        for &b in input.iter() {
+        while let Some(b) = self.input.pop_front() {
+            consumed += 1;
             match self.editor.key(b, prompt, &mut echo) {
                 Action::None => {}
                 Action::Line(line) => {
@@ -674,6 +678,8 @@ impl<'s, 'a> Session<'s, 'a> {
                         return self.finish(self.status);
                     }
                     if !command.is_empty() {
+                        self.taken(consumed)?;
+                        consumed = 0;
                         self.run_line(shell, command)?;
                     }
                     if !self.shell_active() {
@@ -692,7 +698,7 @@ impl<'s, 'a> Session<'s, 'a> {
         if pty && !echo.is_empty() {
             self.send_data(&echo)?;
         }
-        self.taken(input.len() as u32)
+        self.taken(consumed)
     }
 
     /// `n` bytes of channel data taken in: the client's window topped up
@@ -787,7 +793,7 @@ impl<'s, 'a> Session<'s, 'a> {
             };
             let mut answer = core::mem::take(&mut self.answer);
             answer.clear();
-            let taken = sub.input(&self.input, &mut answer);
+            let taken = sub.input(self.input.make_contiguous(), &mut answer);
             let taken = match taken {
                 Ok(0) => {
                     self.answer = answer;
@@ -833,8 +839,9 @@ impl<'s, 'a> Session<'s, 'a> {
         loop {
             if !self.input.is_empty() {
                 let n = core::cmp::min(buf.len(), self.input.len());
-                buf[..n].copy_from_slice(&self.input[..n]);
-                self.input.drain(..n);
+                for (dst, b) in buf.iter_mut().zip(self.input.drain(..n)) {
+                    *dst = b;
+                }
                 self.taken(n as u32)?;
                 return Ok(Some(n));
             }

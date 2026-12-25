@@ -227,7 +227,8 @@ fn run(state: &State, args: &str, out: &mut Output) -> Result<(), String> {
             Ok(())
         }
         Some("start") => start(state, words, out),
-        Some("stop") => stop(state, out),
+        Some("stop") if words.next().is_none() => stop(state, out),
+        Some("stop") => Err("usage: sshd stop".into()),
         Some("allow") => {
             let line = args.trim_start().strip_prefix("allow").unwrap_or("").trim();
             allow(state, line, out)
@@ -331,19 +332,16 @@ fn start<'a>(state: &State, words: impl Iterator<Item = &'a str>, out: &mut Outp
 }
 
 fn stop(state: &State, out: &mut Output) -> Result<(), String> {
-    /* From one of the server's own sessions the stop would wait for the
-       very task it runs in */
-    let me = kcore::task::current_id();
-    let own = state.server.with(|server| {
-        server.as_ref().map_or(false, |s| {
-            s.shared.sessions.with(|v| v.iter().any(|e| e.task_id == me || e.command_id == me))
-        })
-    });
-    if own {
-        return Err("this session would wait for itself to end -- stop it from the console or the UDP shell, or rmmod sshd".to_string());
-    }
-
-    let server = state.server.with(|server| server.take()).ok_or_else(|| "not running".to_string())?;
+    // A nested command (including rc run) is joined through its parents.
+    // Check and take the same server under the lock, then drop it outside.
+    use kcore::task::stdio::in_chain;
+    let server = state.server.with(|slot| {
+        let server = slot.as_ref().ok_or("not running")?;
+        if server.shared.sessions.with(|v| v.iter().any(|e| in_chain(e.task_id) || in_chain(e.command_id))) {
+            return Err("this session would wait for itself to end -- stop it from the console or the UDP shell, or rmmod sshd");
+        }
+        slot.take().ok_or("not running")
+    })?;
     let port = server.port;
     /* Out of the lock: this waits for the listener and every session */
     drop(server);

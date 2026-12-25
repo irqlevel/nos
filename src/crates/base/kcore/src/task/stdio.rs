@@ -44,6 +44,12 @@ pub trait Io {
     fn child(&mut self, _id: usize) {}
 }
 
+/// True for the caller and any parent synchronously waiting on it via
+/// run or run_with. A server must never join one of these tasks.
+pub fn in_chain(id: usize) -> bool {
+    task::kernel_task_in_stdio_chain(id)
+}
+
 /// Current task's stdin. None at EOF or without channels, Some(0) on
 /// timeout. Like the output functions this may sleep.
 pub fn stdin(buf: &mut [u8], timeout_ns: u64) -> Option<usize> {

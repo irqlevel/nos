@@ -55,6 +55,7 @@ unsafe extern "C" {
     pub fn kernel_task_stdin(buf: *mut u8, len: usize, timeout_ns: u64) -> isize;
     pub fn kernel_task_write(buf: *const u8, len: usize, error: bool) -> bool;
     pub fn kernel_task_terminal(term: *mut CmdTerminal) -> bool;
+    pub safe fn kernel_task_in_stdio_chain(id: usize) -> bool;
     pub safe fn kernel_task_disconnected() -> bool;
     pub fn kernel_task_request(message: *mut c_void) -> bool;
 }

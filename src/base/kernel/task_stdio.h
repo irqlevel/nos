@@ -7,6 +7,8 @@
 namespace kernel
 {
 
+class Task;
+
 /* Only the caller of Task::run_stdio touches the session. No channel lock
    is held across a callback, even when it runs another command. */
 class TaskSession
@@ -46,7 +48,7 @@ public:
 
 private:
     friend class Task;
-    TaskStdio() = default;
+    explicit TaskStdio(Task* caller) : caller_(caller) {}
     ~TaskStdio();
     TaskStdio(const TaskStdio&) = delete;
     TaskStdio& operator=(const TaskStdio&) = delete;
@@ -55,6 +57,8 @@ private:
     void serve(TaskSession& session);
     void finish();
     bool send(const u8* data, ulong len, bool error);
+    void append(const u8* data, ulong len, bool error);
+    bool is_error(ulong pos) const;
     void flush();
 
     /* Output shares a bounded queue. Tag each chunk so a parent combining
@@ -68,6 +72,8 @@ private:
         bool error;
     };
 
+    /* Only followed from a live child. Each caller waits through join. */
+    Task* const caller_;
     Event parent_;
     Event child_;
     Mutex lock_;
@@ -75,10 +81,13 @@ private:
     ulong head_ = 0;
     ulong count_ = 0;
     u8 input_[4096]{};
-    ulong next_ = 0;
-    ulong end_ = 0;
+    /* The parent claims each read before touching the source. A timeout
+       can cancel an unclaimed read, but cannot discard a byte in transit. */
     ulong wanted_ = 0;
-    bool eof_ = false;
+    ulong deadline_ = 0;
+    long received_ = 0;
+    bool reading_ = false;
+    bool poll_ = false;
     bool gone_ = false;
     bool done_ = false;
     bool has_term_ = false;
@@ -87,6 +96,10 @@ private:
 
     /* Only the child uses these, and only shell commands need the buffer. */
     static constexpr ulong BUFFER_SIZE = 64 * 1024;
+    /* The printer may switch streams under a spinlock. Keep the full
+       64 KiB usable even when every byte alternates between them. */
+    u8 error_bits_[BUFFER_SIZE / 8]{};
+    bool marked_ = false;
     u8* buf_ = nullptr;
     ulong len_ = 0;
     ulong dropped_ = 0;

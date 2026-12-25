@@ -15,7 +15,7 @@ bool Task::run_stdio(const char* name, Func func, void* ctx, TaskSession& sessio
     auto* task = mm::talloc<Task, 'stio'>(name);
     if (task == nullptr)
         return false;
-    task->stdio_ = new (mm::NO_THROW) TaskStdio;
+    task->stdio_ = new (mm::NO_THROW) TaskStdio(get_current_task());
     if (task->stdio_ == nullptr || !task->start(func, ctx))
     {
         task->put();
@@ -30,6 +30,21 @@ bool Task::run_stdio(const char* name, Func func, void* ctx, TaskSession& sessio
     session.child(0);
     task->put();
     return true;
+}
+
+bool Task::in_stdio_chain(ulong id)
+{
+    /* The synchronous links are immutable. No caller can return from
+       run_stdio or release its own task until this child exits. */
+    for (auto* task = try_get_current_task(); task != nullptr; )
+    {
+        if (reinterpret_cast<ulong>(task) == id)
+            return true;
+        if (task->stdio_ == nullptr)
+            break;
+        task = task->stdio_->caller_;
+    }
+    return false;
 }
 
 TaskStdio::~TaskStdio()
@@ -61,6 +76,8 @@ void TaskStdio::serve(TaskSession& session)
         ulong len = 0;
         bool error = false;
         ulong wanted;
+        ulong wait_ns = 0;
+        bool poll = false;
         void* message;
         {
             stdlib::AutoLock guard(lock_);
@@ -75,8 +92,16 @@ void TaskStdio::serve(TaskSession& session)
             }
             else if (done_)
                 return;
-            wanted = wanted_;
             message = request_;
+            wanted = wanted_;
+            if (wanted != 0 && len == 0 && open && message == nullptr)
+            {
+                const ulong now = get_boot_time().get_value();
+                if (now < deadline_)
+                    wait_ns = stdlib::min(deadline_ - now, TEND_NS);
+                poll = poll_;
+                reading_ = true;
+            }
         }
 
         if (len != 0)
@@ -117,23 +142,26 @@ void TaskStdio::serve(TaskSession& session)
         }
         if (wanted != 0)
         {
-            /* The child requests more only after consuming the previous
-               input. Keep the session's read outside the lock. */
-            const long n = session.input(input_, wanted, TEND_NS);
+            /* A zero-time poll still consults the session for buffered
+               input or EOF. An expired timed request takes no new input. */
+            long n = 0;
+            if (wait_ns != 0 || poll)
+                n = session.input(input_, wanted, wait_ns);
             known = session.terminal(term);
+            bool complete;
             {
                 stdlib::AutoLock guard(lock_);
                 term_ = term;
                 has_term_ = known;
-                if (n != 0)
+                reading_ = false;
+                complete = n != 0 || poll_ || get_boot_time().get_value() >= deadline_;
+                if (complete)
                 {
+                    received_ = n < 0 ? -1 : stdlib::min(n, static_cast<long>(wanted));
                     wanted_ = 0;
-                    eof_ = n < 0;
-                    next_ = 0;
-                    end_ = eof_ ? 0 : stdlib::min(static_cast<ulong>(n), wanted);
                 }
             }
-            if (n != 0)
+            if (complete)
                 child_.signal();
             continue;
         }
@@ -215,31 +243,51 @@ long TaskStdio::read_input(u8* buf, ulong len, unsigned long long timeout_ns)
     if (!preempt_can_block() || buf == nullptr)
         return -1;
     flush();
-    const auto start = get_boot_time().get_value();
+    {
+        stdlib::AutoLock guard(lock_);
+        if (received_ < 0 || gone_)
+            return -1;
+        if (len == 0)
+            return 0;
+        const ulong now = get_boot_time().get_value();
+        deadline_ = timeout_ns > ~0UL - now ? ~0UL : now + static_cast<ulong>(timeout_ns);
+        poll_ = timeout_ns == 0;
+        wanted_ = stdlib::min(len, static_cast<ulong>(sizeof(input_)));
+    }
+    parent_.signal();
     for (;;)
     {
-        unsigned long long elapsed;
+        ulong wait_ns = 0;
         {
             stdlib::AutoLock guard(lock_);
-            if (next_ != end_)
+            if (wanted_ == 0)
             {
-                const ulong n = stdlib::min(len, end_ - next_);
-                stdlib::mem_cpy(buf, input_ + next_, n);
-                next_ += n;
-                return static_cast<long>(n);
+                if (received_ > 0)
+                    stdlib::mem_cpy(buf, input_, static_cast<ulong>(received_));
+                return received_;
             }
-            if (eof_ || gone_)
-                return -1;
-            elapsed = get_boot_time().get_value() - start;
-            if (elapsed >= timeout_ns || len == 0)
+            if (gone_)
             {
                 wanted_ = 0;
-                return 0;
+                return -1;
             }
-            wanted_ = stdlib::min(len, static_cast<ulong>(sizeof(input_)));
+            if (!poll_ && !reading_)
+            {
+                const ulong now = get_boot_time().get_value();
+                if (now >= deadline_)
+                {
+                    wanted_ = 0;
+                    return 0;
+                }
+                wait_ns = stdlib::min(deadline_ - now, TEND_NS);
+            }
         }
-        parent_.signal();
-        child_.wait_for(stdlib::min(timeout_ns - elapsed, static_cast<unsigned long long>(TEND_NS)));
+        /* Once claimed, even a late callback owns this read. It must
+           publish its result before we can issue another one or exit. */
+        if (wait_ns == 0)
+            child_.wait();
+        else
+            child_.wait_for(wait_ns);
     }
 }
 
@@ -326,6 +374,11 @@ void TaskStdio::write(const char* buf, size_t len)
             dropped_ += len;
         return;
     }
+    append(data, len, false);
+}
+
+void TaskStdio::append(const u8* data, ulong len, bool error)
+{
     bool line_end = false;
     for (ulong i = 0; i < len; ++i)
     {
@@ -340,6 +393,11 @@ void TaskStdio::write(const char* buf, size_t len)
         }
         if (len_ == 0)
             oldest_ = get_boot_time().get_value();
+        if (error)
+        {
+            error_bits_[len_ / 8] |= static_cast<u8>(1U << (len_ % 8));
+            marked_ = true;
+        }
         buf_[len_++] = data[i];
         if (data[i] == '\n' || data[i] == '\r')
             line_end = true;
@@ -351,17 +409,42 @@ void TaskStdio::write(const char* buf, size_t len)
 
 void TaskStdio::write_error(const char* buf, size_t len)
 {
-    if (!write_stderr(reinterpret_cast<const u8*>(buf), len))
+    const auto* data = reinterpret_cast<const u8*>(buf);
+    if (preempt_can_block())
+        write_stderr(data, len);
+    else if (buf_ != nullptr)
+        append(data, len, true);
+    else
         dropped_ += len;
+}
+
+bool TaskStdio::is_error(ulong pos) const
+{
+    return (error_bits_[pos / 8] & (1U << (pos % 8))) != 0;
 }
 
 void TaskStdio::flush()
 {
-    if (len_ != 0)
-    {
+    if (len_ == 0)
+        return;
+    if (!marked_)
         send(buf_, len_, false);
-        len_ = 0;
+    else
+    {
+        ulong pos = 0;
+        while (pos != len_)
+        {
+            const bool error = is_error(pos);
+            const ulong first = pos++;
+            while (pos < len_ && is_error(pos) == error)
+                pos++;
+            if (!send(buf_ + first, pos - first, error))
+                break;
+        }
+        stdlib::mem_set(error_bits_, 0, (len_ + 7) / 8);
+        marked_ = false;
     }
+    len_ = 0;
 }
 
 void TaskStdio::finish()
@@ -372,7 +455,7 @@ void TaskStdio::finish()
         char note[128];
         stdlib::sn_printf(note, sizeof(note),
             "\n[%lu bytes of output dropped: printed with a lock held, past the %lu that can wait]\n",
-            dropped_, BUFFER_SIZE);
+            dropped_, buf_ != nullptr ? BUFFER_SIZE : 0UL);
         send(reinterpret_cast<const u8*>(note), stdlib::str_len(note), true);
     }
     {

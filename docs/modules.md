@@ -680,7 +680,7 @@ writes the new content whole and syncs it before it takes the old one's
 place, so a full disk or a crash leaves the old file and not half of the
 new one; a file that changed on disk since it was read is asked about before
 it is written over; and a session that ends under changes not saved -- the
-connection gone -- leaves them in `<file>.save`, or the first `.save.1` to
+connection gone, module unloading or system shutting down -- leaves them in `<file>.save`, or the first `.save.1` to
 `.save.9` not taken, never over a file that is there, and the kernel log
 says where. A file is held whole in kernel memory, and over 16 MiB is not
 opened; an edit that cannot have the memory it needs is not made, and says

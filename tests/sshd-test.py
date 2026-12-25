@@ -481,6 +481,16 @@ class Test:
             rc, out, _ = self.ssh(["cat", name])
             return out[:-1] if rc == 0 and out.endswith("\n") else None
 
+        # One paste must work the same as waiting for the editor to
+        # draw before typing. The command owns the rest of the packet.
+        with Terminal(self, [], cols=100, rows=30) as e:
+            check("shell before pasted command", e.wait(b"$ ", 20 * slow))
+            e.since_now()
+            e.type(b"edit /pasted\rhello\x13\x11")
+            check("editor receives the tail of its command packet",
+                  e.wait(b"\x1b[?1049l", 10 * slow) and holds("/pasted") == "hello\n",
+                  repr(e.seen[-200:]))
+
         with Terminal(self, ["edit", path], cols=100, rows=30) as e:
             # The status bar on the row before the last of the terminal's
             # own size: the size the session was told reached the command
@@ -529,7 +539,13 @@ class Test:
         check("changes left when the connection went are in <file>.save", out == "xhello\nworld!\n", repr(out))
         out = holds(path)
         check("and the file is as it was saved", out == "hello\nworld!\n", repr(out))
-        sh.run("rmmod edit")
+        with Terminal(self, ["edit", "/stopping"], cols=80, rows=24) as e:
+            check("editor open before unload", e.wait(b"[new]", 20 * slow))
+            e.type(b"recover")
+            check("unsaved changes before unload", e.wait(b"[modified]", 20 * slow))
+            sh.run("rmmod edit")
+            check("unload ends the editor and saves a recovery copy",
+                  e.exited(10 * slow) and holds("/stopping.save") == "recover\n")
         check("rmmod edit", "edit" not in sh.run("lsmod"))
 
 
@@ -715,6 +731,22 @@ def aarch64(t):
         rc, out, _ = t.ssh(["sshd", "stop"])
         check("sshd stop from its own session is refused", rc == 1 and "wait for itself" in out, out)
 
+        sh.run("rc add sshd stop")
+        rc, out, err = t.ssh(["rc", "run"], timeout=10 * slow)
+        check("nested sshd stop cannot join its own session",
+              rc == 1 and "wait for itself" in out, out + err)
+        sh.run("rc clear")
+        rc, out, err = t.ssh(["setup step run sshd stop extra"], timeout=10 * slow)
+        check("a scripted stop with extra words is refused",
+              rc == 1 and "recursive command" in err, out + err)
+        # Check both spellings in dry-run mode so a regression cannot
+        # power down the guest in the middle of this gate.
+        for verb in ("shutdown", "poweroff"):
+            sh.run("write /halt.nos run " + verb)
+            rc, out, err = t.ssh(["script --dry-run /halt.nos"])
+            check("script rejects " + verb, rc == 1 and "recursive command" in err, out + err)
+        check("listener still accepts new sessions", t.ssh(["uptime"])[0] == 0)
+
         # A stop from the UDP shell, with a session open
         session = t.ssh_background([], tty=True)
         time.sleep(3 * slow)
@@ -774,8 +806,12 @@ def aarch64(t):
         # fault in the static destructors that this used to look away from
         # was an exiting CPU leaving its one WFI, gone since 7908bf6: a panic
         # on the way down is a failure like any other now
-        t.ssh(["poweroff"], known_hosts=known_hosts)
-        down = wait_log(log, "vfs: unmounting /", 60)
+        check("load edit after sshd", "loaded" in sh.run("insmod /edit.ko"))
+        with Terminal(t, ["edit", "/halt-open"], cols=80, rows=24) as e:
+            check("active editor before poweroff", e.wait(b"[new]", 20 * slow))
+            t.ssh(["poweroff"], known_hosts=known_hosts)
+            down = wait_log(log, "vfs: unmounting /", 20 * slow)
+            check("poweroff releases an active editor without user input", down)
         text = open(log, errors="replace").read()
         unloaded = text.find("module: sshd unloaded")
         check("poweroff unloads sshd before the unmount",

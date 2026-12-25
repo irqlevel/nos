@@ -485,6 +485,11 @@ bool kernel_task_terminal(stdlib::TerminalInfo* term)
     return io != nullptr && term != nullptr && io->terminal(*term);
 }
 
+bool kernel_task_in_stdio_chain(unsigned long id)
+{
+    return kernel::Task::in_stdio_chain(id);
+}
+
 bool kernel_task_disconnected()
 {
     auto* io = current_stdio();

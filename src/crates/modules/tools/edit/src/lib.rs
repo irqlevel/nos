@@ -22,6 +22,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use edit::{Action, Decoder, Editor, Key, Size};
 use kcore::cmd::{Command, Output, Terminal};
@@ -47,7 +48,15 @@ struct Edit {
     _cmd: Command,
 }
 
-impl kmod::Module for Edit {}
+// Unload waits for every editor before SSH itself may be stopped. End
+// these sessions as on disconnect, including the recovery copy.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+impl kmod::Module for Edit {
+    fn stop(&mut self) {
+        STOPPING.store(true, Ordering::Release);
+    }
+}
 
 fn init() -> kcore::error::Result<Box<dyn kmod::Module>> {
     let cmd = Command::register("edit", HELP, run)?;
@@ -142,6 +151,9 @@ impl Seat<'_> {
         let mut frame = Vec::new();
         let mut draw = true;
         loop {
+            if STOPPING.load(Ordering::Acquire) {
+                return End::Gone;
+            }
             /* A resize -- any, even back to the size the screen was drawn
                at, which a terminal does not keep the screen through -- is a
                screen drawn again from nothing */

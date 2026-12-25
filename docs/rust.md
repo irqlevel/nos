@@ -284,7 +284,9 @@ The parent implements `TaskSession`. The child can use
 `read_input`, `write_stdout` and `write_stderr`. The pointer is null on
 a regular background task. Only the child uses that end, and only from
 task context. Direct stream access can block. Command handlers holding
-a spinlock use the printer's buffered output.
+a spinlock use the printer's buffered output. It records which bytes
+belong to stderr so a stream change never requires sending under the
+lock. Interrupt handlers must queue work for a task before using stdio.
 
 For a Rust task with input and output use `kcore::task::stdio::run`. Give it
 a context, an entry function returning `u32` and an implementation of
@@ -300,9 +302,16 @@ The task holds up to 4 KiB of input. The output queue holds eight 2 KiB
 chunks, tagged by stream to preserve order when streams are combined.
 The parent only asks for as many input bytes as the child requested.
 It handles terminal resizes and drains output while the task runs.
-EOF ends reads after any buffered input.
+A timeout of zero asks the session once for queued input or EOF.
+The deadline limits how long the session should wait for input. A
+callback that has already started must return before the child can
+leave the read. This keeps a byte taken at the deadline from being
+lost. EOF ends subsequent reads.
 Disconnecting wakes a blocked writer and reader. The parent drains any
 final output before joining. Tasks without I/O allocate no channels.
+A server can check `stdio::in_chain(id)` before joining a task. It
+recognizes the calling task and all synchronous stdio parents, including
+the session waiting for a nested command.
 
 A task succeeds by default. Rust code can call `task::set_exit_code`
 or a command can use `out.set_status(code)`. C++ commands use
