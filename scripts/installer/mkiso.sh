@@ -19,6 +19,26 @@ TREE=/tmp/iso
 printf '%s/%s/main\n%s/%s/community\n' "$MIRROR" "$BRANCH" "$MIRROR" "$BRANCH" > /etc/apk/repositories
 apk add -q --cache-dir "$CACHE" grub grub-bios grub-efi xorriso mtools squashfs-tools cpio iucode-tool
 
+# Alpine 3.24 ships mdadm 4.3. Its --write-zeroes can wait forever
+# when two children finish together (upstream 1a5c0e60 and 539ad6e6).
+# Build against the installer's musl. Only the source archive is cached,
+# and the SHA-512 from Alpine's mdadm 4.6 APKBUILD also covers cache hits.
+MDADM=mdadm-4.6
+ARCHIVE=$MDADM.tar.gz
+SHA512=d11eefdffedefecea0786f7ec034305339b7d93d75916eb9501726de0a296dc668c8d0091d1c130805a5d47122ad6d944e46bd723430c15414a360c35d8b06be
+apk add -q --cache-dir "$CACHE" build-base linux-headers pkgconf coreutils curl
+if [ ! -f "/work/$ARCHIVE" ]; then
+    curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
+        "https://distfiles.alpinelinux.org/distfiles/edge/$ARCHIVE" -o "/tmp/$ARCHIVE"
+    echo "$SHA512  /tmp/$ARCHIVE" | sha512sum -c -
+    cp "/tmp/$ARCHIVE" "/work/$ARCHIVE"
+fi
+echo "$SHA512  /work/$ARCHIVE" | sha512sum -c -
+mkdir /tmp/mdadm
+tar -xzf "/work/$ARCHIVE" -C /tmp/mdadm --strip-components=1
+make -s -j4 -C /tmp/mdadm CXFLAGS="-O2 -DNO_LIBUDEV -Wno-error" \
+    DESTDIR=/tmp/md-tools STRIP=-s install-bin install-udev
+
 # ---- the installer's system --------------------------------------------
 
 rm -rf "$ROOTFS"
@@ -71,6 +91,14 @@ if [ -L "$ROOTFS/lib/modules/$KVER/vmlinuz" ]; then
 fi
 chroot "$ROOTFS" depmod "$KVER"
 
+cp -a /tmp/md-tools/. "$ROOTFS/"
+version=$(chroot "$ROOTFS" /sbin/mdadm --version 2>&1)
+echo "mkiso.sh: $version"
+case "$version" in
+    "mdadm - v${MDADM#mdadm-} - "*) ;;
+    *) echo "mkiso.sh: unexpected mdadm version" >&2; exit 1 ;;
+esac
+
 # Only an explicit install may start MD. Auto-assembly by udev can start
 # recovery on disks the installer was never asked to touch.
 mkdir -p "$ROOTFS/etc/udev/rules.d"
@@ -82,7 +110,9 @@ install -d "$ROOTFS/usr/lib/nos-installer" "$ROOTFS/etc/nos-installer"
 install -m 0755 /installer/sysinit /installer/run-setup "$ROOTFS/usr/lib/nos-installer/"
 install -m 0755 /installer/nos-setup "$ROOTFS/usr/sbin/nos-setup"
 echo nos-installer > "$ROOTFS/etc/hostname"
-apk info -q -v --root "$ROOTFS" | sort > /tmp/packages.txt
+apk info -q -v --root "$ROOTFS" > /tmp/packages.txt
+echo "$MDADM" >> /tmp/packages.txt
+sort -o /tmp/packages.txt /tmp/packages.txt
 cp /tmp/packages.txt "$ROOTFS/etc/nos-installer/packages"
 if [ -f /work/in/answers ]; then
     install -m 0600 /work/in/answers "$ROOTFS/etc/nos-installer/answers"
@@ -99,6 +129,8 @@ rm -rf /tmp/kernel
 cp /work/in/nos-x86_64.squashfs "$TREE/"
 (cd "$TREE" && sha256sum nos-x86_64.squashfs > SHA256SUMS)
 cp /tmp/packages.txt "$TREE/nos-installer-packages.txt"
+mkdir "$TREE/sources"
+cp "/work/$ARCHIVE" /installer/mkiso.sh "$TREE/sources/"
 unsquashfs -no-progress -d /tmp/kernel /work/in/nos-x86_64.squashfs boot/kernel64.elf VERSION lib/licenses/CRYPTOGAMS >/dev/null
 cp /tmp/kernel/lib/licenses/CRYPTOGAMS "$TREE/LICENSE-CRYPTOGAMS"
 cp /tmp/kernel/boot/kernel64.elf "$TREE/boot/kernel64.elf"

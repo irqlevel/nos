@@ -15,8 +15,8 @@
 #                   ISO that installs with no questions -- for a test, a fleet
 #   --out FILE      where the ISO goes (nos-installer-x86_64.iso at the top)
 #
-# Runs Docker. The Alpine packages are kept in out/installer/apk-cache, so
-# a build after the first downloads nothing that has not changed.
+# Runs Docker. The build reuses Alpine packages in out/installer/apk-cache
+# and a verified mdadm source archive in out/installer.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)

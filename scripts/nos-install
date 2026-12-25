@@ -2170,10 +2170,13 @@ RAID_ARGS_MAX=112
 raid_wait() {
     local sys=/sys/class/block/$(basename "$(readlink -f "$PART")")/md
     if [ "$RAID_LEVEL" = 1 ]; then
-        if [ "$(cat "$sys/sync_action")" != idle ]; then say "waiting for RAID1 synchronization"; fi
+        local action
+        action=$(cat "$sys/sync_action")
+        if [ "$action" != idle ]; then say "waiting for RAID1 synchronization on $PART"; fi
         mdadm --wait "$PART" || [ "$(cat "$sys/sync_action")" = idle ] || die "MD sync failed"
         [ "$(cat "$sys/degraded")" = 0 ] && [ "$(cat "$sys/sync_action")" = idle ] ||
             die "mirror degraded or incomplete"
+        if [ "$action" != idle ]; then say "RAID1 synchronization complete on $PART"; fi
     fi
 }
 
@@ -2469,9 +2472,12 @@ raid_create() {
         esac
     fi
     if [ "$4" = data ]; then options+=(--name=nos-data); fi
+    local started=$SECONDS
+    say "creating $4 RAID$RAID_LEVEL on $source and $target ($size MiB per member)"
     mdadm --create "$PART" --run --level="$RAID_LEVEL" --raid-devices=2 --metadata=1.2 \
         --data-offset="${RAID_RESERVE}M" "${options[@]}" "$source" "$target" || die "MD creation failed"
     RAID_OWN=$PART
+    say "$4 RAID$RAID_LEVEL created on $PART in $((SECONDS - started))s"
     if [ -z "$RAID_PENDING" ]; then raid_wait; fi
     raid_id
     [ "$(blockdev --getsize64 "$PART")" = "$((size * MIB * (2 - RAID_LEVEL)))" ] ||
@@ -2518,6 +2524,7 @@ raid_install() {
     local root=$1 disk dev i free member size min=0 held real ids
     local -a tables parts nodes
     need mdadm cmp modprobe stat
+    mdadm --version
     raid_image "$IMG/VERSION"
     raid_check_args "$CMDLINE"
     if [ "$RAID_LEVEL" = 1 ] || [ "$DATA_RAID" = 1 ]; then

@@ -1287,8 +1287,9 @@ data array and refuses a missing root member. Each test checks the
 mounted root rejects raw queue access and runs asynchronous reads on
 the idle data volume. Both run in CI and for releases.
 
-The RAID0 root case requests MD write zeroes for md1 and checks that
-both prefilled markers read as zero. The RAID1 root case starts from
+The RAID0 root case checks the installed mdadm version, requests MD write
+zeroes for md1 and requires completion before array creation returns.
+Both prefilled markers must read as zero. The RAID1 root case starts from
 a degraded source and an MD recovery target. It waits for the healthy
 pair before checking boot maintenance. To exercise automatic fallback,
 run `python3 tests/installer-test.py --raid 1 --raid-all` on a filesystem
@@ -1409,10 +1410,13 @@ on the command line. Then
 the same ISO under OVMF, the installed disk beside it: the installer must
 find nos there as it would put it, say it installs nothing -- what keeps a
 firmware that boots the ISO first from erasing what it just made -- and
-leave the disk as it was, byte for byte. In CI, and in the release workflow
-before the ISO it publishes goes up (`release.yml`): it builds the ISO with
-Docker, which takes Alpine's packages from the network (cached in
-`out/installer/apk-cache` after the first). The dialog itself is by hand: on
+leave the disk as it was, byte for byte. Both CI and the release workflow
+(`release.yml`) build and test the ISO before publication.
+The Docker build caches Alpine packages in `out/installer/apk-cache`. It builds
+mdadm from a pinned source archive in `out/installer` after checking its
+SHA-512 on every build. The slow-install test splits a message across a
+pause and checks the diagnostic, the reassembled line and the exit code.
+The dialog itself is by hand: on
 a console, or `-serial` with the ttyS0 entry; and in a rescue system's
 place, as `curl ... | sh` runs it there: a privileged `debian:12` container
 with tmux and nothing else (`install.sh` installs the rest with apt-get),

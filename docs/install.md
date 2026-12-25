@@ -538,7 +538,9 @@ this profile.
 ### RAID1 initialization
 
 The dialog, `--raid1-init MODE` and the answer `raid1_init=MODE` select
-the same policy for every new mirror. The default is `auto`.
+the same policy for every new mirror. The default is `auto`. The ISO uses
+mdadm 4.6. For `zero` in rescue Linux use mdadm 4.4 or newer. Unpatched
+4.3 can hang when both zeroing processes finish together.
 
 | Mode | Installation and first boot |
 | --- | --- |
@@ -546,6 +548,12 @@ the same policy for every new mirror. The default is `auto`.
 | `zero` | Have mdadm issue write zeroes across both data areas and wait for completion. This can take time even on an SSD. Use mdadm with `--write-zeroes` support, as on the ISO. |
 | `background` | Install with the first disk as source. Add the second as a recovery target and let nos rebuild it after boot. Incompatible with `raidstrict=on`. |
 | `sync` | Wait for Linux MD to finish copying before leaving the installer. |
+
+During MD creation and synchronization the installer reports a quiet
+operation after 30 seconds and every 30 seconds thereafter. The log shows
+elapsed time, available progress from `/proc/mdstat` and the state and
+wait channel of mdadm processes. These reports do not interrupt writes.
+An operation can still be in the zeroing phase before MD lists an array.
 
 **Until recovery finishes only the first disk has a complete copy.**
 Check `raid status md0` and, for a second mirror, `raid status md1`.
@@ -920,10 +928,10 @@ has the machine's CPU's at `/boot/ucode` as an install from the server's
 own Linux would; and the random pool's first seed is the installer's own
 `/dev/urandom`, which Linux seeds where nos's jitter finds nothing.
 
-The installer's Linux is GPL software among others: the packages it is made
-of are listed in the ISO's `/etc/nos-installer/packages`, by version -- and
-at the root of the ISO as `nos-installer-packages.txt` -- for their
-sources at Alpine's.
+The installer lists its packages in `/etc/nos-installer/packages` and at
+the root of the ISO in `nos-installer-packages.txt`. Alpine publishes the
+sources for its packages. The ISO also includes the verified mdadm source
+archive and its build script under `/sources`.
 
 ## Updating, and going back
 

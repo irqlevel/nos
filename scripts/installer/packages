@@ -33,4 +33,4 @@ linux-lts
 linux-firmware-none
 linux-firmware-rtl_nic
 intel-ucode
-mdadm
+# mdadm and its udev rules are built from pinned source by mkiso.sh.

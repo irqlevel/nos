@@ -120,17 +120,30 @@ class Machine:
         return open(self.log, errors="replace").read() if self.log and os.path.exists(self.log) else ""
 
     def wait_log(self, marker, timeout, stop_at=("PANIC", "nos-setup: FAILED")):
-        start = time.time()
-        while time.time() - start < timeout:
+        start = time.monotonic()
+        seen = 0
+        while time.monotonic() - start < timeout:
             text = self.text()
+            # Surface RAID diagnostics while the job is running. Do not
+            # forward unrelated output, which can include generated keys.
+            end = text.rfind("\n") + 1
+            for line in text[seen:end].splitlines():
+                if "nos-setup:" in line and ("still waiting after" in line or "mdadm pid=" in line
+                                              or "mdstat:" in line):
+                    print(line, flush=True)
+            seen = end
             if marker in text:
                 return True
             if any(s in text for s in stop_at):
                 print(text[-4000:], flush=True)
                 return False
             if self.qemu.poll() is not None:
-                return marker in self.text()
+                if marker in self.text():
+                    return True
+                print(f"QEMU exited ({self.qemu.returncode}) before {marker!r}", flush=True)
+                return False
             time.sleep(1)
+        print(f"Timeout after {timeout}s waiting for {marker!r} in {self.log}", flush=True)
         return False
 
     def wait_exit(self, timeout):
@@ -432,7 +445,8 @@ sshd start 22 nic=eth1
           p.returncode == 0 and p.stdout == want, "rc %d, got %r, want %r%s" % (p.returncode, p.stdout, want, p.stderr[-500:]))
 
 
-PANEL_FUNCTIONS = ("add_answer", "run_install", "unattended", "ask_panel", "ask_nbs", "nbs_host_default", "interactive")
+PANEL_FUNCTIONS = ("add_answer", "run_install", "install_output", "raid_diagnostics", "unattended",
+                   "ask_panel", "ask_nbs", "nbs_host_default", "interactive")
 
 
 def panel_choices(tmp):
@@ -508,7 +522,16 @@ whiptail() {
         *) [ "$choice" = yes ] ;;
     esac
 }
-if [ "$mode" = dialog ]; then
+if [ "$mode" = stalled ]; then
+    { echo "nos-install: creating data RAID1 on test disks"
+      printf 'mdadm: zero'
+      sleep 1
+      echo 'ing finished'
+      echo 'nos-install: data RAID1 created on /dev/md127 in 1s'
+      exit 19
+    } | install_output 0.2
+    [ "$?" = 19 ]
+elif [ "$mode" = dialog ]; then
     interactive
 else
     [ "$choice" = default ] || add_answer panel "$choice"
@@ -522,6 +545,7 @@ fi
     p = subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64", "-v", where + ":/n",
                         INSTALLER_ALPINE, "sh", "-c",
                         "apk add -q bash >/dev/null && "
+                        "bash /n/run.sh stalled no && "
                         "bash /n/run.sh dialog yes no && bash /n/run.sh dialog yes yes && bash /n/run.sh dialog no no && "
                         "bash /n/run.sh answers yes no && bash /n/run.sh answers yes yes && "
                         "bash /n/run.sh answers yes default && bash /n/run.sh answers no no && "
@@ -529,6 +553,9 @@ fi
                         "sh -c '. /n/lacks.sh; echo DIALOG=$(nos_lacks dialog 0); "
                         "echo PANEL=$(nos_lacks disk 1); echo PLAIN=$(nos_lacks disk 0)'"],
                        capture_output=True, text=True, timeout=600)
+    check("slow RAID reports elapsed time and preserves split output and exit status",
+          p.returncode == 0 and "creating data RAID1 on test disks still waiting after" in p.stdout
+          and p.stdout.splitlines().count("mdadm: zeroing finished") == 1, p.stdout[:500] + p.stderr[-500:])
     got = [line for line in p.stdout.splitlines() if line.startswith("INSTALL ")]
     plain = "INSTALL disk /dev/test --root-size 10G --wipe --dhcp"
     enabled = plain + " --panel"
@@ -843,6 +870,12 @@ def raid(tmp, image, level, large=False):
         if not check(mode + " ISO installs both disks", m.wait_log("nos-setup: done: nos is on ", INSTALL_TIMEOUT)
                      and m.wait_exit(180), m.text()[-3000:]):
             return
+        log = m.text()
+        check("installer runs the pinned mdadm", "mdadm - v4.6 " in log)
+        if level == 0:
+            check("mdadm finishes parallel write-zeroes before data array creation returns",
+                  0 <= log.find("creating data RAID1") < log.find("zeroing finished") <
+                  log.find("data RAID1 created on "), log[-3000:])
     finally:
         m.stop()
     for path, _ in disks:

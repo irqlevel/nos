@@ -468,12 +468,64 @@ eject_media() {
     done
 }
 
+# Keep a quiet mdadm visible on the console and in unattended install
+# logs. Report the wait, never interrupt a write or assume it succeeded.
+raid_diagnostics() {
+    local proc name pid state wait line
+    say "$1 still waiting after ${2}s"
+    if [ -r /proc/mdstat ]; then
+        while IFS= read -r line; do
+            case "$line" in
+                md[0-9]*|*resync*|*recovery*) say "mdstat: $line" ;;
+            esac
+        done < /proc/mdstat
+    fi
+    for proc in /proc/[0-9]*; do
+        read -r pid name state _ 2>/dev/null < "$proc/stat" || continue
+        [ "$name" = "(mdadm)" ] || continue
+        wait=$(cat "$proc/wchan" 2>/dev/null) || wait=unknown
+        say "mdadm pid=$pid state=$state wchan=$wait"
+    done
+}
+
+# A timed read can return the first part of a line. Keep it until the
+# next read, including when a diagnostic and an mdadm message coincide.
+install_output() {
+    local line partial= stage= started=0 interval=${1:-30}
+    local -a timeout=()
+    while true; do
+        if IFS= read -r "${timeout[@]}" line; then
+            line=$partial$line
+            partial=
+        elif (( $? > 128 )); then
+            partial+=${line:-}
+            raid_diagnostics "$stage" "$((SECONDS - started))"
+            continue
+        else
+            line=$partial${line:-}
+            [ -n "$line" ] || break
+            partial=
+        fi
+        case "$line" in
+            "nos-install: creating "*" RAID"*|"nos-install: waiting for RAID1 synchronization"*)
+                stage=${line#nos-install: }
+                started=$SECONDS
+                timeout=(-t "$interval") ;;
+            "nos-install: "*" created on "*|"nos-install: RAID1 synchronization complete"*)
+                timeout=() ;;
+        esac
+        printf '%s\n' "$line"
+        printf '%s\n' "$line" >> "$LOG"
+        kmsg "$line"
+    done
+}
+
 # nos-install disk with what was answered or chosen: DISK, ROOT_SIZE,
 # WIPE, the network (NOS_NET: /etc/net.toml's), NETCONSOLE, NOS_CMDLINE,
 # PANEL, NBS, NBS_HOST and the keys -- its lines on the screen and in the kernel log. $1
 # "--dry-run" only says what it would write
 run_install() {
-    local args=(disk "$DISK" --root-size "$ROOT_SIZE") line
+    local args=(disk "$DISK" --root-size "$ROOT_SIZE")
     [ -z "${RAID:-}" ] || args+=("--$RAID" "$PEER")
     [ -z "${DATA_RAID:-}" ] || args+=(--data-raid "$DATA_RAID")
     [ -z "${RAID_INIT:-}" ] || args+=(--raid1-init "$RAID_INIT")
@@ -488,11 +540,7 @@ run_install() {
     fi
     [ -z "${1:-}" ] || args+=("$1")
     say "nos-install ${args[*]}"
-    nos_install "${args[@]}" 2>&1 | while IFS= read -r line; do
-        echo "$line"
-        echo "$line" >> "$LOG"
-        kmsg "$line"
-    done
+    nos_install "${args[@]}" 2>&1 | install_output
     return "${PIPESTATUS[0]}"
 }
 
