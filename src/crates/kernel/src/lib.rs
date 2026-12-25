@@ -48,25 +48,14 @@ pub unsafe extern "C" fn kernel_cmd_dispatch(
     }
 }
 
-/// Dispatch console and boot-script lines through the same task and
-/// channels as commands from Rust callers.
+/// Validate console and boot-script bytes before command lookup.
 ///
 /// # Safety
-/// The shell lends the line and the printer until this call returns.
-/// Only the calling task touches either object.
+/// The caller lends len readable bytes for this call.
 #[no_mangle]
-pub unsafe extern "C" fn rust_cmd_dispatch(line: *const u8, len: usize, printer: *mut core::ffi::c_void) -> u32 {
-    // SAFETY: the C++ caller measured the live command line.
-    let bytes = unsafe { core::slice::from_raw_parts(line, len) };
-    // SAFETY: dispatch joins before the caller can release its printer.
-    let mut out = unsafe { kcore::cmd::Output::from_raw(printer) };
-    match core::str::from_utf8(bytes) {
-        Ok(text) => kcore::cmd::dispatch_session(text, &mut out),
-        Err(_) => {
-            out.write_bytes(b"cmd: invalid UTF-8\n");
-            2
-        }
-    }
+pub unsafe extern "C" fn rust_cmd_valid(line: *const u8, len: usize) -> bool {
+    // SAFETY: Cmd::dispatch measured the live command line.
+    core::str::from_utf8(unsafe { core::slice::from_raw_parts(line, len) }).is_ok()
 }
 
 /// Bind the booted release before the boot scripts can open a module.

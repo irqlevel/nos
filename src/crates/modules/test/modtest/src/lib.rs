@@ -321,6 +321,7 @@ fn task_io() -> Result<()> {
     struct Parent {
         input: bool,
         count: usize,
+        errors: usize,
         good: bool,
     }
 
@@ -332,6 +333,11 @@ fn task_io() -> Result<()> {
             }
         }
 
+        fn write_error(&mut self, data: &[u8]) {
+            self.good &= self.count == 80 * 256 && data.iter().all(|&b| b == 0x71);
+            self.errors += data.len();
+        }
+
         fn read(&mut self, buf: &mut [u8], _: u64) -> Option<usize> {
             if !self.input { return None; }
             self.input = false;
@@ -340,20 +346,46 @@ fn task_io() -> Result<()> {
         }
     }
 
-    let mut parent = Parent { input: true, count: 0, good: true };
+    let mut parent = Parent { input: true, count: 0, errors: 0, good: true };
     let code = stdio::run("modtest/io", kcore::task::current_id(), |caller, io| {
         if caller == kcore::task::current_id() { return 1; }
         let mut buf = [0; 256];
-        if io.read(&mut buf, 2_000_000_000) != Some(3) || &buf[..3] != b"a\0b" { return 2; }
+        if stdio::stdin(&mut buf, 2_000_000_000) != Some(3) || &buf[..3] != b"a\0b" { return 2; }
         for (i, b) in buf.iter_mut().enumerate() { *b = i as u8; }
         for _ in 0..80 { io.write(&buf); }
         if io.read(&mut buf, 2_000_000_000).is_some() { return 3; }
-        io.write(&[0, 1, 2]);
+        buf.fill(0x71);
+        for _ in 0..80 {
+            if !stdio::stderr(&buf) { return 4; }
+        }
+        if !stdio::stdout(&[0, 1, 2]) { return 5; }
         73
     }, &mut parent);
-    check(code == Some(73) && parent.good && parent.count == 80 * 256 + 3, "task channels and exit code")?;
+    check(code == Some(73) && parent.good && parent.count == 80 * 256 + 3 && parent.errors == 80 * 256,
+          "task channels and exit code")?;
 
-    let task = kcore::task::spawn("modtest/wait", || kcore::task::set_exit_code(19)).ok_or(Error::NoMemory)?;
+    struct Disconnect;
+    impl Io for Disconnect {
+        fn write(&mut self, _: &[u8]) {}
+        fn read(&mut self, _: &mut [u8], _: u64) -> Option<usize> { None }
+        fn idle(&mut self, _: u64) -> bool { false }
+    }
+    let code = stdio::run("modtest/drop", (), |(), channels| {
+        let block = [0; 1024];
+        for _ in 0..64 {
+            if !stdio::stdout(&block) {
+                return if channels.disconnected() && !stdio::stderr(b"closed") { 29 } else { 1 };
+            }
+        }
+        2
+    }, &mut Disconnect);
+    check(code == Some(29), "a disconnected writer wakes and the parent still joins")?;
+
+    let task = kcore::task::spawn("modtest/wait", || {
+        if stdio::stdin(&mut [0], 0).is_none() && !stdio::stdout(b"x") && !stdio::stderr(b"y") {
+            kcore::task::set_exit_code(19);
+        }
+    }).ok_or(Error::NoMemory)?;
     check(task.wait() == 19 && task.join() == 19, "repeated waits")
 }
 

@@ -53,6 +53,12 @@ impl Output {
         unsafe { cmd::kernel_printer_write(self.printer, bytes.as_ptr(), bytes.len()) };
     }
 
+    /// Diagnostics on stderr, combined with stdout on a terminal.
+    pub fn write_error(&mut self, bytes: &[u8]) {
+        // SAFETY: same printer and byte slice contract as write_bytes.
+        unsafe { cmd::kernel_printer_error(self.printer, bytes.as_ptr(), bytes.len()) };
+    }
+
     /// What the person at the other end types while the command runs, for
     /// a command that asks: up to `buf.len()` bytes, waiting up to `timeout`
     /// for some -- after whatever the command has printed has gone out.
@@ -148,57 +154,15 @@ pub fn run_with<Q: Send + 'static, A: Send + 'static, I: Session + ?Sized>(
     if copy.try_reserve_exact(line.len()).is_ok() {
         copy.push_str(line);
         let result = crate::task::stdio::run_with(name, (copy, handle), |(line, handle), channels| {
-            handle(channels, &line).unwrap_or_else(|| execute(&line, channels))
+            handle(channels, &line).unwrap_or_else(|| {
+                // SAFETY: line lives until the synchronous handler returns.
+                unsafe { cmd::kernel_cmd_execute(line.as_ptr(), line.len()) }
+            })
         }, session, service);
         if let Some(code) = result { return code; }
     }
     session.write(b"cmd: cannot start command task\n");
     125
-}
-
-fn execute(line: &str, session: &mut dyn Session) -> u32 {
-    let mut session = session;
-    let ctx = &mut session as *mut &mut dyn Session as *mut c_void;
-    unsafe {
-        cmd::kernel_cmd_dispatch_io(line.as_ptr(), line.len(), session_sink, session_source, session_terminal, ctx)
-    }
-}
-
-/// # Safety
-/// `ctx` is the `&mut &mut dyn Session` `dispatch_session` passed, alive
-/// for as long as the command runs, and `buf` is `len` bytes to read.
-unsafe extern "C" fn session_sink(ctx: *mut c_void, buf: *const u8, len: usize) {
-    let session = unsafe { &mut *(ctx as *mut &mut dyn Session) };
-    session.write(unsafe { core::slice::from_raw_parts(buf, len) });
-}
-
-/// # Safety
-/// As `session_sink`, with `buf` `len` bytes to write. The two are never
-/// called at once: both are called by the command, on its own task.
-unsafe extern "C" fn session_source(ctx: *mut c_void, buf: *mut u8, len: usize, timeout_ns: u64) -> isize {
-    let session = unsafe { &mut *(ctx as *mut &mut dyn Session) };
-    let buf = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-    match session.read(buf, timeout_ns) {
-        Some(n) => n.min(len) as isize,
-        None => -1,
-    }
-}
-
-/// # Safety
-/// As `session_sink`, with `term` a `CmdTerminal` to fill. Called by the
-/// command, on its own task, as the other two are.
-unsafe extern "C" fn session_terminal(ctx: *mut c_void, term: *mut cmd::CmdTerminal) -> bool {
-    if term.is_null() {
-        return false;
-    }
-    let session = unsafe { &mut *(ctx as *mut &mut dyn Session) };
-    match session.terminal() {
-        Some(t) => {
-            unsafe { term.write(cmd::CmdTerminal { cols: t.cols, rows: t.rows, changes: t.changes }) };
-            true
-        }
-        None => false,
-    }
 }
 
 /// Runs a shell command line as the console would, and hands what it
@@ -223,6 +187,7 @@ unsafe extern "C" fn dispatch_sink(ctx: *mut c_void, buf: *const u8, len: usize)
 
 impl Session for Output {
     fn write(&mut self, bytes: &[u8]) { self.write_bytes(bytes); }
+    fn write_error(&mut self, bytes: &[u8]) { Output::write_error(self, bytes); }
     fn read(&mut self, buf: &mut [u8], timeout_ns: u64) -> Option<usize> {
         self.read_input(buf, Duration::from_nanos(timeout_ns))
     }

@@ -150,6 +150,7 @@ CXX_SRC_x86_64 =   \
     src/base/kernel/interrupt.cpp   \
     src/base/kernel/interrupt_stats.cpp \
     src/base/kernel/task.cpp \
+    src/base/kernel/task_stdio.cpp \
     src/base/kernel/test.cpp \
     src/base/kernel/main.cpp \
     src/base/kernel/klog.cpp \
@@ -262,6 +263,7 @@ CXX_SRC_aarch64 = \
     src/base/kernel/parameters.cpp \
     src/base/kernel/watchdog.cpp \
     src/base/kernel/task.cpp \
+    src/base/kernel/task_stdio.cpp \
     src/base/kernel/sched.cpp \
     src/base/kernel/eevdf.cpp \
     src/base/kernel/numa.cpp \

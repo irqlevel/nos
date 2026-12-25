@@ -18,6 +18,7 @@
 #include "mutex.h"
 #include "event.h"
 #include "task.h"
+#include "task_stdio.h"
 #include "stack_probe.h"
 #include "symtab.h"
 #include "profiler.h"
@@ -36,10 +37,9 @@
 #include <lib/unique_ptr.h>
 #include <lib/grub_env.h>
 
-/* The network layer is Rust (src/crates/layers/net); its commands register
-   themselves. These two are boot's, run by the shell's own task. */
 extern "C" {
-unsigned int rust_cmd_dispatch(const unsigned char* line, unsigned long len, void* printer);
+bool rust_cmd_valid(const unsigned char* line, unsigned long len);
+/* Boot's DHCP runs on the shell task. */
 void rust_net_dhcp_auto(void* printer);
 void rust_net_dhcp_stop();
 }
@@ -2802,13 +2802,84 @@ Cmd::~Cmd()
     }
 }
 
-unsigned int Cmd::dispatch(const char *cmd, stdlib::Printer& out)
+namespace
 {
-    return rust_cmd_dispatch(reinterpret_cast<const unsigned char*>(cmd), stdlib::str_len(cmd), &out);
+class PrinterSession final : public TaskSession
+{
+public:
+    explicit PrinterSession(stdlib::Printer& out) : out_(out) {}
+
+    void output(const u8* data, ulong len, bool error) override
+    {
+        if (error)
+            out_.write_error(reinterpret_cast<const char*>(data), len);
+        else
+            out_.write(reinterpret_cast<const char*>(data), len);
+    }
+
+    long input(u8* data, ulong len, unsigned long long timeout_ns) override
+    {
+        return out_.read_input(data, len, timeout_ns);
+    }
+
+    bool terminal(stdlib::TerminalInfo& info) override { return out_.terminal(info); }
+
+private:
+    stdlib::Printer& out_;
+};
+
+struct CommandLine
+{
+    const char* text;
+    ulong len;
+};
+
+void run_command(void* ctx)
+{
+    const auto& line = *static_cast<const CommandLine*>(ctx);
+    Cmd::set_status(Cmd::execute(line.text, line.len));
+}
 }
 
-unsigned int Cmd::execute(const char *cmd, stdlib::Printer& out)
+unsigned int Cmd::dispatch(const char* cmd, stdlib::Printer& out)
 {
+    CommandLine line{cmd, stdlib::str_len(cmd)};
+    if (!rust_cmd_valid(reinterpret_cast<const u8*>(cmd), line.len))
+    {
+        out.print_string("cmd: invalid UTF-8\n");
+        return 2;
+    }
+    PrinterSession session(out);
+    unsigned int code;
+    if (!Task::run_stdio("cmd/exec", run_command, &line, session, code))
+    {
+        out.print_string("cmd: cannot start command task\n");
+        return 125;
+    }
+    return code;
+}
+
+unsigned int Cmd::execute(const char* line, ulong len)
+{
+    auto* io = Task::get_current_task()->stdio();
+    if (io == nullptr)
+        return 125;
+    /* Match SCRIPT_LINE_MAX. Copy before lookup so a short string always
+       has space for the mem_cmp of a longer command name. */
+    if (len > SCRIPT_LINE_MAX)
+    {
+        io->printf("command too long: %lu characters, the most is %lu\n", len, SCRIPT_LINE_MAX);
+        return 2;
+    }
+    if (!io->buffer_output())
+    {
+        io->print_string("no memory for the command's output\n");
+        return 125;
+    }
+
+    char cmd[SCRIPT_LINE_MAX + 1]{};
+    stdlib::mem_cpy(cmd, line, len);
+    stdlib::Printer& out = *io;
     set_status(0);
     bool found = false;
     for (ulong i = 0; COMMANDS[i].name != nullptr; i++)
@@ -2841,7 +2912,9 @@ unsigned int Cmd::execute(const char *cmd, stdlib::Printer& out)
 
     if (!found)
     {
-        out.printf("command '%s' not found\n", cmd);
+        char note[SCRIPT_LINE_MAX + 32];
+        stdlib::sn_printf(note, sizeof(note), "command '%s' not found\n", cmd);
+        out.write_error(note, stdlib::str_len(note));
         set_status(127);
     }
     return Task::get_current_task()->exit_code();

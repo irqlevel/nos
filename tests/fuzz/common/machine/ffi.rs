@@ -910,17 +910,21 @@ pub unsafe extern "C" fn kernel_printer_terminal(out: *mut c_void, term: *mut ff
 pub unsafe extern "C" fn kernel_cmd_dispatch(line: *const u8, len: usize, sink: ffi::cmd::CmdSink, ctx: *mut c_void) -> u32 {
     // SAFETY: the caller's line.
     let line = unsafe { core::slice::from_raw_parts(line, len) }.to_vec();
-    cmd::dispatch(&line, sink, None, None, ctx as usize)
+    cmd::dispatch(&line, Some((sink, ctx as usize)))
 }
 
 /// # Safety
-/// The caller lends the line and all callbacks for the duration of dispatch.
+/// The caller lends len bytes for this command.
 #[no_mangle]
-pub unsafe extern "C" fn kernel_cmd_dispatch_io(
-    line: *const u8, len: usize, sink: ffi::cmd::CmdSink, source: ffi::cmd::CmdSource,
-    terminal: ffi::cmd::CmdTerminalOf, ctx: *mut c_void,
-) -> u32 {
-    // SAFETY: the caller's line.
-    let line = unsafe { core::slice::from_raw_parts(line, len) }.to_vec();
-    cmd::dispatch(&line, sink, Some(source), Some(terminal), ctx as usize)
+pub unsafe extern "C" fn kernel_cmd_execute(line: *const u8, len: usize) -> u32 {
+    // SAFETY: the command task owns its line throughout the call.
+    cmd::dispatch(unsafe { core::slice::from_raw_parts(line, len) }, None)
+}
+
+/// # Safety
+/// As for kernel_printer_write.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_printer_error(out: *mut c_void, buf: *const u8, len: usize) {
+    // SAFETY: the printer and readable bytes belong to this call.
+    cmd::printer_stream(out as usize, unsafe { core::slice::from_raw_parts(buf, len) }, true);
 }

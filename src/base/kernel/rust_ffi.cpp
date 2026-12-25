@@ -10,6 +10,7 @@
 #include "raw_rw_spin_lock.h"
 #include "rw_mutex.h"
 #include "task.h"
+#include "task_stdio.h"
 #include "sched.h"
 #include "preempt.h"
 #include "cpu.h"
@@ -47,176 +48,39 @@
 
 static const ulong RUST_ALLOC_TAG = 'rust';
 
-/* kernel_cmd_dispatch_io: the longest command line it runs -- as long as a line
-   of /etc/rc (cmd.cpp's SCRIPT_LINE_MAX): a guest's `hv start` over SSH with a
-   distribution's kernel command line runs past two hundred characters before
-   it says anything of its own, and was refused here at 255 on the AX41. The
-   line is copied through a buffer this long on the stack of the task that
-   dispatches it -- an SSH session's or the UDP shell's, 64 KiB each. The UDP
-   shell's own datagrams stay at its CMD_MAX. */
-static const unsigned long DISPATCH_LINE_MAX = 1023;
-
-/* kernel_cmd_dispatch_io: how much of a command's output waits in memory for a
-   moment it may be sent */
-static const unsigned long SINK_BUFFER_SIZE = 64 * 1024;
-
-/* What a command prints, for Rust -- an SSH session's channel -- instead of
-   a console. A command may print holding a spinlock with interrupts off
-   (ps, stacks, arp) or a mutex (ls holds the Vfs's), and passing text on
-   means the network: allocating, and waiting for room as long as the client
-   takes. So the text goes into Buf, and on to Fn only where the caller may
-   block (preempt_can_block): when Buf is full; at a line end once its oldest
-   byte has waited FLUSH_DELAY_NS, so a command printing a line a second is
-   seen as it prints while one printing everything at once goes out after it
-   returns, its locks let go; and whatever is left when it has. What does
-   not fit while nothing may be sent is dropped, and said so at the end. */
-class SinkPrinter final : public stdlib::Printer
+/* All callbacks but the task entry stay on the original caller. */
+class RustSession final : public kernel::TaskSession
 {
 public:
-    typedef void (*SinkFn)(void* ctx, const unsigned char* buf, unsigned long len);
-    typedef long (*SourceFn)(void* ctx, unsigned char* buf, unsigned long len,
-        unsigned long long timeout_ns);
-    typedef bool (*TerminalFn)(void* ctx, stdlib::TerminalInfo* info);
+    typedef void (*OutputFn)(void*, const unsigned char*, unsigned long, bool);
+    typedef long (*InputFn)(void*, unsigned char*, unsigned long, unsigned long long);
+    typedef bool (*TermFn)(void*, stdlib::TerminalInfo*);
+    typedef bool (*IdleFn)(void*, unsigned long);
+    typedef void (*ChildFn)(void*, unsigned long);
+    typedef void (*ServiceFn)(void*, void*);
 
-    SinkPrinter(SinkFn fn, SourceFn src, TerminalFn term, void* ctx, unsigned char* buf, unsigned long size)
-        : fn_(fn)
-        , src_(src)
-        , term_(term)
-        , ctx_(ctx)
-        , buf_(buf)
-        , size_(size)
-        , len_(0)
-        , oldest_(0)
-        , dropped_(0)
-    {
-    }
+    RustSession(void* ctx, OutputFn output, InputFn input, TermFn term,
+        IdleFn idle, ChildFn child, ServiceFn service)
+        : ctx_(ctx), output_(output), input_(input), term_(term), idle_(idle), child_(child), service_(service) {}
 
-    virtual PRINTF_FORMAT(2, 3) void printf(const char *fmt, ...) override
-    {
-        va_list args;
-        va_start(args, fmt);
-        v_printf(fmt, args);
-        va_end(args);
-    }
-
-    virtual PRINTF_FORMAT(2, 0) void v_printf(const char *fmt, va_list args) override
-    {
-        char text[FORMAT_MAX];
-        if (stdlib::vsn_printf(text, sizeof(text), fmt, args) < 0)
-            return;
-        put(text, stdlib::str_len(text));
-    }
-
-    virtual void print_string(const char *s) override
-    {
-        if (s != nullptr)
-            put(s, stdlib::str_len(s));
-    }
-
-    /* The bytes as they are, a NUL among them: the session carries them on */
-    virtual void write(const char* buf, size_t len) override
-    {
-        if (buf != nullptr)
-            put(buf, len);
-    }
-
-    virtual void backspace() override
-    {
-    }
-
-    /* From the session's source, for a command that asks -- after what it
-       has printed has gone: a prompt, or the echo of what was typed, has no
-       line end to send it on its way, and a command reading its answer must
-       not leave the question waiting in Buf. Not where the caller may not
-       block: the source waits for the network. */
-    virtual long read_input(unsigned char* buf, unsigned long len, unsigned long long timeout_ns) override
-    {
-        if (src_ == nullptr || buf == nullptr || len == 0 || !kernel::preempt_can_block())
-            return -1;
-
-        flush();
-        return src_(ctx_, buf, len, timeout_ns);
-    }
-
-    /* From the session's own, for a command that asks: the session keeps
-       it under a lock that sleeps, so not where the caller may not */
-    virtual bool terminal(stdlib::TerminalInfo& info) override
-    {
-        if (term_ == nullptr || !kernel::preempt_can_block())
-            return false;
-
-        return term_(ctx_, &info);
-    }
-
-    /* The command has returned: what is left goes, and what was lost is
-       said */
-    void finish()
-    {
-        flush();
-        if (dropped_ == 0)
-            return;
-
-        char note[128];
-        stdlib::BufferPrinter bp(note, sizeof(note));
-        bp.printf("\n[%lu bytes of output dropped: printed with a lock held, past the %lu that can wait]\n",
-            dropped_, size_);
-        fn_(ctx_, reinterpret_cast<const unsigned char*>(note), stdlib::str_len(note));
-        dropped_ = 0;
-    }
+    void output(const u8* data, ulong len, bool error) override { output_(ctx_, data, len, error); }
+    long input(u8* data, ulong len, unsigned long long ns) override { return input_(ctx_, data, len, ns); }
+    bool terminal(stdlib::TerminalInfo& term) override { return term_(ctx_, &term); }
+    bool idle(ulong ms) override { return idle_(ctx_, ms); }
+    void child(ulong id) override { child_(ctx_, id); }
+    void service(void* message) override { service_(ctx_, message); }
 
 private:
-    SinkPrinter(const SinkPrinter& other) = delete;
-    SinkPrinter& operator=(const SinkPrinter& other) = delete;
-
-    void put(const char* s, size_t n)
-    {
-        bool line_end = false;
-        for (size_t i = 0; i < n; i++)
-        {
-            if (len_ == size_)
-            {
-                if (!kernel::preempt_can_block())
-                {
-                    dropped_++;
-                    continue;
-                }
-                flush();
-            }
-            if (len_ == 0)
-                oldest_ = kernel::get_boot_time().get_value();
-            buf_[len_++] = (unsigned char)s[i];
-            if (s[i] == '\n' || s[i] == '\r')
-                line_end = true;
-        }
-
-        if (line_end && len_ != 0 &&
-            kernel::get_boot_time().get_value() - oldest_ >= FLUSH_DELAY_NS &&
-            kernel::preempt_can_block())
-            flush();
-    }
-
-    void flush()
-    {
-        if (len_ != 0)
-        {
-            fn_(ctx_, buf_, len_);
-            len_ = 0;
-        }
-    }
-
-    static const unsigned long FORMAT_MAX = 512;
-    static const unsigned long long FLUSH_DELAY_NS = 50ULL * 1000 * 1000;
-
-    SinkFn fn_;
-    SourceFn src_;
-    TerminalFn term_;
     void* ctx_;
-    unsigned char* buf_;
-    unsigned long size_;
-    unsigned long len_;
-    unsigned long long oldest_;
-    unsigned long dropped_;
+    OutputFn output_;
+    InputFn input_;
+    TermFn term_;
+    IdleFn idle_;
+    ChildFn child_;
+    ServiceFn service_;
 };
+
+typedef void (*CmdSinkFn)(void* ctx, const unsigned char* buf, unsigned long len);
 
 extern "C" {
 
@@ -533,13 +397,17 @@ int kernel_event_poll(unsigned long handle, unsigned long long poll_ns)
 
 /* The name ps and top show for a task Rust starts: the caller's, a Rust
    string with no terminator, cut to the room a task has for one */
+static void rust_task_name(char (&buf)[kernel::TASK_NAME_LEN], const unsigned char* name, ulong name_len)
+{
+    const ulong len = stdlib::min(name_len, static_cast<ulong>(sizeof(buf) - 1));
+    stdlib::mem_cpy(buf, name, len);
+    buf[len] = '\0';
+}
+
 static kernel::Task* new_rust_task(const unsigned char* name, unsigned long name_len)
 {
     char buf[kernel::TASK_NAME_LEN];
-    const unsigned long len = stdlib::min(name_len, (unsigned long)sizeof(buf) - 1);
-
-    stdlib::mem_cpy(buf, name, len);
-    buf[len] = '\0';
+    rust_task_name(buf, name, name_len);
     /* A name, not a format: a '%' in it is the caller's */
     return kernel::mm::talloc<kernel::Task, RUST_ALLOC_TAG>(buf);
 }
@@ -580,6 +448,53 @@ unsigned long kernel_task_spawn_on(const unsigned char* name, unsigned long name
         return 0;
     }
     return (unsigned long)t;
+}
+
+long kernel_task_run_stdio(const unsigned char* name, unsigned long name_len,
+    void (*func)(void*), void* arg, void* ctx, RustSession::OutputFn output, RustSession::InputFn input,
+    RustSession::TermFn term, RustSession::IdleFn idle, RustSession::ChildFn child, RustSession::ServiceFn service)
+{
+    char buf[kernel::TASK_NAME_LEN];
+    rust_task_name(buf, name, name_len);
+    RustSession parent(ctx, output, input, term, idle, child, service);
+    unsigned int code;
+    return kernel::Task::run_stdio(buf, func, arg, parent, code) ? static_cast<long>(code) : -1;
+}
+
+static kernel::TaskStdio* current_stdio()
+{
+    auto* task = kernel::Task::try_get_current_task();
+    return task != nullptr && kernel::preempt_can_block() ? task->stdio() : nullptr;
+}
+
+long kernel_task_stdin(unsigned char* buf, unsigned long len, unsigned long long timeout_ns)
+{
+    auto* io = current_stdio();
+    return io == nullptr ? -1 : io->read_input(buf, len, timeout_ns);
+}
+
+bool kernel_task_write(const unsigned char* buf, unsigned long len, bool error)
+{
+    auto* io = current_stdio();
+    return io != nullptr && buf != nullptr && (error ? io->write_stderr(buf, len) : io->write_stdout(buf, len));
+}
+
+bool kernel_task_terminal(stdlib::TerminalInfo* term)
+{
+    auto* io = current_stdio();
+    return io != nullptr && term != nullptr && io->terminal(*term);
+}
+
+bool kernel_task_disconnected()
+{
+    auto* io = current_stdio();
+    return io == nullptr || io->disconnected();
+}
+
+bool kernel_task_request(void* message)
+{
+    auto* io = current_stdio();
+    return io != nullptr && io->request(message);
 }
 
 unsigned int kernel_task_wait(unsigned long handle)
@@ -2430,41 +2345,19 @@ void kernel_printer_write(void* out, const unsigned char* buf, unsigned long len
     static_cast<stdlib::Printer*>(out)->write(reinterpret_cast<const char*>(buf), len);
 }
 
-/* Inside a command task. Buffer writes made under kernel locks before
-   sending them over the task's output channel. */
-unsigned int kernel_cmd_dispatch_io(const unsigned char* line, unsigned long len,
-    SinkPrinter::SinkFn sink, SinkPrinter::SourceFn source, SinkPrinter::TerminalFn term, void* ctx)
+/* Already on a command task, with its own printer and channels. */
+unsigned int kernel_cmd_execute(const unsigned char* line, unsigned long len)
 {
-    if (line == nullptr || sink == nullptr)
+    if (line == nullptr)
         return 2;
+    return kernel::Cmd::execute(reinterpret_cast<const char*>(line), len);
+}
 
-    if (len > DISPATCH_LINE_MAX)
-    {
-        char note[96];
-        stdlib::BufferPrinter bp(note, sizeof(note));
-        bp.printf("command too long: %lu characters, the most is %lu\n", len, DISPATCH_LINE_MAX);
-        sink(ctx, reinterpret_cast<const unsigned char*>(note), stdlib::str_len(note));
-        return 2;
-    }
-
-    /* Before the command runs: the one moment sure to be allowed to */
-    auto* buf = static_cast<unsigned char*>(kernel::mm::alloc(SINK_BUFFER_SIZE, RUST_ALLOC_TAG));
-    if (buf == nullptr)
-    {
-        static const char NO_MEMORY[] = "no memory for the command's output\n";
-        sink(ctx, reinterpret_cast<const unsigned char*>(NO_MEMORY), sizeof(NO_MEMORY) - 1);
-        return 125;
-    }
-
-    char cmd[DISPATCH_LINE_MAX + 1];
-    stdlib::mem_cpy(cmd, line, len);
-    cmd[len] = '\0';
-
-    SinkPrinter out(sink, source, term, ctx, buf, SINK_BUFFER_SIZE);
-    const unsigned int status = kernel::Cmd::execute(cmd, out);
-    out.finish();
-    kernel::mm::free(buf);
-    return status;
+void kernel_printer_error(void* out, const unsigned char* buf, unsigned long len)
+{
+    if (out == nullptr || buf == nullptr)
+        return;
+    static_cast<stdlib::Printer*>(out)->write_error(reinterpret_cast<const char*>(buf), len);
 }
 
 /* What is typed at a command, for one that asks: see Printer::read_input */
@@ -2739,7 +2632,7 @@ static bool printable(const unsigned char* s, unsigned long len, bool blanks)
    ASCII (a blank in params alone), or no memory. Task context only: it
    sleeps. */
 int kernel_module_command(int unload, const unsigned char* arg, unsigned long arg_len,
-    const unsigned char* params, unsigned long params_len, SinkPrinter::SinkFn sink, void* ctx)
+    const unsigned char* params, unsigned long params_len, CmdSinkFn sink, void* ctx)
 {
     static const int DONE = 0;
     static const int FAILED = 1;

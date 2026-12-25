@@ -49,32 +49,14 @@ pub struct CmdTerminal {
     pub changes: u32,
 }
 
-/// Where kernel_cmd_dispatch_io hands what a command prints: the ctx it was
-/// given, and a piece of the output.
+/// Where kernel_cmd_dispatch hands a piece of output.
 pub type CmdSink = unsafe extern "C" fn(ctx: *mut c_void, buf: *const u8, len: usize);
-
-/// Where kernel_cmd_dispatch_io asks for what is typed while the command
-/// runs: the ctx it was given, a buffer and its length, and how long to wait
-/// for some -- answered as `kernel_printer_read` answers.
-pub type CmdSource = unsafe extern "C" fn(ctx: *mut c_void, buf: *mut u8, len: usize, timeout_ns: u64) -> isize;
-
-/// Where kernel_cmd_dispatch_io asks for the terminal the command runs on:
-/// the ctx it was given and where to put it -- answered as
-/// `kernel_printer_terminal` answers.
-pub type CmdTerminalOf = unsafe extern "C" fn(ctx: *mut c_void, term: *mut CmdTerminal) -> bool;
 
 unsafe extern "C" {
     /// Start a command task in the kernel, drain output on this caller and join it.
     pub fn kernel_cmd_dispatch(line: *const u8, len: usize, sink: CmdSink, ctx: *mut c_void) -> u32;
 
-    /// Invoke a handler on the command task and return its exit code.
-    /// The callbacks connect the task's two channels and its terminal.
-    pub fn kernel_cmd_dispatch_io(
-        line: *const u8,
-        len: usize,
-        sink: CmdSink,
-        source: CmdSource,
-        terminal: CmdTerminalOf,
-        ctx: *mut c_void,
-    ) -> u32;
+    /// Invoke a handler on the calling task with its own stdio.
+    pub fn kernel_cmd_execute(line: *const u8, len: usize) -> u32;
+    pub fn kernel_printer_error(out: *mut c_void, buf: *const u8, len: usize);
 }

@@ -317,8 +317,8 @@ class Test:
         with self.ssh_background([]) as first:
             first.stdin.write(b"missingcommand\n")
             first.stdin.flush()
-            ready, _, _ = select.select([first.stdout], [], [], 30)
-            line = first.stdout.readline() if ready else b""
+            ready, _, _ = select.select([first.stderr], [], [], 30)
+            line = first.stderr.readline() if ready else b""
             rc, _, _ = self.ssh(["cat"])
             result, err = first.communicate(b"\necho $?\necho $?\nexit\n", timeout=30)
             check("last status is private to the shell, survives a blank and echo resets it",
@@ -337,8 +337,11 @@ class Test:
         check("a command", rc == 0 and uptime_like(out), out)
         rc, out, _ = self.ssh(["help"])
         check("a longer command, the module's own command in it", rc == 0 and "sshd" in out, out[-300:])
-        rc, out, _ = self.ssh(["nosuchcommand"])
-        check("a command the kernel does not have", rc == 127 and "not found" in out, out)
+        rc, out, err = self.ssh(["nosuchcommand"])
+        check("exec keeps diagnostics off stdout", rc == 127 and not out and "not found" in err, repr((out, err)))
+        rc, out, err = self.ssh(["nosuchcommand"], tty=True)
+        check("a PTY combines stderr and stdout", rc == 127 and "not found\r\n" in out
+              and "not found" not in err, repr((out, err)))
 
         rc, out, _ = self.ssh([], stdin=b"uptime\rversion\rexit\r", tty=True)
         check("a shell with a terminal: prompt, commands, exit", rc == 0 and uptime_like(out) and "$ " in out,

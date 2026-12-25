@@ -277,13 +277,30 @@ tasks in the departing module are refused. SSH uses `cmd::run_with`
 to add per-session commands and a request channel to the same runner.
 The handler lookup (`Cmd::execute`) runs once on the worker.
 
-For a task with input and output use `kcore::task::stdio::run`. Give it
+The C++ entry point is `Task::run_stdio` in `kernel/task_stdio.cpp`.
+It installs an optional `TaskStdio` before the scheduler sees the task.
+The parent implements `TaskSession`. The child can use
+`Task::get_current_task()->stdio()` to get its own printer and call
+`read_input`, `write_stdout` and `write_stderr`. The pointer is null on
+a regular background task. Only the child uses that end, and only from
+task context. Direct stream access can block. Command handlers holding
+a spinlock use the printer's buffered output.
+
+For a Rust task with input and output use `kcore::task::stdio::run`. Give it
 a context, an entry function returning `u32` and an implementation of
 `stdio::Io`. The child receives `&mut Channels` and can read and write
-bytes using the same trait. Only the parent touches the terminal.
-The two bounded channels take 4 KiB of input and 16 KiB of output.
-The parent reads input on demand, handles terminal resizes and drains
-output while the task runs. EOF ends reads after any buffered input.
+bytes using the same trait. Any helper on that task can call
+`stdio::stdin`, `stdio::stdout` and `stdio::stderr` directly. Only the
+parent touches the terminal. It receives diagnostics through
+`Io::write_error`, which defaults to `write`. Command handlers can
+send a diagnostic with `Output::write_error`. Setting an exit code
+does not redirect earlier output.
+
+The task holds up to 4 KiB of input. The output queue holds eight 2 KiB
+chunks, tagged by stream to preserve order when streams are combined.
+The parent only asks for as many input bytes as the child requested.
+It handles terminal resizes and drains output while the task runs.
+EOF ends reads after any buffered input.
 Disconnecting wakes a blocked writer and reader. The parent drains any
 final output before joining. Tasks without I/O allocate no channels.
 

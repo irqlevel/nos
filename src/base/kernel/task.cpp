@@ -1,4 +1,5 @@
 #include "task.h"
+#include "task_stdio.h"
 #include "stack_probe.h"
 #include "klog.h"
 #include <hal/cpu.h>
@@ -63,6 +64,7 @@ Task::~Task()
 {
     BUG_ON(task_queue_ != nullptr);
     BUG_ON(stack_ptr_ != nullptr);
+    delete stdio_;
     BUG_ON(!sched_.entry.is_empty());
     BUG_ON(!sleep_entry_.is_empty());
     klog(TASK_LL, "task 0x%p %s dtor", this, name_);
@@ -260,7 +262,11 @@ void Task::exec_callback()
         BUG_ON(true);
     }
     start_time_ = get_boot_time();
+    if (stdio_ != nullptr)
+        stdio_->await_parent();
     function_(ctx_);
+    if (stdio_ != nullptr)
+        stdio_->finish();
     exit();
 }
 

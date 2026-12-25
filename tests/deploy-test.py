@@ -80,7 +80,9 @@ def main(tmp):
                          "-p", str(guest[i]), "root@127.0.0.1", cmd],
                         env=env, text=True, capture_output=True, timeout=180)
         print("$", cmd, "\n", result.stdout[:1500], result.stderr, flush=True)
-        assert result.returncode == status and expect in result.stdout, (cmd, result.returncode)
+        diagnostic = status and cmd.split()[0] in ("ssh", "setup", "script")
+        assert result.returncode == status, (cmd, result.returncode)
+        assert expect in (result.stderr if diagnostic else result.stdout), (cmd, expect)
         return result.stdout
 
     with contextlib.ExitStack() as stack:

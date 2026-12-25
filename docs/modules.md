@@ -258,9 +258,9 @@ a fresh root image with `scripts/mkrootfs.sh <image> <MiB> <dir>`. The loader
 
 ### Unloading
 
-A shell command and a bus provider each run the module's code on the
-caller's task -- the console's, an SSH session's, a job's -- whenever a call
-comes, so a call can be running in a module at the moment it is told to go.
+A shell command runs module code on a [command task](rust.md#command-tasks).
+A bus provider runs on the task that calls it. Either can be running in a
+module at the moment it is told to go.
 Were the module's state dropped under it, a call could start a task after the
 drop had stopped the module's tasks -- a `cluster init` still running when
 `rmmod cluster` came could, as a read of the code found -- and that task

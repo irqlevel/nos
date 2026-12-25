@@ -145,6 +145,10 @@ SSH, console, boot and UDP shell commands share the
 [command task runner](rust.md#command-tasks). SSH returns the command's
 exit code in `exit-status`. Within one SSH shell, `echo $?` prints the
 previous command's code. A script reports its first failing step.
+SSH sends explicit stderr writes as extended channel data (type 1)
+without a PTY. With a PTY they go to the terminal in order with stdout.
+Existing handlers that print a diagnostic with their normal printer
+continue to send it on stdout. Both streams use one SSH channel window.
 What a handler prints waits in a 64 KiB buffer and goes out on the channel where
 that may be done: a command that prints a line now and then is seen as it
 prints, one that prints everything at once goes out when it returns, in
@@ -158,7 +162,7 @@ through the last 32 lines, ^R to search back through them as bash does, ^C to
 drop the line, ^U to clear it, ^L to clear the screen, ^D on an empty line to
 log out ([Line editing](shell-commands.md#line-editing)); line ends are made
 CR LF. `exit` and `logout` end the
-session. The exit status is always 0: the kernel's commands have none.
+session and return the last command status.
 
 A command runs on a task of its own, beside its session, and cannot be
 interrupted, as on the console: ^C typed during `ping` reaches the editor
@@ -309,7 +313,7 @@ said done. As a session ends its line in `/logs/net.log` says what it did:
   cent of one CPU at that rate. What holds it is a connection's TCP buffers,
   the slot's own 8 KiB each way, which a round trip can carry no more of --
   so over a WAN a fraction of that -- and the command's output moved to the
-  session, and sent, 2 KiB at a time (`OUT_CHUNK`). As an experiment, not as
+  session, and sent, 2 KiB at a time (`TaskStdio::CHUNK_SIZE`). As an experiment, not as
   built: bulk buffers 32 MB/s; those and 8 KiB a packet 40 MB/s, CRYPTOGAMS'
   cipher 2% ahead of RustCrypto's there. A shell's session or a command's
   is not given bulk buffers -- they come from the kernel's 32 (`MAX_BULK`),
@@ -342,7 +346,7 @@ said done. As a session ends its line in `/logs/net.log` says what it did:
   the ssh crate's `Primitives` -- the crypto crate's, CRYPTOGAMS' assembly in
   the kernel's SIMD sections, its integer code where none can be had --
   a listener task, a task for each connection, and one for each command a
-  connection runs. `kcore::task::stdio` supplies 16 KiB for output and
+  connection runs. `TaskStdio` provides 16 KiB for both output streams and
   4 KiB for input. A failure to start returns 125. The session services
   forwarded requests on the original connection and drains the command's
   last output before joining its task.

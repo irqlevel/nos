@@ -300,6 +300,16 @@ impl crate::Io for CommandIo<'_, '_, '_> {
         }
     }
 
+    fn write_error(&mut self, data: &[u8]) {
+        if self.session.pty() {
+            self.write(data);
+        } else if self.failed.is_none() {
+            if let Err(e) = self.session.send_stream(data, true) {
+                self.failed = Some(e);
+            }
+        }
+    }
+
     fn read(&mut self, buf: &mut [u8], timeout_ms: u64) -> Option<usize> {
         if self.failed.is_some() {
             return None;
@@ -897,7 +907,12 @@ impl<'s, 'a> Session<'s, 'a> {
     /// than its window has room for, waiting for it to open the window when
     /// it is shut. Dropped once the channel is closing: nobody is left to
     /// read it.
-    fn send_data(&mut self, mut data: &[u8]) -> Result<()> {
+    fn send_data(&mut self, data: &[u8]) -> Result<()> {
+        self.send_stream(data, false)
+    }
+
+    // Both streams consume the same channel window, measured in data bytes.
+    fn send_stream(&mut self, mut data: &[u8], error: bool) -> Result<()> {
         while !data.is_empty() {
             let (remote, room) = match &self.channel {
                 Some(c) if !c.close_in && !c.close_out => {
@@ -913,8 +928,11 @@ impl<'s, 'a> Session<'s, 'a> {
             let n = core::cmp::min(room, data.len());
             let mut m = core::mem::take(&mut self.message);
             m.clear();
-            m.push(MSG_CHANNEL_DATA);
+            m.push(if error { MSG_CHANNEL_EXTENDED_DATA } else { MSG_CHANNEL_DATA });
             put_u32(&mut m, remote);
+            if error {
+                put_u32(&mut m, 1); // SSH_EXTENDED_DATA_STDERR
+            }
             put_string(&mut m, &data[..n]);
             let sent = self.t.send(&m);
             self.message = m;

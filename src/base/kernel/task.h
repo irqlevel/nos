@@ -24,6 +24,9 @@ struct Page;
 /* Task name buffer, shared by Task and by TaskTable::CpuSample. */
 static const size_t TASK_NAME_LEN = 32;
 
+class TaskStdio;
+class TaskSession;
+
 class Task final : public Object
 {
 public:
@@ -114,6 +117,12 @@ public:
     explicit Task(const char* name);
 
     bool run(class TaskQueue& task_queue, Func func, void* ctx);
+
+    /* The caller services session until the child's final write, then joins.
+       Returns false only before the child has started. */
+    static bool run_stdio(const char* name, Func func, void* ctx, TaskSession& session, unsigned int& code);
+    /* Child end, for use by this task alone. Null on an ordinary start(). */
+    TaskStdio* stdio() { return stdio_; }
 
     static Task* get_current_task();
     static Task* try_get_current_task();
@@ -416,6 +425,7 @@ private:
     void release();
     void exit();
     unsigned int exit_code_ = 0;
+    TaskStdio* stdio_ = nullptr;
     void exec_callback();
     static void exec(void *task);
 

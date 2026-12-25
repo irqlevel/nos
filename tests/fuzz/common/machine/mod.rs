@@ -9,6 +9,7 @@ pub mod cmd;
 pub mod ffi;
 pub mod heap;
 pub mod sched;
+mod stdio;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};

@@ -60,56 +60,39 @@ pub fn unregister(handle: usize) {
 /// Where a command's output goes, and what is typed at it comes from: the
 /// word `kcore::cmd::Output` carries is the address of one of these.
 struct Printer {
-    sink: ffi::cmd::CmdSink,
-    source: Option<ffi::cmd::CmdSource>,
-    terminal: Option<ffi::cmd::CmdTerminalOf>,
-    ctx: usize,
+    sink: Option<(ffi::cmd::CmdSink, usize)>,
 }
 
 pub fn printer_write(out: usize, bytes: &[u8]) {
-    // SAFETY: a printer is only ever the address of the one `dispatch`
-    // made, which lives until the command returns -- and a command writes
-    // to its printer only while it runs.
-    let p = unsafe { &*(out as *const Printer) };
-    /* The dispatcher's sink: the kernel's code (the UDP shell's, a
-     * session's), however deep inside the fuzzer's this is called. */
-    // SAFETY: the sink and its context are the dispatcher's, alive for
-    // the call.
-    sched::kernel(|| unsafe { (p.sink)(p.ctx as *mut core::ffi::c_void, bytes.as_ptr(), bytes.len()) })
+    printer_stream(out, bytes, false);
 }
 
-pub fn printer_read(out: usize, buf: &mut [u8], timeout_ns: u64) -> isize {
-    // SAFETY: as in `printer_write`.
+pub fn printer_stream(out: usize, bytes: &[u8], error: bool) {
+    // SAFETY: dispatch lends its printer and sink until the handler returns.
     let p = unsafe { &*(out as *const Printer) };
-    match p.source {
-        // SAFETY: the source and its context are the dispatcher's.
-        Some(source) => sched::kernel(|| unsafe {
-            source(p.ctx as *mut core::ffi::c_void, buf.as_mut_ptr(), buf.len(), timeout_ns)
-        }),
-        None => -1,
+    if let Some((sink, ctx)) = p.sink {
+        sched::kernel(|| unsafe { sink(ctx as *mut core::ffi::c_void, bytes.as_ptr(), bytes.len()) });
+    } else {
+        super::stdio::write(bytes, error);
     }
 }
 
-/// The terminal of the session the printer's command runs in, as the session
-/// says: none from the console or the UDP shell.
+pub fn printer_read(out: usize, buf: &mut [u8], timeout_ns: u64) -> isize {
+    // SAFETY: as in printer_stream.
+    if unsafe { &*(out as *const Printer) }.sink.is_some() { return -1; }
+    super::stdio::read(buf, timeout_ns)
+}
+
 pub fn printer_terminal(out: usize) -> Option<ffi::cmd::CmdTerminal> {
-    // SAFETY: as in `printer_write`.
-    let p = unsafe { &*(out as *const Printer) };
-    let terminal = p.terminal?;
-    let mut t = ffi::cmd::CmdTerminal::default();
-    // SAFETY: the dispatcher's function and its context, alive for the call;
-    // `t` is a local.
-    let known = sched::kernel(|| unsafe { terminal(p.ctx as *mut core::ffi::c_void, &mut t) });
-    known.then_some(t)
+    // SAFETY: as in printer_stream.
+    if unsafe { &*(out as *const Printer) }.sink.is_some() { return None; }
+    super::stdio::terminal()
 }
 
 /// Runs a command line: its first word the command, the rest its
 /// arguments, as cmd.cpp splits it.
-pub fn dispatch(
-    line: &[u8], sink: ffi::cmd::CmdSink, source: Option<ffi::cmd::CmdSource>,
-    terminal: Option<ffi::cmd::CmdTerminalOf>, ctx: usize,
-) -> u32 {
-    let printer = Printer { sink, source, terminal, ctx };
+pub fn dispatch(line: &[u8], sink: Option<(ffi::cmd::CmdSink, usize)>) -> u32 {
+    let printer = Printer { sink };
     let out = &printer as *const Printer as usize;
     let text = String::from_utf8_lossy(line).into_owned();
     let trimmed = text.trim_start();
@@ -162,7 +145,7 @@ pub fn run(line: &str) -> String {
         sched::harness(|| out.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(bytes));
     }
     let out: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-    dispatch(line.as_bytes(), sink, None, None, &out as *const Mutex<Vec<u8>> as usize);
+    dispatch(line.as_bytes(), Some((sink, &out as *const Mutex<Vec<u8>> as usize)));
     let bytes = out.into_inner().unwrap_or_else(|e| e.into_inner());
     sched::harness(|| String::from_utf8_lossy(&bytes).into_owned())
 }

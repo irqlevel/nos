@@ -1068,6 +1068,7 @@ struct SessionIo<'a> {
 
 impl kcore::cmd::Session for SessionIo<'_> {
     fn write(&mut self, bytes: &[u8]) { self.io.write(bytes); }
+    fn write_error(&mut self, bytes: &[u8]) { self.io.write_error(bytes); }
 
     fn read(&mut self, buf: &mut [u8], timeout_ns: u64) -> Option<usize> {
         self.io.read(buf, timeout_ns.div_ceil(NS_PER_MS))

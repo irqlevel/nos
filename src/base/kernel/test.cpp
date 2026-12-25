@@ -2,6 +2,7 @@
 #include "numa.h"
 #include "debug.h"
 #include "task.h"
+#include "task_stdio.h"
 #include "softirq.h"
 #include "sched.h"
 #include "preempt.h"
@@ -3494,14 +3495,71 @@ stdlib::Error test_modules()
     return make_success();
 }
 
-/* The management bus's module side, once there are tasks to run a job on
-   (test_modules runs before there are): modtest loaded again, its provider
+/* Native access and Printer output share one ordering even when the
+   printer still has pending text. Test the final chunk and EOF too. */
+class StdioProbe final : public TaskSession
+{
+public:
+    void output(const u8* data, ulong len, bool error) override
+    {
+        static constexpr char EXPECT[] = "out\0err!";
+        for (ulong i = 0; i < len; ++i, ++count)
+        {
+            if (count >= sizeof(EXPECT) - 1 || data[i] != EXPECT[count] ||
+                error != (count >= 4 && count < 7))
+                valid = false;
+        }
+    }
+
+    long input(u8* data, ulong len, unsigned long long) override
+    {
+        if (typed || len < 2)
+            return -1;
+        data[0] = 0;
+        data[1] = '!';
+        typed = true;
+        return 2;
+    }
+
+    static void run(void*)
+    {
+        auto* task = Task::get_current_task();
+        auto* io = task->stdio();
+        task->set_exit_code(1);
+        if (io == nullptr || !io->buffer_output())
+            return;
+        io->printf("out");
+        u8 buf[2];
+        constexpr ulong TIMEOUT = 2 * consts::NANO_SECS_IN_SEC;
+        if (io->read_input(buf, sizeof(buf), TIMEOUT) != 2 ||
+            !io->write_stdout(buf, 1) ||
+            !io->write_stderr(reinterpret_cast<const u8*>("err"), 3) ||
+            !io->write_stdout(buf + 1, 1) ||
+            io->read_input(buf, sizeof(buf), TIMEOUT) != -1)
+            return;
+        task->set_exit_code(73);
+    }
+
+    bool valid = true;
+    bool typed = false;
+    ulong count = 0;
+};
+
+/* The management bus's module side: modtest loaded again, its provider
    called, a job of it started, and the module's unload -- which takes the
    provider off the bus -- telling the job to stop and waiting it out. */
 bool test_module_bus()
 {
     /* The loader check invokes commands too. Both architectures reach
        this phase after the scheduler and the command channels are usable. */
+    StdioProbe probe;
+    unsigned int code;
+    if (!Task::run_stdio("test/stdio", StdioProbe::run, nullptr, probe, code) ||
+        code != 73 || !probe.valid || probe.count != 8)
+    {
+        klog(0, "test_module_bus: native task streams failed");
+        return false;
+    }
     if (!test_modules().ok())
         return false;
 

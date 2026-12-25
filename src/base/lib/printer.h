@@ -52,11 +52,15 @@ public:
         }
     }
 
+    /* A terminal and a capture buffer combine the streams. A task may
+       keep them separate even when another command runs inside it. */
+    virtual void write_error(const char* buf, size_t len) { write(buf, len); }
+
     /* What the person at the other end types, for a command that reads it
        while it runs: up to len bytes, waiting up to timeout_ns for some.
        0 when the time passed with nothing, -1 when no one can type here --
        the console, the UDP shell, /etc/rc -- or no more will come. Only an
-       SSH session's printer has anyone to ask (kernel_cmd_dispatch_io). */
+       SSH session's printer has anyone to ask (TaskStdio). */
     virtual long read_input(unsigned char* buf, unsigned long len, unsigned long long timeout_ns)
     {
         (void)buf;
@@ -67,7 +71,7 @@ public:
 
     /* The terminal of the person at the other end, for a command that
        draws on it: false, info untouched, where there is none. Only an SSH
-       session's printer knows one (kernel_cmd_dispatch_io). */
+       session's printer knows one (TaskStdio). */
     virtual bool terminal(TerminalInfo& info)
     {
         (void)info;

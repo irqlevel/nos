@@ -133,6 +133,8 @@ pub trait Io {
     /// Output, on the channel as it comes -- line ends made CR LF for a
     /// terminal.
     fn write(&mut self, data: &[u8]);
+    /// Diagnostics use SSH extended data on a channel without a PTY.
+    fn write_error(&mut self, data: &[u8]) { self.write(data); }
     /// What the client has typed since the command began, or since the last
     /// read, up to `buf.len()` bytes -- waiting up to `timeout_ms` for some
     /// when there is none yet. Raw: with a terminal, the keys as they were

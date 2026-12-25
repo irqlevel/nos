@@ -116,7 +116,11 @@ impl Runner<'_> {
                 0
             }
             Err(problem) => {
-                self.write(format!("{}: {}\n", name, problem.message).as_bytes());
+                let message = format!("{}: {}\n", name, problem.message);
+                match self {
+                    Self::Console(out) => out.write_error(message.as_bytes()),
+                    Self::Session(side) => kcore::cmd::Session::write_error(*side, message.as_bytes()),
+                }
                 problem.code
             }
         }

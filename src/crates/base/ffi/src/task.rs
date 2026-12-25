@@ -33,3 +33,28 @@ unsafe extern "C" {
     /// task's -- for code that runs wherever it is called from.
     pub safe fn kernel_task_current_or_none() -> usize;
 }
+
+use crate::cmd::CmdTerminal;
+use core::ffi::c_void;
+
+pub type OutputFn = unsafe extern "C" fn(*mut c_void, *const u8, usize, bool);
+pub type InputFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize, u64) -> isize;
+pub type TermFn = unsafe extern "C" fn(*mut c_void, *mut CmdTerminal) -> bool;
+pub type IdleFn = unsafe extern "C" fn(*mut c_void, usize) -> bool;
+pub type ChildFn = unsafe extern "C" fn(*mut c_void, usize);
+pub type ServiceFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+
+unsafe extern "C" {
+    /// Synchronously lend the entry its argument and the parent its
+    /// callbacks. Returns -1 before start or the full u32 exit code.
+    pub fn kernel_task_run_stdio(
+        name: *const u8, name_len: usize, func: extern "C" fn(*mut c_void), arg: *mut c_void,
+        ctx: *mut c_void, output: OutputFn, input: InputFn, term: TermFn, idle: IdleFn,
+        child: ChildFn, service: ServiceFn,
+    ) -> isize;
+    pub fn kernel_task_stdin(buf: *mut u8, len: usize, timeout_ns: u64) -> isize;
+    pub fn kernel_task_write(buf: *const u8, len: usize, error: bool) -> bool;
+    pub fn kernel_task_terminal(term: *mut CmdTerminal) -> bool;
+    pub safe fn kernel_task_disconnected() -> bool;
+    pub fn kernel_task_request(message: *mut c_void) -> bool;
+}
