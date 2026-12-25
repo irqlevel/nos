@@ -132,8 +132,12 @@ middle of a command's output included. A connection gets one session channel:
 a shell, with or without a terminal, one command (`ssh host dmesg`), or the
 `sftp` subsystem -- SFTP version 3, as OpenSSH speaks it, which is what
 `sftp` and, since OpenSSH 9.0, `scp` copy files with. The rest is refused:
-port forwarding, agent and X11 forwarding, `env`, and the old `scp -O`, rcp's
+port and X11 forwarding, `env`, and the old `scp -O`, rcp's
 protocol run through a command on the server.
+
+With `ssh -A`, the [deployment commands](deploy.md) can ask the same
+session's agent to sign a login to a pinned host. Each login uses a
+separate agent channel. There is no shared socket.
 
 ## The shell behind it
 

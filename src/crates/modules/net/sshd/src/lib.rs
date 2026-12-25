@@ -19,6 +19,8 @@
 
 extern crate alloc;
 
+mod deploy;
+
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -124,6 +126,7 @@ impl Primitives for Cryptogams {
 
 struct Sshd {
     _cmd: Command,
+    _tools: Vec<Command>,
     state: Arc<State>,
 }
 
@@ -184,7 +187,7 @@ fn init() -> kcore::error::Result<Box<dyn kmod::Module>> {
     /* After the drop above sets the stop: the command goes, waiting out a
        call still running, and the server with the last reference to the
        state -- its drop waits for the listener and every session */
-    Ok(Box::new(Sshd { _cmd: cmd, state }))
+    Ok(Box::new(Sshd { _cmd: cmd, _tools: deploy::register()?, state }))
 }
 
 kmod::module!(name: "sshd", init: init);
@@ -912,6 +915,9 @@ impl ssh::Shell for KernelShell<'_> {
            memory or task for that, here, as it always ran -- and a client
            that asks whether the server is there while it runs is not
            answered until it returns. */
+        if deploy::handle(self.shared, line, io) {
+            return;
+        }
         if !run_beside(self.shared, self.id, line, io) {
             kcore::cmd::dispatch_session(line, &mut SessionIo(io));
         }

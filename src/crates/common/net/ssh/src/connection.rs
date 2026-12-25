@@ -1,6 +1,8 @@
 //! User authentication (RFC 4252) and the connection protocol (RFC 4254):
 //! public key logins, then one session channel -- a shell, or a command.
 
+mod client;
+
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -67,7 +69,7 @@ pub fn serve(link: &mut dyn Link, shell: &mut dyn Shell, host: &HostKey, cfg: &C
         return Err(Error::NoRandom);
     }
     let login_by = link.now_ms().saturating_add(cfg.login_grace_ms);
-    let mut t = Transport::new(link, host, cfg.primitives, &seed, cfg.software);
+    let mut t = Transport::new(link, crate::transport::Role::Server(host), cfg.primitives, &seed, cfg.software);
     seed.fill(0);
 
     let result = connect(&mut t, shell, cfg, login_by);
@@ -83,9 +85,9 @@ fn connect(t: &mut Transport, shell: &mut dyn Shell, cfg: &Config, login_by: u64
     /* The login grace holds through any key exchange the client starts */
     t.set_limit(login_by, "a login");
     t.handshake(login_by)?;
-    authenticate(t, shell, cfg, login_by)?;
+    let key = authenticate(t, shell, cfg, login_by)?;
     t.clear_limit();
-    Session::new(t, cfg).run(shell)
+    Session::new(t, cfg, key).run(shell)
 }
 
 /// What the client is told as the server ends a connection over `e`.
@@ -112,7 +114,7 @@ fn wait(t: &mut Transport, payload: &mut Vec<u8>, login_by: u64) -> Result<()> {
 
 /// Public key authentication (RFC 4252 7), ssh-ed25519 keys only; the
 /// "none" a client opens with learns that it is the only method.
-fn authenticate(t: &mut Transport, shell: &mut dyn Shell, cfg: &Config, login_by: u64) -> Result<()> {
+fn authenticate(t: &mut Transport, shell: &mut dyn Shell, cfg: &Config, login_by: u64) -> Result<PublicKey> {
     let mut payload = Vec::new();
     wait(t, &mut payload, login_by)?;
     let mut r = Reader::new(&payload[1..]);
@@ -145,7 +147,7 @@ fn authenticate(t: &mut Transport, shell: &mut dyn Shell, cfg: &Config, login_by
             if let Some(key) = key.filter(|key| shell.authorized(user, key)) {
                 if !signed {
                     /* The client asking whether the key would do before it
-                       signs anything with it */
+                    signs anything with it */
                     let mut ok = Vec::new();
                     ok.push(MSG_USERAUTH_PK_OK);
                     put_string(&mut ok, alg);
@@ -157,7 +159,7 @@ fn authenticate(t: &mut Transport, shell: &mut dyn Shell, cfg: &Config, login_by
                 if key.verify(&signed_data(t.session_id(), user, service, alg, blob), signature) {
                     t.send(&[MSG_USERAUTH_SUCCESS])?;
                     shell.logged_in(user, &key);
-                    return Ok(());
+                    return Ok(key);
                 }
             }
         } else if method == METHOD_NONE {
@@ -242,6 +244,9 @@ struct Session<'s, 'a> {
     t: &'s mut Transport<'a>,
     cfg: &'s Config<'s>,
     channel: Option<Channel>,
+    key: PublicKey,
+    agent: Option<&'static [u8]>,
+    status: u32,
     /// Channel data not yet given to the line editor -- or to the
     /// subsystem, for which it never grows past the window it was given
     /// room for.
@@ -272,6 +277,21 @@ struct CommandIo<'x, 's, 'a> {
 }
 
 impl crate::Io for CommandIo<'_, '_, '_> {
+    fn set_status(&mut self, status: u32) {
+        self.session.status = status;
+    }
+
+    fn forwarded(&self) -> bool {
+        self.failed.is_none() && self.session.agent.is_some()
+    }
+
+    fn exec(&mut self, link: &mut dyn Link, pin: &str, user: &str, command: &str) -> Result<(u32, Vec<u8>)> {
+        if !self.forwarded() {
+            return Err(Error::Protocol("connect with ssh -A first"));
+        }
+        client::exec(self.session, link, pin, user, command)
+    }
+
     fn write(&mut self, data: &[u8]) {
         if self.failed.is_none() {
             if let Err(e) = self.session.write_output(data) {
@@ -312,11 +332,14 @@ impl crate::Io for CommandIo<'_, '_, '_> {
 }
 
 impl<'s, 'a> Session<'s, 'a> {
-    fn new(t: &'s mut Transport<'a>, cfg: &'s Config<'s>) -> Self {
+    fn new(t: &'s mut Transport<'a>, cfg: &'s Config<'s>, key: PublicKey) -> Self {
         Self {
             t,
             cfg,
             channel: None,
+            key,
+            agent: None,
+            status: 0,
             input: Vec::new(),
             subsystem: None,
             answer: Vec::new(),
@@ -344,7 +367,7 @@ impl<'s, 'a> Session<'s, 'a> {
                 }
             }
             /* A subsystem's client sends EOF once it is done -- everything
-               before it answered, whatever is left no whole message */
+            before it answered, whatever is left no whole message */
             if self.subsystem_active() && self.channel.as_ref().map_or(false, |c| c.eof_in) {
                 self.finish(0)?;
             }
@@ -360,7 +383,7 @@ impl<'s, 'a> Session<'s, 'a> {
                     Next::Shell => self.greet()?,
                     Next::Exec(line) => {
                         self.run_line(shell, &line)?;
-                        self.finish(0)?;
+                        self.finish(self.status)?;
                     }
                     Next::Subsystem(name, want_reply) => self.start_subsystem(shell, &name, want_reply)?,
                 }
@@ -428,7 +451,7 @@ impl<'s, 'a> Session<'s, 'a> {
             }
             MSG_CHANNEL_EXTENDED_DATA => {
                 /* Nothing a session's client has to say on stderr: counted
-                   against the window, taken in and dropped */
+                against the window, taken in and dropped */
                 let recipient = r.u32().ok_or(BAD_MESSAGE)?;
                 r.u32().ok_or(BAD_MESSAGE)?;
                 let data = r.string().ok_or(BAD_MESSAGE)?;
@@ -466,8 +489,8 @@ impl<'s, 'a> Session<'s, 'a> {
                 }
             }
             /* Answers to keepalives, to requests the server never made with
-               want_reply, to a channel it never opened; and a second login,
-               which is ignored (RFC 4252 5.1) */
+            want_reply, to a channel it never opened; and a second login,
+            which is ignored (RFC 4252 5.1) */
             MSG_REQUEST_SUCCESS
             | MSG_REQUEST_FAILURE
             | MSG_CHANNEL_SUCCESS
@@ -541,8 +564,8 @@ impl<'s, 'a> Session<'s, 'a> {
         let mut next = Next::None;
         let granted = match kind {
             /* The terminal's name, then its width in characters and its
-               height in rows (RFC 4254 6.2), which a command that draws on
-               it is told */
+            height in rows (RFC 4254 6.2), which a command that draws on
+            it is told */
             b"pty-req" => {
                 channel.pty = true;
                 let _name = r.string();
@@ -559,6 +582,10 @@ impl<'s, 'a> Session<'s, 'a> {
                     channel.term.rows = rows;
                     channel.term.changes = channel.term.changes.wrapping_add(1);
                 }
+                true
+            }
+            b"auth-agent-req@openssh.com" | b"agent-req" if idle && r.done() => {
+                self.agent = Some(if kind == b"agent-req" { b"agent-connect" } else { b"auth-agent@openssh.com" });
                 true
             }
             b"shell" if idle => {
@@ -598,7 +625,7 @@ impl<'s, 'a> Session<'s, 'a> {
     }
 
     /* The banner for a person at a terminal only: a script piping lines into
-       `ssh host` wants the commands' output and nothing else */
+    `ssh host` wants the commands' output and nothing else */
     fn greet(&mut self) -> Result<()> {
         if !self.pty() {
             return Ok(());
@@ -685,13 +712,15 @@ impl<'s, 'a> Session<'s, 'a> {
     /// Refused, the channel stays as it was, and the client may ask for
     /// something else.
     fn start_subsystem(&mut self, shell: &mut dyn Shell, name: &str, want_reply: bool) -> Result<()> {
-        let Some(remote) = self.channel.as_ref().map(|c| c.remote) else { return Ok(()) };
+        let Some(remote) = self.channel.as_ref().map(|c| c.remote) else {
+            return Ok(());
+        };
         let mut granted = None;
         if let Some(sub) = shell.subsystem(name) {
             /* All the client may send, in one piece, from the start: what
-               the window lets it send never makes `input` grow, and so
-               never allocates -- the most the subsystem would have, or as
-               much less as the heap has room for, down to its least */
+            the window lets it send never makes `input` grow, and so
+            never allocates -- the most the subsystem would have, or as
+            much less as the heap has room for, down to its least */
             let (most, least) = sub.window();
             let least = core::cmp::max(least, WINDOW);
             let mut size = core::cmp::max(most, least);
@@ -711,13 +740,17 @@ impl<'s, 'a> Session<'s, 'a> {
             let answer = if granted.is_some() { MSG_CHANNEL_SUCCESS } else { MSG_CHANNEL_FAILURE };
             self.channel_message(answer, remote)?;
         }
-        let Some((sub, size)) = granted else { return Ok(()) };
+        let Some((sub, size)) = granted else {
+            return Ok(());
+        };
         self.subsystem = Some(sub);
         /* A session that carries files, whose connection may be given more
-           room to: asked before the window is opened, so that the room is
-           there when the client fills it */
+        room to: asked before the window is opened, so that the room is
+        there when the client fills it */
         self.t.bulk();
-        let Some(channel) = self.channel.as_mut() else { return Ok(()) };
+        let Some(channel) = self.channel.as_mut() else {
+            return Ok(());
+        };
         channel.mode = Mode::Subsystem;
         let more = size - channel.window_size;
         channel.window_size = size;
@@ -739,7 +772,9 @@ impl<'s, 'a> Session<'s, 'a> {
     /// client's window is kept, and taken in its turn.
     fn feed_subsystem(&mut self) -> Result<()> {
         while self.subsystem_active() {
-            let Some(sub) = self.subsystem.as_mut() else { return Ok(()) };
+            let Some(sub) = self.subsystem.as_mut() else {
+                return Ok(());
+            };
             let mut answer = core::mem::take(&mut self.answer);
             answer.clear();
             let taken = sub.input(&self.input, &mut answer);
@@ -752,8 +787,8 @@ impl<'s, 'a> Session<'s, 'a> {
                 Err(why) => return Err(Error::Protocol(why)),
             };
             /* A subsystem that took more than it was given is broken: its
-               count would have the window opened wider than the client
-               filled it */
+            count would have the window opened wider than the client
+            filled it */
             assert!(taken <= self.input.len(), "a subsystem took {} bytes of {}", taken, self.input.len());
             self.input.drain(..taken);
             self.taken(taken as u32)?;

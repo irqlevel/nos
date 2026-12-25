@@ -133,6 +133,7 @@ What is in it:
 | `/lib/licenses/MLX4`, `MLX4-NOTICE` | the MIT license and hardware-source acknowledgement of stormnic-mlx4, whose ConnectX-3 protocols the `mlx4` driver adapts |
 | `/lib/licenses/MLX5`, `MLX5-NOTICE` | stormnic-mlx5 license and hardware acknowledgements |
 | `/etc/rc` | the default boot script: `insmod /lib/modules/sshd.ko`, `sshd start` |
+| `/etc/setup/` | [Deployment scripts](deploy.md) and an example host inventory |
 | `/nos-install` | the installer, the one that knows this image |
 | `/nos-setup` | the installer's dialog, the ISO's, run in a provider's rescue system from the image mounted ([From a provider's rescue system](#from-a-providers-rescue-system)); like `nos-install`, it stays in the image |
 | `/VERSION` | `version=`, `revision=` (what `version` prints in nos), `arch=`, `module_abi=` |

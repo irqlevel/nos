@@ -98,7 +98,7 @@ pub fn valid_host(name: &str) -> bool {
     ipcwire::valid_host(name)
 }
 
-fn nic_name(name: &str) -> bool {
+pub fn nic_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= NIC_NAME_MAX && name.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
@@ -274,11 +274,14 @@ pub fn parse(text: &str) -> Result<Config, String> {
 
 /// The text of a new hosts.toml: this host as `name` in the cluster
 /// `cluster`, with no peers yet.
-pub fn render_new(name: &str, cluster: &[u8; 16]) -> String {
+pub fn render_new(name: &str, cluster: &[u8; 16], nic: Option<&str>) -> String {
     let mut s = String::from("# ipcnet's: this host in its cluster, and the cluster's other hosts -- \
                               ipcnet add, ipcnet remove (plans/ipc.md)\n");
     conf::put(&mut s, "name", name);
     conf::put(&mut s, "cluster", &hex(cluster));
+    if let Some(nic) = nic {
+        conf::put(&mut s, "nic", nic);
+    }
     s.push_str("peers = []\n");
     s
 }

@@ -1,0 +1,9 @@
+# Create the registry on this host and join each peer using its own ipcnet key.
+args registry:name
+hosts
+on all module ipcnet
+on all ipc ${host} ${nic}
+on all module cluster
+group cluster ${registry}
+on peers join
+run cluster hosts

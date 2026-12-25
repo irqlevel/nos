@@ -119,6 +119,17 @@ pub trait Subsystem {
 
 /// What a command a session runs has of the session, for as long as it runs.
 pub trait Io {
+    /// Run one command over a second SSH connection. Only the session
+    /// that received an agent request can authenticate it.
+    fn exec(&mut self, _link: &mut dyn Link, _pin: &str, _user: &str, _command: &str) -> Result<(u32, Vec<u8>)> {
+        Err(Error::Protocol("connect with ssh -A first"))
+    }
+    fn forwarded(&self) -> bool {
+        false
+    }
+    /// Report failure to the caller of an exec channel.
+    fn set_status(&mut self, _status: u32) {}
+
     /// Output, on the channel as it comes -- line ends made CR LF for a
     /// terminal.
     fn write(&mut self, data: &[u8]);

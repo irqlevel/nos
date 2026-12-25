@@ -1,0 +1,5 @@
+# Only the explicit stable ID from each row. Never issue wipe.
+args consent:confirm
+hosts
+on all expect -- member | nbs
+on all disk ${disk} ${consent}

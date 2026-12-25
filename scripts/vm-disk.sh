@@ -35,6 +35,8 @@ EOF
         ;;
     *) echo "expected x86_64 or aarch64" >&2; exit 2 ;;
 esac
+mkdir -p "$tree/etc/setup"
+cp -n build/image/setup/* "$tree/etc/setup/"
 cp -n out/"$arch"/modules/*.ko "$tree/lib/modules/"
 cp src/crates/base/crypto/cryptogams/LICENSE "$tree/lib/licenses/CRYPTOGAMS"
 for nic in mlx4 mlx5; do

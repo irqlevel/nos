@@ -34,13 +34,13 @@ pub const DISCONNECT_NO_MORE_AUTH_METHODS: u32 = 14;
 /* What the server offers: one of each kind */
 const KEX: &[&str] = &["curve25519-sha256", "curve25519-sha256@libssh.org"];
 /* OpenSSH's strict key exchange, the answer to Terrapin: offered and asked
-   for in the first KEXINIT only (OpenSSH's PROTOCOL, 1.9) */
+for in the first KEXINIT only (OpenSSH's PROTOCOL, 1.9) */
 const KEX_STRICT_SERVER: &str = "kex-strict-s-v00@openssh.com";
 const KEX_STRICT_CLIENT: &str = "kex-strict-c-v00@openssh.com";
 const HOST_KEYS: &[&str] = &[ED25519];
 const CIPHERS: &[&str] = &["chacha20-poly1305@openssh.com"];
 /* Named because a KEXINIT has to name a MAC. With an AEAD for the cipher
-   nobody uses it, and OpenSSH does not even negotiate it. */
+nobody uses it, and OpenSSH does not even negotiate it. */
 const MACS: &[&str] = &["hmac-sha2-256"];
 const COMPRESSION: &[&str] = &["none"];
 
@@ -67,9 +67,15 @@ const REKEY_MS: u64 = 30_000;
 const BAD_KEXINIT: Error = Error::Protocol("a malformed KEXINIT");
 const OUT_OF_ORDER: Error = Error::Protocol("an unexpected message in the key exchange");
 
+pub enum Role<'a> {
+    Server(&'a HostKey),
+    Client(&'a str),
+}
+
 pub struct Transport<'a> {
     link: &'a mut dyn Link,
-    host: &'a HostKey,
+    role: Role<'a>,
+    pub proof: Option<(Vec<u8>, Vec<u8>)>,
     primitives: &'a dyn Primitives,
     rng: Rng<'a>,
 
@@ -87,16 +93,16 @@ pub struct Transport<'a> {
     send_key: Option<ChaChaPoly<'a>>,
 
     /* The exchange hash's inputs that outlive one message */
-    v_c: Vec<u8>,
-    v_s: Vec<u8>,
+    peer_version: Vec<u8>,
+    local_version: Vec<u8>,
     /* Ours, once sent, for the exchange in progress */
-    i_s: Option<Vec<u8>>,
+    local_init: Option<Vec<u8>>,
     session_id: Option<[u8; 32]>,
     strict: bool,
 
     /* A deadline no wait may pass -- a key exchange the client starts
-       included -- and what it is for: the login grace. u64::MAX when there
-       is none. */
+    included -- and what it is for: the login grace. u64::MAX when there
+    is none. */
     limit: u64,
     limit_what: &'static str,
 }
@@ -107,17 +113,18 @@ impl<'a> Transport<'a> {
     /// "SSH-2.0-" in the server's version line.
     pub fn new(
         link: &'a mut dyn Link,
-        host: &'a HostKey,
+        role: Role<'a>,
         primitives: &'a dyn Primitives,
         seed: &[u8; 32],
         software: &str,
     ) -> Self {
-        let mut v_s = Vec::with_capacity(8 + software.len());
-        v_s.extend_from_slice(b"SSH-2.0-");
-        v_s.extend_from_slice(software.as_bytes());
+        let mut local_version = Vec::with_capacity(8 + software.len());
+        local_version.extend_from_slice(b"SSH-2.0-");
+        local_version.extend_from_slice(software.as_bytes());
         Self {
             link,
-            host,
+            role,
+            proof: None,
             primitives,
             rng: Rng::new(primitives, seed),
             input: vec![0u8; INPUT_SIZE],
@@ -129,9 +136,9 @@ impl<'a> Transport<'a> {
             output: Vec::new(),
             send_seq: 0,
             send_key: None,
-            v_c: Vec::new(),
-            v_s,
-            i_s: None,
+            peer_version: Vec::new(),
+            local_version,
+            local_init: None,
             session_id: None,
             strict: false,
             limit: u64::MAX,
@@ -170,7 +177,7 @@ impl<'a> Transport<'a> {
 
     /// The version exchange and the first key exchange, by `deadline`.
     pub fn handshake(&mut self, deadline: u64) -> Result<()> {
-        let mut hello = self.v_s.clone();
+        let mut hello = self.local_version.clone();
         hello.extend_from_slice(b"\r\n");
         if !self.link.send(&hello) {
             return Err(Error::Closed);
@@ -179,12 +186,12 @@ impl<'a> Transport<'a> {
         self.send_kexinit()?;
 
         /* The client's KEXINIT: first of all in a strict key exchange --
-           which the KEXINIT itself says -- and after any IGNOREs and DEBUGs
-           in one that is not */
+        which the KEXINIT itself says -- and after any IGNOREs and DEBUGs
+        in one that is not */
         let mut payload = Vec::new();
         let mut before = 0;
         loop {
-            self.read_by(&mut payload, deadline, "the client's KEXINIT")?;
+            self.read_by(&mut payload, deadline, "the peer's KEXINIT")?;
             match payload[0] {
                 MSG_KEXINIT => break,
                 MSG_IGNORE | MSG_DEBUG => before += 1,
@@ -221,7 +228,7 @@ impl<'a> Transport<'a> {
                 if !text.starts_with(b"SSH-2.0-") && !text.starts_with(b"SSH-1.99-") {
                     return Err(Error::Protocol("a client that does not speak SSH 2.0"));
                 }
-                self.v_c = text;
+                self.peer_version = text;
                 return Ok(());
             }
         }
@@ -267,7 +274,7 @@ impl<'a> Transport<'a> {
     pub fn read(&mut self, payload: &mut Vec<u8>, deadline: u64) -> Result<bool> {
         loop {
             /* Before a packet already here as well: what arrived in one
-               write must not carry a client past the limit */
+            write must not carry a client past the limit */
             if self.link.now_ms() >= self.limit {
                 return Err(Error::Timeout(self.limit_what));
             }
@@ -388,9 +395,9 @@ impl<'a> Transport<'a> {
                 MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED => {}
                 MSG_DISCONNECT => return Err(Error::Disconnected),
                 MSG_KEXINIT => {
-                    let i_c = core::mem::take(payload);
+                    let peer_init = core::mem::take(payload);
                     let deadline = core::cmp::min(self.link.now_ms().saturating_add(REKEY_MS), self.limit);
-                    self.key_exchange(i_c, deadline, 0)?;
+                    self.key_exchange(peer_init, deadline, 0)?;
                 }
                 _ => return Ok(true),
             }
@@ -425,7 +432,10 @@ impl<'a> Transport<'a> {
         p.extend_from_slice(&cookie);
         if self.session_id.is_none() {
             let mut kex = KEX.to_vec();
-            kex.push(KEX_STRICT_SERVER);
+            kex.push(match self.role {
+                Role::Server(_) => KEX_STRICT_SERVER,
+                Role::Client(_) => KEX_STRICT_CLIENT,
+            });
             put_name_list(&mut p, &kex);
         } else {
             put_name_list(&mut p, KEX);
@@ -443,22 +453,22 @@ impl<'a> Transport<'a> {
         put_u32(&mut p, 0);
 
         self.send(&p)?;
-        self.i_s = Some(p);
+        self.local_init = Some(p);
         Ok(())
     }
 
-    /// A key exchange, from the client's KEXINIT (`i_c`) to the NEWKEYS
+    /// A key exchange, from the peer's KEXINIT (`peer_init`) to the NEWKEYS
     /// both ways; ours goes out first unless it has already. The first
     /// makes the session id, and a later one keeps it. `skipped` is the
     /// packets that came before the first KEXINIT.
-    fn key_exchange(&mut self, i_c: Vec<u8>, deadline: u64, skipped: usize) -> Result<()> {
-        if self.i_s.is_none() {
+    fn key_exchange(&mut self, peer_init: Vec<u8>, deadline: u64, skipped: usize) -> Result<()> {
+        if self.local_init.is_none() {
             self.send_kexinit()?;
         }
-        let i_s = self.i_s.take().unwrap_or_default();
+        let local_init = self.local_init.take().unwrap_or_default();
         let first = self.session_id.is_none();
 
-        let mut r = Reader::new(&i_c[1..]);
+        let mut r = Reader::new(&peer_init[1..]);
         r.bytes(16).ok_or(BAD_KEXINIT)?;
         let kex = r.string().ok_or(BAD_KEXINIT)?;
         let host_keys = r.string().ok_or(BAD_KEXINIT)?;
@@ -472,7 +482,8 @@ impl<'a> Transport<'a> {
         r.string().ok_or(BAD_KEXINIT)?;
         let guess_follows = r.bool().ok_or(BAD_KEXINIT)?;
 
-        if first && wire::has_name(kex, KEX_STRICT_CLIENT) {
+        let client = matches!(self.role, Role::Client(_));
+        if first && wire::has_name(kex, if client { KEX_STRICT_SERVER } else { KEX_STRICT_CLIENT }) {
             self.strict = true;
             if skipped != 0 {
                 return Err(Error::Protocol("packets before the KEXINIT of a strict key exchange"));
@@ -486,12 +497,20 @@ impl<'a> Transport<'a> {
         wire::choose(compression_out, COMPRESSION).ok_or(Error::NoAlgorithm("compression"))?;
 
         /* A client that guessed the method and guessed wrong has sent its
-           first packet for the method it guessed: that one is dropped (RFC
-           4253 7) */
+        first packet for the method it guessed: that one is dropped (RFC
+        4253 7) */
         let mut drop_guess = guess_follows
             && (wire::names(kex).next() != Some(kex_alg.as_bytes())
                 || wire::names(host_keys).next() != Some(host_alg.as_bytes()));
 
+        let mut secret = zeroize::Zeroizing::new([0u8; 32]);
+        self.rng.fill(&mut *secret);
+        let local = x25519(*secret, X25519_BASEPOINT_BYTES);
+        if client {
+            let mut init = vec![MSG_KEX_ECDH_INIT];
+            put_string(&mut init, &local);
+            self.send(&init)?;
+        }
         let mut payload = Vec::new();
         loop {
             self.read_by(&mut payload, deadline, "the key exchange")?;
@@ -499,7 +518,8 @@ impl<'a> Transport<'a> {
                 continue;
             }
             match payload[0] {
-                MSG_KEX_ECDH_INIT => break,
+                MSG_KEX_ECDH_INIT if !client => break,
+                MSG_KEX_ECDH_REPLY if client => break,
                 MSG_IGNORE | MSG_DEBUG | MSG_UNIMPLEMENTED if !(first && self.strict) => {}
                 MSG_DISCONNECT => return Err(Error::Disconnected),
                 _ => return Err(OUT_OF_ORDER),
@@ -507,57 +527,67 @@ impl<'a> Transport<'a> {
         }
 
         let mut r = Reader::new(&payload[1..]);
-        let q_c = match r.string() {
-            Some(q) if q.len() == 32 => q,
-            _ => return Err(Error::Protocol("a malformed ECDH public key")),
+        let host_blob = match self.role {
+            Role::Server(host) => host.public().blob(),
+            Role::Client(_) => r.string().filter(|s| s.len() <= 128).ok_or(OUT_OF_ORDER)?.to_vec(),
         };
-        let mut client_public = [0u8; 32];
-        client_public.copy_from_slice(q_c);
-
-        let mut secret = [0u8; 32];
-        self.rng.fill(&mut secret);
-        let server_public = x25519(secret, X25519_BASEPOINT_BYTES);
-        let mut shared = x25519(secret, client_public);
+        let peer: [u8; 32] =
+            r.string().and_then(|q| q.try_into().ok()).ok_or(Error::Protocol("a malformed ECDH public key"))?;
+        let mut shared = x25519(*secret, peer);
         secret.zeroize();
-        /* RFC 8731 3: all zeros means the client's point has small order */
         if shared.iter().all(|&b| b == 0) {
             return Err(Error::Protocol("a small-order ECDH public key"));
         }
 
-        let host_blob = self.host.public().blob();
+        // RFC 8731 orders both identifications, both KEXINITs and both
+        // ephemeral public keys client first, whichever end we are.
         let mut h = Sha256::new();
-        hash_string(&mut h, &self.v_c);
-        hash_string(&mut h, &self.v_s);
-        hash_string(&mut h, &i_c);
-        hash_string(&mut h, &i_s);
-        hash_string(&mut h, &host_blob);
-        hash_string(&mut h, &client_public);
-        hash_string(&mut h, &server_public);
+        let fields: [&[u8]; 7] = if client {
+            [&self.local_version, &self.peer_version, &local_init, &peer_init, &host_blob, &local, &peer]
+        } else {
+            [&self.peer_version, &self.local_version, &peer_init, &local_init, &host_blob, &peer, &local]
+        };
+        for field in fields {
+            hash_string(&mut h, field);
+        }
         hash_mpint(&mut h, &shared);
         let exchange_hash: [u8; 32] = h.finalize().into();
         let session_id = *self.session_id.get_or_insert(exchange_hash);
 
         /* Both directions' keys at once, and the shared secret and the key
-           material wiped as soon as they are in the ciphers -- which wipe
-           theirs when dropped */
-        let mut key_out = derive(&shared, &exchange_hash, b'D', &session_id);
-        let mut key_in = derive(&shared, &exchange_hash, b'C', &session_id);
+        material wiped as soon as they are in the ciphers -- which wipe
+        theirs when dropped */
+        let mut key_out = derive(&shared, &exchange_hash, if client { b'C' } else { b'D' }, &session_id);
+        let mut key_in = derive(&shared, &exchange_hash, if client { b'D' } else { b'C' }, &session_id);
         shared.zeroize();
         let send_next = ChaChaPoly::new(self.primitives, &key_out);
         let recv_next = ChaChaPoly::new(self.primitives, &key_in);
         key_out.zeroize();
         key_in.zeroize();
 
-        let mut reply = Vec::with_capacity(256);
-        reply.push(MSG_KEX_ECDH_REPLY);
-        put_string(&mut reply, &host_blob);
-        put_string(&mut reply, &server_public);
-        put_string(&mut reply, &self.host.sign(&exchange_hash));
-        self.send(&reply)?;
+        match self.role {
+            Role::Server(host) => {
+                let mut reply = vec![MSG_KEX_ECDH_REPLY];
+                put_string(&mut reply, &host_blob);
+                put_string(&mut reply, &local);
+                put_string(&mut reply, &host.sign(&exchange_hash));
+                self.send(&reply)?;
+            }
+            Role::Client(pin) => {
+                let host = crate::PublicKey::from_blob(&host_blob).ok_or(OUT_OF_ORDER)?;
+                let sig = r.string().filter(|s| s.len() <= 128).ok_or(OUT_OF_ORDER)?;
+                if !r.done() || host.fingerprint() != pin || !host.verify(&exchange_hash, sig) {
+                    return Err(Error::Protocol("host key verification failed"));
+                }
+                if first {
+                    self.proof = Some((host_blob, sig.to_vec()));
+                }
+            }
+        }
         self.send(&[MSG_NEWKEYS])?;
 
-        /* Ours in use from the packet after our NEWKEYS, the client's from
-           the packet after its own */
+        /* Ours in use from the packet after our NEWKEYS, the peer's from
+        the packet after its own */
         self.send_key = Some(send_next);
         if self.strict {
             self.send_seq = 0;

@@ -1,0 +1,9 @@
+# Start NBS on registry members. Devices are enrolled separately.
+args store:name
+hosts
+on all expect -- node | cluster
+on all module nbs-mds
+on all module nbs-cs
+group nbs ${store}
+on peers add nbs ${host}
+run nbs hosts

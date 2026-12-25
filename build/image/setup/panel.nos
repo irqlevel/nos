@@ -1,0 +1,4 @@
+# This host only. Needs the bundle manifest and password hash.
+panel-files
+module hv
+panel

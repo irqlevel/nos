@@ -60,7 +60,7 @@ const HELP: &str = "ipcnet [start | stop | id | init | add | remove | bulk-plain
 const _: () = assert!(HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it short");
 
 const USAGE: &str = "usage: ipcnet                          this host, its peers, and what went between them\n\
-                     \x20      ipcnet init <name> [cluster=<32 hex digits>]\n\
+                     \x20      ipcnet init <name> [cluster=<32 hex digits>] [nic=<device>]\n\
                      \x20                                     hosts.toml made: this host, in a new cluster or the one given\n\
                      \x20      ipcnet id                       this host's key, which every peer pins\n\
                      \x20      ipcnet add <name> <address>[:<port>] <key> [<key>]\n\
@@ -167,11 +167,17 @@ fn run(state: &State, args: &str, out: &mut Output) -> Result<(), String> {
             }
             Ok(())
         }
-        ["init", name] => init_hosts(state, name, None, out),
-        ["init", name, c] => match c.strip_prefix("cluster=") {
-            Some(hex) => init_hosts(state, name, Some(hex), out),
-            None => Err(String::from(USAGE)),
-        },
+        ["init", name, options @ ..] => {
+            let (mut cluster, mut nic) = (None, None);
+            for option in options {
+                match option.split_once('=') {
+                    Some(("cluster", c)) if cluster.is_none() => cluster = Some(c),
+                    Some(("nic", n)) if nic.is_none() && files::nic_name(n) => nic = Some(n),
+                    _ => return Err(String::from(USAGE)),
+                }
+            }
+            init_hosts(state, name, cluster, nic, out)
+        }
         ["add", name, ip, keys @ ..] if !keys.is_empty() => add(state, name, ip, keys, out),
         ["remove", name] => remove(state, name, out),
         ["bulk-plain", mode] => {
@@ -199,7 +205,7 @@ fn config(state: &State) -> Result<files::Config, String> {
     files::parse(&text)
 }
 
-fn init_hosts(state: &State, name: &str, cluster: Option<&str>, out: &mut Output) -> Result<(), String> {
+fn init_hosts(state: &State, name: &str, cluster: Option<&str>, nic: Option<&str>, out: &mut Output) -> Result<(), String> {
     if !files::valid_host(name) {
         return Err(alloc::format!("\"{}\" is not a host's name: lowercase letters, digits and -", name));
     }
@@ -231,7 +237,7 @@ fn init_hosts(state: &State, name: &str, cluster: Option<&str>, out: &mut Output
         if files::read_hosts(&state.dir)?.is_some() {
             return Err(alloc::format!("{} is there already", state.dir.path("hosts.toml")));
         }
-        files::write_hosts(&state.dir, &files::render_new(name, &cluster))
+        files::write_hosts(&state.dir, &files::render_new(name, &cluster, nic))
     })?;
     let _ = writeln!(out, "ipcnet: {} in cluster {} -- `ipcnet id` says its key, `ipcnet add` its peers",
                      name, files::hex(&cluster));

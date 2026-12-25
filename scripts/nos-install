@@ -164,7 +164,7 @@ EXT4_FEATURES_OK=" has_journal ext_attr resize_inode dir_index filetype extent 6
 # holds the notices of the code the kernel, its modules and the firmware
 # carry, and goes with them
 SYSTEM="boot/kernel64.elf boot/nos.manifest lib/modules lib/hvboot lib/CLOUDHV.fd lib/panel lib/licenses VERSION"
-LAYOUT=" $SYSTEM boot/grub/choose.cfg lib/panel/bundle lib/licenses/CRYPTOGAMS lib/licenses/CLOUDHV lib/licenses/MLX4 lib/licenses/MLX4-NOTICE lib/licenses/MLX5 lib/licenses/MLX5-NOTICE boot/grub/nos.cfg etc/rc nos-install nos-setup boot boot/grub etc lib "
+LAYOUT=" $SYSTEM boot/grub/choose.cfg lib/panel/bundle lib/licenses/CRYPTOGAMS lib/licenses/CLOUDHV lib/licenses/MLX4 lib/licenses/MLX4-NOTICE lib/licenses/MLX5 lib/licenses/MLX5-NOTICE boot/grub/nos.cfg etc/rc etc/setup etc/setup/cluster.nos etc/setup/vnet.nos etc/setup/nbs.nos etc/setup/disks.nos etc/setup/panel.nos etc/setup/hosts.example nos-install nos-setup boot boot/grub etc lib "
 # The management panel's lines of /etc/rc (--panel): hv and the host API,
 # then the panel's VM -- made at the first boot, started at every one after
 PANEL_RC=(
@@ -1236,6 +1236,15 @@ put_system() {
         mv -T "$mnt/boot/grub/choose.cfg.new" "$mnt/boot/grub/choose.cfg"
     fi
 
+    # Keep local recipes and the operator's inventory on an update.
+    if [ -d "$IMG/etc/setup" ]; then
+        mkdir -p "$mnt/etc/setup"
+        local recipe
+        for recipe in "$IMG"/etc/setup/*; do
+            [ -f "$recipe" ] || continue
+            [ -e "$mnt/etc/setup/${recipe##*/}" ] || cp "$recipe" "$mnt/etc/setup/"
+        done
+    fi
     # /etc is this machine's: the image's /etc/rc goes only where there is
     # none, and one that loads a module from elsewhere is said, since that
     # module is of another build now, which the kernel refuses

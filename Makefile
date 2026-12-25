@@ -676,7 +676,7 @@ image:
 	@echo "image: x86-64 only -- a server's GRUB boots it, over Multiboot2" >&2; exit 1
 endif
 
-$(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc scripts/nos-install \
+$(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc $(wildcard build/image/setup/*) scripts/nos-install \
 		scripts/installer/nos-setup scripts/system-manifest.py build/image/choose.cfg $(LICENSES) build/image/CLOUDHV.fd
 	rm -rf $(IMAGE_STAGE) $@.tmp
 	mkdir -p $(IMAGE_STAGE)/boot/grub $(IMAGE_STAGE)/lib/modules $(IMAGE_STAGE)/lib/licenses $(IMAGE_STAGE)/etc
@@ -695,6 +695,8 @@ $(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc sc
 	install -m 0644 build/image/nos.cfg $(IMAGE_STAGE)/boot/grub/nos.cfg
 	install -m 0644 build/image/choose.cfg $(IMAGE_STAGE)/boot/grub/choose.cfg
 	install -m 0644 build/image/rc $(IMAGE_STAGE)/etc/rc
+	mkdir -p $(IMAGE_STAGE)/etc/setup
+	install -m 0644 build/image/setup/* $(IMAGE_STAGE)/etc/setup/
 	install -m 0755 scripts/nos-install $(IMAGE_STAGE)/nos-install
 	install -m 0755 scripts/installer/nos-setup $(IMAGE_STAGE)/nos-setup
 	@if [ -n '$(PANEL_BUNDLE)' ] || [ -n '$(PANEL_BUNDLE_URL)' ]; then \
