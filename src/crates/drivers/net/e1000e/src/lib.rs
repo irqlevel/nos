@@ -1308,6 +1308,7 @@ fn dump(family: &Family, args: &str, out: &mut Output) {
         Some(word) => match word.parse::<usize>() {
             Ok(n) => n,
             Err(_) => {
+                out.set_status(2);
                 let _ = writeln!(out, "{}dump: '{}' is no device number", family.driver, word);
                 return;
             }
@@ -1316,6 +1317,7 @@ fn dump(family: &Family, args: &str, out: &mut Output) {
     let dev = match family.devices.get(index).and_then(|slot| slot.get()) {
         Some(dev) => *dev,
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "{}dump: no {} {}", family.driver, family.driver, index);
             return;
         }
@@ -1348,6 +1350,7 @@ fn dump(family: &Family, args: &str, out: &mut Output) {
                 let _ = writeln!(out, "phy adv {:#x} partner {:#x}  1000: ctrl {:#x} status {:#x}", p[2], p[3], p[4], p[5]);
             }
             None => {
+                out.set_status(1);
                 let _ = writeln!(out, "phy: the firmware would not give up the MDIO bus");
             }
         }

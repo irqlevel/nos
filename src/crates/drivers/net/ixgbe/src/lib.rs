@@ -677,12 +677,14 @@ fn dump(args: &str, out: &mut Output) {
         word => match word.parse::<usize>() {
             Ok(n) if n < MAX_DEVICES => n,
             _ => {
+                out.set_status(2);
                 let _ = writeln!(out, "usage: ixgbedump [n] (0..{})", MAX_DEVICES - 1);
                 return;
             }
         },
     };
     let Some(dev) = DEVICES[n].get() else {
+        out.set_status(1);
         let _ = writeln!(out, "ixgbedump: no ixgbe {}", n);
         return;
     };

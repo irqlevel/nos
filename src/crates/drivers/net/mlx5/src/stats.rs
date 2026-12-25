@@ -101,6 +101,7 @@ pub fn show(args: &str, out: &mut Output) {
     let mut args = args.split_whitespace();
     let usage = "usage: mlx5stat <function index> [irq=on|off|profile=auto|off|depth=1024|2048|4096|burst=on|off|rss=on|off|ports|source|service|txq=on|off|csum=off|tx|rx|both|tso=off|on|2|bulk]";
     let Some(slot) = args.next().and_then(|s| s.parse::<usize>().ok()) else {
+        out.set_status(2);
         let _ = writeln!(out, "{usage}");
         return;
     };
@@ -152,26 +153,31 @@ pub fn show(args: &str, out: &mut Output) {
         (Some("csum=rx"), None) => Some((false, true)),
         (Some("csum=both"), None) => Some((true, true)),
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "{usage}");
             return;
         }
     };
     let Some(&Some((port, nic))) = PORTS.get().and_then(|ports| ports.get(slot)) else {
+        out.set_status(1);
         let _ = writeln!(out, "mlx5stat: no function {slot}");
         return;
     };
     if let Some(enable) = irq {
         if enable && port.notify.vector().is_none() {
+            out.set_status(1);
             let _ = writeln!(out, "mlx5stat: no MSI-X vector, keeping periodic polling");
             return;
         }
         port.notify.enabled.store(enable, core::sync::atomic::Ordering::Release);
     }
     let Some(mut control) = port.control.try_lock() else {
+        out.set_status(1);
         let _ = writeln!(out, "mlx5stat: busy");
         return;
     };
     if port.stopped.load(core::sync::atomic::Ordering::Acquire) {
+        out.set_status(1);
         let _ = writeln!(out, "mlx5stat: stopped");
         return;
     }
@@ -181,6 +187,7 @@ pub fn show(args: &str, out: &mut Output) {
         let Some(n) = crate::layout::refill::target(value, events.diag.total) else {
             let capacity = events.diag.total;
             drop(control);
+            out.set_status(2);
             let _ = writeln!(out, "mlx5stat: depth must be 1024, 2048 or 4096 up to {capacity}, boot with mlx5rx={slot} for more");
             return;
         };
@@ -192,6 +199,7 @@ pub fn show(args: &str, out: &mut Output) {
     if let Some(on) = spread {
         if on && port.tx_lanes == 1 {
             drop(control);
+            out.set_status(1);
             let _ = writeln!(out, "mlx5stat: no extra SQs, boot with mlx5tx={slot}");
             return;
         }
@@ -200,16 +208,19 @@ pub fn show(args: &str, out: &mut Output) {
     if let Some(mode) = steering {
         let Some(rss) = &mut events.rss else {
             drop(control);
+            out.set_status(1);
             let _ = writeln!(out, "mlx5stat: no RSS queues, boot with mlx5rss={slot}");
             return;
         };
         if mode.is_some() && rss.active.is_some() && mode != rss.active {
             drop(control);
+            out.set_status(1);
             let _ = writeln!(out, "mlx5stat: set rss=off before changing the hash");
             return;
         }
         if let Err(e) = rss.switch(hca, pci, mode) {
             drop(control);
+            out.set_status(1);
             let _ = writeln!(out, "mlx5stat: cannot switch RSS: {e}");
             return;
         }
@@ -223,6 +234,7 @@ pub fn show(args: &str, out: &mut Output) {
             "tso=off" => 0,
             _ if !port.tx_checksum.load(Relaxed) || bytes < 512 || segments < 2 => {
                 drop(control);
+                out.set_status(1);
                 let _ = writeln!(out, "mlx5stat: TSO requires TX checksums and hardware LSO support");
                 return;
             }
@@ -234,6 +246,7 @@ pub fn show(args: &str, out: &mut Output) {
         let bulk = if value == "tso=bulk" { crate::policy::segmentation(true, bytes, n).1 } else { 0 };
         if value == "tso=bulk" && bulk < 2 {
             drop(control);
+            out.set_status(1);
             let _ = writeln!(out, "mlx5stat: insufficient LSO payload capacity");
             return;
         }
@@ -243,6 +256,7 @@ pub fn show(args: &str, out: &mut Output) {
     if let Some((tx, rx)) = mode {
         if (tx || rx) && !capable {
             drop(control);
+            out.set_status(1);
             let _ = writeln!(out, "mlx5stat: checksum offload unavailable");
             return;
         }
@@ -257,7 +271,10 @@ pub fn show(args: &str, out: &mut Output) {
     let s = events.diag.clone();
     drop(control);
 
-    if let Some(why) = warning { let _ = writeln!(out, "mlx5stat: {why}"); }
+    if let Some(why) = warning {
+        out.set_status(1);
+        let _ = writeln!(out, "mlx5stat: {why}");
+    }
     let dev = &port.dev;
     let _ = writeln!(out, "mlx5 {slot} pci={:02x}:{:02x}.{} rx_cq_node={} rq_node={} sq_node={} initial_rx_on_cq_node={}/{}",
         dev.bus, dev.slot, dev.func, s.cq_node, s.rq_node, s.sq_node, s.initial_local, s.total);
@@ -301,11 +318,11 @@ pub fn show(args: &str, out: &mut Output) {
             let _ = writeln!(out, "rx_unicast={} rx_discards={} rx_errors={} tx_unicast={} tx_discards={} tx_errors={}",
                 v.rx_unicast, v.rx_discards, v.rx_errors, v.tx_unicast, v.tx_discards, v.tx_errors);
         }
-        Err(e) => { let _ = writeln!(out, "PPCNT unavailable: {e}"); }
+        Err(e) => { out.set_status(1); let _ = writeln!(out, "PPCNT unavailable: {e}"); }
     }
     match rq {
         Some(Ok(())) => { let _ = writeln!(out, "out_of_buffer={}", counters::out_of_buffer(&q)); }
-        Some(Err(e)) => { let _ = writeln!(out, "RX counter unavailable: {e}"); }
+        Some(Err(e)) => { out.set_status(1); let _ = writeln!(out, "RX counter unavailable: {e}"); }
         None => { let _ = writeln!(out, "RX counter unsupported"); }
     }
 }

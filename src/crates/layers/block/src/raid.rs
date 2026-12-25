@@ -591,7 +591,10 @@ pub fn arrays() -> impl Iterator<Item = ArrayInfo> {
 }
 
 pub(crate) fn status(args: &str, out: &mut Output) {
-    if let Err(why) = admin::command(args, out) { let _ = writeln!(out, "raid: {}", why); }
+    if let Err(why) = admin::command(args, out) {
+        out.set_status(1);
+        let _ = writeln!(out, "raid: {}", why);
+    }
 }
 
 fn describe(array: &Array, out: &mut Output) {

@@ -166,6 +166,7 @@ impl Cores {
             }
         };
         let Some(holds) = holds else {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv: out of memory");
             return;
         };

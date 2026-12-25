@@ -108,6 +108,7 @@ pub type Vms = ();
 pub fn command(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
     let mut words = args.split_ascii_whitespace();
     let (Some(from), Some(to)) = (words.next(), words.next()) else {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(work, "{}", USAGE);
         return;
     };
@@ -115,6 +116,7 @@ pub fn command(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
         (None, _) => false,
         (Some("force"), None) => true,
         _ => {
+            kcore::task::set_exit_code(2);
             let _ = writeln!(work, "{}", USAGE);
             return;
         }
@@ -129,6 +131,7 @@ pub fn command(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
         convert(from, to, work)
     };
     if let Err(e) = result {
+        kcore::task::set_exit_code(1);
         let _ = writeln!(work, "hv: {}", e);
     }
 }
@@ -591,12 +594,14 @@ const DOWNLOAD_PREFIX: &str = ".image-";
 pub fn image_command(root: &str, vms: &crate::vms::Vms, args: &str, work: &mut dyn Work) {
     let mut words = args.split_ascii_whitespace();
     let (Some(name), Some(from), None) = (words.next(), words.next(), words.next()) else {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(work, "{}", IMAGE_USAGE);
         return;
     };
     /* Its name as hv's other words give a volume, nbs:<name>, or alone */
     let name = name.strip_prefix("nbs:").unwrap_or(name);
     if let Err(e) = make_image(root, vms, name, from, work) {
+        kcore::task::set_exit_code(1);
         let _ = writeln!(work, "hv: {}", e);
     }
 }

@@ -802,7 +802,10 @@ impl<'s, 'a> Session<'s, 'a> {
     /// Runs a command line, its output going out as it comes and the
     /// client's typing there for it to read.
     fn run_line(&mut self, shell: &mut dyn Shell, line: &str) -> Result<()> {
-        self.status = 0;
+        let previous = core::mem::take(&mut self.status);
+        if line.trim() == "echo $?" {
+            return self.write_output(alloc::format!("{}\n", previous).as_bytes());
+        }
         let mut io = CommandIo { session: self, failed: None };
         shell.run(line, &mut io);
         match io.failed {

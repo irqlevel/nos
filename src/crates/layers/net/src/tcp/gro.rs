@@ -135,7 +135,7 @@ impl Gro {
                 "16" => 16,
                 "32" => 32,
                 "64" => 64,
-                _ => { let _ = writeln!(out, "{USAGE}"); return; }
+                _ => { out.set_status(2); let _ = writeln!(out, "{USAGE}"); return; }
             };
             self.interval.store(count, Ordering::Relaxed);
         }

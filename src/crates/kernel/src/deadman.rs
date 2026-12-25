@@ -164,16 +164,19 @@ fn deadman(args: &str, out: &mut Output) {
         }
         (Some(word), None) => {
             let Some(secs) = word.parse::<u64>().ok().filter(|s| (SECS_MIN..=SECS_MAX).contains(s)) else {
+                out.set_status(2);
                 let _ = writeln!(out, "{}: seconds, {} to {}", USAGE, SECS_MIN, SECS_MAX);
                 return;
             };
             if let Err(why) = set(time::boot_time_ns().saturating_add(secs * NS_PER_SEC)) {
+                out.set_status(1);
                 let _ = writeln!(out, "deadman: {}, not set", why);
                 return;
             }
             klog!(0, "deadman: a panic in {} s, unless `deadman off`", secs);
         }
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "{}", USAGE);
             return;
         }

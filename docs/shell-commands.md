@@ -6,6 +6,7 @@ suppressed while the shell is active (it still lands in `dmesg`).
 
 | Command | Description |
 |---------|-------------|
+| `echo $?` | Show the previous command's exit code on the console or in the current SSH shell. |
 | `cls` | Clear screen |
 | `cpu` | Dump CPU state |
 | `lscpu topology` | List each logical CPU, NUMA node, SMT threads of its core and CPUs sharing its L3. A missing cache is shown as `none`. |
@@ -183,6 +184,27 @@ suppressed while the shell is active (it still lands in `dmesg`).
 | `version` | Show kernel version |
 | `poweroff` / `shutdown` | Power off (ACPI S5: the sleep type the firmware's DSDT names in `\_S5`, written to the PM1 control registers the FADT names; with no `\_S5` read the kernel says so and halts instead of guessing one) |
 | `reboot` | Reset system (keyboard controller) |
+
+## Exit status
+
+Type `echo $?` after a command to see its [exit code](deploy.md#exit-codes).
+The local console and each SSH shell keep independent values, initially
+zero. An empty line leaves the value alone. Reading it succeeds, so a
+second `echo $?` prints zero.
+
+```text
+$ stat /missing
+not found
+$ echo $?
+1
+$ echo $?
+0
+```
+
+An SSH exec request returns its result to the client directly. Opening a
+new SSH connection starts a fresh shell. The UDP command interface has no
+session history. Status queries do not expand variables in arbitrary
+arguments.
 
 ## Line editing
 

@@ -959,7 +959,7 @@ impl Device {
             Some("limit=8") => self.tx_limit.store(8, Ordering::Relaxed),
             Some("limit=16") => self.tx_limit.store(16, Ordering::Relaxed),
             Some("limit=32") => self.tx_limit.store(32, Ordering::Relaxed),
-            Some(_) => { let _ = writeln!(out, "usage: net tx <nic> [wait=on|wait=off|balance=on|balance=off|unlock=off|unlock=move|unlock=early|limit=8|limit=16|limit=32]"); return; }
+            Some(_) => { out.set_status(2); let _ = writeln!(out, "usage: net tx <nic> [wait=on|wait=off|balance=on|balance=off|unlock=off|unlock=move|unlock=early|limit=8|limit=16|limit=32]"); return; }
             None => {}
         }
         let _ = writeln!(out, "wait={} capacity={} balance={} bindings={}",

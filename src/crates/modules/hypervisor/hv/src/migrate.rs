@@ -215,6 +215,7 @@ impl Drop for Log {
 pub fn command(state: &State, args: &str, out: &mut kcore::cmd::Output) {
     let mut w = args.split_ascii_whitespace();
     let (Some(word), Some(host)) = (w.next(), w.next()) else {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(out, "{}", USAGE);
         return;
     };
@@ -222,12 +223,14 @@ pub fn command(state: &State, args: &str, out: &mut kcore::cmd::Output) {
         (None, _) => false,
         (Some("cold"), None) => true,
         _ => {
+            kcore::task::set_exit_code(2);
             let _ = writeln!(out, "{}", USAGE);
             return;
         }
     };
     let mut shell = work::Shell { out, unloading: &state.unloading };
     if let Err(e) = migrate(state, word, host, cold, &mut shell) {
+        kcore::task::set_exit_code(1);
         let _ = writeln!(shell, "hv: {}", e);
     }
 }
@@ -1270,6 +1273,7 @@ const LOGCHECK_GAP_MS: u64 = 300;
 pub fn logcheck_command(state: &State, args: &str, out: &mut dyn Write) {
     let mut w = args.split_ascii_whitespace();
     let Some(word) = w.next() else {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(out, "{}", LOGCHECK_USAGE);
         return;
     };
@@ -1278,11 +1282,13 @@ pub fn logcheck_command(state: &State, args: &str, out: &mut dyn Write) {
         (Some(r), None) => match r.strip_prefix("rounds=").and_then(|n| n.parse::<u32>().ok()) {
             Some(n) if (1..=ROUNDS_MAX).contains(&n) => n,
             _ => {
+                kcore::task::set_exit_code(2);
                 let _ = writeln!(out, "hv: rounds= must be 1..{}", ROUNDS_MAX);
                 return;
             }
         },
         _ => {
+            kcore::task::set_exit_code(2);
             let _ = writeln!(out, "{}", LOGCHECK_USAGE);
             return;
         }
@@ -1290,6 +1296,7 @@ pub fn logcheck_command(state: &State, args: &str, out: &mut dyn Write) {
     let taken = match state.vms.take_for_state(word, Held::Check) {
         Ok(t) => t,
         Err(e) => {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv: {}", e);
             return;
         }
@@ -1303,6 +1310,7 @@ pub fn logcheck_command(state: &State, args: &str, out: &mut dyn Write) {
             let _ = writeln!(out, "hv: {}", said);
         }
         Err(e) => {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv: {} -- {}", word, e);
         }
     }

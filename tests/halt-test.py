@@ -183,6 +183,15 @@ def main():
                         loaded):
             return 1
 
+        # The console owns the last status, even when another caller (the
+        # UDP shell or a boot script) has just run a different command.
+        p.stdin.write(b"\nmodtest status\necho $?\nmissingcommand\necho $?\necho $?\n")
+        p.stdin.flush()
+        for code in (73, 127, 0):
+            if not pt.check("serial echo $? reports %d" % code, pt.wait_log(log, "\n%d\n" % code, 15)):
+                print(text()[-600:])
+                return 1
+
         # A normal unload stays listed through the task sweep's timeout,
         # then finishes in the original job, so the name can be loaded again.
         if not pt.check("the slow module task started", "left running" in sh.run("modtest task slow")):

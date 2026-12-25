@@ -104,15 +104,15 @@ on the second host returns 127 on the administrator's machine.
 
 | Code | Meaning |
 |---|---|
-| 0 | Success or a legacy handler that only prints diagnostics |
+| 0 | Success |
 | 1 | Operation failed, including an unmet expectation |
 | 2 | Invalid arguments on commands that distinguish usage errors |
 | 125 | Could not start the task or allocate its output buffer |
 | 127 | Unknown command |
 
-Handlers can return other codes. Text-only legacy handlers still need
-an explicit `expect` when their output determines success. Boot continues
-through failures in `/etc/rc` so later services can still start.
+Handlers can return other codes. Read the previous result with
+`echo $?` in a [terminal](shell-commands.md#exit-status).
+Boot continues through failures in `/etc/rc` so later services can still start.
 
 ## Writing a script
 
@@ -139,8 +139,8 @@ run cluster hosts
   Unqualified steps run locally. Per-host values are `${host}`,
   `${nic}`, `${ip}` and `${disk}`.
 * `run <command>` invokes a nos command. `expect <text> | <command>`
-  also requires a literal substring in its output. Use it when output
-  is the only success indication. The first failure stops the script
+  also requires a literal substring in its output. Use it to check a
+  specific result, such as a peer being up. The first failure stops the script
   with its line and node. Steps already completed remain in effect.
 * The bundled files show the additional operations. `module` loads and
   persists a module. `ipc` checks the identity and interface. `group`

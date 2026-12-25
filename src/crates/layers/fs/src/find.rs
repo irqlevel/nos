@@ -578,6 +578,7 @@ impl Finder<'_, '_> {
             Kind::Dir => match self.vfs.dir_entry(path.as_bytes(), 0) {
                 Ok(first) => first.is_none(),
                 Err(why) => {
+                    out.set_status(1);
                     let _ = writeln!(out, "find: {}: {}", path, dir_error(why));
                     return;
                 }
@@ -595,6 +596,7 @@ impl Finder<'_, '_> {
         let mut path = match Path::from(start) {
             Some(path) => path,
             None => {
+                out.set_status(1);
                 let _ = writeln!(out, "find: {}: path too long", start);
                 return;
             }
@@ -602,6 +604,7 @@ impl Finder<'_, '_> {
         let st = match self.vfs.stat(start.as_bytes()) {
             Some(st) => st,
             None => {
+                out.set_status(1);
                 let _ = writeln!(out, "find: {}: not found", start);
                 return;
             }
@@ -624,6 +627,7 @@ impl Finder<'_, '_> {
                     continue;
                 }
                 Err(why) => {
+                    out.set_status(1);
                     let _ = writeln!(out, "find: {}: {}", path.as_str(), dir_error(why));
                     self.levels.pop();
                     continue;
@@ -639,10 +643,12 @@ impl Finder<'_, '_> {
             let name = match core::str::from_utf8(entry.name()) {
                 Ok(name) if !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0']) => name,
                 Ok(name) => {
+                    out.set_status(1);
                     let _ = writeln!(out, "find: {}: an entry named '{}' cannot be walked", path.as_str(), name);
                     continue;
                 }
                 Err(_) => {
+                    out.set_status(1);
                     let _ = writeln!(out, "find: {}: an entry whose name is not UTF-8", path.as_str());
                     continue;
                 }
@@ -652,6 +658,7 @@ impl Finder<'_, '_> {
             let slash = !path.as_str().ends_with('/');
             if (slash && path.push("/").is_none()) || path.push(name).is_none() {
                 path.truncate(dir_len);
+                out.set_status(1);
                 let _ = writeln!(out, "find: {}{}{}: path too long", path.as_str(), if slash { "/" } else { "" },
                                  name);
                 continue;
@@ -667,6 +674,7 @@ impl Finder<'_, '_> {
             }
             /* Never short of room: each level is a '/' and a name longer */
             if self.levels.len() >= MAX_DEPTH {
+                out.set_status(1);
                 let _ = writeln!(out, "find: {}: too deep", path.as_str());
                 continue;
             }
@@ -693,6 +701,7 @@ pub fn find(args: &str, out: &mut Output) {
     let (expr, options) = match Parser::parse(words) {
         Ok(parsed) => parsed,
         Err(bad) => {
+            out.set_status(2);
             let _ = writeln!(out, "find: {}", bad);
             let _ = writeln!(out, "{}", USAGE);
             return;
@@ -701,10 +710,11 @@ pub fn find(args: &str, out: &mut Output) {
 
     let vfs = match vfs_instance() {
         Some(vfs) => vfs,
-        None => return,
+        None => { out.set_status(1); return; }
     };
     let mut levels = Vec::new();
     if levels.try_reserve_exact(MAX_DEPTH).is_err() {
+        out.set_status(1);
         let _ = writeln!(out, "find: no memory for the walk");
         return;
     }

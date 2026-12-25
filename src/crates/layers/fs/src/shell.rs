@@ -74,6 +74,7 @@ pub fn mount(args: &str, out: &mut Output) {
 
     match fs_name {
         "ramfs" => {
+            if !out.check_args(args, 2, "mount ramfs <path>") { return; }
             let path = match tokens.next() {
                 Some(path) => path,
                 None => { out.set_status(2); let _ = writeln!(out, "{}", MOUNT_USAGE_RAMFS); return; }
@@ -93,7 +94,7 @@ pub fn mount(args: &str, out: &mut Output) {
             };
             let read_only = match tokens.next() {
                 None => false,
-                Some("ro") => true,
+                Some("ro") if tokens.next().is_none() => true,
                 Some(_) => { out.set_status(2); let _ = writeln!(out, "{}", usage); return; }
             };
             let dev = match find_disk(disk, out) { Some(dev) => dev, None => return };
@@ -115,6 +116,7 @@ pub fn mount(args: &str, out: &mut Output) {
 }
 
 pub fn umount(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "umount <path>") { return; }
     let path = match args_of(args).next() {
         Some(path) => path,
         None => { out.set_status(2); let _ = writeln!(out, "usage: umount <path>"); return; }
@@ -128,7 +130,8 @@ pub fn umount(args: &str, out: &mut Output) {
     }
 }
 
-pub fn mounts(_args: &str, out: &mut Output) {
+pub fn mounts(args: &str, out: &mut Output) {
+    if !out.check_args(args, 0, "mounts") { return; }
     files::dump_mounts(out);
 }
 
@@ -140,7 +143,7 @@ pub fn mounts(_args: &str, out: &mut Output) {
 /// the share used rounded up as df(1) rounds it; the bytes themselves are
 /// `mgmt call fs mounts`'.
 pub fn df(args: &str, out: &mut Output) {
-    let Some(vfs) = vfs_instance() else { return };
+    let Some(vfs) = vfs_instance() else { out.set_status(1); return };
     let mut rows: Vec<[String; DF_COLUMNS]> = Vec::new();
     let mut paths = args_of(args).peekable();
     if paths.peek().is_none() {
@@ -239,11 +242,13 @@ fn share_used(used: u64, total: u64) -> String {
 /* ---- files and directories ---- */
 
 pub fn ls(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "ls [path]") { return; }
     let path = args_of(args).next().unwrap_or("/");
     if !files::list_dir(path, out) { out.set_status(1); }
 }
 
 pub fn cat(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "cat <path>") { return; }
     match args_of(args).next() {
         Some(path) => { if !files::read_file(path, out) { out.set_status(1); } }
         None => { out.set_status(2); let _ = writeln!(out, "usage: cat <path>"); }
@@ -285,7 +290,7 @@ pub fn write(args: &str, out: &mut Output) {
     };
     let content = rest_after_first(args);
 
-    let vfs = match vfs_instance() { Some(vfs) => vfs, None => return };
+    let vfs = match vfs_instance() { Some(vfs) => vfs, None => { out.set_status(1); return; } };
     if vfs.write_file(path.as_bytes(), content.as_bytes()) {
         let _ = writeln!(out, "wrote {} bytes", content.len());
     } else {
@@ -301,7 +306,7 @@ pub fn append(args: &str, out: &mut Output) {
     };
     let content = rest_after_first(args);
 
-    let vfs = match vfs_instance() { Some(vfs) => vfs, None => return };
+    let vfs = match vfs_instance() { Some(vfs) => vfs, None => { out.set_status(1); return; } };
     let file = match Open::new(vfs, path.as_bytes(), OPEN_APPEND | OPEN_CREATE) {
         Some(file) => file,
         None => {
@@ -320,6 +325,7 @@ pub fn append(args: &str, out: &mut Output) {
 }
 
 pub fn mkdir(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "mkdir <path>") { return; }
     let path = match args_of(args).next() {
         Some(path) => path,
         None => { out.set_status(2); let _ = writeln!(out, "usage: mkdir <path>"); return; }
@@ -333,6 +339,7 @@ pub fn mkdir(args: &str, out: &mut Output) {
 }
 
 pub fn touch(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "touch <path>") { return; }
     let path = match args_of(args).next() {
         Some(path) => path,
         None => { out.set_status(2); let _ = writeln!(out, "usage: touch <path>"); return; }
@@ -346,6 +353,7 @@ pub fn touch(args: &str, out: &mut Output) {
 }
 
 pub fn del(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "rm <path>") { return; }
     let path = match args_of(args).next() {
         Some(path) => path,
         None => { out.set_status(2); let _ = writeln!(out, "usage: del <path>"); return; }
@@ -359,6 +367,7 @@ pub fn del(args: &str, out: &mut Output) {
 }
 
 pub fn mv(args: &str, out: &mut Output) {
+    if !out.check_args(args, 2, "mv <old> <new>") { return; }
     let mut tokens = args_of(args);
     let (from, to) = match (tokens.next(), tokens.next()) {
         (Some(from), Some(to)) => (from, to),
@@ -374,6 +383,7 @@ pub fn mv(args: &str, out: &mut Output) {
 }
 
 pub fn stat(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "stat <path>") { return; }
     let path = match args_of(args).next() {
         Some(path) => path,
         None => { out.set_status(2); let _ = writeln!(out, "usage: stat <path>"); return; }
@@ -394,13 +404,14 @@ pub fn stat(args: &str, out: &mut Output) {
 /// image made blank, of any size the filesystem holds. A file that is not
 /// there is made first, as truncate(1) makes one.
 pub fn truncate(args: &str, out: &mut Output) {
+    if !out.check_args(args, 2, "truncate <path> <size>") { return; }
     let mut tokens = args_of(args);
     let (path, size) = match (tokens.next(), tokens.next().and_then(parse_bytes)) {
         (Some(path), Some(size)) => (path, size),
         _ => { out.set_status(2); let _ = writeln!(out, "usage: truncate <path> <size[K|M|G|T]>"); return; }
     };
 
-    let vfs = match vfs_instance() { Some(vfs) => vfs, None => return };
+    let vfs = match vfs_instance() { Some(vfs) => vfs, None => { out.set_status(1); return; } };
     if stat_of(path).is_none() && !vfs.create(path.as_bytes(), false) {
         out.set_status(1);
         let _ = writeln!(out, "truncate failed");
@@ -414,7 +425,8 @@ pub fn truncate(args: &str, out: &mut Output) {
     }
 }
 
-pub fn sync(_args: &str, out: &mut Output) {
+pub fn sync(args: &str, out: &mut Output) {
+    if !out.check_args(args, 0, "sync") { return; }
     match vfs_instance() {
         Some(vfs) if vfs.sync() => { let _ = writeln!(out, "synced"); }
         _ => { out.set_status(1); let _ = writeln!(out, "sync failed"); }
@@ -548,7 +560,7 @@ pub fn cp(args: &str, out: &mut Output) {
     }
 
     let (src, dst_arg) = match (first, tokens.next()) {
-        (Some(src), Some(dst)) => (src, dst),
+        (Some(src), Some(dst)) if tokens.next().is_none() => (src, dst),
         _ => { out.set_status(2); let _ = writeln!(out, "usage: cp [-r] <src> <dst>"); return; }
     };
 
@@ -617,6 +629,7 @@ fn parse_size(text: &str) -> Option<usize> {
 }
 
 pub fn fstest(args: &str, out: &mut Output) {
+    if !out.check_args(args, 2, "fstest [dir] [size]") { return; }
     let mut tokens = args_of(args);
     let dir = tokens.next().unwrap_or("/");
     let big_size = match tokens.next() {

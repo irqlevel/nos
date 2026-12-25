@@ -27,6 +27,7 @@ pub fn init() {
 }
 
 fn sha256(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "sha256 <path>") { return; }
     let path = match args.split_whitespace().next() {
         Some(path) => path,
         None => {

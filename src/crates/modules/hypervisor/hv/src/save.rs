@@ -48,6 +48,7 @@ pub const RESTORE_USAGE: &str = "hv restore <file>";
 pub fn save_command(vms: &Vms, forwards: &Forwards, args: &str, out: &mut dyn Write) {
     let mut w = args.split_ascii_whitespace();
     let (Some(word), Some(path), None) = (w.next(), w.next(), w.next()) else {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(out, "{}", SAVE_USAGE);
         return;
     };
@@ -57,6 +58,7 @@ pub fn save_command(vms: &Vms, forwards: &Forwards, args: &str, out: &mut dyn Wr
                                    list: hv restore {} runs it again", name, path, bytes >> 20, ms, path);
         }
         Err(e) => {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv: {}", e);
         }
     }
@@ -244,12 +246,14 @@ pub fn restore_command(machine: &Arc<Machine>, cores: &Cores, forwards: &Forward
                        out: &mut dyn Write) {
     let mut w = args.split_ascii_whitespace();
     let (Some(path), None) = (w.next(), w.next()) else {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(out, "{}", RESTORE_USAGE);
         return;
     };
     let saved = match read_header(path) {
         Ok(s) => s,
         Err(e) => {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv: {}", e);
             return;
         }
@@ -257,11 +261,13 @@ pub fn restore_command(machine: &Arc<Machine>, cores: &Cores, forwards: &Forward
     let folder = match crate::store::find(root, &saved.name) {
         Ok(Some(f)) => f,
         Ok(None) => {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv: {} is vm {}'s, and there is no folder of that name to restore it as", path,
                              saved.name);
             return;
         }
         Err(e) => {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv: {}", e);
             return;
         }
@@ -273,11 +279,13 @@ pub fn restore_command(machine: &Arc<Machine>, cores: &Cores, forwards: &Forward
         Ok(id) => {
             let _ = writeln!(out, "hv: vm {} ({}) restored from {}, and runs", id, saved.name, path);
             if let Err(e) = kcore::fs::remove(path) {
+                kcore::task::set_exit_code(1);
                 let _ = writeln!(out, "hv: {} not taken away -- {}: run again from it, the guest would go on from a \
                                        point its disks have moved past", path, e);
             }
         }
         Err(e) => {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv: vm {} not restored -- {}", saved.name, e);
         }
     }

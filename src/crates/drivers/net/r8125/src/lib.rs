@@ -680,10 +680,12 @@ fn isr(dev: &'static R8125Device) {
  * -- which is the one thing six guesses about this stall never checked.
  * "posted" and "opts1" say whose the head descriptor is -- ours and unposted,
  * or the chip's and never written. */
-fn dump(_args: &str, out: &mut Output) {
+fn dump(args: &str, out: &mut Output) {
+    if !out.check_args(args, 0, "nicdump") { return; }
     let dev = match DEVICES[0].get() {
         Some(dev) => *dev,
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "nicdump: no r8125");
             return;
         }

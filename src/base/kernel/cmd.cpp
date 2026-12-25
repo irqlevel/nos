@@ -94,6 +94,7 @@ struct CmdEntry
     const char* name;
     void (*handler)(const char* args, stdlib::Printer& con);
     const char* help;
+    bool no_args = false;
 };
 
 static void cmd_cls(const char* args, stdlib::Printer& con)
@@ -135,6 +136,12 @@ static void cmd_lscpu(const char* args, stdlib::Printer& con)
                 con.printf("\n");
             }
         }
+        return;
+    }
+    if (args && *args)
+    {
+        Cmd::set_status(2);
+        con.printf("usage: lscpu [topology]\n");
         return;
     }
     CpuSet mask = cpus.get_running_cpus();
@@ -190,6 +197,7 @@ static void dmesg_save(const char* args, stdlib::Printer& con)
     char* buf = static_cast<char*>(mm::alloc(cap, 0));
     if (buf == nullptr)
     {
+        Cmd::set_status(1);
         con.printf("dmesg: no memory to save the log\n");
         return;
     }
@@ -200,6 +208,7 @@ static void dmesg_save(const char* args, stdlib::Printer& con)
     if (len + 1 >= cap)
     {
         mm::free(buf);
+        Cmd::set_status(1);
         con.printf("dmesg: the log does not fit in the save buffer\n");
         return;
     }
@@ -329,6 +338,7 @@ static void cmd_date(const char* args, stdlib::Printer& con)
     ulong epoch = get_wall_time_secs();
     if (epoch == 0)
     {
+        Cmd::set_status(1);
         con.printf("wall clock not available\n");
         return;
     }
@@ -449,6 +459,7 @@ static void cmd_cpufreq(const char* args, stdlib::Printer& con)
     ulong hz = hal::cycle_counter_hz();
     if (hz == 0)
     {
+        Cmd::set_status(1);
         con.printf("cpufreq: the cycle counter's rate is not known yet\n");
         return;
     }
@@ -457,6 +468,7 @@ static void cmd_cpufreq(const char* args, stdlib::Printer& con)
     auto* before = (ClockSample*)mm::alloc(bytes, TAG);
     if (!before)
     {
+        Cmd::set_status(1);
         con.printf("cpufreq: out of memory\n");
         return;
     }
@@ -464,6 +476,7 @@ static void cmd_cpufreq(const char* args, stdlib::Printer& con)
     if (!after)
     {
         mm::free(before);
+        Cmd::set_status(1);
         con.printf("cpufreq: out of memory\n");
         return;
     }
@@ -511,7 +524,10 @@ static void cmd_cpufreq(const char* args, stdlib::Printer& con)
         shown++;
     }
     if (shown == 0)
+    {
+        Cmd::set_status(1);
         con.printf("cpufreq: no CPU here counts its clock (APERF and MPERF)\n");
+    }
 
     mm::free(after);
     mm::free(before);
@@ -547,6 +563,7 @@ static void cmd_top(const char* args, stdlib::Printer& con)
     auto* before = (TaskTable::CpuSample*)mm::alloc(bytes, TAG);
     if (!before)
     {
+        Cmd::set_status(1);
         con.printf("top: out of memory\n");
         return;
     }
@@ -555,6 +572,7 @@ static void cmd_top(const char* args, stdlib::Printer& con)
     if (!after)
     {
         mm::free(before);
+        Cmd::set_status(1);
         con.printf("top: out of memory\n");
         return;
     }
@@ -580,6 +598,7 @@ static void cmd_top(const char* args, stdlib::Printer& con)
     {
         mm::free(after);
         mm::free(before);
+        Cmd::set_status(1);
         con.printf("top: no time passed\n");
         return;
     }
@@ -933,6 +952,7 @@ static void cmd_sched_probe(const char* args, stdlib::Printer& con)
 
     if (cpu == ~0UL)
     {
+        Cmd::set_status(1);
         con.printf("sched probe: needs a second cpu\n");
         return;
     }
@@ -940,6 +960,7 @@ static void cmd_sched_probe(const char* args, stdlib::Printer& con)
     auto* p = mm::talloc<SchedProbe, SchedProbe::TAG>();
     if (p == nullptr)
     {
+        Cmd::set_status(1);
         con.printf("sched probe: out of memory\n");
         return;
     }
@@ -1014,6 +1035,7 @@ static void cmd_sched_probe(const char* args, stdlib::Printer& con)
 
     if (!ok)
     {
+        Cmd::set_status(1);
         con.printf("sched probe: could not start its tasks\n");
     }
     else
@@ -1079,6 +1101,7 @@ static void cmd_sched_queue(const char* args, stdlib::Printer& con)
     auto* views = (TaskQueue::EntityView*)mm::alloc(SCHED_QUEUE_MAX * sizeof(TaskQueue::EntityView), SchedProbe::TAG);
     if (views == nullptr)
     {
+        Cmd::set_status(1);
         con.printf("sched: out of memory\n");
         return;
     }
@@ -1329,9 +1352,11 @@ static void cmd_sched_affinity(const char* args, stdlib::Printer& con)
     case AffinityResult::Pinned:
         con.printf("%s (pid %lu) is bound to cpu ", task->get_name(), pid);
         print_cpus(con, was);
+        Cmd::set_status(1);
         con.printf(": its affinity is not for changing\n");
         return;
     case AffinityResult::NoCpu:
+        Cmd::set_status(1);
         con.printf("no cpu of ");
         print_cpus(con, mask);
         con.printf(" runs: %s (pid %lu) is left as it was\n", task->get_name(), pid);
@@ -1426,6 +1451,7 @@ static void cmd_sched(const char* args, stdlib::Printer& con)
     auto* snaps = (SchedStats::Snapshot*)mm::alloc(bytes, TAG);
     if (!snaps)
     {
+        Cmd::set_status(1);
         con.printf("sched: out of memory\n");
         return;
     }
@@ -1525,6 +1551,7 @@ static void cmd_profile(const char* args, stdlib::Printer& con)
         ulong value;
         if (!stdlib::parse_ulong(buf, value) || value == 0 || value > MAX_MS)
         {
+            Cmd::set_status(2);
             con.printf(USAGE, MAX_MS);
             return;
         }
@@ -1542,6 +1569,7 @@ static void cmd_profile(const char* args, stdlib::Printer& con)
             {
                 if (!stdlib::parse_ulong(buf, value))
                 {
+                    Cmd::set_status(2);
                     con.printf(USAGE, MAX_MS);
                     return;
                 }
@@ -1555,6 +1583,7 @@ static void cmd_profile(const char* args, stdlib::Printer& con)
                 if (!stdlib::parse_ulong(buf, value) || value == 0 ||
                     value > Profiler::TOP_CHAINS)
                 {
+                    Cmd::set_status(2);
                     con.printf(USAGE, MAX_MS);
                     return;
                 }
@@ -1566,6 +1595,7 @@ static void cmd_profile(const char* args, stdlib::Printer& con)
     auto& profiler = Profiler::get_instance();
     if (!profiler.start())
     {
+        Cmd::set_status(1);
         con.printf("profile: could not start -- another run is on, or there is no memory for its samples\n");
         return;
     }
@@ -1667,7 +1697,8 @@ static void cmd_memusage(const char* args, stdlib::Printer& con)
 static void cmd_memcheck(const char* args, stdlib::Printer& con)
 {
     (void)args;
-    mm::PageTable::get_instance().check_free_list(con);
+    if (!mm::PageTable::get_instance().check_free_list(con))
+        Cmd::set_status(1);
 }
 
 /* memsites: what Rust's heap holds, by where it was allocated
@@ -1692,7 +1723,10 @@ static void cmd_memsites(const char* args, stdlib::Printer& con)
         if (sites.enable())
             con.printf("memsites: on -- the blocks Rust allocates from now are given their sites\n");
         else
+        {
+            Cmd::set_status(1);
             con.printf("memsites: no memory for its tables, still off\n");
+        }
         return;
     }
     if (stdlib::str_cmp(word, "off") == 0)
@@ -1872,7 +1906,7 @@ static void cmd_pci(const char* args, stdlib::Printer& con)
 
 static void cmd_iommu(const char* args, stdlib::Printer& con)
 {
-    Vtd::get_instance().shell(args, con);
+    Cmd::set_status(Vtd::get_instance().shell(args, con));
 }
 
 
@@ -1904,6 +1938,7 @@ static char* grubenv_read_file(const char* path, ulong& size, stdlib::Printer& c
     size = kernel_vfs_size(file);
     if (size < stdlib::GrubEnvBlock::MIN_SIZE || size > GRUBENV_MAX_SIZE)
     {
+        Cmd::set_status(1);
         con.printf("%s: %lu bytes is not a GRUB environment block\n", path, size);
         kernel_vfs_close(file);
         return nullptr;
@@ -1964,6 +1999,7 @@ static void cmd_grubenv(const char* args, stdlib::Printer& con)
     stdlib::GrubEnvBlock env(block, size);
     if (!env.is_valid())
     {
+        Cmd::set_status(1);
         con.printf("%s: not a GRUB environment block\n", path);
         mm::free(block);
         return;
@@ -1973,7 +2009,10 @@ static void cmd_grubenv(const char* args, stdlib::Printer& con)
     if (tok_start == nullptr)
     {
         if (!env.for_each(grubenv_print_var, &con))
+        {
+            Cmd::set_status(1);
             con.printf("%s: malformed from here on\n", path);
+        }
         mm::free(block);
         return;
     }
@@ -1990,6 +2029,7 @@ static void cmd_grubenv(const char* args, stdlib::Printer& con)
         const char* sep = stdlib::str_chr(assignment, '=');
         if (sep == nullptr || sep == assignment)
         {
+            Cmd::set_status(2);
             con.printf("%s: expected name=value\n", assignment);
             mm::free(block);
             return;
@@ -2048,7 +2088,10 @@ static void cmd_grubenv(const char* args, stdlib::Printer& con)
         return;
     }
     if (kernel_vfs_sync() != 0)
+    {
+        Cmd::set_status(1);
         con.printf("sync failed\n");
+    }
 }
 
 static void cmd_version(const char* args, stdlib::Printer& con)
@@ -2164,6 +2207,7 @@ static void cmd_panic(const char* args, stdlib::Printer& con)
         volatile int x = 1 / zero;
         (void)x;
         /* Still here: the division trapped nothing */
+        Cmd::set_status(1);
         con.printf("no fault here: a division by zero is none on this architecture\n");
     }
     else if (stdlib::str_cmp(type, "ud") == 0)
@@ -2175,7 +2219,10 @@ static void cmd_panic(const char* args, stdlib::Printer& con)
     {
         con.printf("triggering double fault...\n");
         if (!hal::double_fault())
+        {
+            Cmd::set_status(1);
             con.printf("no double fault here: an exception has no stack of its own on this architecture\n");
+        }
     }
     else if (stdlib::str_cmp(type, "offstack") == 0)
     {
@@ -2191,6 +2238,7 @@ static void cmd_panic(const char* args, stdlib::Printer& con)
     else if (stdlib::str_cmp(type, "splitlock") == 0)
     {
         con.printf("a locked add across two cache lines...\n");
+        Cmd::set_status(1);
         if (hal::split_lock())
             con.printf("no #AC: split lock detection is not on this cpu\n");
         else
@@ -2444,6 +2492,7 @@ static void rc_show(stdlib::Printer& con)
 {
     if (kernel_file_size(RC_PATH, stdlib::str_len(RC_PATH)) < 0)
     {
+        Cmd::set_status(1);
         con.printf("rc: no %s -- rc add <command line> makes one\n", RC_PATH);
         return;
     }
@@ -2646,6 +2695,7 @@ static void cmd_rc(const char* args, stdlib::Printer& con)
         const ulong path_len = stdlib::str_len(RC_PATH);
         if (kernel_file_size(RC_PATH, path_len) < 0)
         {
+            Cmd::set_status(1);
             con.printf("rc: no %s\n", RC_PATH);
         }
         else if (kernel_file_remove(RC_PATH, path_len) == 0)
@@ -2675,42 +2725,42 @@ static void cmd_rc(const char* args, stdlib::Printer& con)
 static void cmd_help(const char* args, stdlib::Printer& con);
 
 static const CmdEntry COMMANDS[] = {
-    { "cls",       cmd_cls,       "cls - clear screen" },
-    { "cpu",       cmd_cpu,       "cpu - dump cpu state" },
+    { "cls",       cmd_cls,       "cls - clear screen", true },
+    { "cpu",       cmd_cpu,       "cpu - dump cpu state", true },
     { "lscpu",     cmd_lscpu,     "lscpu [topology] - identify the cpu or list its core and L3 peers" },
     { "dmesg",     cmd_dmesg,     "dmesg [lines] [filter] - dump kernel log" },
     { "loglevel",  cmd_loglevel,  "loglevel [N] - show or set the log level" },
     { "mark",      cmd_mark,      "mark <text> - a line of your own into the kernel log" },
-    { "uptime",    cmd_uptime,    "uptime - show uptime" },
-    { "date",      cmd_date,      "date - show wall clock time" },
-    { "ps",        cmd_ps,        "ps - show tasks" },
-    { "stacks",    cmd_stacks,    "stacks - stack high-water marks" },
+    { "uptime",    cmd_uptime,    "uptime - show uptime", true },
+    { "date",      cmd_date,      "date - show wall clock time", true },
+    { "ps",        cmd_ps,        "ps - show tasks", true },
+    { "stacks",    cmd_stacks,    "stacks - stack high-water marks", true },
     { "top",       cmd_top,       "top [ms] - per-task cpu use over a sampling window" },
     { "cpufreq",   cmd_cpufreq,   "cpufreq [ms] - each cpu's clock while busy, and how busy, over a window (APERF/MPERF)" },
     { "sched",     cmd_sched,     "sched [ms] | sched probe [spinners=N] [ms=M] [cpu=N] | sched queue [cpu] | sched nice <pid> <n> | sched slice <pid> <us> | sched affinity <pid> [<cpus>] - what each cpu's scheduler did over a window; how long a woken task waits behind spinners; what EEVDF has of a cpu's tasks; a task's weight and slice; the cpus it may run on (8,9,24-25 or 0x3000300), a task off them moved" },
     { "profile",   cmd_profile,   "profile [ms] [pid] - sample where the kernel spends its time" },
     { "trace",     tp::command,   "trace [list] | on <event|group|all>... | off <...> | show [n] [cpu=N] [event|group|all...] | dump [n] [cpu=N] [event|group|all...] | latency [n] [cpu=N] [event|group|all...] | stat | clear | size <KiB> | free | freeze [wakeup>N<ns|us|ms|s>] | thaw | test [n] | bench - tracepoints: events recorded as they happen into each cpu's ring, and read back merged by time -- shown, dumped as JSON, or paired into how long a woken task waited for its cpu; `freeze wakeup>N` freezes the rings on a wakeup that waits longer" },
-    { "watchdog",  cmd_watchdog,  "watchdog - show watchdog stats" },
-    { "memusage",  cmd_memusage,  "memusage - show memory usage stats" },
-    { "meminfo",   cmd_meminfo,   "meminfo - show the firmware memory map and what of it is used" },
-    { "numa",      cmd_numa,      "numa - the NUMA nodes: their CPUs and memory, what of it is free, their distances" },
-    { "memcheck",  cmd_memcheck,  "memcheck - verify no reserved page reached the free list" },
+    { "watchdog",  cmd_watchdog,  "watchdog - show watchdog stats", true },
+    { "memusage",  cmd_memusage,  "memusage - show memory usage stats", true },
+    { "meminfo",   cmd_meminfo,   "meminfo - show the firmware memory map and what of it is used", true },
+    { "numa",      cmd_numa,      "numa - the NUMA nodes: their CPUs and memory, what of it is free, their distances", true },
+    { "memcheck",  cmd_memcheck,  "memcheck - verify no reserved page reached the free list", true },
     { "memsites",  cmd_memsites,  "memsites [on|off|dump|tags|N] - Rust's heap by where it was allocated" },
-    { "irqstat",   cmd_irqstat,   "irqstat - show interrupt statistics" },
-    { "pci",       cmd_pci,       "pci - show pci devices" },
+    { "irqstat",   cmd_irqstat,   "irqstat - show interrupt statistics", true },
+    { "pci",       cmd_pci,       "pci - show pci devices", true },
     { "iommu",     cmd_iommu,     "iommu [block|unblock <bus>:<dev>.<fn>] - the DMA remapping units: what each can do and does, the faults it recorded; a device's DMA blocked, or passed through again" },
     { "grubenv",   cmd_grubenv,   "grubenv <path> [name=value ...] - show or set GRUB environment variables" },
     { "insmod",    cmd_insmod,    "insmod <path> [params] - load a kernel module (.ko), handing its init the parameters" },
     { "rmmod",     cmd_rmmod,     "rmmod <name> - unload a kernel module" },
-    { "lsmod",     cmd_lsmod,     "lsmod - list the loaded kernel modules" },
+    { "lsmod",     cmd_lsmod,     "lsmod - list the loaded kernel modules", true },
     { "rc",        cmd_rc,        "rc [add <command line>|del <n>|clear|run] - show or edit /etc/rc, run at boot" },
-    { "version",   cmd_version,   "version - show kernel version" },
+    { "version",   cmd_version,   "version - show kernel version", true },
     { "bt",        cmd_bt,        "bt <pid> - show task backtrace" },
     { "panic",     cmd_panic,     "panic [pf|div0|ud|df|offstack|overflow|splitlock] - trigger kernel panic" },
-    { "poweroff",  cmd_poweroff,  "poweroff - power off (ACPI S5)" },
-    { "shutdown",  cmd_poweroff,  nullptr },
-    { "reboot",    cmd_reboot,    "reboot - reset system" },
-    { "help",      cmd_help,      "help - help" },
+    { "poweroff",  cmd_poweroff,  "poweroff - power off (ACPI S5)", true },
+    { "shutdown",  cmd_poweroff,  nullptr, true },
+    { "reboot",    cmd_reboot,    "reboot - reset system", true },
+    { "help",      cmd_help,      "help - help", true },
     { nullptr,     nullptr,      nullptr },
 };
 
@@ -2729,6 +2779,7 @@ static void cmd_help(const char* args, stdlib::Printer& con)
         }
     }
 
+    con.print_string("echo $? - last exit code in this console or SSH shell\n");
     Cmd::get_instance().dynamic_help(con);
 }
 
@@ -2771,7 +2822,15 @@ unsigned int Cmd::execute(const char *cmd, stdlib::Printer& out)
         }
         else if (stdlib::mem_cmp(cmd, COMMANDS[i].name, name_len) == 0 && cmd[name_len] == ' ')
         {
-            COMMANDS[i].handler(cmd + name_len + 1, out);
+            const char* args = cmd + name_len + 1;
+            const char* end;
+            if (COMMANDS[i].no_args && stdlib::next_token(args, end) != nullptr)
+            {
+                out.printf("usage: %s\n", COMMANDS[i].name);
+                set_status(2);
+                return 2;
+            }
+            COMMANDS[i].handler(args, out);
             found = true;
             break;
         }
@@ -3326,6 +3385,7 @@ void Cmd::run()
 
     run_boot_script();
 
+    unsigned int last_status = 0;
     editor_.prompt(con);
 
     while (!Task::get_current_task()->is_stopping())
@@ -3356,8 +3416,13 @@ void Cmd::run()
             const char* word = line;
             while (*word == ' ')
                 word++;
-            if (*word != '\0')
-                dispatch(line, con);
+            if (stdlib::str_cmp(word, "echo $?") == 0)
+            {
+                con.printf("%lu\n", (ulong)last_status);
+                last_status = 0;
+            }
+            else if (*word != '\0')
+                last_status = dispatch(word, con);
             editor_.prompt(con);
         }
     }

@@ -48,11 +48,12 @@ fn run(args: &str, out: &mut Output) {
     match what {
         "" => summary(out),
         "names" => names(rest, out),
-        "boxes" => mailboxes(out),
-        "peers" => peer_list(out),
+        "boxes" if rest.is_empty() => mailboxes(out),
+        "peers" if rest.is_empty() => peer_list(out),
         "echo" => echo(rest, out),
         "ping" => ping(rest, out),
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "usage: {}", HELP);
         }
     }
@@ -87,6 +88,7 @@ fn peer_list(out: &mut Output) {
 
 fn names(prefix: &str, out: &mut Output) {
     let Ok(all) = list(prefix) else {
+        out.set_status(1);
         let _ = writeln!(out, "ipc: no memory to list names");
         return;
     };
@@ -117,6 +119,7 @@ fn echo(what: &str, out: &mut Output) {
                 let _ = writeln!(out, "ipc echo: started");
             }
             Err(why) => {
+                out.set_status(1);
                 let _ = writeln!(out, "ipc echo: not started: {}", why);
             }
         },
@@ -131,6 +134,7 @@ fn echo(what: &str, out: &mut Output) {
                              s.pestering, s.pester_sent);
         }
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "usage: ipc echo [start|stop]");
         }
     }
@@ -153,6 +157,7 @@ fn ping(args: &str, out: &mut Output) {
     const USAGE: &str = "usage: ipc ping <name | name@host> [count=N] [bytes=B] [window=W] [bulk] [timeout=MS]";
     let mut words = args.split_whitespace();
     let Some(name) = words.next() else {
+        out.set_status(2);
         let _ = writeln!(out, "{}", USAGE);
         return;
     };
@@ -171,11 +176,13 @@ fn ping(args: &str, out: &mut Output) {
             _ => false,
         };
         if !ok {
+            out.set_status(2);
             let _ = writeln!(out, "ipc ping: \"{}\" -- {}", w, USAGE);
             return;
         }
     }
     let Ok(mb) = Mailbox::new(PING_LIMITS) else {
+        out.set_status(1);
         let _ = writeln!(out, "ipc ping: no mailbox");
         return;
     };
@@ -196,6 +203,7 @@ fn ping(args: &str, out: &mut Output) {
         }
     }
     if !room {
+        out.set_status(1);
         let _ = writeln!(out, "ipc ping: no memory for {} bytes", bytes);
         return;
     }
@@ -297,6 +305,9 @@ fn ping(args: &str, out: &mut Output) {
         }
     }
     let took_ns = boot_time_ns().saturating_sub(begun).max(1);
+    if rtts.len() != count || wrong != 0 || bounced != 0 || timeouts != 0 || errors != 0 || down {
+        out.set_status(1);
+    }
     rtts.sort_unstable();
     let at = |q: usize| rtts.get((rtts.len().saturating_sub(1)) * q / 100).copied().unwrap_or(0);
     let mb_s = (rtts.len() as u64).saturating_mul(bytes as u64).saturating_mul(1000) / took_ns;

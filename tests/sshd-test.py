@@ -311,8 +311,28 @@ class Test:
         subprocess.run([os.path.join(ROOT, "scripts", "mkrootfs.sh"), image, "64", directory], check=True,
                        stdout=subprocess.DEVNULL)
 
+    def exit_codes(self):
+        # Leave one shell open after a failure while a second command
+        # completes. A global last status would give the wrong answer.
+        with self.ssh_background([]) as first:
+            first.stdin.write(b"missingcommand\n")
+            first.stdin.flush()
+            ready, _, _ = select.select([first.stdout], [], [], 30)
+            line = first.stdout.readline() if ready else b""
+            rc, _, _ = self.ssh(["cat"])
+            result, err = first.communicate(b"\necho $?\necho $?\nexit\n", timeout=30)
+            check("last status is private to the shell, survives a blank and echo resets it",
+                  b"not found" in line and rc == 2 and result.splitlines() == [b"127", b"0"]
+                  and first.returncode == 0, repr((line, rc, result, err)))
+        rc, out, _ = self.ssh([], stdin=b"stat /missing-status-file\recho $?\rversion\recho $?\rexit\r", tty=True)
+        check("PTY reports failure then success", rc == 0 and
+              re.findall(r"(?m)^([0-9]+)\r?$", out) == ["1", "0"], repr(out[-350:]))
+        rc, _, _ = self.ssh([], stdin=b"missingcommand\nexit\n")
+        check("exit returns the last command status", rc == 127, str(rc))
+
     def battery(self, sh):
         """What a login server has to get right."""
+        self.exit_codes()
         rc, out, _ = self.ssh(["uptime"])
         check("a command", rc == 0 and uptime_like(out), out)
         rc, out, _ = self.ssh(["help"])
@@ -450,7 +470,7 @@ class Test:
         check("insmod edit", "loaded" in sh.run("insmod /edit.ko"))
         path = "/etc/edit-test.conf"
         rc, out, _ = self.ssh(["edit", path])
-        check("edit with no terminal says it needs one", rc == 0 and "needs a terminal" in out, out)
+        check("edit without a terminal returns an error", rc == 1 and "needs a terminal" in out, out)
 
         def holds(name):
             """What the file at `name` holds -- cat ends what it prints with
@@ -791,6 +811,7 @@ def x86_64(t):
         if not check("boots", wait_log(log, "boot: complete", 400)):
             return
         check("sshd up by itself, from /etc/rc", t.wait_ssh(300))
+        t.exit_codes()
         check("rc's output on the console", "sshd: listening on" in open(log, errors="replace").read())
         rc, out, _ = t.ssh([], stdin=b"sshd\rexit\r", tty=True)
         check("a shell with a terminal", rc == 0 and "listening" in out, repr(out[-300:]))

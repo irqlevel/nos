@@ -75,18 +75,22 @@ enum End {
 fn run(args: &str, out: &mut Output) {
     let path = args.trim();
     if path.is_empty() || path.contains(char::is_whitespace) {
+        out.set_status(2);
         let _ = writeln!(out, "usage: edit <file>");
         return;
     }
     if !path.starts_with('/') {
+        out.set_status(2);
         let _ = writeln!(out, "edit: the file's whole path, from /: edit /{}", path);
         return;
     }
     let Some(term) = out.terminal() else {
+        out.set_status(1);
         let _ = writeln!(out, "edit: needs a terminal to draw on -- from an ssh session with one: ssh -t <host> edit {}", path);
         return;
     };
     if kcore::fs::list(path).is_ok() {
+        out.set_status(1);
         let _ = writeln!(out, "edit: {} is a directory", path);
         return;
     }
@@ -95,16 +99,19 @@ fn run(args: &str, out: &mut Output) {
         Err(Error::NotFound) => {
             let dir = &path[..path.rfind('/').unwrap_or(0).max(1)];
             if kcore::fs::list(dir).is_err() {
+                out.set_status(1);
                 let _ = writeln!(out, "edit: no directory {} to make {} in", dir, path);
                 return;
             }
             None
         }
         Err(Error::InvalidValue) => {
+            out.set_status(1);
             let _ = writeln!(out, "edit: {} is over {} MiB, more than edit holds", path, edit::MAX_BYTES >> 20);
             return;
         }
         Err(e) => {
+            out.set_status(1);
             let _ = writeln!(out, "edit: cannot read {}: {}", path, e);
             return;
         }
@@ -112,6 +119,7 @@ fn run(args: &str, out: &mut Output) {
     let editor = match Editor::open(path.as_bytes(), base.as_deref()) {
         Ok(e) => e,
         Err(_) => {
+            out.set_status(1);
             let _ = writeln!(out, "edit: no memory for {}", path);
             return;
         }
@@ -122,6 +130,7 @@ fn run(args: &str, out: &mut Output) {
     let end = seat.session(out, term);
     out.write_bytes(edit::LEAVE);
     if let End::Gone = end {
+        out.set_status(1);
         seat.keep_unsaved();
     }
 }

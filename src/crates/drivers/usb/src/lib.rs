@@ -129,7 +129,8 @@ fn run() {
 
 /* ---- what `usb` prints ---- */
 
-fn dump(_args: &str, out: &mut Output) {
+fn dump(args: &str, out: &mut Output) {
+    if !out.check_args(args, 0, "usb") { return; }
     let count = COUNT.load(Ordering::Acquire);
     if count == 0 {
         let _ = writeln!(out, "no xhci controllers");

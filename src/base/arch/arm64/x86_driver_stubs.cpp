@@ -66,10 +66,10 @@ Vtd::~Vtd()
 {
 }
 
-void Vtd::shell(const char* args, stdlib::Printer& printer)
+unsigned int Vtd::shell(const char* args, stdlib::Printer& printer)
 {
-    (void)args;
     printer.printf("no DMA remapping units\n");
+    return args[0] == '\0' ? 0 : 1;
 }
 
 /* drivers/iommu.h: no IOMMU on this architecture yet -- nothing translated,

@@ -117,6 +117,8 @@ impl Wake for Boot {
 
 impl Boot {
     fn run(self: Arc<Boot>) {
+        // A failure to build or enter the VM also reaches the shell.
+        kcore::task::set_exit_code(1);
         let mut report = String::new();
         let mut label = String::new();
         if label.try_reserve(8).is_err() {
@@ -201,6 +203,11 @@ impl Boot {
         }
         write_console(&mut report, &console.ring);
         drop(console);
+        use hv::run::Stop;
+        if matches!(ran.stopped.stop, Stop::PowerOff { .. } | Stop::Reset { .. } | Stop::Init { .. }
+            | Stop::Halted { .. } | Stop::Requested | Stop::Budget) {
+            kcore::task::set_exit_code(0);
+        }
         guest::report(&mut report, &guest, &ran.stopped, &ran.counts, run_ns);
         *self.report.lock() = report;
     }
@@ -229,19 +236,23 @@ fn write_console(report: &mut String, ring: &Ring) {
 pub fn boot(machine: &Arc<Machine>, args: &str, cores: &Cores, unloading: &Arc<AtomicBool>,
             claims: Arc<Claims>, out: &mut Output) {
     if let Err(e) = hv::run::ensure_runnable(machine) {
+        out.set_status(1);
         let _ = writeln!(out, "hv: no guest can run here -- {}", e);
         return;
     }
     let mut spec = match guest::parse(args, USAGE) {
         Ok(spec) if spec.log => {
+            out.set_status(2);
             let _ = writeln!(out, "hv: log is hv start's -- hv boot sends the console to the kernel log always");
             return;
         }
         Ok(spec) if spec.restart => {
+            out.set_status(2);
             let _ = writeln!(out, "hv: restart is hv start's -- a hv boot guest runs once");
             return;
         }
         Ok(spec) if spec.net => {
+            out.set_status(2);
             let _ = writeln!(out, "hv: net is hv start's");
             return;
         }
@@ -250,10 +261,12 @@ pub fn boot(machine: &Arc<Machine>, args: &str, cores: &Cores, unloading: &Arc<A
             spec
         }
         Ok(_) => {
+            out.set_status(2);
             let _ = writeln!(out, "hv: secs= must be 1..{}", MAX_SECS);
             return;
         }
         Err(usage) => {
+            out.set_status(2);
             let _ = writeln!(out, "{}", usage);
             return;
         }
@@ -261,6 +274,7 @@ pub fn boot(machine: &Arc<Machine>, args: &str, cores: &Cores, unloading: &Arc<A
     let (place, hold) = match cores.take(machine, spec.cpu, spec.numa, spec.cpus, !spec.disks.is_empty(), Some(Holder::Boot)) {
         Ok(taken) => taken,
         Err(why) => {
+            out.set_status(1);
             let _ = writeln!(out, "hv: {}", why);
             return;
         }
@@ -270,6 +284,7 @@ pub fn boot(machine: &Arc<Machine>, args: &str, cores: &Cores, unloading: &Arc<A
     let cpu = placement[0];
 
     let (Some(report), Some(doorbells)) = (Mutex::new(String::new()), Doorbells::new(spec.cpus as usize)) else {
+        out.set_status(1);
         let _ = writeln!(out, "hv: out of memory");
         return;
     };
@@ -287,8 +302,9 @@ pub fn boot(machine: &Arc<Machine>, args: &str, cores: &Cores, unloading: &Arc<A
     /* On a task of its own, bound to that CPU, so a long boot does not sit
      * on the shell's stack; dropping the handle waits for it. */
     match kcore::task::spawn_on_with("hv/linux", kcore::cpu::CpuSet::one(cpu as usize), job.clone(), Boot::run) {
-        Some(task) => drop(task),
+        Some(task) => out.set_status(task.join()),
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "hv: no task for the guest");
             return;
         }

@@ -721,7 +721,8 @@ pub fn stop() {
 
 /* ---- what `disklog` shows ---- */
 
-pub fn dump(_args: &str, out: &mut Output) {
+pub fn dump(args: &str, out: &mut Output) {
+    if !out.check_args(args, 0, "disklog") { return; }
     if !ENABLED.load(Ordering::Relaxed) {
         if wanted() != Some(true) {
             let _ = writeln!(out, "disklog: off -- boot with disklog=on to write the \

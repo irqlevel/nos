@@ -106,6 +106,7 @@ fn tick(ticks: &'static AtomicU32) {
 fn timer(out: &mut Output) {
     let Some(left) = kcore::timer::Timer::start_for(kcore::time::Duration::from_millis(TIMER_PERIOD_MS), &TICKS, tick)
     else {
+        out.set_status(1);
         let _ = writeln!(out, "modtest timer: no timer to be had");
         return;
     };
@@ -116,6 +117,7 @@ fn timer(out: &mut Output) {
         ms += 1;
     }
     if TICKS.load(Ordering::Relaxed) == 0 {
+        out.set_status(1);
         let _ = writeln!(out, "modtest timer: started and never ticked");
     } else {
         let _ = writeln!(out, "modtest timer: left running");
@@ -162,6 +164,7 @@ fn slow_left_task() {
 /// The task started, seen running, and left.
 fn task(out: &mut Output, entry: fn()) {
     let Some(handle) = kcore::task::spawn("modtest-left", entry) else {
+        out.set_status(1);
         let _ = writeln!(out, "modtest task: no task to be had");
         return;
     };
@@ -172,6 +175,7 @@ fn task(out: &mut Output, entry: fn()) {
         ms += 1;
     }
     if LEFT_TASK.load(Ordering::Acquire) == 0 {
+        out.set_status(1);
         let _ = writeln!(out, "modtest task: started and never ran");
     } else {
         let _ = writeln!(out, "modtest task: left running");
@@ -202,6 +206,7 @@ impl kcore::net::UdpHandler for Ignore {
 /// `modtest listen`: the listener made and left registered.
 fn listen(out: &mut Output) {
     let Some(nic) = kcore::net::Nic::find(LEFT_NIC) else {
+        out.set_status(1);
         let _ = writeln!(out, "modtest listen: no {}", LEFT_NIC);
         return;
     };
@@ -211,6 +216,7 @@ fn listen(out: &mut Output) {
             let _ = writeln!(out, "modtest listen: left listening on {}:{}", LEFT_NIC, LEFT_PORT);
         }
         Err(e) => {
+            out.set_status(1);
             let _ = writeln!(out, "modtest listen: refused on {}:{}: {:?}", LEFT_NIC, LEFT_PORT, e);
         }
     }
@@ -227,6 +233,7 @@ fn listen(out: &mut Output) {
 /// `modtest tcp`: a TCP listener made and left open.
 fn tcp(out: &mut Output) {
     let Some(nic) = kcore::net::Nic::find(LEFT_NIC) else {
+        out.set_status(1);
         let _ = writeln!(out, "modtest tcp: no {}", LEFT_NIC);
         return;
     };
@@ -236,6 +243,7 @@ fn tcp(out: &mut Output) {
             let _ = writeln!(out, "modtest tcp: left listening on {}:{}", LEFT_NIC, LEFT_TCP_PORT);
         }
         Err(e) => {
+            out.set_status(1);
             let _ = writeln!(out, "modtest tcp: refused on {}:{}: {}", LEFT_NIC, LEFT_TCP_PORT, e);
         }
     }
@@ -395,6 +403,7 @@ fn init(params: &kmod::Params, out: &mut Output) -> Result<Box<dyn kmod::Module>
                     let _ = writeln!(out, "modtest ipc: ok");
                 }
                 Err(what) => {
+                    out.set_status(1);
                     let _ = writeln!(out, "modtest ipc: {} went wrong", what);
                 }
             }
@@ -434,6 +443,7 @@ fn init(params: &kmod::Params, out: &mut Output) -> Result<Box<dyn kmod::Module>
                     let _ = writeln!(out, "modtest bus: ok");
                 }
                 Err(what) => {
+                    out.set_status(1);
                     let _ = writeln!(out, "modtest bus: {} went wrong", what);
                 }
             }

@@ -1261,14 +1261,17 @@ pub fn command(args: &str, out: &mut Output) {
         (None, _) => list(out),
         (Some("sync"), None) => {
             if STATE.load(Ordering::Acquire) != RUNNING {
+                out.set_status(1);
                 let _ = writeln!(out, "logs: no writer is running");
             } else if sync(Duration::from_millis(SYNC_WAIT_MS)) {
                 let _ = writeln!(out, "logs: written");
             } else {
+                out.set_status(1);
                 let _ = writeln!(out, "logs: the writer has not answered in {} s", SYNC_WAIT_MS / 1000);
             }
         }
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "usage: logs [sync]");
         }
     }

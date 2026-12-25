@@ -111,6 +111,13 @@ def main(tmp):
             ssh(0, "ssh root@10.0.2.2:%s %s version" % (guest[1], pins[0]), "host key verification failed", 1)
             ssh(0, "ssh b version", "nos ")
             ssh(0, "cat", "usage:", 2)
+            for cmd in ("lsblk bad", "random 0", "entropy bad", "mount ramfs", "format", "ipc ping",
+                        "net gro missing", "net tcp missing", "tcpstat bad", "udpsend", "trace invalid",
+                        "profile bogus", "lscpu bad", "rc bad", "lsmod unexpected", "mgmt bad", "nslookup"):
+                ssh(0, cmd, status=2)
+            for cmd in ("image ls /absent", "partitions missing", "raid status md77", "ls /absent",
+                        "find /absent", "cat /absent", "insmod missing", "mgmt describe missing"):
+                ssh(0, cmd, status=1)
             ssh(0, "stat /absent", "not found", 1)
             ssh(0, "ssh b missingcommand", "exit 127", 127)
             ssh(0, "script /fail.nos", "/fail.nos:1", 127)
@@ -126,6 +133,12 @@ def main(tmp):
                 ssh(0, "setup " + cmd, "done")
                 time.sleep(2)
                 ssh(0, "setup " + cmd, "done")
+            for cmd in ("hv nonsense", "hv forward add", "hv disk", "hv fw bad extra", "hv probe nonsense",
+                        "hv save", "hv restore", "hv convert", "hv clone", "hv delete"):
+                ssh(0, cmd, status=2)
+            for cmd in ("hv stop missing", "hv console missing", "hv wait missing ready", "hv send missing x",
+                        "hv probe del missing", "vnet host add missing", "nbs host add missing", "cluster init lab"):
+                ssh(0, cmd, status=1)
             ssh(0, "vnet fw default add allow in from net", "allow in from net")
             for i in range(2):
                 ssh(i, "hv probe add p%d network=vnet:lan address=10.77.10.%d" % (i, i+10), "(vnet:lan)")

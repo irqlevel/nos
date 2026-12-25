@@ -2077,6 +2077,7 @@ static IMAGES: OnceBox<Vec<Mutex<Slot>>> = OnceBox::new();
 pub(crate) fn stats(args: &str, out: &mut kcore::cmd::Output) {
     use core::fmt::Write;
     if !args.trim().is_empty() {
+        out.set_status(2);
         let _ = writeln!(out, "usage: imgstat");
         return;
     }
@@ -2090,6 +2091,7 @@ pub(crate) fn stats(args: &str, out: &mut kcore::cmd::Output) {
             let Some(d) = &img.direct else { continue };
             name.clear();
             if name.try_reserve(img.path.len()).is_err() {
+                out.set_status(1);
                 return;
             }
             name.extend_from_slice(&img.path);

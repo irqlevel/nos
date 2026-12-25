@@ -259,7 +259,8 @@ pub fn wget(args: &str, out: &mut Output) {
     while let Some(token) = tokens.next() {
         if token == "-o" {
             match tokens.next() {
-                Some(next) => path = next,
+                Some(next) if path.is_empty() => path = next,
+                Some(_) => { out.set_status(2); let _ = writeln!(out, "wget: extra output path"); return; }
                 None => { out.set_status(2); let _ = writeln!(out, "wget: -o needs a path"); return; }
             }
         } else if url.is_empty() {
@@ -271,6 +272,10 @@ pub fn wget(args: &str, out: &mut Output) {
             url = token;
         } else if path.is_empty() {
             path = token;
+        } else {
+            out.set_status(2);
+            let _ = writeln!(out, "wget: extra argument");
+            return;
         }
     }
 

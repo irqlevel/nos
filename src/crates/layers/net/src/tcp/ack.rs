@@ -42,7 +42,7 @@ impl Control {
             Some(m @ ("batch=on" | "batch=off")) => self.batch.store(m == "batch=on", Ordering::Relaxed),
             Some(m @ ("verify=on" | "verify=off")) => self.verify.store(m == "verify=on", Ordering::Relaxed),
             None => {}
-            _ => { let _ = writeln!(out, "{USAGE}"); return; }
+            _ => { out.set_status(2); let _ = writeln!(out, "{USAGE}"); return; }
         }
         let count = |v: &AtomicU64| v.load(Ordering::Relaxed);
         let _ = writeln!(out, "ack_fast={} ack_batch={} ack_runs={} ack_records={} ack_groups={} ack_grouped={}",

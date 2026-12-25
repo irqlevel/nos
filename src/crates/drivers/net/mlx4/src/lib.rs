@@ -174,6 +174,7 @@ fn dump_queue(out: &mut Output, hca: &mut fw::Hca, pci: &mut PciIo, port: u8, ki
             eth::dump_qp_mailbox(&hca.hcr.outbox);
         }
         Err(e) => {
+            out.set_status(1);
             let _ = writeln!(out, "port {} {}{} cqn {:#x}: QUERY_CQ: {}", port, kind, lane, cqn, e);
         }
     }
@@ -185,6 +186,7 @@ fn dump_queue(out: &mut Output, hca: &mut fw::Hca, pci: &mut PciIo, port: u8, ki
             eth::dump_qp_mailbox(&hca.hcr.outbox);
         }
         Err(e) => {
+            out.set_status(1);
             let _ = writeln!(out, "port {} {}{} qpn {:#x}: QUERY_QP: {}", port, kind, lane, qpn, e);
         }
     }
@@ -196,17 +198,20 @@ fn dump(args: &str, out: &mut Output) {
         word => match word.parse::<usize>() {
             Ok(n) => n,
             Err(_) => {
+                out.set_status(2);
                 let _ = writeln!(out, "usage: mlxdump [n]");
                 return;
             }
         },
     };
     let Some(states) = HCAS.get() else {
+        out.set_status(1);
         let _ = writeln!(out, "mlxdump: no cards");
         return;
     };
     let mut states = states.lock();
     let Some(state) = states.get_mut(n) else {
+        out.set_status(1);
         let _ = writeln!(out, "mlxdump: no card {}", n);
         return;
     };
@@ -226,6 +231,7 @@ fn dump(args: &str, out: &mut Output) {
             eth::dump_qp_mailbox(&hca.hcr.outbox);
         }
         Err(e) => {
+            out.set_status(1);
             let _ = writeln!(out, "eq {:#x}: QUERY_EQ: {}", eqn, e);
         }
     }

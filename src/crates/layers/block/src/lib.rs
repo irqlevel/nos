@@ -466,8 +466,10 @@ fn le64(buf: &[u8], at: usize) -> u64 {
 /* ---- the `partitions` command ---- */
 
 fn dump(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "partitions <disk>") { return; }
     let name = args.split_whitespace().next().unwrap_or("");
     if name.is_empty() {
+        out.set_status(2);
         let _ = writeln!(out, "usage: partitions <disk>");
         return;
     }
@@ -475,6 +477,7 @@ fn dump(args: &str, out: &mut Output) {
     let disk = match Disk::open(name) {
         Some(disk) => disk,
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "disk '{}' not found", name);
             return;
         }
@@ -484,6 +487,7 @@ fn dump(args: &str, out: &mut Output) {
      * (a 4K-LBA NVMe), so the buffer is sized from the device. */
     let sector_size = disk.sector_size() as usize;
     if sector_size < MBR_SIZE || sector_size > PAGE_SIZE {
+        out.set_status(1);
         let _ = writeln!(out, "sector size {} is not one this can read", sector_size);
         return;
     }
@@ -491,18 +495,21 @@ fn dump(args: &str, out: &mut Output) {
     let mut buf = match DmaBuffer::new(1) {
         Some(buf) => buf,
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "no memory for a sector");
             return;
         }
     };
 
     if !read_sector(&disk, 0, &mut buf.as_mut_slice()[..sector_size]) {
+        out.set_status(1);
         let _ = writeln!(out, "cannot read sector 0");
         return;
     }
 
     let sector = &buf.as_slice()[..sector_size];
     if le16(sector, MBR_SIGNATURE_OFFSET) != MBR_SIGNATURE {
+        out.set_status(1);
         let _ = writeln!(out, "no partition table (MBR signature 0x{:04X})",
             le16(sector, MBR_SIGNATURE_OFFSET));
         return;
@@ -532,10 +539,11 @@ fn dump(args: &str, out: &mut Output) {
 fn dump_gpt(disk: &Disk, sector_size: usize, out: &mut Output) {
     let mut buf = match DmaBuffer::new(1) {
         Some(buf) => buf,
-        None => return,
+        None => { out.set_status(1); return; }
     };
 
     if !read_sector(disk, 1, &mut buf.as_mut_slice()[..sector_size]) {
+        out.set_status(1);
         let _ = writeln!(out, "cannot read the GPT header at LBA 1");
         return;
     }
@@ -543,6 +551,7 @@ fn dump_gpt(disk: &Disk, sector_size: usize, out: &mut Output) {
     let header = match gpt_header(&buf.as_slice()[..sector_size], sector_size) {
         Some(header) => header,
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "protective MBR, but no GPT header this can read");
             return;
         }
@@ -555,22 +564,25 @@ fn dump_gpt(disk: &Disk, sector_size: usize, out: &mut Output) {
     let _ = writeln!(out, "  #  lba start    sectors      size      type guid");
 
     let per_sector = sector_size / header.entry_size;
+    if !header.crc_ok { out.set_status(1); }
     if per_sector == 0 {
+        out.set_status(1);
         return;
     }
 
     let mut ebuf = match DmaBuffer::new(1) {
         Some(buf) => buf,
-        None => return,
+        None => { out.set_status(1); return; }
     };
 
     for i in 0..shown as usize {
         if i % per_sector == 0 {
             let lba = match header.entry_lba.checked_add((i / per_sector) as u64) {
                 Some(lba) => lba,
-                None => break,
+                None => { out.set_status(1); break; }
             };
             if !read_sector(disk, lba, &mut ebuf.as_mut_slice()[..sector_size]) {
+                out.set_status(1);
                 break;
             }
         }

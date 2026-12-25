@@ -1585,14 +1585,14 @@ bool Vtd::reserved_for(u16 sid, u64& base, u64& limit)
     return false;
 }
 
-void Vtd::shell(const char* args, stdlib::Printer& printer)
+unsigned int Vtd::shell(const char* args, stdlib::Printer& printer)
 {
     const char* end = nullptr;
     const char* word = stdlib::next_token(args, end);
     if (word == nullptr)
     {
         print(printer);
-        return;
+        return 0;
     }
 
     const size_t length = static_cast<size_t>(end - word);
@@ -1606,12 +1606,11 @@ void Vtd::shell(const char* args, stdlib::Printer& printer)
     if (bdf == nullptr || !parse_bdf(bdf, bus, dev, fn))
     {
         printer.printf("usage: iommu [block|unblock|identity|release <bus>:<dev>.<fn>]\n");
-        return;
+        return 2;
     }
     if (block || unblock)
     {
-        (void)set_blocked(bus, dev, fn, block, printer);
-        return;
+        return set_blocked(bus, dev, fn, block, printer) ? 0 : 1;
     }
 
     const u16 sid = static_cast<u16>((static_cast<u16>(bus) << SID_BUS_SHIFT) | (dev << 3) | fn);
@@ -1627,14 +1626,14 @@ void Vtd::shell(const char* args, stdlib::Printer& printer)
         {
             printer.printf("iommu: %02lx:%02lx.%lx is in no domain `iommu identity` made\n", (ulong)bus, (ulong)dev,
                 (ulong)fn);
-            return;
+            return 1;
         }
         domain_destroy(shell_domains_[slot].handle);
         shell_domains_[slot].handle = 0;
         const bool ok = release(sid);
         printer.printf("iommu: %02lx:%02lx.%lx %s\n", (ulong)bus, (ulong)dev, (ulong)fn,
             ok ? "out of its domain, passed through" : "out of its domain, but still blocked: see the log");
-        return;
+        return ok ? 0 : 1;
     }
 
     /* identity: every page of usable RAM mapped to itself */
@@ -1647,7 +1646,7 @@ void Vtd::shell(const char* args, stdlib::Printer& printer)
     if (handle == 0)
     {
         printer.printf("iommu: no domain for %02lx:%02lx.%lx: see the log\n", (ulong)bus, (ulong)dev, (ulong)fn);
-        return;
+        return 1;
     }
     auto& map = mm::MemoryMap::get_instance();
     ulong mapped = 0;
@@ -1670,12 +1669,13 @@ void Vtd::shell(const char* args, stdlib::Printer& printer)
         printer.printf("iommu: %02lx:%02lx.%lx not moved: its domain did not come up, see the log\n", (ulong)bus,
             (ulong)dev, (ulong)fn);
         (void)release(sid);
-        return;
+        return 1;
     }
     shell_domains_[slot].sid = sid;
     shell_domains_[slot].handle = handle;
     printer.printf("iommu: %02lx:%02lx.%lx in a domain of its own, %lu MiB of RAM mapped to itself\n", (ulong)bus,
         (ulong)dev, (ulong)fn, mapped >> 20);
+    return 0;
 }
 
 namespace iommu

@@ -143,7 +143,8 @@ separate agent channel. There is no shared socket.
 
 SSH, console, boot and UDP shell commands share the
 [command task runner](rust.md#command-tasks). SSH returns the command's
-exit code in `exit-status`. A script reports its first failing step.
+exit code in `exit-status`. Within one SSH shell, `echo $?` prints the
+previous command's code. A script reports its first failing step.
 What a handler prints waits in a 64 KiB buffer and goes out on the channel where
 that may be done: a command that prints a line now and then is seen as it
 prints, one that prints everything at once goes out when it returns, in

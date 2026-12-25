@@ -347,6 +347,7 @@ pub fn command(root: &str, vms: &Vms, out: &mut Output) {
         let _ = writeln!(out);
     }
     for (vm, why) in &named.unread {
+        out.set_status(1);
         let _ = writeln!(out, "hv: vm {}'s vm.toml cannot be read -- {}: which devices it names is not known", vm, why);
     }
 }
@@ -358,6 +359,7 @@ const DISK_USAGE: &str = "hv disk attach <vm> <device>[:ro] [force] | hv disk de
 pub fn disk_command(root: &str, vms: &Vms, args: &str, out: &mut Output) {
     let mut words = args.split_ascii_whitespace();
     let (Some(what), Some(vm), Some(word)) = (words.next(), words.next(), words.next()) else {
+        out.set_status(2);
         let _ = writeln!(out, "{}", DISK_USAGE);
         return;
     };
@@ -365,6 +367,7 @@ pub fn disk_command(root: &str, vms: &Vms, args: &str, out: &mut Output) {
         (None, _) => false,
         (Some("force"), None) if what == "attach" => true,
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "{}", DISK_USAGE);
             return;
         }
@@ -382,6 +385,7 @@ pub fn disk_command(root: &str, vms: &Vms, args: &str, out: &mut Output) {
             let _ = writeln!(out, "hv: {}", said);
         }
         Err(e) => {
+            out.set_status(1);
             let _ = writeln!(out, "hv: {}", e);
         }
     }

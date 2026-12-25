@@ -287,6 +287,7 @@ fn holds(dev: &Disk, size: u64) -> Result<Option<diskimage::contents::Found>, &'
 }
 
 fn usage(out: &mut Output) {
+    out.set_status(2);
     let _ = writeln!(out, "usage: format <filesystem> <disk> [options] [force]");
     for m in MAKERS.iter() {
         let _ = writeln!(out, "       format {} <disk> {} [force]", m.name(), m.options());
@@ -310,11 +311,13 @@ pub fn format(args: &str, out: &mut Output) {
             options[count] = w;
             count += 1;
         } else {
+            out.set_status(2);
             let _ = writeln!(out, "format: too many options");
             return;
         }
     }
     let Some(maker) = MAKERS.iter().find(|m| m.name() == fs) else {
+        out.set_status(2);
         let _ = write!(out, "format: no filesystem '{}'; format makes", fs);
         for m in MAKERS.iter() {
             let _ = write!(out, " {}", m.name());
@@ -323,6 +326,7 @@ pub fn format(args: &str, out: &mut Output) {
         return;
     };
     let Some(dev) = Disk::open(name) else {
+        out.set_status(1);
         let _ = writeln!(out, "disk '{}' not found", name);
         return;
     };
@@ -330,6 +334,7 @@ pub fn format(args: &str, out: &mut Output) {
      * over the table, the partitions would go on naming -- the table's
      * entries are the kernel's for good. One of them is formatted instead. */
     if dev.parent().is_none() && dev.partitions() > 0 {
+        out.set_status(1);
         let _ = writeln!(out, "format: {} holds partitions the kernel knows ({}): format one of them", name,
                          dev.partitions());
         return;
@@ -337,6 +342,7 @@ pub fn format(args: &str, out: &mut Output) {
     let _held = match block::claim_as(dev.handle(), FORMAT_HOLDER) {
         Ok(claim) => Held(claim),
         Err(held_by) => {
+            out.set_status(1);
             let _ = writeln!(out, "disk '{}' is in use by {}", name, held_by);
             return;
         }
@@ -347,6 +353,7 @@ pub fn format(args: &str, out: &mut Output) {
     let plan = match maker.plan(size, sector, &options[..count]) {
         Ok(plan) => plan,
         Err(why) => {
+            out.set_status(1);
             let _ = writeln!(out, "format: {}: {}", name, why);
             return;
         }
@@ -355,30 +362,36 @@ pub fn format(args: &str, out: &mut Output) {
         match holds(&dev, size) {
             Ok(None) => {}
             Ok(Some(found)) => {
+                out.set_status(1);
                 let _ = writeln!(out, "format: {} holds {} -- add force to format over it", name, found);
                 return;
             }
             Err(why) => {
+                out.set_status(1);
                 let _ = writeln!(out, "format: {}: {}", name, why);
                 return;
             }
         }
     }
     let Some(mut writer) = Writer::new(&dev) else {
+        out.set_status(1);
         let _ = writeln!(out, "format: no memory for the writes");
         return;
     };
     let written = plan.write(&mut |p| writer.put(p));
     let flushed = written.is_ok() && writer.submit() && writer.flush();
     if let Some(why) = writer.failed {
+        out.set_status(1);
         let _ = writeln!(out, "format: {}: {} -- what is on it now is no filesystem", name, why);
         return;
     }
     if let Err(why) = written {
+        out.set_status(1);
         let _ = writeln!(out, "format: {}: {} -- what is on it now is no filesystem", name, why);
         return;
     }
     if !flushed {
+        out.set_status(1);
         let _ = writeln!(out, "format: {}: the last writes did not reach the device", name);
         return;
     }

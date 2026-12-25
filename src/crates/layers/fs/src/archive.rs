@@ -65,5 +65,8 @@ fn run(args: &str, out: &mut Output) -> Result<()> {
 }
 
 pub fn command(args: &str, out: &mut Output) {
-    if let Err(why) = run(args, out) { let _ = writeln!(out, "image: {why}"); }
+    if let Err(why) = run(args, out) {
+        out.set_status(1);
+        let _ = writeln!(out, "image: {why}");
+    }
 }

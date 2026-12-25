@@ -391,11 +391,13 @@ impl Probes {
                 _ => Err(alloc::format!("\"{}\" is not a port -- 1 to 65535", port)),
             },
             _ => {
+                kcore::task::set_exit_code(2);
                 let _ = writeln!(out, "{}", USAGE);
                 Ok(())
             }
         };
         if let Err(e) = done {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv probe: {}", e);
         }
     }
@@ -543,6 +545,7 @@ impl Probes {
         let left = p.end();
         let _ = writeln!(out, "hv probe: {} gone, port {} given back", name, port);
         if let Some(why) = left {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv probe: its port of vnet's left -- {}: `vnet port delete` it", why);
         }
         Ok(())
@@ -614,6 +617,9 @@ impl Probes {
             kcore::task::sleep_ms(LOOK_MS);
         }
         let run = shared.heard.lock().run.take().unwrap_or_default();
+        if run.answered == 0 {
+            kcore::task::set_exit_code(1);
+        }
         let what = if udp_port.is_some() { "datagrams" } else { "echoes" };
         let _ = writeln!(out, "hv probe: {} -> {}{}: {} {} sent, {} answered, {} refused, {} unreachable", name,
                          net::dotted(dst), udp_port.map_or(String::new(), |p| alloc::format!(":{}", p)), count, what,

@@ -1820,10 +1820,12 @@ pub fn shell(args: &str, out: &mut Output) {
         (None, _, _) => {}
         (Some(verb @ ("allow" | "deny")), Some(text), None) => {
             let Some(nat) = crate::abi::nat() else {
+                out.set_status(1);
                 let _ = writeln!(out, "nat: none");
                 return;
             };
             let Some((net, mask)) = parse_net(text) else {
+                out.set_status(2);
                 let _ = writeln!(out, "nat: {} is no network -- a.b.c.d, or a.b.c.d/n", text);
                 return;
             };
@@ -1832,17 +1834,20 @@ pub fn shell(args: &str, out: &mut Output) {
                 if nat.allow(net, mask) {
                     writeln!(out, "nat: {} let through", what)
                 } else {
+                    out.set_status(1);
                     writeln!(out, "nat: {} not let through -- {} networks are, the most there may be", what,
                              ALLOWED_MAX)
                 }
             } else if nat.disallow(net, mask) {
                 writeln!(out, "nat: {} kept from the guests again", what)
             } else {
+                out.set_status(1);
                 writeln!(out, "nat: {} was not let through", what)
             };
             return;
         }
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "usage: nat [allow|deny <a.b.c.d[/n]>]");
             return;
         }

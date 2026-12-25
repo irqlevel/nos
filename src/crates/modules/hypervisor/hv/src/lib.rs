@@ -562,6 +562,7 @@ fn cores_command(cores: &cores::Cores, word: Option<&str>, out: &mut Output) {
         Some("own") => cores.set_own(true),
         Some("shared") => cores.set_own(false),
         Some(other) => {
+            out.set_status(2);
             let _ = writeln!(out, "hv: cores own or cores shared, not \"{}\"", other);
             return;
         }
@@ -669,9 +670,11 @@ fn command(state: &State, args: &str, out: &mut Output) {
         "boot" | "start" | "create" | "image" | "clone" | "delete" | "vms" | "list" | "console" | "attach" | "send"
         | "exec" | "wait" | "restart" | "stop" | "forward" | "bench" | "cores" | "fw" | "probe" | "tunnel" | "save"
         | "restore" | "migrate" | "logcheck" => {
+            out.set_status(1);
             let _ = writeln!(out, "hv: no Linux guest on this architecture yet");
         }
         other => {
+            out.set_status(2);
             let _ = writeln!(out, "hv: no such thing as \"{}\"", other);
             let _ = write!(out, "{}", USAGE);
         }
@@ -701,25 +704,30 @@ fn forward_command(state: &State, args: &str, out: &mut Output) {
         (None, ..) => state.forwards.list(out),
         (Some("add"), Some(port), Some(vm), Some(guest_port)) => {
             let (Ok(port), Ok(guest_port)) = (port.parse::<u16>(), guest_port.parse::<u16>()) else {
+                out.set_status(2);
                 let _ = writeln!(out, "{}", forward::usage());
                 return;
             };
             let vm = match state.vms.id_of(vm) {
                 Ok(id) => id,
                 Err(e) => {
+                    out.set_status(1);
                     let _ = writeln!(out, "hv: {}", e);
                     return;
                 }
             };
             if port == 0 || guest_port == 0 {
+                out.set_status(2);
                 let _ = writeln!(out, "hv: ports are 1..65535");
                 return;
             }
             let Some(vm_port) = state.vms.port_of(vm) else {
+                out.set_status(1);
                 let _ = writeln!(out, "hv: vm {} is not a running guest with a NIC (hv start ... net)", vm);
                 return;
             };
             let (Some(host), Some(switch)) = (state.vms.host_nic(), state.vms.switch_now()) else {
+                out.set_status(1);
                 let _ = writeln!(out, "hv: the guests' switch is not up");
                 return;
             };
@@ -729,6 +737,7 @@ fn forward_command(state: &State, args: &str, out: &mut Output) {
             match state.forwards.add(port, vm, to, &|| state.vms.on_list(vm), out) {
                 Ok(()) => keep_forward(state, vm, port, Some(guest_port), out),
                 Err(e) => {
+                    out.set_status(1);
                     let _ = writeln!(out, "hv: {}", e);
                 }
             }
@@ -740,14 +749,17 @@ fn forward_command(state: &State, args: &str, out: &mut Output) {
                     keep_forward(state, vm, port, None, out);
                 }
                 Err(e) => {
+                    out.set_status(1);
                     let _ = writeln!(out, "hv: {}", e);
                 }
             },
             Err(_) => {
+                out.set_status(2);
                 let _ = writeln!(out, "{}", forward::usage());
             }
         },
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "{}", forward::usage());
         }
     }
@@ -783,6 +795,7 @@ fn keep_forward(state: &State, vm: u32, port: u16, guest_port: Option<u16>, out:
                              folder.path, store::CONFIG);
         }
         Err(e) => {
+            out.set_status(1);
             let _ = writeln!(out, "hv: not changed in {}'s {} -- {}", name, store::CONFIG, e);
         }
     }
@@ -993,6 +1006,9 @@ impl Job {
                 ok += 1;
             }
         }
+        if ok != job.guests.len() {
+            kcore::task::set_exit_code(1);
+        }
         if job.guests.len() > 1 {
             let _ = writeln!(report, "hv: {} of {} guests ok", ok, job.guests.len());
         }
@@ -1007,6 +1023,7 @@ fn run(machine: &Arc<Machine>, which: Option<&str>, cpu: Option<&str>, out: &mut
     /* First, so that a machine with nothing to run a guest under says that,
      * and not that it has no such guest. */
     if let Err(e) = machine.ext() {
+        out.set_status(1);
         let _ = writeln!(out, "hv: no guest can run here -- {}", e);
         return;
     }
@@ -1016,6 +1033,7 @@ fn run(machine: &Arc<Machine>, which: Option<&str>, cpu: Option<&str>, out: &mut
         None => Vec::new(),
     };
     if guests.is_empty() {
+        out.set_status(2);
         let _ = write!(out, "hv: run which guest? all");
         for name in hv::guests::names() {
             let _ = write!(out, ", {}", name);
@@ -1038,6 +1056,7 @@ fn run(machine: &Arc<Machine>, which: Option<&str>, cpu: Option<&str>, out: &mut
         Some(word) => match word.parse::<usize>() {
             Ok(cpu) if kcore::cpu::online_mask().contains(cpu) => CpuSet::one(cpu),
             _ => {
+                out.set_status(2);
                 let _ = writeln!(out, "hv: \"{}\" is not a running CPU", word);
                 return;
             }
@@ -1047,6 +1066,7 @@ fn run(machine: &Arc<Machine>, which: Option<&str>, cpu: Option<&str>, out: &mut
     let report = match Mutex::new(String::new()) {
         Some(report) => report,
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "hv: out of memory");
             return;
         }
@@ -1054,9 +1074,9 @@ fn run(machine: &Arc<Machine>, which: Option<&str>, cpu: Option<&str>, out: &mut
     let job = Arc::new(Job { machine: machine.clone(), guests, report });
     let task = kcore::task::spawn_on_with("hv/vcpu", affinity, job.clone(), Job::run);
     match task {
-        /* Dropping the handle waits for the task. */
-        Some(task) => drop(task),
+        Some(task) => out.set_status(task.join()),
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "hv: no task for the guest");
             return;
         }
@@ -1092,11 +1112,13 @@ struct BenchJob {
 #[cfg(target_arch = "x86_64")]
 fn bench<'a>(machine: &Arc<Machine>, words: impl Iterator<Item = &'a str>, out: &mut Output) {
     if let Err(e) = hv::run::ensure_runnable(machine) {
+        out.set_status(1);
         let _ = writeln!(out, "hv: no guest can run here -- {}", e);
         return;
     }
     let enabled = machine.enabled_mask();
     if enabled.is_empty() {
+        out.set_status(1);
         let _ = writeln!(out, "hv: the extension is on for no cpu -- hv on first");
         return;
     }
@@ -1108,6 +1130,7 @@ fn bench<'a>(machine: &Arc<Machine>, words: impl Iterator<Item = &'a str>, out: 
         match (key, number) {
             ("cpu", Ok(c)) if enabled.contains(c as usize) => cpu = c,
             ("cpu", _) => {
+                out.set_status(2);
                 let _ = writeln!(out, "hv: the extension is not on for cpu \"{}\"", value);
                 return;
             }
@@ -1117,6 +1140,7 @@ fn bench<'a>(machine: &Arc<Machine>, words: impl Iterator<Item = &'a str>, out: 
             ("profile", _) if value.is_empty() => profile = true,
             ("mmio", _) if value.is_empty() => mmio = true,
             _ => {
+                out.set_status(2);
                 let _ = writeln!(out, "hv: {} -- exits 1..{}, pages 0..{}", BENCH_USAGE, BENCH_MAX,
                                  hv::guests::BENCH_MAX_PAGES);
                 return;
@@ -1128,14 +1152,17 @@ fn bench<'a>(machine: &Arc<Machine>, words: impl Iterator<Item = &'a str>, out: 
      * was asked for. */
     let vmx = machine.ext() == Ok(hv::Ext::Vmx);
     if mmio && (pages != 0 || flush) {
+        out.set_status(2);
         let _ = writeln!(out, "hv: mmio is a loop of MMIO loads alone -- without pages or flush");
         return;
     }
     if flush && vmx {
+        out.set_status(2);
         let _ = writeln!(out, "hv: flush is AMD-V's -- under VT-x the TLB is flushed on every entry as it is");
         return;
     }
     let Some(result) = Mutex::new(None) else {
+        out.set_status(1);
         let _ = writeln!(out, "hv: out of memory");
         return;
     };
@@ -1148,6 +1175,7 @@ fn bench<'a>(machine: &Arc<Machine>, words: impl Iterator<Item = &'a str>, out: 
         /* Dropping the handle waits for the task. */
         Some(task) => drop(task),
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "hv: no task for the guest");
             return;
         }
@@ -1193,9 +1221,11 @@ fn bench<'a>(machine: &Arc<Machine>, words: impl Iterator<Item = &'a str>, out: 
             }
         }
         Some(Err(why)) => {
+            out.set_status(1);
             let _ = writeln!(out, "hv: the bench did not finish -- {}", why);
         }
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "hv: the bench's task said nothing");
         }
     }

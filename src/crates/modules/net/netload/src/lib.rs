@@ -911,6 +911,7 @@ fn command(state: &State, args: &str, out: &mut Output) {
                     _ if word.starts_with("nic=") => {
                         nic_name = &word[4..];
                         if nic_name.is_empty() {
+                            out.set_status(2);
                             let _ = writeln!(out, "{}", USAGE);
                             return;
                         }
@@ -920,9 +921,9 @@ fn command(state: &State, args: &str, out: &mut Output) {
                             port = parsed;
                             port_given = true;
                         }
-                        _ => { let _ = writeln!(out, "{}", USAGE); return; }
+                        _ => { out.set_status(2); let _ = writeln!(out, "{}", USAGE); return; }
                     },
-                    _ => { let _ = writeln!(out, "{}", USAGE); return; }
+                    _ => { out.set_status(2); let _ = writeln!(out, "{}", USAGE); return; }
                 }
             }
 
@@ -932,6 +933,7 @@ fn command(state: &State, args: &str, out: &mut Output) {
                         if echo { "echo" } else { "sink" }, nic_name);
                 }
                 Err(problem) => {
+                    out.set_status(1);
                     let _ = writeln!(out, "netload: could not start on port {}: {}", port, problem);
                 }
             }
@@ -940,6 +942,7 @@ fn command(state: &State, args: &str, out: &mut Output) {
             let plan = match parse_send(&mut words) {
                 Ok(plan) => plan,
                 Err(problem) => {
+                    out.set_status(2);
                     let _ = writeln!(out, "netload: {}", problem);
                     let _ = writeln!(out, "{}", USAGE);
                     return;
@@ -952,19 +955,21 @@ fn command(state: &State, args: &str, out: &mut Output) {
                         Limits(&plan));
                 }
                 Err(problem) => {
+                    out.set_status(1);
                     let _ = writeln!(out, "netload: could not send to {}:{}: {}",
                         Ipv4(plan.ip), plan.port, problem);
                 }
             }
         }
-        "stop" => {
-            let _ = writeln!(out, "netload: {}", match state.stop() {
+        "stop" if words.next().is_none() => {
+            let text = match state.stop() {
                 Ok(true) => "stopped",
                 Ok(false) => "not running",
-                Err(problem) => problem,
-            });
+                Err(problem) => { out.set_status(1); problem }
+            };
+            let _ = writeln!(out, "netload: {}", text);
         }
-        "reset" => {
+        "reset" if words.next().is_none() => {
             clear(&TARGET_COUNTS);
             clear(&SOURCE_COUNTS);
             if let Some(run) = state.target.lock().as_ref() {
@@ -976,6 +981,7 @@ fn command(state: &State, args: &str, out: &mut Output) {
             let _ = writeln!(out, "netload: counters cleared");
         }
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "{}", USAGE);
         }
     }

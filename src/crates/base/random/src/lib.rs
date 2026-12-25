@@ -460,6 +460,7 @@ fn random_command(args: &str, out: &mut Output) {
         match args.parse::<usize>() {
             Ok(len) if (1..=RANDOM_MAX).contains(&len) => len,
             _ => {
+                out.set_status(2);
                 let _ = writeln!(out, "usage: random [len] (1..{}, default {})", RANDOM_MAX, RANDOM_DEFAULT);
                 return;
             }
@@ -467,6 +468,7 @@ fn random_command(args: &str, out: &mut Output) {
     };
 
     if !POOL.is_seeded() {
+        out.set_status(1);
         let _ = writeln!(out, "entropy pool is not seeded");
         return;
     }
@@ -492,6 +494,7 @@ fn entropy_command(args: &str, out: &mut Output) {
          * out whether it answers. */
         reseed();
     } else if !args.is_empty() {
+        out.set_status(2);
         let _ = writeln!(out, "usage: entropy [reseed]");
         return;
     }

@@ -401,15 +401,18 @@ pub fn create(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
     let end = args.find(char::is_whitespace).unwrap_or(args.len());
     let (name, rest) = (&args[..end], args[end..].trim_start());
     if name.is_empty() || rest.is_empty() {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(work, "{}", CREATE_USAGE);
         return;
     }
     if let Some(why) = name_refused(name) {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(work, "hv: {}", why);
         return;
     }
     /* `force`: each device given over what is on it, or another VM's. */
     let Some((rest, force)) = config::take_flag(rest, "force") else {
+        kcore::task::set_exit_code(1);
         let _ = writeln!(work, "hv: out of memory");
         return;
     };
@@ -426,15 +429,18 @@ pub fn create(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
     let given = match guest::words(rest, CREATE_USAGE) {
         Ok(o) if o.secs.is_none() => o,
         Ok(_) => {
+            kcore::task::set_exit_code(2);
             let _ = writeln!(out, "hv: secs= is hv boot's -- a vm runs until hv stop");
             return;
         }
         Err(e) => {
+            kcore::task::set_exit_code(2);
             let _ = writeln!(out, "{}", e);
             return;
         }
     };
     let (Some(path), Some(file)) = (join(root, name), join(root, name).and_then(|p| join(&p, CONFIG))) else {
+        kcore::task::set_exit_code(1);
         let _ = writeln!(out, "hv: out of memory");
         return;
     };
@@ -445,11 +451,13 @@ pub fn create(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
     let address = given.address.take();
     let cluster = given.network.as_deref().and_then(config::cluster_network).map(String::from);
     if cluster.is_none() && address.is_some() {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(out, "hv: address= is for a network of the cluster's (network=vnet:<name>): a host's \
                                network's port has its address -- port= for one of its own");
         return;
     }
     if cluster.is_some() && (given.port.is_some() || given.public.is_some()) {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(out, "hv: port= and public= are the host's networks': on a network of the cluster's its \
                                port is vnet's, and its public address (`vnet ip`)");
         return;
@@ -460,6 +468,7 @@ pub fn create(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
     /* There already: said as such, before the name is asked for -- which a
      * VM of it running would refuse. */
     if kcore::fs::size(&file).is_ok() {
+        kcore::task::set_exit_code(1);
         let _ = writeln!(out, "hv: {} is there already -- not written over", file);
         return;
     }
@@ -468,6 +477,7 @@ pub fn create(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
     let held = match vms.reserve(name, crate::vms::MADE) {
         Ok(held) => held,
         Err(e) => {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv: {}", e);
             return;
         }
@@ -547,6 +557,7 @@ pub fn create(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
 /// A folder `hv create` did not make, after its name was held: said to
 /// whoever asked, and in the hypervisor's log.
 fn not_made(out: &mut dyn Work, name: &str, why: &str) {
+    kcore::task::set_exit_code(1);
     let _ = writeln!(out, "hv: {}", why);
     kcore::flog_limited!(crate::HV, "vm {} not made -- {}", name, why);
 }
@@ -696,6 +707,7 @@ pub const DELETE_USAGE: &str = "hv delete <name> [keep-disks] [force]";
 pub fn delete_command(root: &str, vms: &Vms, args: &str, out: &mut dyn Write) {
     let mut words = args.split_ascii_whitespace();
     let Some(name) = words.next() else {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(out, "{}", DELETE_USAGE);
         return;
     };
@@ -705,6 +717,7 @@ pub fn delete_command(root: &str, vms: &Vms, args: &str, out: &mut dyn Write) {
             "keep-disks" if !keep => keep = true,
             "force" if !force => force = true,
             _ => {
+                kcore::task::set_exit_code(2);
                 let _ = writeln!(out, "{}", DELETE_USAGE);
                 return;
             }
@@ -722,6 +735,7 @@ pub fn delete_command(root: &str, vms: &Vms, args: &str, out: &mut dyn Write) {
                     let _ = writeln!(out, "hv: its port {} of vnet's deleted", port);
                 }
                 Some(Err(why)) => {
+                    kcore::task::set_exit_code(1);
                     let _ = writeln!(out, "hv: its port of vnet's left -- {}: `vnet port delete` it", why);
                 }
             }
@@ -734,6 +748,7 @@ pub fn delete_command(root: &str, vms: &Vms, args: &str, out: &mut dyn Write) {
             }
         }
         Err(e) => {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv: {}", e);
         }
     }
@@ -926,6 +941,7 @@ pub fn list(root: &str, vms: &Vms, out: &mut Output) {
         match load(&folder) {
             Ok(c) => summary(&c, out),
             Err(e) => {
+                kcore::task::set_exit_code(1);
                 let _ = write!(out, "  -- {}", e);
             }
         }

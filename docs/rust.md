@@ -289,7 +289,10 @@ final output before joining. Tasks without I/O allocate no channels.
 
 A task succeeds by default. Rust code can call `task::set_exit_code`
 or a command can use `out.set_status(code)`. C++ commands use
-`Cmd::set_status(code)`. The task publishes its code on exit.
+`Cmd::set_status(code)`. Set the failure code on the branch that
+detects the error. Never infer it from printed diagnostics. A command
+that delegates work to a child task must propagate its result after
+joining it. The task publishes its code on exit.
 `Task::wait()` and `TaskHandle::wait()` return it, including on repeated
 waits. `TaskHandle::join()` also releases the caller's reference.
 See [deployment scripts](deploy.md) for what the caller sees.

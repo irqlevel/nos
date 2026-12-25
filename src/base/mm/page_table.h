@@ -274,7 +274,7 @@ public:
        runs without the lock -- it is a diagnostic, and holding this lock
        across sixteen million pages would stall the machine harder than any
        fault it could find. */
-    void check_free_list(stdlib::Printer& printer);
+    bool check_free_list(stdlib::Printer& printer);
 
     /* A page, zeroed. Free pages are on one of two lists: the zeroed one,
        pages the zeroing tasks have cleared (zero_free_page), and the other,

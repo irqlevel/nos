@@ -1737,8 +1737,9 @@ impl Vms {
     /// its kernel's path and the words after it, or a VM from its folder --
     /// a name's under `root` -- built, put on a vCPU task, and come back.
     pub fn start(&self, machine: &Arc<Machine>, cores: &Cores, forwards: &Forwards, root: &str, args: &str,
-                 out: &mut dyn Write) {
+                 out: &mut Output) {
         if let Err(e) = hv::run::ensure_runnable(machine) {
+            out.set_status(1);
             let _ = writeln!(out, "hv: no guest can run here -- {}", e);
             return;
         }
@@ -1750,6 +1751,7 @@ impl Vms {
                     "" => false,
                     "force" => true,
                     _ => {
+                        out.set_status(2);
                         let _ = writeln!(out, "hv: a vm started from its folder is started as its {} says -- no words \
                                                after its name but force, for its volumes of NBS's", store::CONFIG);
                         return;
@@ -1761,6 +1763,7 @@ impl Vms {
                 Ok(spec) if spec.secs.is_none() => self.launch(machine, cores, forwards, spec, None, Origin::Boot, out),
                 Ok(_) => Err(String::from("secs= is hv boot's -- a started vm runs until hv stop")),
                 Err(usage) => {
+                    out.set_status(2);
                     let _ = writeln!(out, "{}", usage);
                     return;
                 }
@@ -1771,6 +1774,7 @@ impl Vms {
                 Ok(spec) if spec.secs.is_none() => self.launch(machine, cores, forwards, spec, None, Origin::Boot, out),
                 Ok(_) => Err(String::from("secs= is hv boot's -- a started vm runs until hv stop")),
                 Err(usage) => {
+                    out.set_status(2);
                     let _ = writeln!(out, "{}", usage);
                     return;
                 }
@@ -1778,6 +1782,7 @@ impl Vms {
             Err(e) => Err(e),
         };
         if let Err(e) = started {
+            out.set_status(1);
             let _ = writeln!(out, "hv: {}", e);
         }
     }
@@ -2390,6 +2395,7 @@ impl Vms {
     pub fn list(&self, out: &mut Output) {
         let now = kcore::time::boot_time_ns();
         let Some(views) = self.snapshot() else {
+            out.set_status(1);
             let _ = writeln!(out, "hv: out of memory");
             return;
         };
@@ -2525,6 +2531,7 @@ impl Vms {
         let shared = match self.find(word) {
             Ok(s) => s,
             Err(e) => {
+                out.set_status(1);
                 let _ = writeln!(out, "hv: {}", e);
                 return;
             }
@@ -2533,12 +2540,14 @@ impl Vms {
             Some(v) => match v.trim().parse::<usize>() {
                 Ok(n) if (1..=guest::CONSOLE_BYTES).contains(&n) => n,
                 _ => {
+                    out.set_status(2);
                     let _ = writeln!(out, "hv: bytes= must be 1..{}", guest::CONSOLE_BYTES);
                     return;
                 }
             },
             None if rest.is_empty() => CONSOLE_DEFAULT,
             None => {
+                out.set_status(2);
                 let _ = writeln!(out, "hv console <id> [bytes=N]");
                 return;
             }
@@ -2554,6 +2563,7 @@ impl Vms {
                 }
             }
             None => {
+                out.set_status(1);
                 let _ = writeln!(out, "hv: out of memory");
             }
         }
@@ -2569,17 +2579,20 @@ impl Vms {
         let shared = match self.find(word) {
             Ok(s) => s,
             Err(e) => {
+                out.set_status(1);
                 let _ = writeln!(out, "hv: {}", e);
                 return;
             }
         };
         if !shared.running() {
+            out.set_status(1);
             let _ = writeln!(out, "hv: vm {} is not running", shared.id);
             return;
         }
         let bytes = match guest::unescape(text) {
             Ok(b) => b,
             Err(e) => {
+                out.set_status(2);
                 let _ = writeln!(out, "hv: {}", e);
                 return;
             }
@@ -2590,6 +2603,7 @@ impl Vms {
                 let _ = writeln!(out, "hv: vm {}: {} bytes queued", shared.id, bytes.len());
             }
             None => {
+                out.set_status(1);
                 let _ = writeln!(out, "hv: vm {}: its input is full -- nothing typed", shared.id);
             }
         }
@@ -2603,6 +2617,7 @@ impl Vms {
         let shared = match self.find(word) {
             Ok(s) => s,
             Err(e) => {
+                out.set_status(1);
                 let _ = writeln!(out, "hv: {}", e);
                 return;
             }
@@ -2610,22 +2625,26 @@ impl Vms {
         let (secs, line) = match secs_option(rest, EXEC_DEFAULT_S) {
             Ok(v) => v,
             Err(e) => {
+                out.set_status(2);
                 let _ = writeln!(out, "hv: {}", e);
                 return;
             }
         };
         if !shared.running() {
+            out.set_status(1);
             let _ = writeln!(out, "hv: vm {} is not running", shared.id);
             return;
         }
         let mut bytes = match guest::unescape(line) {
             Ok(b) => b,
             Err(e) => {
+                out.set_status(2);
                 let _ = writeln!(out, "hv: {}", e);
                 return;
             }
         };
         if bytes.try_reserve(1).is_err() {
+            out.set_status(1);
             let _ = writeln!(out, "hv: out of memory");
             return;
         }
@@ -2634,6 +2653,7 @@ impl Vms {
         let restarts = shared.restarts.load(Ordering::Acquire);
         let from = shared.console_total();
         let Some(seq) = shared.type_in(&bytes) else {
+            out.set_status(1);
             let _ = writeln!(out, "hv: vm {}: its input is full -- nothing typed", shared.id);
             return;
         };
@@ -2682,6 +2702,7 @@ impl Vms {
         match shared.console_since(from, guest::CONSOLE_BYTES) {
             Some((text, oldest)) => {
                 if oldest > from {
+                    out.set_status(1);
                     let _ = writeln!(out, "hv: vm {}: the first {} bytes of its answer are gone from the console",
                                      shared.id, oldest - from);
                 }
@@ -2691,10 +2712,12 @@ impl Vms {
                 }
             }
             None => {
+                out.set_status(1);
                 let _ = writeln!(out, "hv: out of memory");
             }
         }
         if let Some(why) = why {
+            out.set_status(1);
             let _ = writeln!(out, "hv: vm {}: {}", shared.id, why);
         }
     }
@@ -2706,6 +2729,7 @@ impl Vms {
         let shared = match self.find(word) {
             Ok(s) => s,
             Err(e) => {
+                out.set_status(1);
                 let _ = writeln!(out, "hv: {}", e);
                 return;
             }
@@ -2713,6 +2737,7 @@ impl Vms {
         let (secs, rest) = match secs_option(rest, WAIT_DEFAULT_S) {
             Ok(v) => v,
             Err(e) => {
+                out.set_status(2);
                 let _ = writeln!(out, "hv: {}", e);
                 return;
             }
@@ -2725,6 +2750,7 @@ impl Vms {
             Some(v) => match v.parse::<u32>() {
                 Ok(n) => (n, tail),
                 Err(_) => {
+                    out.set_status(2);
                     let _ = writeln!(out, "hv: boot= wants a number of restarts");
                     return;
                 }
@@ -2732,6 +2758,7 @@ impl Vms {
             None => (0, rest),
         };
         if text.is_empty() {
+            out.set_status(2);
             let _ = writeln!(out, "hv wait <id> [secs=N] [boot=N] <text>");
             return;
         }
@@ -2751,11 +2778,13 @@ impl Vms {
                 return;
             }
             if !running {
+                out.set_status(1);
                 let _ = writeln!(out, "hv: vm {} stopped without printing \"{}\" -- {}",
                                  shared.id, text, shared.reason_copy());
                 return;
             }
             if kcore::time::boot_time_ns().saturating_sub(start) >= secs * NS_PER_SEC {
+                out.set_status(1);
                 let _ = writeln!(out, "hv: vm {} has not printed \"{}\" in {} s", shared.id, text, secs);
                 return;
             }
@@ -2774,17 +2803,20 @@ impl Vms {
         let shared = match self.find(word) {
             Ok(s) => s,
             Err(e) => {
+                out.set_status(1);
                 let _ = writeln!(out, "hv: {}", e);
                 return;
             }
         };
         if !shared.running() {
+            out.set_status(1);
             let _ = writeln!(out, "hv: vm {} is not running", shared.id);
             return;
         }
         let mut keys = [0u8; ATTACH_KEYS];
         /* Whether anybody can type here at all: a look that does not wait. */
         let Some(mut typed) = out.read_input(&mut keys, kcore::time::Duration::from_nanos(0)) else {
+            out.set_status(1);
             let _ = writeln!(out, "hv: nobody can type here -- hv attach is for an ssh session: ssh -t <host> hv attach {}",
                              shared.id);
             return;
@@ -2794,6 +2826,7 @@ impl Vms {
         if raw.try_reserve_exact(guest::CONSOLE_BYTES).is_err()
             || text.try_reserve_exact(guest::CONSOLE_BYTES + ATTACH_KEYS).is_err()
         {
+            out.set_status(1);
             let _ = writeln!(out, "hv: out of memory");
             return;
         }
@@ -2853,6 +2886,7 @@ impl Vms {
                 let _ = writeln!(out, "hv: vm {} restarted", id);
             }
             Err(e) => {
+                kcore::task::set_exit_code(1);
                 let _ = writeln!(out, "hv: {}", e);
             }
         }
@@ -2907,6 +2941,7 @@ impl Vms {
         let secs = match stop_secs(rest) {
             Ok(s) => s,
             Err(e) => {
+                kcore::task::set_exit_code(2);
                 let _ = writeln!(out, "{}", e);
                 return;
             }
@@ -2916,6 +2951,7 @@ impl Vms {
             return;
         }
         if word.is_empty() {
+            kcore::task::set_exit_code(2);
             let _ = writeln!(out, "hv stop <id|name|all> [secs=N]");
             return;
         }
@@ -2928,6 +2964,7 @@ impl Vms {
                 let _ = out.write_str(&s.report);
             }
             Err(e) => {
+                kcore::task::set_exit_code(1);
                 let _ = writeln!(out, "hv: {}", e);
             }
         }

@@ -27,6 +27,16 @@ impl Output {
         crate::task::set_exit_code(status);
     }
 
+    /// Reject excess arguments before a command touches its target.
+    pub fn check_args(&mut self, args: &str, max: usize, usage: &str) -> bool {
+        if args.split_whitespace().nth(max).is_none() {
+            return true;
+        }
+        self.set_status(2);
+        let _ = core::fmt::Write::write_fmt(self, format_args!("usage: {}\n", usage));
+        false
+    }
+
     /// A printer the kernel passed in, for code that is not a command
     /// handler but prints where one would -- the boot's DHCP, on the shell's
     /// console.

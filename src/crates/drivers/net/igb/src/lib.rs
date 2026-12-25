@@ -2146,6 +2146,7 @@ fn dump(args: &str, out: &mut Output) {
         word => match word.parse::<usize>() {
             Ok(n) if n < MAX_DEVICES => n,
             _ => {
+                out.set_status(2);
                 let _ = writeln!(out, "usage: igbdump [n] (0..{})", MAX_DEVICES - 1);
                 return;
             }
@@ -2154,6 +2155,7 @@ fn dump(args: &str, out: &mut Output) {
     let dev = match DEVICES[n].get() {
         Some(dev) => *dev,
         None => {
+            out.set_status(1);
             let _ = writeln!(out, "igbdump: no igb {}", n);
             return;
         }

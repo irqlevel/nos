@@ -198,6 +198,7 @@ pub fn command(root: &str, vms: &Vms, name: &str, from: &str, words: &str, force
         create(root, vms, name, &recipe, o, work)
     });
     if let Err(e) = made {
+        kcore::task::set_exit_code(1);
         let _ = writeln!(work, "hv: {}", e);
     }
 }

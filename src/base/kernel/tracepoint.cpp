@@ -2,6 +2,7 @@
 #include "trace_ring.h"
 #include "trace_window.h"
 
+#include "cmd.h"
 #include "cpu.h"
 #include "klog.h"
 #include "mutex.h"
@@ -1650,6 +1651,7 @@ ulong collect(Window windows[MAX_CPUS], stdlib::Printer& con, ulong count, ulong
         auto records = static_cast<TraceRing::Record*>(mm::alloc(want * sizeof(TraceRing::Record), TAG));
         if (records == nullptr)
         {
+            Cmd::set_status(1);
             con.printf("trace: no memory to read cpu %lu's ring: left out\n", cpu);
             windows[cpu].complete_from = COMPLETE_NEVER;
             continue;
@@ -1725,6 +1727,7 @@ void say_cut(stdlib::Printer& con, Window windows[MAX_CPUS], ulong skip, u64 now
         u64 from = windows[cpu].complete_from;
         if (from == COMPLETE_NEVER)
         {
+            Cmd::set_status(1);
             con.printf("trace: cpu %lu: nothing of it could be read\n", cpu);
             continue;
         }
@@ -2342,6 +2345,7 @@ void latency(stdlib::Printer& con, ulong count, ulong only, const Select& select
     u64 start = window_start(windows, MAX_CPUS, limit_cpu);
     if (start == COMPLETE_NEVER)
     {
+        Cmd::set_status(1);
         con.printf("trace latency: cpu %lu's ring could not be read: no wait is paired across it\n", limit_cpu);
         release_windows(windows);
         return;
@@ -2356,6 +2360,7 @@ void latency(stdlib::Printer& con, ulong count, ulong only, const Select& select
         waits = static_cast<WakeWait*>(mm::alloc(walked * sizeof(WakeWait), TAG));
         if (waits == nullptr)
         {
+            Cmd::set_status(1);
             con.printf("trace latency: no memory to hold %lu waits\n", walked);
             release_windows(windows);
             return;
@@ -2366,6 +2371,7 @@ void latency(stdlib::Printer& con, ulong count, ulong only, const Select& select
     auto pairing = new (mm::NO_THROW) WakePairing(waits, walked, start, cycle_counter_delta_to_ns);
     if (pairing == nullptr)
     {
+        Cmd::set_status(1);
         con.printf("trace latency: no memory to pair waits\n");
         if (waits != nullptr)
             mm::free(waits);
@@ -2424,6 +2430,7 @@ void print_waits(stdlib::Printer& con, const WakePairing& pairing, WakeWait* wai
     auto sorted = static_cast<u32*>(mm::alloc(ran * sizeof(u32), TAG));
     if (sorted == nullptr)
     {
+        Cmd::set_status(1);
         con.printf("  no memory to sort %lu waits\n", ran);
         return;
     }
@@ -2766,6 +2773,7 @@ void bench(stdlib::Printer& con, ulong cpu)
         Task* task = mm::talloc<Task, TAG>("trace/bench");
         if (task == nullptr)
         {
+            Cmd::set_status(1);
             con.printf("trace bench: no memory for a task on cpu %lu\n", cpu);
             return;
         }
@@ -2774,6 +2782,7 @@ void bench(stdlib::Printer& con, ulong cpu)
         if (!task->start(bench_task, &r))
         {
             task->put();
+            Cmd::set_status(1);
             con.printf("trace bench: could not start a task on cpu %lu\n", cpu);
             return;
         }
@@ -2789,6 +2798,7 @@ void bench(stdlib::Printer& con, ulong cpu)
         r.off_ps / 1000, r.off_ps % 1000, BENCH_OFF_LOOPS);
     if (!r.ring)
     {
+        Cmd::set_status(1);
         con.printf("trace bench: no memory for a ring of its own, to time one that is on\n");
         return;
     }
@@ -2992,7 +3002,7 @@ const Event& event(Id id)
     return EVENTS[(ulong)id < COUNT ? (ulong)id : 0];
 }
 
-long set(const char* what, bool turn_on, stdlib::Printer& con)
+static long set_events(const char* what, bool turn_on, stdlib::Printer& con, bool& unknown)
 {
     char words[WORDS_MAX][WORD_LEN] = {};
     Left left = {};
@@ -3009,7 +3019,10 @@ long set(const char* what, bool turn_on, stdlib::Printer& con)
     for (ulong w = 0; w < n; w++)
     {
         if (!name_mask(words[w], chosen))
+        {
+            unknown = true;
             con.printf("trace: no event or group called %s\n", words[w]);
+        }
     }
     long named = 0;
     for (ulong i = 0; i < COUNT; i++)
@@ -3029,6 +3042,12 @@ long set(const char* what, bool turn_on, stdlib::Printer& con)
     if (turn_on && __atomic_load_n(&frozen, __ATOMIC_RELAXED))
         con.printf("trace: the rings are frozen -- nothing is recorded until `trace thaw`\n");
     return named;
+}
+
+long set(const char* what, bool turn_on, stdlib::Printer& con)
+{
+    bool unknown = false;
+    return set_events(what, turn_on, con, unknown);
 }
 
 void boot_on(const char* list)
@@ -3410,6 +3429,7 @@ void dump_file(stdlib::Printer& con, const WindowArgs& args)
     FilePrinter file;
     if (!file.open(args.file))
     {
+        Cmd::set_status(1);
         con.printf("trace: cannot create %s: an existing file is left alone\n", args.file);
         return;
     }
@@ -3428,6 +3448,7 @@ void dump_file(stdlib::Printer& con, const WindowArgs& args)
                 forget_paged_dump();
         }
         const int removed = kernel_file_remove(args.file, stdlib::str_len(args.file));
+        Cmd::set_status(1);
         con.printf("trace: cannot save the dump to %s; partial file %s%s\n", args.file,
             (removed == 0) ? "removed" : "could not be removed",
             external ? "; start another dump" : "");
@@ -3453,7 +3474,8 @@ void dump_extended(stdlib::Printer& con, const WindowArgs& args)
     }
     ulong records;
     DumpPage last_page;
-    (void)dump_stream(con, args, con, nullptr, records, last_page);
+    if (!dump_stream(con, args, con, nullptr, records, last_page))
+        Cmd::set_status(1);
 }
 
 /* `wakeup>N` and a unit -- ns, us, ms or s -- as `trace freeze` takes it. */
@@ -3477,7 +3499,10 @@ void command(const char* args, stdlib::Printer& con)
        what of it does not fit; every other verb's words are these */
     const bool sets = stdlib::str_cmp(verb, "on") == 0 || stdlib::str_cmp(verb, "off") == 0;
     if (!sets && !whole(left, con))
+    {
+        Cmd::set_status(2);
         return;
+    }
 
     /* The rest of the line after the verb, for set(). */
     const char* rest = args;
@@ -3493,9 +3518,12 @@ void command(const char* args, stdlib::Printer& con)
     }
     else if (stdlib::str_cmp(verb, "on") == 0 || stdlib::str_cmp(verb, "off") == 0)
     {
-        long named = set(rest, stdlib::str_cmp(verb, "on") == 0, con);
+        bool unknown = false;
+        long named = set_events(rest, stdlib::str_cmp(verb, "on") == 0, con, unknown);
         if (named > 0)
             con.printf("trace: %ld events %s\n", named, verb);
+        if (unknown || named <= 0)
+            Cmd::set_status(unknown ? 2 : 1);
     }
     else if (stdlib::str_cmp(verb, "show") == 0 || stdlib::str_cmp(verb, "dump") == 0
         || stdlib::str_cmp(verb, "latency") == 0)
@@ -3504,7 +3532,10 @@ void command(const char* args, stdlib::Printer& con)
         const bool is_dump = stdlib::str_cmp(verb, "dump") == 0;
         WindowArgs window = {};
         if (!window_args(words, n, window, is_dump, file_word, con))
+        {
+            Cmd::set_status(2);
             return;
+        }
         if (stdlib::str_cmp(verb, "show") == 0)
             show(con, window.count, window.only, window.select);
         else if (is_dump)
@@ -3537,6 +3568,8 @@ void command(const char* args, stdlib::Printer& con)
             kib = 0;
         if (set_ring_kib(kib, con))
             con.printf("trace: rings of %lu KiB a cpu\n", kib);
+        else
+            Cmd::set_status(1);
     }
     else if (stdlib::str_cmp(verb, "free") == 0)
     {
@@ -3551,6 +3584,7 @@ void command(const char* args, stdlib::Printer& con)
         {
             if (!parse_wakeup_trigger(words[1], over))
             {
+                Cmd::set_status(2);
                 con.printf("usage: trace freeze [wakeup>N<ns|us|ms|s>]\n");
                 return;
             }
@@ -3583,6 +3617,7 @@ void command(const char* args, stdlib::Printer& con)
         ulong count = 10;
         if (n >= 2 && (!stdlib::parse_ulong(words[1], count) || count == 0 || count > TraceRing::SLOTS_PER_CHUNK * 16))
         {
+            Cmd::set_status(2);
             con.printf("usage: trace test [n]\n");
             return;
         }
@@ -3598,6 +3633,7 @@ void command(const char* args, stdlib::Printer& con)
                 || !stdlib::parse_ulong(words[1] + CPU_PREFIX_LEN, cpu) || cpu >= MAX_CPUS
                 || !CpuTable::get_instance().get_running_cpus().contains(cpu))
             {
+                Cmd::set_status(2);
                 con.printf("usage: trace bench [cpu=N], N a running cpu\n");
                 return;
             }
@@ -3607,6 +3643,7 @@ void command(const char* args, stdlib::Printer& con)
     }
     else
     {
+        Cmd::set_status(2);
         con.printf("usage: trace [list] | on <event|group|all>... | off <...> | show [n] [cpu=N] [event|group|all...] "
             "[field=value...] | dump [n|offset=N] [len=N] [cursor=N] [file=/path] [...] | latency [...] | stat | clear | "
             "size <KiB> | free | freeze [wakeup>N<ns|us|ms|s>] | thaw | test [n] | bench [cpu=N]\n");

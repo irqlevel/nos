@@ -4001,6 +4001,7 @@ pub(crate) fn rx_stats(args: &str, out: &mut kcore::cmd::Output) {
         "batch=on" => GROUP_LIMIT.store(RX_GROUP, Ordering::Relaxed),
         "batch=off" => GROUP_LIMIT.store(1, Ordering::Relaxed),
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "usage: tcpstat [rx|tx|tx=on|tx=off|batch=on|batch=off|local=on|local=off]");
             return;
         }

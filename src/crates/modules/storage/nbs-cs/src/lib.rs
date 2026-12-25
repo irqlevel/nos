@@ -206,6 +206,7 @@ fn show(shared: &Shared, args: &str, out: &mut Output) {
             return;
         }
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "usage: nbscs [chunks | fences]");
             return;
         }

@@ -90,7 +90,7 @@ public:
        but through a second-level table -- and `iommu release` takes it out
        and passes it through again. For a gate to see a domain translate a
        device that works, and a blocked DMA said. */
-    void shell(const char* args, stdlib::Printer& printer);
+    unsigned int shell(const char* args, stdlib::Printer& printer);
 
     /* The fault event's handler, in interrupt context: each unit's recorded
        faults said and cleared, so many a second at most, and a unit's

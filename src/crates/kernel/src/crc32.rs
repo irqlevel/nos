@@ -22,6 +22,7 @@ pub fn init() {
 }
 
 fn crc32(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "crc32 <path>") { return; }
     let Some(path) = args.split_whitespace().next() else {
         out.set_status(2);
         let _ = writeln!(out, "usage: crc32 <path>");

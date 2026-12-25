@@ -1312,7 +1312,8 @@ pub extern "C" fn kernel_blockdev_release(claim: usize) {
 
 /* ---- the `disks` command ---- */
 
-pub fn dump(_args: &str, out: &mut Output) {
+pub fn dump(args: &str, out: &mut Output) {
+    if !out.check_args(args, 0, "disks") { return; }
     let devices = count();
     if devices == 0 {
         let _ = writeln!(out, "no block devices");

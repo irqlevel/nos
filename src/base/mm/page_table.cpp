@@ -886,7 +886,7 @@ bool PageTable::setup_free_pages_list()
     return true;
 }
 
-void PageTable::check_free_list(stdlib::Printer& printer)
+bool PageTable::check_free_list(stdlib::Printer& printer)
 {
     auto& mmap = MemoryMap::get_instance();
     auto& bpt = BuiltinPageTable::get_instance();
@@ -994,6 +994,7 @@ void PageTable::check_free_list(stdlib::Printer& printer)
         (wrong_phys == 0) && sums;
     printer.printf("memcheck: %s (live snapshot, not locked)\n",
         ok ? "ok" : "FAILED");
+    return ok;
 }
 
 /* The page is zeroed off the lock. It was zeroed under it, and every CPU

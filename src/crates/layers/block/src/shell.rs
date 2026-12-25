@@ -20,6 +20,7 @@ const DUMP_BYTES: usize = 512;
 const DISKWRITE_HOLDER: &core::ffi::CStr = c"diskwrite";
 
 pub fn diskread(args: &str, out: &mut Output) {
+    if !out.check_args(args, 2, "diskread <disk> <sector>") { return; }
     let mut tokens = args.split_whitespace();
     let (name, sector) = match (tokens.next(), tokens.next()) {
         (Some(name), Some(sector)) => (name, sector),
@@ -77,6 +78,7 @@ pub fn diskread(args: &str, out: &mut Output) {
 }
 
 pub fn diskwrite(args: &str, out: &mut Output) {
+    if !out.check_args(args, 3, "diskwrite <disk> <sector> <hex>") { return; }
     let mut tokens = args.split_whitespace();
     let (name, sector, hex) = match (tokens.next(), tokens.next(), tokens.next()) {
         (Some(name), Some(sector), Some(hex)) => (name, sector, hex),

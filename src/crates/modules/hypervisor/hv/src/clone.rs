@@ -91,6 +91,7 @@ pub struct Cloned {
 pub fn command(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
     let mut words = args.split_ascii_whitespace();
     let (Some(from), Some(to)) = (words.next(), words.next()) else {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(work, "{}", USAGE);
         return;
     };
@@ -111,12 +112,14 @@ pub fn command(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
         match word.strip_prefix("port=").map(str::parse::<u32>) {
             Some(Ok(p)) if port.is_none() => port = Some(p),
             _ => {
+                kcore::task::set_exit_code(2);
                 let _ = writeln!(work, "{}", USAGE);
                 return;
             }
         }
     }
     if count > 1 && !bulk {
+        kcore::task::set_exit_code(2);
         let _ = writeln!(work, "{}", USAGE);
         return;
     }
@@ -134,6 +137,7 @@ pub fn command(root: &str, vms: &Vms, args: &str, work: &mut dyn Work) {
             let _ = writeln!(work, "{}", if c.seed { ", cloud-init given a seed of its own" } else { "" });
         }
         Err(e) => {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(work, "hv: {}", e);
         }
     }

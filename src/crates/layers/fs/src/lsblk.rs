@@ -115,9 +115,9 @@ pub fn command(args: &str, out: &mut Output) {
             header[3] = "OFFSET(MiB)";
             Units::Mib
         }
-        _ => { let _ = writeln!(out, "usage: {}", HELP); return; }
+        _ => { out.set_status(2); let _ = writeln!(out, "usage: {}", HELP); return; }
     };
-    let Some(vfs) = crate::vfs_instance() else { return };
+    let Some(vfs) = crate::vfs_instance() else { out.set_status(1); return };
     let mounts = vfs.mount_infos();
     let disks: Vec<_> = (0..block::count()).filter_map(block::at).collect();
     let arrays: Vec<_> = raid::arrays().collect();

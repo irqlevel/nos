@@ -99,16 +99,23 @@ pub fn command(root: &str, vms: &Vms, rest: &str, out: &mut Output) {
         (Some("attach"), Some(vm), Some(word), None) => {
             let _ = match attach(root, vms, vm, word) {
                 Ok(at) => writeln!(out, "hv pci: {} on {}'s vm.toml -- given at its next start", at, vm),
-                Err(e) => writeln!(out, "hv pci: {}", e),
+                Err(e) => {
+                    out.set_status(1);
+                    writeln!(out, "hv pci: {}", e)
+                }
             };
         }
         (Some("detach"), Some(vm), Some(word), None) => {
             let _ = match detach(root, vms, vm, word) {
                 Ok(at) => writeln!(out, "hv pci: {} off {}'s vm.toml", at, vm),
-                Err(e) => writeln!(out, "hv pci: {}", e),
+                Err(e) => {
+                    out.set_status(1);
+                    writeln!(out, "hv pci: {}", e)
+                }
             };
         }
         _ => {
+            out.set_status(2);
             let _ = writeln!(out, "{}", USAGE);
         }
     }
@@ -118,6 +125,7 @@ fn list(root: &str, out: &mut Output) {
     let surveyed = match passthrough::survey() {
         Ok(s) => s,
         Err(e) => {
+            out.set_status(1);
             let _ = writeln!(out, "hv pci: {}", e);
             return;
         }

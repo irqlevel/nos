@@ -802,11 +802,13 @@ impl Firewalls {
                 None => Ok(()),
             },
             _ => {
+                kcore::task::set_exit_code(2);
                 let _ = writeln!(out, "{}", USAGE);
                 Ok(())
             }
         };
         if let Err(e) = done {
+            kcore::task::set_exit_code(1);
             let _ = writeln!(out, "hv fw: {}", e.text());
         }
     }

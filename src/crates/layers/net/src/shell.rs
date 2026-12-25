@@ -48,7 +48,7 @@ pub fn net(args: &str, out: &mut Output) {
                     d.sizing.status(None, out);
                 }
             }
-            _ => { let _ = writeln!(out, "{}", crate::tcp::ack::USAGE); }
+            _ => { out.set_status(2); let _ = writeln!(out, "{}", crate::tcp::ack::USAGE); }
         }
         return;
     }
@@ -56,7 +56,7 @@ pub fn net(args: &str, out: &mut Output) {
         let dev = words.next().and_then(|name| DEVICES.find(name.as_bytes()));
         match (dev, words.next(), words.next()) {
             (Some(d), mode, None) => d.gro.status(mode, out),
-            _ => { let _ = writeln!(out, "usage: net gro <nic> [off|pair|8|16|32|64|flows=on|flows=off|view=on|view=off|recycle=on|recycle=off|gather=on|gather=off]"); }
+            _ => { out.set_status(2); let _ = writeln!(out, "usage: net gro <nic> [off|pair|8|16|32|64|flows=on|flows=off|view=on|view=off|recycle=on|recycle=off|gather=on|gather=off]"); }
         }
         return;
     }
@@ -64,12 +64,17 @@ pub fn net(args: &str, out: &mut Output) {
         let dev = words.next().and_then(|name| DEVICES.find(name.as_bytes()));
         match (dev, words.next(), words.next()) {
             (Some(d), mode, None) => d.tx_status(mode, out),
-            _ => { let _ = writeln!(out, "usage: net tx <nic> [wait=on|wait=off|balance=on|balance=off|unlock=off|unlock=move|unlock=early|limit=8|limit=16|limit=32]"); }
+            _ => { out.set_status(2); let _ = writeln!(out, "usage: net tx <nic> [wait=on|wait=off|balance=on|balance=off|unlock=off|unlock=move|unlock=early|limit=8|limit=16|limit=32]"); }
         }
         return;
     }
     if args.trim() == "lanes" {
         net_lanes(out);
+        return;
+    }
+    if op.is_some() {
+        out.set_status(2);
+        let _ = writeln!(out, "usage: net [lanes|tcp|tx|gro]");
         return;
     }
     let count = DEVICES.count();
@@ -143,12 +148,14 @@ fn net_lanes(out: &mut Output) {
 pub fn netpool(args: &str, out: &mut Output) {
     let st = POOL.stats();
     if !st.ready {
+        out.set_status(1);
         let _ = writeln!(out, "netpool: not set up");
         return;
     }
-    if args.trim() == "bench" {
-        netpool_bench(out);
-        return;
+    match args.trim() {
+        "bench" => return netpool_bench(out),
+        "" => (),
+        _ => { out.set_status(2); let _ = writeln!(out, "usage: netpool [bench]"); return; }
     }
 
     let _ = writeln!(out, "frames {} of {} bytes, {} in the ring, {} in cpu caches",
@@ -169,6 +176,7 @@ fn netpool_bench(out: &mut Output) {
     /* Frames each case allocates and releases in all. */
     const FRAMES: usize = 1 << 20;
     let Some(hz) = kcore::time::cycle_counter_hz() else {
+        out.set_status(1);
         let _ = writeln!(out, "netpool bench: the cycle counter's rate is not known");
         return;
     };
@@ -183,10 +191,12 @@ fn netpool_bench(out: &mut Output) {
         for (i, at_once) in [1usize, RING].into_iter().enumerate() {
             let mut held = Vec::new();
             if held.try_reserve_exact(at_once).is_err() {
+                out.set_status(1);
                 let _ = writeln!(out, "netpool bench: no memory");
                 return;
             }
             let Some(cycles) = frame::bench_alloc(len, module, FRAMES / at_once, &mut held) else {
+                out.set_status(1);
                 let _ = writeln!(out, "netpool bench: the pool ran short of {} frames", at_once);
                 return;
             };
@@ -196,11 +206,12 @@ fn netpool_bench(out: &mut Output) {
     }
 }
 
-pub fn arp(_args: &str, out: &mut Output) {
+pub fn arp(args: &str, out: &mut Output) {
+    if !out.check_args(args, 0, "arp") { return; }
     const MAX_ENTRIES: usize = 16;
     let arp = match abi::arp_table() {
         Some(arp) => arp,
-        None => return,
+        None => { out.set_status(1); return; }
     };
 
     let mut entries = [(0u32, [0u8; 6]); MAX_ENTRIES];
@@ -215,7 +226,8 @@ pub fn arp(_args: &str, out: &mut Output) {
     }
 }
 
-pub fn netconsole(_args: &str, out: &mut Output) {
+pub fn netconsole(args: &str, out: &mut Output) {
+    if !out.check_args(args, 0, "netconsole") { return; }
     let st = NETCONSOLE.stats();
     if st.enabled == 0 {
         let _ = writeln!(out, "netconsole: disabled (boot with netconsole=ip:port)");
@@ -232,10 +244,11 @@ pub fn netconsole(_args: &str, out: &mut Output) {
         st.seq, st.tail_keep, if st.trimmed != 0 { ", applied" } else { "" });
 }
 
-pub fn icmpstat(_args: &str, out: &mut Output) {
+pub fn icmpstat(args: &str, out: &mut Output) {
+    if !out.check_args(args, 0, "icmpstat") { return; }
     let icmp = match abi::icmp() {
         Some(icmp) => icmp,
-        None => return,
+        None => { out.set_status(1); return; }
     };
     let st = icmp.stats();
 
@@ -294,23 +307,24 @@ pub fn udpsend(args: &str, out: &mut Output) {
     let mut tokens = args.split_whitespace();
     let (ip_text, port_text) = match (tokens.next(), tokens.next()) {
         (Some(ip), Some(port)) => (ip, port),
-        _ => { let _ = writeln!(out, "{}", USAGE); return; }
+        _ => { out.set_status(2); let _ = writeln!(out, "{}", USAGE); return; }
     };
 
     let port: u32 = match port_text.parse() {
         Ok(port) if port <= 65535 => port,
-        _ => { let _ = writeln!(out, "invalid port"); return; }
+        _ => { out.set_status(2); let _ = writeln!(out, "invalid port"); return; }
     };
 
     let msg = rest_after(args, 2);
     if msg.is_empty() {
+        out.set_status(2);
         let _ = writeln!(out, "{}", USAGE);
         return;
     }
 
     let dst = match parse_ip(ip_text) {
         Some(dst) => dst,
-        None => { let _ = writeln!(out, "invalid IP '{}'", ip_text); return; }
+        None => { out.set_status(2); let _ = writeln!(out, "invalid IP '{}'", ip_text); return; }
     };
 
     let dev = match DEVICES.route(dst) {
@@ -318,13 +332,14 @@ pub fn udpsend(args: &str, out: &mut Output) {
         None => { out.set_status(1); let _ = writeln!(out, "no route to {}", Ip(dst)); return; }
     };
 
-    let arp = match abi::arp_table() { Some(arp) => arp, None => return };
+    let arp = match abi::arp_table() { Some(arp) => arp, None => { out.set_status(1); return; } };
 
     /* The headers, the ARP resolution and the send are the layer's. */
     if crate::udp::send(&dev.as_nic(), arp, dst, port as u16, dev.ip(),
             SOURCE_PORT, msg.as_bytes()) {
         let _ = writeln!(out, "sent {} bytes to {}:{}", msg.len(), ip_text, port);
     } else {
+        out.set_status(1);
         let _ = writeln!(out, "send failed");
     }
 }
@@ -343,6 +358,7 @@ fn rest_after(args: &str, count: usize) -> &str {
 }
 
 pub fn ping(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "ping <ip|hostname>") { return; }
     const ROUNDS: u16 = 5;
     const TIMEOUT_MS: u64 = 3000;
 
@@ -366,7 +382,7 @@ pub fn ping(args: &str, out: &mut Output) {
     };
     let (icmp, arp) = match (abi::icmp(), abi::arp_table()) {
         (Some(icmp), Some(arp)) => (icmp, arp),
-        _ => return,
+        _ => { out.set_status(1); return; }
     };
 
     /* An id of this run's own, so two pings at once do not take each
@@ -411,46 +427,54 @@ fn resolve(host: &str) -> Option<u32> {
 }
 
 pub fn nslookup(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "nslookup <hostname>") { return; }
     let host = match args.split_whitespace().next() {
         Some(host) if host.len() <= MAX_DOMAIN_LEN => host,
-        _ => { let _ = writeln!(out, "usage: nslookup <hostname>"); return; }
+        _ => { out.set_status(2); let _ = writeln!(out, "usage: nslookup <hostname>"); return; }
     };
 
     let dns = match abi::dns() {
         Some(dns) if dns.is_ready() => dns,
-        _ => { let _ = writeln!(out, "DNS resolver not initialized"); return; }
+        _ => { out.set_status(1); let _ = writeln!(out, "DNS resolver not initialized"); return; }
     };
 
     match dns.resolve(host.as_bytes(), crate::dns::DEFAULT_TIMEOUT_MS) {
         Some(ip) => { let _ = writeln!(out, "{} -> {}", host, Ip(ip)); }
-        None => { let _ = writeln!(out, "failed to resolve '{}'", host); }
+        None => { out.set_status(1); let _ = writeln!(out, "failed to resolve '{}'", host); }
     }
 }
 
-pub fn dnsflush(_args: &str, out: &mut Output) {
-    if let Some(dns) = abi::dns() {
-        dns.flush();
-    }
+pub fn dnsflush(args: &str, out: &mut Output) {
+    if !out.check_args(args, 0, "dnsflush") { return; }
+    let Some(dns) = abi::dns() else {
+        out.set_status(1);
+        let _ = writeln!(out, "DNS resolver not initialized");
+        return;
+    };
+    dns.flush();
     let _ = writeln!(out, "dns cache flushed");
 }
 
 pub fn dhcp(args: &str, out: &mut Output) {
+    if !out.check_args(args, 1, "dhcp [dev]") { return; }
     let name = args.split_whitespace().next().unwrap_or(DEFAULT_DEVICE);
     let dev = match DEVICES.find(name.as_bytes()) {
         Some(dev) => dev,
-        None => { let _ = writeln!(out, "device '{}' not found", name); return; }
+        None => { out.set_status(1); let _ = writeln!(out, "device '{}' not found", name); return; }
     };
     let configured = dev.eth_index().map(|index| settings::current().interface(index).dhcp);
     if configured == Some(Dhcp::Off) {
         if name == DEFAULT_DEVICE {
+            out.set_status(1);
             let _ = writeln!(out, "DHCP disabled (dhcp=off)");
         } else {
+            out.set_status(1);
             let _ = writeln!(out, "DHCP disabled on {}", name);
         }
         return;
     }
 
-    let client = match abi::dhcp(dev) { Some(client) => client, None => return };
+    let client = match abi::dhcp(dev) { Some(client) => client, None => { out.set_status(1); return; } };
 
     if client.is_ready() {
         let _ = writeln!(out, "already bound: {}", Ip(client.lease().ip));
@@ -459,6 +483,7 @@ pub fn dhcp(args: &str, out: &mut Output) {
 
     let _ = writeln!(out, "DHCP discovering on {}...", name);
     if !client.start(dev.as_nic()) {
+        out.set_status(1);
         let _ = writeln!(out, "failed to start DHCP");
         return;
     }
@@ -472,6 +497,7 @@ pub fn dhcp(args: &str, out: &mut Output) {
     }
 
     if !client.is_ready() {
+        out.set_status(1);
         let _ = writeln!(out, "DHCP timeout");
         return;
     }
