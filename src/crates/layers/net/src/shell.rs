@@ -36,6 +36,23 @@ fn parse_ip(text: &str) -> Option<u32> {
 pub fn net(args: &str, out: &mut Output) {
     let mut words = args.split_whitespace();
     let op = words.next();
+    if op == Some("private") {
+        let (Some(nic), cidr, mode, None) = (words.next(), words.next(), words.next(), words.next()) else {
+            out.set_status(2);
+            let _ = writeln!(out, "usage: net private ethN [auto|dhcp|IP/prefix [apply]]");
+            return;
+        };
+        if mode.is_some() && mode != Some("apply") {
+            out.set_status(2);
+            let _ = writeln!(out, "usage: net private ethN [auto|dhcp|IP/prefix [apply]]");
+            return;
+        }
+        match settings::private(nic, cidr, mode.is_some()) {
+            Ok(msg) => out.write_bytes(msg.as_bytes()),
+            Err(e) => { out.set_status(1); let _ = writeln!(out, "net: {}", e); }
+        }
+        return;
+    }
     if op == Some("tcp") {
         let dev = words.next().and_then(|name| DEVICES.find(name.as_bytes()));
         match (dev, words.next(), words.next()) {
@@ -474,6 +491,16 @@ pub fn dhcp(args: &str, out: &mut Output) {
         return;
     }
 
+    let Some(guard) = settings::CONFIGURE.try_lock() else {
+        out.set_status(1);
+        let _ = writeln!(out, "network configuration busy");
+        return;
+    };
+    if dev.ip() != 0 && !abi::dhcp_if_made(dev).is_some_and(|c| c.running()) {
+        out.set_status(1);
+        let _ = writeln!(out, "{} already has a static address", name);
+        return;
+    }
     let client = match abi::dhcp(dev) { Some(client) => client, None => { out.set_status(1); return; } };
 
     if client.is_ready() {
@@ -488,6 +515,7 @@ pub fn dhcp(args: &str, out: &mut Output) {
         return;
     }
 
+    drop(guard);
     /* Up to ten seconds for a lease */
     for _ in 0..100 {
         if client.is_ready() {
@@ -509,7 +537,7 @@ pub fn dhcp(args: &str, out: &mut Output) {
     let _ = writeln!(out, "dns:    {}", Ip(lease.dns));
     let _ = writeln!(out, "lease:  {} seconds", lease.lease_secs);
 
-    if settings::current().lease_dns && lease.dns != 0 {
+    if dev.eth_index() == Some(settings::default_index()) && settings::current().lease_dns && lease.dns != 0 {
         if let Some(dns) = abi::dns() {
             if !dns.is_ready() && dns.start(dev.as_nic(), lease.dns) {
                 let _ = writeln!(out, "DNS resolver started, server: {}", Ip(lease.dns));
@@ -522,7 +550,7 @@ pub fn dhcp(args: &str, out: &mut Output) {
 
 pub fn register_all() {
     let commands: &[(&str, &str, fn(&str, &mut Output))] = &[
-        ("net", "net [lanes|tcp <nic> [fast=on|fast=off|batch=on|batch=off|verify=on|verify=off|timing|timing=on|timing=off|save=copy|save=group|save=share|save=reuse|window=512|window=1024|window=2048]|tx <nic> [wait=on|wait=off|balance=on|balance=off|unlock=off|unlock=move|unlock=early|limit=8|limit=16|limit=32]|gro <nic> [off|pair|8|16|32|64|flows=on|flows=off|view=on|view=off|recycle=on|recycle=off|gather=on|gather=off]] - network devices and queues", net),
+        ("net", "net [private ethN [auto|dhcp|IP/prefix [apply]]|lanes|tcp <nic> [fast=on|fast=off|batch=on|batch=off|verify=on|verify=off|timing|timing=on|timing=off|save=copy|save=group|save=share|save=reuse|window=512|window=1024|window=2048]|tx <nic> [wait=on|wait=off|balance=on|balance=off|unlock=off|unlock=move|unlock=early|limit=8|limit=16|limit=32]|gro <nic> [off|pair|8|16|32|64|flows=on|flows=off|view=on|view=off|recycle=on|recycle=off|gather=on|gather=off]] - network devices and queues", net),
         ("netpool", "netpool [bench] - recycled net frame pool state, or what taking a frame costs", netpool),
         ("arp", "arp - show ARP table", arp),
         ("nat", "nat [allow|deny <a.b.c.d[/n]>] - NAT state, where guests are kept from, counters and mappings", crate::nat::shell),
@@ -551,7 +579,7 @@ pub fn register_all() {
 
 /// The shell's task, as it starts: every interface whose settings ask DHCP
 /// at boot gets its own client. They run together, and the default
-/// interface's lease names the resolver first. What it prints goes to the
+/// interface's lease may supply the resolver. What it prints goes to the
 /// console the shell is about to take.
 ///
 /// # Safety
@@ -599,19 +627,18 @@ pub unsafe extern "C" fn rust_net_dhcp_auto(printer: *mut core::ffi::c_void) {
             let _ = writeln!(out, "DHCP ip: {} (eth{})", Ip(client.lease().ip), index);
         }
     }
-    for preferred in [true, false] {
-        for &(index, dev, client) in &started {
-            if (index == settings.default) != preferred || !client.is_ready() {
-                continue;
-            }
-            let lease = client.lease();
-            if !settings.lease_dns || lease.dns == 0 {
-                continue;
-            }
-            if let Some(dns) = abi::dns() {
-                if !dns.is_ready() && dns.start(dev.as_nic(), lease.dns) {
-                    let _ = writeln!(out, "DNS resolver started, server: {}", Ip(lease.dns));
-                }
+    // A secondary DHCP server must not select the management resolver.
+    for &(index, dev, client) in &started {
+        if index != settings.default || !client.is_ready() {
+            continue;
+        }
+        let lease = client.lease();
+        if !settings.lease_dns || lease.dns == 0 {
+            continue;
+        }
+        if let Some(dns) = abi::dns() {
+            if !dns.is_ready() && dns.start(dev.as_nic(), lease.dns) {
+                let _ = writeln!(out, "DNS resolver started, server: {}", Ip(lease.dns));
             }
         }
     }

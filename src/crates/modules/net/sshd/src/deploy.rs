@@ -4,6 +4,8 @@ use super::*;
 use core::net::{Ipv4Addr, SocketAddrV4};
 use kcore::fs;
 
+mod config;
+mod setup;
 mod script;
 mod steps;
 
@@ -34,7 +36,7 @@ impl Failure {
 const HOSTS: &str = "/etc/setup/hosts";
 const SSH: &str = "ssh <node> <command> | ssh [nic=eth0] root@<ip>[:port] SHA256:<pin> <command> (ssh -A)";
 const SCRIPT: &str = "script [--dry-run] <path> [args...]";
-const SETUP: &str = "setup [--dry-run] cluster <name> | vnet <name> <subnet> | nbs <name> | disks confirm | panel";
+const SETUP: &str = "setup [init|host|hosts|ip|check|plan|apply|status|cluster|vnet|nbs|disks|panel|help]";
 const COMMANDS: &[(&str, &str)] = &[("ssh", SSH), ("script", SCRIPT), ("setup", SETUP)];
 
 // The session owns the agent and both encrypted transports. A command
@@ -54,11 +56,16 @@ impl Request {
         if !io.forwarded() {
             return Err("connect with ssh -A first".into());
         }
-        let nic = Nic::find(&self.nic).ok_or("no such SSH interface")?;
+        let nic = if self.nic.is_empty() { shared.management } else {
+            Nic::find(&self.nic).ok_or("no such SSH interface")?
+        };
         let addr = self.addr;
         let stream = TcpStream::connect(&nic, u32::from(*addr.ip()), addr.port())
             .ok_or_else(|| format!("cannot connect to {}", addr))?;
         let mut link = KernelLink { stream, shared };
+        if self.key.is_empty() && self.command.is_empty() {
+            return io.probe(&mut link).map(|key| (0, key)).map_err(|e| format!("{}: {}", addr, e));
+        }
         let (status, data) =
             io.exec(&mut link, &self.key, "root", &self.command).map_err(|e| format!("{}: {}", addr, e))?;
         let output =
@@ -108,6 +115,7 @@ impl Runner<'_> {
         let result = match name {
             "ssh" => self.ssh(args),
             "setup" if args.starts_with("step ") => steps::local(&args[5..]),
+            "setup" => self.setup(args),
             _ => self.script(name, args),
         };
         match result {
@@ -153,15 +161,24 @@ fn endpoint(s: &str) -> Outcome<SocketAddrV4> {
         .map_err(|_| format!("invalid SSH endpoint {}", s).into())
 }
 
+#[derive(Clone)]
 struct Node {
     name: String,
     nic: String,
     ip: Ipv4Addr,
     target: Option<(SocketAddrV4, String)>,
-    disk: Option<String>,
+    disks: Vec<String>,
+    mode: String,
+    resolved: Option<String>,
+    via: Option<String>,
 }
 
 fn inventory() -> Outcome<Vec<Node>> {
+    if config::exists("hosts")? { return config::nodes(); }
+    legacy()
+}
+
+fn legacy() -> Outcome<Vec<Node>> {
     let mut nodes: Vec<Node> = Vec::new();
     for (i, line) in read(HOSTS)?.lines().enumerate() {
         let line = line.trim();
@@ -193,7 +210,8 @@ fn inventory() -> Outcome<Vec<Node>> {
         {
             return Err(bad().into());
         }
-        nodes.push(Node { name: host.into(), nic: nic.into(), ip, target, disk: disk.map(String::from) });
+        nodes.push(Node { name: host.into(), nic: nic.into(), ip, target,
+            disks: disk.into_iter().map(String::from).collect(), mode: String::from("auto"), resolved: None, via: None });
     }
     if nodes.is_empty() {
         return Err(format!("{}: local host first", HOSTS).into());
@@ -215,7 +233,7 @@ impl Runner<'_> {
 
     fn ssh(&mut self, args: &str) -> Outcome<String> {
         let (first, rest) = split(args);
-        let (nic, args) = first.strip_prefix("nic=").map_or(("eth0", args), |n| (n, rest));
+        let (nic, args) = first.strip_prefix("nic=").map_or(("", args), |n| (n, rest));
         let (dest, cmd) = split(args);
         if cmd.is_empty() {
             return Err(SSH.into());
@@ -227,9 +245,9 @@ impl Runner<'_> {
             }
             return self.remote(nic, endpoint(ip)?, key, cmd);
         }
-        let nodes = inventory()?;
+        let nodes = if config::exists("hosts")? { config::hosts()? } else { legacy()? };
         let n = nodes.iter().find(|n| n.name == dest).ok_or("unknown node")?;
         let (addr, key) = n.target.as_ref().ok_or("local host")?;
-        self.remote(if *addr.ip() == n.ip { &nodes[0].nic } else { nic }, *addr, key, cmd)
+        self.remote(n.via.as_deref().unwrap_or(if *addr.ip() == n.ip { &nodes[0].nic } else { nic }), *addr, key, cmd)
     }
 }

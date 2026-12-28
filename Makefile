@@ -517,6 +517,8 @@ endif
 
 modules: $(MODULE_KO)
 
+$(OUT)/modules/sshd.ko: $(wildcard build/image/setup/*)
+
 $(OUT)/modules/%.ko: $(RUST_SRC) src/crates/base/kmod/module.ver $(FLAVOR_STAMP)
 	@mkdir -p $(dir $@)
 	cd src/crates && NOS_MODULE_ABI=$(MODULE_ABI) cargo build --offline --release \
@@ -697,8 +699,8 @@ $(IMAGE): $(KERNEL) $(MODULE_KO) $(HVBOOT) build/image/nos.cfg build/image/rc $(
 	install -m 0644 build/image/nos.cfg $(IMAGE_STAGE)/boot/grub/nos.cfg
 	install -m 0644 build/image/choose.cfg $(IMAGE_STAGE)/boot/grub/choose.cfg
 	install -m 0644 build/image/rc $(IMAGE_STAGE)/etc/rc
-	mkdir -p $(IMAGE_STAGE)/etc/setup
-	install -m 0644 build/image/setup/* $(IMAGE_STAGE)/etc/setup/
+	mkdir -p $(IMAGE_STAGE)/etc/setup $(IMAGE_STAGE)/lib/setup
+	install -m 0644 build/image/setup/* $(IMAGE_STAGE)/lib/setup/
 	install -m 0755 scripts/nos-install $(IMAGE_STAGE)/nos-install
 	install -m 0755 scripts/installer/nos-setup $(IMAGE_STAGE)/nos-setup
 	@if [ -n '$(PANEL_BUNDLE)' ] || [ -n '$(PANEL_BUNDLE_URL)' ]; then \

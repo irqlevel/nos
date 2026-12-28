@@ -69,7 +69,9 @@ const OUT_OF_ORDER: Error = Error::Protocol("an unexpected message in the key ex
 
 pub enum Role<'a> {
     Server(&'a HostKey),
-    Client(&'a str),
+    // None is a host-key probe. It ends at key exchange, before any
+    // authentication. Every login supplies a pin, including on rekey.
+    Client(Option<&'a str>),
 }
 
 pub struct Transport<'a> {
@@ -576,7 +578,7 @@ impl<'a> Transport<'a> {
             Role::Client(pin) => {
                 let host = crate::PublicKey::from_blob(&host_blob).ok_or(OUT_OF_ORDER)?;
                 let sig = r.string().filter(|s| s.len() <= 128).ok_or(OUT_OF_ORDER)?;
-                if !r.done() || host.fingerprint() != pin || !host.verify(&exchange_hash, sig) {
+                if !r.done() || !host.verify(&exchange_hash, sig) || pin.is_some_and(|p| host.fingerprint() != p) {
                     return Err(Error::Protocol("host key verification failed"));
                 }
                 if first {

@@ -8,6 +8,7 @@ name = "mod_sshd"
 crate-type = ["staticlib"]
 
 [dependencies]
+conf = { path = "../../../common/text/conf" }
 kmod = { path = "../../../base/kmod" }
 kcore = { path = "../../../base/kcore" }
 ssh = { path = "../../../common/net/ssh" }

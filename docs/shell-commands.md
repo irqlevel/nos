@@ -112,7 +112,8 @@ suppressed while the shell is active (it still lands in `dmesg`).
 | `ping <ip\|hostname>` | Send 5 ICMP echo requests with RTT printed to microsecond precision (resolves hostnames via DNS) |
 | `nslookup <hostname>` | Resolve hostname to IP via DNS |
 | `dnsflush` | Flush DNS cache |
-| `dhcp [dev]` | Obtain IP address via DHCP |
+| `dhcp [dev]` | Request DHCP on an interface without a static address. Only the default interface can supply a resolver. |
+| `net private ethN [auto\|dhcp\|IP/prefix [apply]]` | Inspect a [private interface](deploy.md#management-and-private-addresses) or preview its configuration. Add `apply` to activate and persist it. |
 | `random [len]` | Get random bytes as hex string, 1..1024, default 16 — from the kernel's ChaCha20 pool, not from a device |
 | `entropy [reseed]` | Show the random pool (seeded, whether hardware entropy reached it, reseeds, bytes generated) and the registered entropy sources; `reseed` draws from every source again first. See [Randomness](random.md) |
 | `format <ext2\|ext4> <disk> [label=<name>] [bs=1024\|2048\|4096] [force]` | Make a filesystem on a disk or a partition: ext4 as its driver writes it (a journal, extents, metadata_csum) or ext2; blocks of 1 KiB below 512 MiB and 4 KiB from there unless `bs=` says, a label of up to 16 printable characters. Refuses a device in use (mounted, the disk log's, a disk under a mounted partition), a whole disk the kernel knows partitions of, and without `force` a device that holds anything -- a filesystem, a partition table or a volume, named with its label, or any byte at its start that is not zero; writes nothing when it refuses. `format` alone lists the filesystems and their options. See [Filesystems](filesystems.md#making-one-from-the-shell) |
@@ -176,7 +177,11 @@ suppressed while the shell is active (it still lands in `dmesg`).
 | `lsmod` | List the modules: name, size, load address, how many kernel functions each binds to, and which are permanent, still loading or still unloading, each in a column. Never waits on a load or unload in progress |
 | `ssh <node> <command>` | Run one command over a second SSH connection with a pinned host key and the incoming session's agent. See [Deployment](deploy.md). |
 | `script [--dry-run] <path> [args...]` | Run a [script](deploy.md#writing-a-script) on a separate task, stopping on failed steps. |
-| `setup [--dry-run] <recipe> [args...]` | Run a recipe under `/etc/setup`. `setup` lists the recipes and their arguments. |
+| `setup` / `setup help` / `setup init` | Open the [deployment](deploy.md) menu, list commands or prepare `/etc/setup`. |
+| `setup host add <name> <local or endpoint> [SHA256:...] [via=ethN]` / `setup hosts` | Add a coordinator or a verified SSH peer to `hosts.toml`, or test all logins. |
+| `setup ip <host> <IP/prefix\|dhcp\|auto> [ethN]` | Save the host's private network settings in `cluster.toml`. |
+| `setup check` / `setup plan` / `setup apply` / `setup status` | Validate all hosts, preview steps, deploy configured services or query live status. |
+| `setup [--dry-run] <recipe> [args...]` | Run a [service recipe](deploy.md#services). `--dry-run` previews offline. NBS device initialization requires `setup disks confirm`. |
 | `rc [add <line>\|del <n>\|clear\|run]` | Show or edit `/etc/rc`: shell commands, a line each (blank lines and `#` comments skipped), that the shell's task runs once at boot after DHCP -- how a module such as [sshd](sshd.md) gets loaded and started on a machine nobody can reach until it is. `rc` numbers the lines, `add` appends one, `del` takes one out, `clear` removes the file, `run` runs it now. What it prints at boot goes to the kernel log and the screen; `rc=off` skips it |
 | `usb` | Show xHCI controllers, connected root ports and keyboard report counters |
 | `panic [type]` | Trigger kernel panic: direct, or `pf` (page fault), `div0` (divide by zero), `ud` (invalid opcode), `df` (a real double fault, x86-64: a stack pointer no access can use, the report from the IST stack), `offstack` (a panic on a stack that is no task's, with preemption on), `overflow` (this task's stack run out, into the unmapped page under it) -- the last three what `panic-test.sh` drives; `splitlock` (a locked add across two cache lines: a panic that says so where split lock detection is on, x86-64 parts that have it; a line that says it ran through elsewhere) |

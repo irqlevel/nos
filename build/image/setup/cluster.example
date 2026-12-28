@@ -1,0 +1,10 @@
+name = "production"
+interface = "eth1"
+mode = "auto"
+
+[nodes]
+nos1 = "10.77.0.1/24"
+nos2 = "dhcp"
+
+# [interfaces]
+# nos2 = "eth2"

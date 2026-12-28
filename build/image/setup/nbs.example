@@ -1,0 +1,6 @@
+name = "storage"
+encryption = true
+
+[devices]
+# Select unused devices with setup nbs add. Inspect with setup nbs devices.
+# nos1 = ["disk:md-...", "part:..."]

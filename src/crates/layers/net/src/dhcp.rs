@@ -143,6 +143,7 @@ struct State {
     server_id: u32,
     xid: u32,
     nic: Option<Nic>,
+    private: bool,
 }
 
 pub struct Dhcp {
@@ -188,6 +189,7 @@ impl Dhcp {
                 server_id: 0,
                 xid: 0,
                 nic: None,
+                private: false,
             })?,
             listener: SpinLock::new(None)?,
             task: SpinLock::new(None)?,
@@ -202,12 +204,24 @@ impl Dhcp {
         self.ready.load(Ordering::Acquire)
     }
 
+    pub(crate) fn running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
     pub fn lease(&self) -> Lease {
         self.state.lock().lease
     }
 
     /// Start the client on `nic`. False when one is running already.
     pub fn start(&'static self, nic: Nic) -> bool {
+        self.launch(nic, false)
+    }
+
+    pub(crate) fn start_private(&'static self, nic: Nic) -> bool {
+        self.launch(nic, true)
+    }
+
+    fn launch(&'static self, nic: Nic, private: bool) -> bool {
         if self.running.swap(true, Ordering::AcqRel) {
             return false;
         }
@@ -215,6 +229,7 @@ impl Dhcp {
         {
             let mut state = self.state.lock();
             state.nic = Some(nic);
+            state.private = private;
             /* The transaction id is the client's own; the entropy pool is a
              * better source than the boot time the C++ used, and by this
              * point it has been fed. */
@@ -591,6 +606,15 @@ impl Dhcp {
             return false;
         }
 
+        let dev = nic.device();
+        let private = self.state.lock().private;
+        if private || dev.eth_index().is_some_and(|n| n != crate::settings::default_index()) {
+            if let Err(why) = crate::settings::check_link(dev, yiaddr, found.mask, private) {
+                klog!(0, "dhcp: ignoring {}: {}", Ipv4(yiaddr), why);
+                return false;
+            }
+        }
+
         let mut state = self.state.lock();
         if kind == OFFER {
             state.offered_ip = yiaddr;
@@ -712,9 +736,9 @@ impl Dhcp {
     fn bind(&self, what: &str) {
         let lease = self.lease();
         if let Some(nic) = self.nic() {
-            nic.set_ip(lease.ip);
             nic.set_mask(lease.mask);
             nic.set_gw(lease.router);
+            nic.set_ip(lease.ip);
         }
         self.ready.store(true, Ordering::Release);
 

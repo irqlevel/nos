@@ -1,5 +1,4 @@
-//! Operations with explicit success checks. The native shell only has
-//! an output stream. Use expect for ordinary commands with postconditions.
+//! Deployment operations with exit codes and explicit postconditions.
 use super::*;
 use kcore::system;
 
@@ -34,7 +33,10 @@ pub(super) fn validate(cmd: &str, index: usize) -> Outcome<()> {
         ("join", []) if index != 0 => (),
         ("group", ["cluster" | "vnet" | "nbs", group]) if name(group) => (),
         ("add", ["vnet" | "nbs", host]) if name(host) => (),
+        ("group", ["nbs", group, "yes" | "no"]) if name(group) => (),
         ("network", [net, ip]) if name(net) && script::subnet(ip) => (),
+        ("network", [net, ip, mtu, "yes" | "no"]) if name(net) && script::subnet(ip)
+            && matches!(mtu.parse::<u16>(), Ok(576..=1440)) => (),
         ("disk", [id, "confirm"]) if device(id) => (),
         ("panel" | "panel-files", []) => (),
         _ => return Err(format!("invalid step '{}'", op).into()),
@@ -102,13 +104,23 @@ pub(super) fn member(list: &str, kind: &str, host: &str) -> bool {
     })
 }
 
-fn group(service: &str, group: &str) -> Outcome<String> {
+fn group(service: &str, group: &str, encryption: Option<&str>) -> Outcome<String> {
     let state = shell(service)?;
     let prefix = format!("{}: {} ", service, group);
     if state.starts_with(&prefix) && state.contains(" -- ") {
+        if let Some(value) = encryption {
+            let mode = if value == "yes" { "on" } else { "off" };
+            if !state.contains(&format!("traffic encryption {}", mode)) {
+                return shell(&format!("nbs encrypt {}", value));
+            }
+        }
         return Ok(state);
     }
-    let out = shell(&format!("{} init {}", service, group))?;
+    if state.contains(" -- member ") || state.contains(" -- node ") {
+        return Err(format!("{} already belongs to another group", service).into());
+    }
+    let option = encryption.map(|v| format!(" encrypt={}", v)).unwrap_or_default();
+    let out = shell(&format!("{} init {}{}", service, group, option))?;
     expect(
         out,
         &match service {
@@ -165,7 +177,10 @@ pub(super) fn local(cmd: &str) -> Outcome<String> {
             persist("ipcnet start")?;
             Ok(format!("{} serving on {}\n", a, b))
         }
-        "group" => group(a, b),
+        "group" => {
+            let (group_name, mode) = split(b);
+            group(a, group_name, (!mode.is_empty()).then_some(mode))
+        }
         "add" => {
             let members = shell(&format!("{} hosts", a))?;
             if member(&members, "member", b) {
@@ -174,16 +189,23 @@ pub(super) fn local(cmd: &str) -> Outcome<String> {
             expect(shell(&format!("{} host add {}", a, b))?, &format!("{} is member ", b))
         }
         "network" => {
+            let (subnet, options) = split(b);
+            let (mtu, encryption) = if options.is_empty() { ("1400", "yes") } else { split(options) };
             for line in shell("vnet list")?.lines() {
                 let mut words = line.split_whitespace();
                 if words.next() == Some(a) && words.next().is_some_and(|s| s.parse::<u32>().is_ok()) {
-                    if words.next() != Some(b) {
-                        return Err("network has a different subnet".into());
+                    if words.next() != Some(subnet) || words.next() != Some("mtu") || words.next() != Some(mtu) {
+                        return Err(format!("{}: network already exists with different subnet or MTU", a).into());
+                    }
+                    let desired = if encryption == "yes" { "sealed" } else { "plain" };
+                    if !options.is_empty() && words.last() != Some(desired) {
+                        return shell(&format!("vnet encrypt {} {}", a, encryption));
                     }
                     return Ok(format!("{}\n", line));
                 }
             }
-            expect(shell(&format!("vnet create {} {} mtu=1400", a, b))?, &format!("network {} (", a))
+            expect(shell(&format!("vnet create {} {} mtu={} encrypt={}", a, subnet, mtu, encryption))?,
+                   &format!("network {} (", a))
         }
         "disk" => expect(shell(&format!("nbs devices add {}", a))?, " in the metadata"),
         "panel-files" => {

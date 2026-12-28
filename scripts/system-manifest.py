@@ -11,7 +11,10 @@ def main(root):
     abi = meta["module_abi"]
     records = [f"nos-system-1 {meta['arch']} {meta['version']} {meta['revision']} {abi}"]
     for path in [root / "VERSION", root / "boot/kernel64.elf", *sorted((root / "lib").rglob("*"))]:
-        if path.is_dir():
+        # The versioned sshd module contains the matching recipes. The
+        # installer also ships readable copies, outside the closed set of
+        # paths recognized by kernels that predate setup.
+        if path.is_dir() or path.parent == root / "lib/setup":
             continue
         data = path.read_bytes()
         offset = 0

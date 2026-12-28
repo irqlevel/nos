@@ -282,6 +282,7 @@ fn start<'a>(state: &State, words: impl Iterator<Item = &'a str>, out: &mut Outp
         .map_err(|_| format!("cannot listen on TCP port {}: someone has it, or no connection slot is free", port))?;
 
     let shared = Arc::new(Shared {
+        management: nic,
         stop: AtomicBool::new(false),
         host,
         fingerprint: fingerprint.clone(),
@@ -605,6 +606,7 @@ impl Drop for Server {
 
 /// What the listener and the sessions share.
 struct Shared {
+    management: Nic,
     stop: AtomicBool,
     host: HostKey,
     fingerprint: String,

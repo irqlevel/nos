@@ -133,7 +133,8 @@ What is in it:
 | `/lib/licenses/MLX4`, `MLX4-NOTICE` | the MIT license and hardware-source acknowledgement of stormnic-mlx4, whose ConnectX-3 protocols the `mlx4` driver adapts |
 | `/lib/licenses/MLX5`, `MLX5-NOTICE` | stormnic-mlx5 license and hardware acknowledgements |
 | `/etc/rc` | the default boot script: `insmod /lib/modules/sshd.ko`, `sshd start` |
-| `/etc/setup/` | [Deployment scripts](deploy.md) and an example host inventory |
+| `/lib/setup/` | [Deployment scripts](deploy.md) and example TOML files |
+| `/etc/setup/` | Local SSH inventory and service settings, retained during updates |
 | `/nos-install` | the installer, the one that knows this image |
 | `/nos-setup` | the installer's dialog, the ISO's, run in a provider's rescue system from the image mounted ([From a provider's rescue system](#from-a-providers-rescue-system)); like `nos-install`, it stays in the image |
 | `/VERSION` | `version=`, `revision=` (what `version` prints in nos), `arch=`, `module_abi=` |
@@ -1021,6 +1022,10 @@ A static default interface needs `gw_ethN`; a DHCP one takes the router its
 lease gives it. Static subnets on different interfaces may not overlap. The
 old keys remain equivalent to `ip_eth0`, `gw_eth0` and `dhcp_eth0` (except
 that an empty file retains the original DHCP-on-eth0 behaviour).
+Only the default interface supplies DNS through DHCP. Set `dns` explicitly
+if the management network uses a static address and needs a resolver.
+After installation, [setup ip](deploy.md#management-and-private-addresses)
+can configure an unused private port on each host over SSH.
 
 `--network-here` maps each supported Linux NIC to nos's PCI order, keeps
 whether its address came by DHCP (`proto dhcp` routes) or is static, the

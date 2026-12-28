@@ -140,6 +140,20 @@ impl Session<'_, '_> {
     }
 }
 
+/// Learn a candidate key without requesting any agent operation or
+/// sending a user name. Only a separate, pinned connection may log in.
+pub(super) fn probe(cfg: &Config, link: &mut dyn Link) -> Result<String> {
+    let mut seed = [0; 32];
+    if !link.random(&mut seed) { return Err(Error::NoRandom); }
+    let mut t = Transport::new(link, Role::Client(None), cfg.primitives, &seed, cfg.software);
+    seed.fill(0);
+    let deadline = t.now_ms().saturating_add(30_000);
+    t.set_limit(deadline, "remote SSH host key");
+    t.handshake(deadline)?;
+    let (blob, _) = t.proof.as_ref().ok_or(BAD_MESSAGE)?;
+    Ok(PublicKey::from_blob(blob).ok_or(BAD_MESSAGE)?.fingerprint())
+}
+
 pub(super) fn exec(
     session: &mut Session,
     link: &mut dyn Link,
@@ -155,7 +169,7 @@ pub(super) fn exec(
         return Err(Error::NoRandom);
     }
     let cfg = session.cfg;
-    let mut t = Transport::new(link, Role::Client(pin), cfg.primitives, &seed, cfg.software);
+    let mut t = Transport::new(link, Role::Client(Some(pin)), cfg.primitives, &seed, cfg.software);
     seed.fill(0);
     let deadline = t.now_ms().saturating_add(45_000);
     t.set_limit(deadline, "remote SSH login");

@@ -896,6 +896,7 @@ dependencies = [
 name = "mod-sshd"
 version = "0.1.0"
 dependencies = [
+ "conf",
  "crypto",
  "kcore",
  "kmod",

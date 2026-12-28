@@ -1,10 +1,13 @@
-# First network of a VNet group, tunnel encryption on.
-args network:name subnet:subnet
-hosts
-on all expect -- node | cluster
+config vnet.toml
+require cluster
+
 on all module vnet
-group vnet ${network}
+group vnet ${name}
 on peers add vnet ${host}
-network ${network} ${subnet}
+
+for net in networks
+    network ${net.name} ${net.subnet} ${net.mtu} ${net.encryption}
+end
+
 on all module hv
 run vnet list

@@ -2,7 +2,7 @@
 //! line, `#` to the end of a line a comment, and for values a string --
 //! "basic", with TOML's escapes, or 'literal' -- a whole number, `true` or
 //! `false`, and a list of strings in brackets, which may run over several
-//! lines. No tables, no dotted or quoted keys, nothing else: what this cannot
+//! lines. Only parse_tables also accepts bare table headers. No dotted or quoted keys: what this cannot
 //! read it refuses, saying the line, rather than read it some other way. So
 //! is a key given twice, and -- as the file's own `Keys` says -- one it does
 //! not have: `memroy = 4096` would otherwise boot a guest of the default size
@@ -51,6 +51,11 @@ pub fn error(line: usize, what: &str) -> String {
 
 /// What a file has: its keys, and what it does with each one's value.
 pub trait Keys {
+    /// Optional bare table header, only for callers of parse_tables.
+    fn table(&mut self, line: usize, _name: &str, _body: usize) -> Result<(), String> {
+        Err(error(line, "tables are not supported here"))
+    }
+
     /// A key as it is read, before its value: an error for one the file
     /// does not have.
     fn known(&mut self, line: usize, key: &str) -> Result<(), String>;
@@ -69,8 +74,19 @@ pub trait Keys {
 /// come -- or what is wrong with it, the first thing, with its line. `what`
 /// is what the file is called in that: "a vm.toml".
 pub fn parse(text: &str, what: &str, keys: &mut dyn Keys) -> Result<(), String> {
+    parse_inner(text, what, keys, false)
+}
+
+/// Like parse with unique [name] or [group.name] sections. A key may
+/// occur only once in each section. The ordinary reader stays flat.
+pub fn parse_tables(text: &str, what: &str, keys: &mut dyn Keys) -> Result<(), String> {
+    parse_inner(text, what, keys, true)
+}
+
+fn parse_inner(text: &str, what: &str, keys: &mut dyn Keys, tables: bool) -> Result<(), String> {
     let mut p = Parser { s: text.as_bytes(), at: 0, line: 1, what };
     let mut seen: Vec<&str> = Vec::new();
+    let mut sections: Vec<&str> = Vec::new();
     loop {
         p.blank()?;
         if p.at >= p.s.len() {
@@ -78,7 +94,23 @@ pub fn parse(text: &str, what: &str, keys: &mut dyn Keys) -> Result<(), String> 
         }
         let line = p.line;
         let from = p.at;
-        let name = p.key()?;
+        if tables && p.eat(b'[') {
+            let at = p.at;
+            p.key(true)?;
+            if p.eat(b'.') { p.key(false)?; }
+            let name = &text[at..p.at];
+            if !p.eat(b']') { return Err(error(line, "expected ]")); }
+            p.end()?;
+            if sections.contains(&name) {
+                return Err(error(line, "duplicate table"));
+            }
+            sections.try_reserve(1).map_err(|_| String::from("out of memory"))?;
+            sections.push(name);
+            seen.clear();
+            keys.table(line, name, p.at)?;
+            continue;
+        }
+        let name = p.key(false)?;
         keys.known(line, name)?;
         if seen.contains(&name) {
             return Err(error(line, &alloc::format!("{} is given twice", name)));
@@ -251,7 +283,7 @@ impl<'a> Parser<'a> {
     }
 
     /// A bare key: letters, digits, `_` and `-`.
-    fn key(&mut self) -> Result<&'a str, String> {
+    fn key(&mut self, group: bool) -> Result<&'a str, String> {
         let start = self.at;
         while matches!(self.peek(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-')) {
             self.at += 1;
@@ -263,7 +295,7 @@ impl<'a> Parser<'a> {
                 _ => error(self.line, "a key was expected here"),
             });
         }
-        if self.peek() == Some(b'.') {
+        if !group && self.peek() == Some(b'.') {
             return Err(error(self.line, &alloc::format!("a dotted key: {}'s keys are bare words", self.what)));
         }
         /* ASCII alone, so this is on a character's boundary. */

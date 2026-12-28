@@ -1,4 +1,4 @@
-# This host only. Needs the bundle manifest and password hash.
+config panel.toml
 panel-files
 module hv
 panel

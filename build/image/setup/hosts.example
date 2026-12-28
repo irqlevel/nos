@@ -1,5 +1,8 @@
-# Copy to /etc/setup/hosts on the first server. First row is local.
-# NAME IPC-NIC IPC-IP local [disk:ID or part:UUID]
-# NAME IPC-NIC IPC-IP SSH-IP[:port] SHA256:SSH_HOST_KEY [disk:ID or part:UUID]
-a eth2 10.77.0.1 local
-b eth2 10.77.0.2 192.0.2.2 SHA256:REPLACE_WITH_VERIFIED_FINGERPRINT
+# /etc/setup/hosts.toml. Replace the peer address and verified key.
+[nos1]
+address = "local"
+
+[nos2]
+address = "192.0.2.12"
+fingerprint = "SHA256:REPLACE_WITH_VERIFIED_FINGERPRINT"
+# via = "eth0"

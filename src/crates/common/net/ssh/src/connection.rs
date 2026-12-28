@@ -286,6 +286,10 @@ impl crate::Io for CommandIo<'_, '_, '_> {
         self.failed.is_none() && self.session.agent.is_some()
     }
 
+    fn probe(&mut self, link: &mut dyn Link) -> Result<String> {
+        client::probe(self.session.cfg, link)
+    }
+
     fn exec(&mut self, link: &mut dyn Link, pin: &str, user: &str, command: &str) -> Result<(u32, Vec<u8>)> {
         if !self.forwarded() {
             return Err(Error::Protocol("connect with ssh -A first"));

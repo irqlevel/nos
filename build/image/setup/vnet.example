@@ -1,0 +1,9 @@
+name = "fabric"
+mtu = 1400
+encryption = true
+
+[networks.internal]
+subnet = "10.100.0.0/24"
+
+[networks.backend]
+subnet = "10.200.0.0/24"

@@ -8,12 +8,12 @@ struct Step {
     command: String,
 }
 
-struct Plan {
-    hosts: Vec<Node>,
+pub(super) struct Plan {
+    pub hosts: Vec<Node>,
     steps: Vec<Step>,
 }
 
-fn expand(line: &str, vars: &[(&str, &str)], node: Option<&Node>) -> Outcome<String> {
+fn expand(line: &str, vars: &[(&str, &str)], node: Option<&Node>, slot: usize) -> Outcome<String> {
     let mut rest = line;
     let mut out = String::new();
     while let Some((before, after)) = rest.split_once("${") {
@@ -22,8 +22,9 @@ fn expand(line: &str, vars: &[(&str, &str)], node: Option<&Node>) -> Outcome<Str
         match (key, node) {
             ("host", Some(n)) => out.push_str(&n.name),
             ("nic", Some(n)) => out.push_str(&n.nic),
+            ("ip", Some(n)) if n.ip.is_unspecified() => out.push_str("<pending-ip>"),
             ("ip", Some(n)) => out.push_str(&n.ip.to_string()),
-            ("disk", Some(n)) => out.push_str(n.disk.as_deref().ok_or_else(|| format!("{}: missing disk ID", n.name))?),
+            ("disk", Some(n)) => out.push_str(n.disks.get(slot).map(String::as_str).ok_or_else(|| format!("{}: missing disk ID", n.name))?),
             _ => {
                 out.push_str(vars.iter().find(|(k, _)| *k == key).ok_or_else(|| format!("unknown variable {}", key))?.1)
             }
@@ -43,7 +44,7 @@ pub(super) fn subnet(s: &str) -> bool {
     u32::from(ip) & (u32::MAX >> p) == 0
 }
 
-fn plan(source: &str, args: &[&str]) -> Outcome<Plan> {
+pub(super) fn plan(source: &str, args: &[&str], supplied: &[Node]) -> Outcome<Plan> {
     let mut vars = Vec::new();
     let mut hosts = Vec::new();
     let mut steps = Vec::new();
@@ -86,7 +87,7 @@ fn plan(source: &str, args: &[&str]) -> Outcome<Plan> {
             return Err("unexpected arguments".into());
         }
         if text == "hosts" && steps.is_empty() && hosts.is_empty() {
-            hosts = inventory()?;
+            hosts = if supplied.is_empty() { inventory()? } else { supplied.to_vec() };
             continue;
         }
         let (selector, command) = if op == "on" { split(rest) } else { ("local", text) };
@@ -106,62 +107,67 @@ fn plan(source: &str, args: &[&str]) -> Outcome<Plan> {
                 continue;
             }
             matched = true;
-            let command = expand(command, &vars, node).map_err(|e| e.at(format!("line {}", line)))?;
-            steps::validate(&command, index).map_err(|e| e.at(format!("line {}", line)))?;
-            size += command.len();
-            if command.len() > 1023 || steps.len() >= 256 || size > 65536 {
-                return Err("script too large".into());
+            let copies = if command == "disk ${disk} confirm" {
+                node.map_or(0, |n| n.disks.len())
+            } else { 1 };
+            for slot in 0..copies {
+                let command = expand(command, &vars, node, slot).map_err(|e| e.at(format!("line {}", line)))?;
+                steps::validate(&command, index).map_err(|e| e.at(format!("line {}", line)))?;
+                size += command.len();
+                if command.len() > 1023 || steps.len() >= 256 || size > 65536 {
+                    return Err("script too large".into());
+                }
+                steps.push(Step { line, node: index, command });
             }
-            steps.push(Step { line, node: index, command });
         }
         if !matched && selector != "peers" {
             return Err(format!("line {}: unknown host {}", line, selector).into());
         }
     }
     if steps.is_empty() {
+        if source.contains("disk ${disk}") { return Err("missing disk ID".into()); }
         return Err("empty script".into());
     }
     Ok(Plan { hosts, steps })
 }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
-struct Guard;
+pub(super) struct Guard;
 impl Drop for Guard {
     fn drop(&mut self) {
         RUNNING.store(false, Ordering::Release);
     }
 }
 
+pub(super) fn guard() -> Outcome<Guard> {
+    if RUNNING.swap(true, Ordering::Acquire) { return Err("another script is running".into()); }
+    Ok(Guard)
+}
+
 impl Runner<'_> {
-    pub(super) fn script(&mut self, kind: &str, args: &str) -> Outcome<String> {
+    pub(super) fn script(&mut self, _kind: &str, args: &str) -> Outcome<String> {
         let (first, rest) = split(args);
         let dry = first == "--dry-run";
         let (file, args) = if dry { split(rest) } else { (first, rest) };
-        let path = match kind {
-            "setup" if matches!(file, "cluster" | "vnet" | "nbs" | "panel" | "disks") => {
-                format!("/etc/setup/{}.nos", file)
-            }
-            "setup" if file.is_empty() => return Ok(format!("{}\n{}\n{}\nInventory: {}\n", SETUP, SCRIPT, SSH, HOSTS)),
-            "setup" => return Err(SETUP.into()),
-            _ if file.starts_with('/') => file.into(),
-            _ => return Err(SCRIPT.into()),
-        };
-        if RUNNING.swap(true, Ordering::Acquire) {
-            return Err("another script is running".into());
+        if !file.starts_with('/') { return Err(SCRIPT.into()); }
+        let _guard = guard()?;
+        let source = read(file)?;
+        if let Some(kind) = source.lines().map(str::trim).find(|s| !s.is_empty() && !s.starts_with('#'))
+            .and_then(|s| s.strip_prefix("config ")).and_then(|s| s.strip_suffix(".toml"))
+        {
+            return self.config_script(kind, file, &source, args, dry);
         }
-        let _guard = Guard;
-        let plan = plan(&read(&path)?, &args.split_whitespace().collect::<Vec<_>>()).map_err(|e| e.at(path.clone()))?;
+        let mut plan = plan(&source, &args.split_whitespace().collect::<Vec<_>>(), &[]).map_err(|e| e.at(file.into()))?;
+        if !dry && !plan.hosts.is_empty() {
+            self.addresses(&mut plan.hosts, false, false)?;
+            // Resolve variables from the checked addresses without re-reading inventory.
+            plan = script::plan(&source, &args.split_whitespace().collect::<Vec<_>>(), &plan.hosts)?;
+        }
+        self.execute_plan(file, plan, dry)
+    }
+
+    pub(super) fn execute_plan(&mut self, path: &str, plan: Plan, dry: bool) -> Outcome<String> {
         let hosts = &plan.hosts;
-        if !dry {
-            // Check every SSH login, host pin and underlay address before
-            // changing anything, even when a later step uses the last host.
-            for (i, n) in hosts.iter().enumerate() {
-                let cmd = format!("check {} {}", n.nic, n.ip);
-                self.step(hosts, i, &cmd)
-                    .and_then(|s| steps::expect(s, "address verified"))
-                    .map_err(|e| e.at(n.name.clone()))?;
-            }
-        }
         for step in plan.steps {
             let label = hosts.get(step.node).map_or("local", |n| n.name.as_str());
             self.write(format!("{}:{} [{}] {}\n", path, step.line, label, step.command).as_bytes());
@@ -179,13 +185,13 @@ impl Runner<'_> {
         Ok(if dry { "preview only\n" } else { "done\n" }.into())
     }
 
-    fn step(&mut self, hosts: &[Node], index: usize, cmd: &str) -> Outcome<String> {
+    pub(super) fn step(&mut self, hosts: &[Node], index: usize, cmd: &str) -> Outcome<String> {
         if index == 0 {
             return steps::local(cmd);
         }
         let n = &hosts[index];
         let (addr, key) = n.target.as_ref().ok_or("not a peer")?;
-        let nic = if *addr.ip() == n.ip { hosts[0].nic.as_str() } else { "eth0" };
+        let nic = n.via.as_deref().unwrap_or(if *addr.ip() == n.ip { hosts[0].nic.as_str() } else { "" });
         if cmd.starts_with("add ") {
             return steps::local(cmd);
         }

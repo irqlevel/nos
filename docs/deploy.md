@@ -1,46 +1,44 @@
 # Deploying from one nos host
 
-The [SSH module](sshd.md) registers `ssh`, `script` and `setup`. The
-installer puts editable recipes under `/etc/setup`. An install or update
-through `nos-install` leaves files already there alone. A kernel-only
-update does not populate this directory. Copy `build/image/setup/*` to it
-if upgrading a machine without the recipes. VM disks carry them too.
-Load `sshd` on a console if it is not in the boot script.
+The [SSH module](sshd.md) registers `ssh`, `script` and `setup`. On the
+first host run `setup` in a terminal to pick an operation, or `setup help`
+for the command list. Only this host needs the deployment files. The
+other hosts need the same version of nos, SSH and the administrator's
+Ed25519 public key in `/etc/ssh/authorized_keys`.
 
 ## Connect
 
-Use the same Ed25519 public key in each node's `/etc/ssh/authorized_keys`.
-Check each server's host key fingerprint from its console with `sshd`, or
-through a connection whose host key you already verified. On the first
-host only, edit `/etc/setup/hosts` using `hosts.example` as a guide.
+From the administrator's machine run `ssh -A root@192.0.2.11`. Only
+forward to a trusted coordinator, preferably with a dedicated agent
+holding just the login identity. On the coordinator run
 
 ```text
-nos1 eth2 10.77.0.1 local
-nos2 eth2 10.77.0.2 192.0.2.12 SHA256:<verified fingerprint>
+setup init
+setup host add nos1 local
+setup host add nos2 192.0.2.12
+setup hosts
+ssh nos2 net
 ```
 
-The first row names the local host. The next rows give the host name,
-cluster interface, cluster IPv4 address, SSH endpoint (IPv4, optional
-`:port`) and SSH host fingerprint, one field each. A final field may
-give a device ID for NBS. Use unique names, addresses and keys. The
-SSH endpoint can be the public management address on eth0. If it equals
-the cluster address, SSH uses the first row's interface. The server
-must listen on the receiving interface. Configure the private addresses
-in [net.toml](install.md) and check reachability before joining.
+Compare the offered fingerprint with `sshd` on the second host's console
+before accepting it. Noninteractive use requires the verified
+`SHA256:...` after the address. The probe checks the server's signature
+and ends before login. A second connection checks the pinned key and
+tests login before saving the host. `setup hosts` tests all logins.
 
-From the administrator's machine, with the login key in a trusted agent,
-run `ssh -A root@192.0.2.11`. Only forward to a host you trust, preferably
-with a dedicated agent holding just this identity. On that host run
+`/etc/setup/hosts.toml` contains just the management connections. Use
+one `local` entry and a distinct name, endpoint and key for every peer.
+An optional `via = "eth0"` selects an outgoing interface on the first
+host. The default is the interface accepting the administrator's SSH
+session. Update the endpoint if a management DHCP lease changes.
 
-```text
-ssh nos2 version
-setup --dry-run cluster lab
-setup cluster lab
-cluster hosts
-setup vnet lan 10.77.10.0/24
-ssh nos2 vnet list
-setup nbs store
-nbs hosts
+```toml
+[nos1]
+address = "local"
+
+[nos2]
+address = "192.0.2.12"
+fingerprint = "SHA256:REPLACE_WITH_VERIFIED_FINGERPRINT"
 ```
 
 For a single command without an inventory, use
@@ -52,21 +50,148 @@ can sign a second login. The client checks the pinned Ed25519 host key and
 its signature before asking the agent. It never requests forwarding at
 the destination. The agent protocol is internal to the session.
 
-## What changes
+## Management and private addresses
 
-* `cluster` loads ipcnet on each specified interface, initializes the
-  registry and joins peers with their own ipcnet keys. Invitations are
-  passed directly to the joining node. Keep the host names stable.
-* `vnet` creates a [VNet](vnet.md) group and its first network with the
-  same name, encrypted tunnels and MTU 1400. It loads hv on all nodes.
-  For further networks use `vnet create`. The default firewall denies
-  inbound traffic. Grant only the access your VMs need.
-* `nbs` creates [NBS](nbs.md) with its default encryption. No device is
-  added. For storage, check `lsblk` and `nbs devices` on every host and
-  append the stable `part:UUID` or `disk:ID` of a dedicated empty device
-  to each inventory row. Review `setup --dry-run disks confirm`, then use
-  `setup disks confirm` to initialize those devices. The recipe never
-  passes `wipe`. This step writes metadata.
+Each host keeps its own [network configuration](install.md#the-network)
+in `/etc/net.toml`. Choose the management interface at installation.
+For example, the following host uses DHCP for SSH and a static address
+on its private LAN.
+
+```toml
+default = "eth0"
+dhcp_eth0 = true
+ip_eth1 = "10.77.0.1/24"
+```
+
+The second host can independently use a static management address
+and DHCP on the private LAN.
+
+```toml
+default = "eth0"
+ip_eth0 = "192.0.2.12/24"
+gw_eth0 = "192.0.2.1"
+dns = "192.0.2.53"
+dhcp_eth1 = true
+```
+
+You can leave the private interface unconfigured at installation.
+Use `net` on each host to identify the private port. Pick the actual
+10 Gbit/s port on each machine. On the coordinator, save the desired
+private configuration and review it before applying.
+
+```text
+setup ip nos1 10.77.0.1/24 eth1
+setup ip nos2 dhcp eth1
+setup check
+setup plan
+setup apply
+```
+
+These commands work before choosing a cluster name. A static address
+needs a prefix, including `/31` on a point-to-point link. Use RFC 1918
+addresses in a subnet separate from management and VM networks. Keep
+static addresses out of the dynamic pool. Reserve the private DHCP
+addresses by MAC for the lifetime of the cluster. Cluster membership
+records IP addresses. A later `setup apply` checks them against the
+coordinator's active registry and stops if they have changed.
+
+The same choices appear in `/etc/setup/cluster.toml`. Add `name` to
+include cluster creation in `setup apply`.
+
+```toml
+name = "production"
+interface = "eth1"
+mode = "auto"
+
+[nodes]
+nos1 = "10.77.0.1/24"
+nos2 = "dhcp"
+
+# [interfaces]
+# nos2 = "eth2"
+```
+
+* `interface` defaults to `eth1`. `[interfaces]` overrides it by host.
+* `mode` defaults to `"auto"`, which reads an existing private address
+  and fails if the interface is empty. Set `mode = "dhcp"` to request
+  DHCP for every host without a `[nodes]` override.
+* `setup ip` edits the coordinator's file. During application, a
+  missing private address is configured on the host and saved in its
+  `/etc/net.toml`. DHCP needs a lease before saving. Setup refuses the
+  default interface, a conflicting live or saved address or mode, and
+  overlapping connected subnets. It preserves the management gateway
+  and DNS. Only the default interface can supply a DHCP resolver.
+* To inspect a single host use `net private eth1 auto`. To preview
+  a new assignment use `net private eth1 dhcp` or
+  `net private eth1 10.77.0.1/24`. Add `apply` to activate and save.
+
+## Services
+
+Deploy each service independently with these shortcuts. They save the
+settings and apply the named service, including its private network
+prerequisites. The panel runs only on the coordinator.
+
+```text
+setup cluster production --nic eth1
+cluster hosts
+setup vnet internal 10.100.0.0/24
+ssh nos2 vnet list
+setup nbs storage
+nbs hosts
+setup status
+```
+
+Alternatively edit the corresponding files in `/etc/setup`. Omit
+services you do not need. `setup check` verifies configuration, logins,
+private network settings, selected device IDs and required panel files.
+`setup plan` also shows expanded steps. Both are read-only and can
+report a pending DHCP lease. `setup --dry-run apply` expands offline
+without contacting peers. `setup apply` checks every host before
+assigning addresses, resolves leases and then runs the configured
+services in order. Fix an error and repeat to resume. Completed steps
+remain in effect. Removing an entry does not delete a deployed service.
+
+* `cluster.toml` starts ipcnet on each specified interface, initializes
+  the registry and joins peers with their own ipcnet keys. Invitations
+  go directly to the joining node. Keep the host names stable.
+* `vnet.toml` specifies the [VNet](vnet.md) group and VM networks. With
+  no group name, the first network names the group. Encryption defaults
+  to true and MTU to 1400. Each network can override either value.
+  The recipe loads hv on all nodes. The default firewall denies inbound
+  traffic. Grant only the access your VMs need.
+
+```toml
+name = "fabric"
+encryption = true
+mtu = 1400
+
+[networks.internal]
+subnet = "10.100.0.0/24"
+
+[networks.backend]
+subnet = "10.200.0.0/24"
+mtu = 1350
+```
+
+* `nbs.toml` specifies [NBS](nbs.md) and its dedicated storage. Traffic
+  encryption defaults to true. `setup nbs devices` shows `lsblk` across
+  the hosts. `setup nbs add nos1 md1` saves the stable device ID on the
+  coordinator. You can select multiple devices on a host.
+
+```toml
+name = "storage"
+encryption = true
+
+[devices]
+# nos1 = ["disk:md-...", "part:..."]
+```
+
+**Device initialization is separate.** `setup apply` leaves selected
+disks alone. Verify that each device is dedicated and empty, inspect
+`setup --dry-run disks confirm`, then run `setup disks confirm`.
+This writes NBS metadata and never requests `wipe`.
+
+* `panel.toml` with `enabled = true` includes the panel in `setup apply`.
 * `setup panel` acts locally. It requires virtualization support, a
   release with `/lib/panel/bundle`, and the scrypt hash in
   `/etc/api/panel.pass` as made by [the installer](install.md#the-management-panel).
@@ -116,6 +241,37 @@ Boot continues through failures in `/etc/rc` so later services can still start.
 
 ## Writing a script
 
+The installer and VM disks put readable recipes and examples in
+`/lib/setup`. `setup` uses the matching copies built into the running
+SSH module, including after a `bootctl` update. `setup init` creates
+missing examples and recipes without overwriting existing files.
+The previous `/etc/setup/hosts` remains readable until `hosts.toml`
+exists. Move each field to the corresponding file before using
+`setup host add` or `setup ip` on such a host.
+
+To customize a recipe, save a copy elsewhere and run it using
+`script /path/to/recipe.nos`. A `config` header loads the corresponding
+settings and handles private addressing like `setup`. Use
+`script --dry-run /path/to/recipe.nos` to inspect it. For example,
+after creating the cluster, check each private IP and VM network.
+
+```text
+config vnet.toml
+require cluster
+on all
+    expect ${ip} | net
+end
+for net in networks
+    expect ${net.name} | vnet list
+end
+```
+
+Configuration scripts support one block at a time. `on all` and
+`on peers` select hosts. `for net in networks` expands each step with
+`${net.name}`, `${net.subnet}`, `${net.mtu}` and `${net.encryption}`.
+`${name}` names the group and `${encryption}` selects NBS encryption.
+
+Ordinary scripts can instead take arguments and read the inventory.
 Save this as `/check.nos` and run `script /check.nos lan` on the first
 host. Use `script --dry-run /check.nos lan` to inspect the expansion.
 

@@ -183,7 +183,7 @@ impl fmt::Display for Settings {
         }
         if self.dns != 0 {
             write!(f, ", resolver {}", Ip(self.dns))
-        } else if self.lease_dns && self.dhcp != Dhcp::Off {
+        } else if self.lease_dns && self.default == 0 && self.address.is_none() && self.dhcp != Dhcp::Off {
             f.write_str(", the lease's resolver")
         } else {
             Ok(())
@@ -575,14 +575,17 @@ enum Found {
 }
 
 fn read(vfs: &Vfs) -> Found {
-    let Some(stat) = vfs.stat(PATH.as_bytes()) else { return Found::Absent };
+    // Provisioning writes through replace_file. If power failed after the
+    // old file was removed, the synced .new still holds management settings.
+    let Some(path) = fs::files::locate(PATH) else { return Found::Absent };
+    let Some(stat) = vfs.stat(path.as_bytes()) else { return Found::Unreadable("could not stat net.toml".into()) };
     if stat.kind != Kind::File {
         return Found::Unreadable(String::from("is not a file"));
     }
     if stat.size > MAX_BYTES {
         return Found::Unreadable(alloc::format!("is {} bytes, past the {} it may be", stat.size, MAX_BYTES));
     }
-    let Some(file) = Open::new(vfs, PATH.as_bytes(), OPEN_READ) else {
+    let Some(file) = Open::new(vfs, path.as_bytes(), OPEN_READ) else {
         return Found::Unreadable(String::from("could not be opened"));
     };
 
@@ -611,6 +614,134 @@ fn read(vfs: &Vfs) -> Found {
     }
 }
 
+/// Serialize provisioning and the shell's DHCP start. Boot DHCP is
+/// excluded separately by the boot settings, before its client exists.
+pub(crate) static CONFIGURE: kcore::sync::TryLock<()> = kcore::sync::TryLock::new(());
+
+/// Validate an offer before publishing the lease. A secondary DHCP
+/// interface must not capture traffic for another connected subnet.
+pub(crate) fn check_link(dev: &crate::device::Device, ip: u32, mask: u32, private: bool) -> Result<(), &'static str> {
+    use crate::device::DEVICES;
+    use core::net::Ipv4Addr;
+    let bits = mask.count_ones();
+    if bits == 0 || mask != u32::MAX << (32 - bits) || !own_address(ip, mask) {
+        return Err("invalid IPv4 subnet or host address");
+    }
+    if private && (bits == 32 || !Ipv4Addr::from(ip & mask).is_private() || !Ipv4Addr::from(ip | !mask).is_private()) {
+        return Err("expected a private IPv4 subnet with room for peers");
+    }
+    for i in 0..DEVICES.count() {
+        let Some(other) = DEVICES.at(i) else { continue };
+        if !core::ptr::eq(other, dev) && other.ip() != 0 && other.mask() != 0 {
+            let common = other.mask() & mask;
+            if other.ip() & common == ip & common {
+                return Err("subnet overlaps a live interface");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn private_cidr(dev: &crate::device::Device, ip: u32, mask: u32) -> Result<String, String> {
+    check_link(dev, ip, mask, true)?;
+    Ok(alloc::format!("{}/{}", Ip(ip), mask.count_ones()))
+}
+
+static EXTRA_NIC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Plan or provision a secondary interface. The management address, DNS
+/// and default route always come from the operator's existing file.
+pub(crate) fn private(name: &str, mode: Option<&str>, apply: bool) -> Result<String, String> {
+    use crate::{abi, device::DEVICES};
+    use alloc::format;
+    let _guard = CONFIGURE.try_lock().ok_or("network configuration busy")?;
+    let dev = DEVICES.find(name.as_bytes()).ok_or("unknown network interface")?;
+    let index = dev.eth_index().filter(|n| *n < MAX_INTERFACES).ok_or("expected ethN")?;
+    if name != format!("eth{}", index) || index == default_index() {
+        return Err(format!("{} is not a dedicated private interface", name));
+    }
+    let live = (dev.ip(), dev.mask());
+    let Some(mode) = mode.filter(|m| *m != "auto") else {
+        if live.0 == 0 { return Err(format!("{} has no address, choose dhcp or IP/prefix", name)); }
+        return Ok(format!("{} ready\n", private_cidr(dev, live.0, live.1)?));
+    };
+    let static_ip = if mode == "dhcp" { None } else {
+        let (ip, mask) = address(mode).map_err(|why| format!("{} {}", mode, why))?;
+        private_cidr(dev, ip, mask)?;
+        Some((ip, mask))
+    };
+    let vfs = fs::vfs_instance().ok_or("no root filesystem")?;
+    let text = match read(vfs) {
+        Found::Text(s) => s,
+        Found::Unreadable(e) => return Err(e),
+        Found::Absent => return Err("configure the management interface in /etc/net.toml first".into()),
+    };
+    let file = from_file(&text)?;
+    let saved = file.interface(index);
+    let dhcp = abi::dhcp_if_made(dev);
+    if file.default == index || (static_ip.is_some() && (saved.dhcp == Dhcp::Boot ||
+        current().interface(index).dhcp == Dhcp::Boot || dhcp.is_some_and(|d| d.running())))
+        || saved.address.is_some_and(|a| Some((a.ip, a.mask)) != static_ip)
+        || (live.0 != 0 && Some(live) != static_ip && !(static_ip.is_none() && dhcp.is_some_and(|d| d.is_ready())))
+    {
+        return Err(format!("{} has a different address or mode, check {}", name, PATH));
+    }
+    let pending = saved.address.is_none() && saved.dhcp != Dhcp::Boot;
+    let candidate = if pending {
+        let key = format!("dhcp_{}", name);
+        let line = match static_ip {
+            Some(_) => format!("ip_{} = \"{}\"\n", name, mode),
+            None => format!("{} = true\n", key),
+        };
+        // An inactive eth0 may be spelled either dhcp_eth0 or dhcp.
+        // Leave the short key alone when it belongs to management.
+        let edits = [
+            conf::Edit { key: &key, line: Some(line) },
+            conf::Edit { key: "dhcp", line: None },
+        ];
+        let count = if index == 0 { 2 } else { 1 };
+        let updated = conf::edit(&text, "net.toml", &mut Reader::new(), &edits[..count])?;
+        if updated.len() > MAX_BYTES { return Err("net.toml would be too large".into()); }
+        from_file(&updated)?;
+        Some(updated)
+    } else { None };
+    let mut desired = match static_ip {
+        Some((ip, mask)) => private_cidr(dev, ip, mask)?,
+        None if live.0 != 0 => private_cidr(dev, live.0, live.1)?,
+        None => String::from("dhcp"),
+    };
+    if !apply {
+        let state = if pending || live.0 == 0 { "pending" } else { "ready" };
+        return Ok(format!("{} {}\n", desired, state));
+    }
+    if static_ip.is_none() && live.0 == 0 {
+        let client = abi::dhcp(dev).ok_or("cannot allocate DHCP client")?;
+        EXTRA_NIC.store(true, core::sync::atomic::Ordering::Release);
+        let started = !client.running();
+        if started && !client.start_private(dev.as_nic()) { return Err("cannot start DHCP".into()); }
+        for _ in 0..100 {
+            if client.is_ready() { break; }
+            kcore::task::sleep_ms(100);
+        }
+        if !client.is_ready() {
+            if started { client.stop(); }
+            return Err(format!("{} DHCP timeout, check the DHCP server", name));
+        }
+        desired = private_cidr(dev, dev.ip(), dev.mask())?;
+    }
+    if let Some(updated) = candidate {
+        if !matches!(read(vfs), Found::Text(now) if now == text) || !fs::files::replace_file(PATH, updated.as_bytes()) {
+            return Err("net.toml changed or could not be saved".into());
+        }
+    }
+    if let Some((ip, mask)) = static_ip {
+        EXTRA_NIC.store(true, core::sync::atomic::Ordering::Release);
+        dev.set_mask(mask);
+        dev.set_ip(ip);
+    }
+    Ok(format!("{} ready\n", desired))
+}
+
 /* ---- what the boot decides ---- */
 
 /// What the boot decided, once: `rust_net_settings_from_root`.
@@ -633,7 +764,7 @@ pub fn default_index() -> usize {
 }
 
 pub fn is_multi() -> bool {
-    DECIDED.get().is_some_and(|s| s.is_multi())
+    EXTRA_NIC.load(core::sync::atomic::Ordering::Acquire) || DECIDED.get().is_some_and(|s| s.is_multi())
 }
 
 /// The most specific additional route to `dst`.

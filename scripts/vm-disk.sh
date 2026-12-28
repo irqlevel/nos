@@ -35,8 +35,11 @@ EOF
         ;;
     *) echo "expected x86_64 or aarch64" >&2; exit 2 ;;
 esac
-mkdir -p "$tree/etc/setup"
-cp -n build/image/setup/* "$tree/etc/setup/"
+mkdir -p "$tree/etc/setup" "$tree/lib/setup"
+cp build/image/setup/* "$tree/lib/setup/"
+if [ ! -e "$tree/etc/net.toml" ]; then
+    printf 'dhcp_eth0 = true\n' > "$tree/etc/net.toml"
+fi
 cp -n out/"$arch"/modules/*.ko "$tree/lib/modules/"
 cp src/crates/base/crypto/cryptogams/LICENSE "$tree/lib/licenses/CRYPTOGAMS"
 for nic in mlx4 mlx5; do
