@@ -643,7 +643,7 @@ an agent-forwarded session.
 `insmod deploy` adds `inventory`, `recipes` and the shortcut `setup`
 for the [installed menu script](deploy.md). The menu and individual
 service recipes live in `/lib/setup`. The two modules share the
-`noscript` library for compilation, command status and rollback.
+`noscript` library for compilation and command status checks.
 The deployment module snapshots all selected recipes and checks them
 before applying any network changes.
 

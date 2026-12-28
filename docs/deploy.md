@@ -168,7 +168,7 @@ private network settings, selected device IDs and required panel files.
 report a pending DHCP lease. `setup --dry-run apply` expands offline
 without contacting peers. `setup apply` checks every host before
 assigning addresses, resolves leases and then runs the configured
-services in order. Each recipe has its own [rollback](#rollback) scope.
+services in order. Each recipe specifies its own [error handling](#explicit-cleanup).
 Fix an error and repeat to resume. Removing an entry does not delete
 a deployed service.
 
@@ -244,8 +244,8 @@ quorum. Use three voters to tolerate losing one.
 ## Exit codes
 
 Every command waits for its task locally or over SSH. A nonzero
-status stops normal execution unless the command is the test of
-an [if statement](#conditions-and-exit). The diagnostic on
+status stops execution by default. A command in an [if statement](#conditions-and-exit)
+or an explicit [status check](#explicit-cleanup) can handle the failure. The diagnostic on
 stderr includes the original file and line, host, step number in the
 expanded recipe, operation and exit code. A failed `expect` returns 1
 if the command succeeded but the expected text is missing. Otherwise
@@ -270,42 +270,44 @@ Handlers can return other codes. Read the previous result with
 `echo $?` in a [terminal](shell-commands.md#exit-status).
 Boot continues through failures in `/etc/rc` so later services can still start.
 
-## Rollback
+## Explicit cleanup
 
-Use `do run <command> undo run <cleanup>` to specify the inverse of an
-operation. For example, create a marker on each host and check the
-cluster. Choose a new path reserved for this deployment.
+Write `if exit_code != 0` immediately after the operation that may
+fail. The check and the cleanup are ordinary steps in the preview.
+For example, reserve a new marker path on a peer and remove it if the
+health check fails.
 
 ```text
-for host in hosts
-    do run ssh ${host} "touch /deploy-${host.name}" undo run ssh ${host} "rm /deploy-${host.name}"
-end
-for peer in peers
-    expect -- node | ssh ${peer} "cluster"
+run ssh nos2 "touch /deploy-check"
+expect -- node | ssh nos2 "cluster"
+if exit_code != 0
+    let original = exit_code
+    run ssh nos2 "rm /deploy-check"
+    if exit_code != 0
+        print Check /deploy-check on nos2
+    end
+    exit ${original}
 end
 ```
 
-The interpreter validates both sides before running any step. A preview
-shows the cleanup commands. Each successful `do` registers the cleanup
-with its own explicit destination. A later error runs the registered commands in reverse
-order. A successful script keeps its changes. A failed forward command
-does not register its own cleanup. Split a multi-part operation into
-separate steps so that each completed part has an inverse.
+The interpreter reports each failing command with its location and
+status. Saving the code before cleanup lets the script return the first
+failure even if cleanup has a different result. Handle a cleanup error
+explicitly too. An unchecked cleanup error ends the script immediately.
 
-The script reports each rollback failure, continues the remaining
-cleanup and exits with the **original** failure code. Inspect any
-`review` lines for operations without automatic cleanup. The list of
-undo actions lives in memory for one recipe. Loss of SSH connectivity,
-a crash or a reboot can leave incomplete work. Check `setup status` and
-the affected hosts before resuming.
+Use `if exit_code == 0`, `if exit_code != 0` or compare with a specific
+unsigned code. The test applies to the immediately preceding `run`,
+`expect`, `let`, `assert` or `call` in the same block. It consumes that
+statement's failure and runs the matching branch. Use `exit exit_code`
+to propagate it immediately. On failure a captured result is unavailable.
+A failed command inside a checked function skips the remainder of the
+call and reaches the caller's check. A closer check inside the function
+takes precedence. A normal return from a function is success. An explicit
+`exit` or `exec` always ends the whole script.
 
-Inside a function, `on_error run <cleanup>` registers cleanup for that
-call. It runs if an error escapes before the function finishes. On a
-normal return, the interpreter discards that handler. A `do ... undo`
-inside a function still applies to the whole script. For example, the
-`join` function in `cluster.nos` arms a revocation while its invitation
-is outstanding. After joining, the function returns and a later error
-cannot revoke a different invitation.
+The interpreter never schedules cleanup on its own. If a node becomes
+unreachable or the coordinator reboots, inspect `setup status` and the
+affected hosts before resuming.
 
 The deployment recipes and setup checks have additional safeguards.
 
@@ -323,8 +325,7 @@ The deployment recipes and setup checks have additional safeguards.
   configuration needs no change.
 * Successful earlier recipes, service configuration, loaded modules,
   cluster membership, new networks, panel jobs and device metadata can
-  remain. Setup never guesses an inverse for an arbitrary shell command,
-  removes members or wipes storage during automatic rollback.
+  remain. The cleanup branches leave membership and storage intact.
 
 ## Writing a script
 
@@ -450,7 +451,7 @@ assert starts report nos
   calls are rejected before execution.
 * `run ssh nos2 "version"` invokes the shell's SSH client. The
   destination must be known during planning. The checked endpoint and
-  fingerprint stay fixed through execution and rollback. A captured
+  fingerprint stay fixed during execution, including cleanup. A captured
   value cannot choose the host or executable.
 * `require file /path` declares a nonempty local file prerequisite.
   Setup checks it before changing the network. A dry run is offline.
@@ -511,24 +512,23 @@ initializes selected devices in a second loop.
 * `if run <command>` tests the command's status. Zero selects the
   first branch. Any other command status selects the optional `else`
   branch. End the conditional with `end`. The test captures its output.
-  SSH connection and authentication failures stop the script.
+  SSH connection and authentication failures bypass this kind of
+  condition. Use an explicit status check after `run ssh` to handle them.
 * `if expect <text> | <command>` also requires a literal substring in
   the output. For example, `if expect -- node | cluster` checks whether
-  the target is a member. Outside a condition, `run` and `expect`
-  stop on their first failure.
+  the target is a member. An unchecked `run` or `expect` stops on failure.
 * `if <word> == <word>` and `if <word> != <word>` compare two single
   words after variable expansion. A match for the requested comparison
   sets the status to 0, otherwise 1. Use `if $? == 127` inside `else`
   to identify a missing command.
 * `exit 0` ends the whole current script successfully, even inside a
-  loop. `exit 1` through `exit 255` fail the script and trigger
-  [rollback](#rollback). `exit` and `exit $?` use the most recent
-  command or test status, initially zero. To preserve a failed test's
-  code, use `exit $?` immediately inside `else`. Another successful
-  command would reset it to zero. Reaching the end means success.
+  loop. `exit 1` through `exit 255` fail the script. `exit`, `exit exit_code`
+  and `exit $?` propagate the current status, initially zero. A new
+  command replaces it. Use [a saved code](#explicit-cleanup) to keep
+  the original status across commands. Reaching the end means success.
 * A failed recipe stops `setup apply`. A successful recipe lets it
   continue with the next configured service. The interpreter checks the
-  syntax of all branches and undo actions before the first command.
+  syntax of all branches before the first command.
 
 ### Arguments and limits
 

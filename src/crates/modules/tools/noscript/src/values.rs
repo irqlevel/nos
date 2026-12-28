@@ -1,6 +1,6 @@
 //! Values captured by a script never become new source lines. A command
-//! argument may use only a single printable word. The plan and diagnostics
-//! keep the original variable names, including on the rollback path.
+//! argument may use only a single printable word. Diagnostics keep the
+//! original variable names.
 use super::*;
 
 pub(super) struct Values {

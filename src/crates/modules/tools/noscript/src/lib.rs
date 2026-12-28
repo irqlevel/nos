@@ -24,8 +24,8 @@ pub struct Failure {
     pub code: u32,
     pub message: String,
     reported: bool,
-    // Only a completed command or expectation can select an else arm.
-    // A lost SSH session is a failure of the script itself.
+    // Only a completed command or expectation can select an "if run"
+    // branch. An explicit exit_code check can also handle transport errors.
     test_result: bool,
 }
 

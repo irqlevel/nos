@@ -282,8 +282,9 @@ reply buffer to the parent. The ABI carries byte slices, an exit status
 and the number of bytes written. `Io::request` defaults to no service.
 A script explicitly relays the request to its own parent. Only the
 originating SSH session has the connection and agent. It accepts a
-pinned command or a host-key probe. A service failure stops the script
-even inside an `if`. An ordinary remote exit code can select a branch.
+pinned command or a host-key probe. A service failure bypasses an
+`if run` condition. An explicit [status check](deploy.md#explicit-cleanup)
+after the command can handle either a service error or a remote status.
 
 The C++ entry point is `Task::run_stdio` in `kernel/task_stdio.cpp`.
 It installs an optional `TaskStdio` before the scheduler sees the task.

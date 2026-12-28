@@ -81,37 +81,124 @@ def main(tmp):
     (first / "custom.nos").write_text(
         "args item:name\nexpect ${item} | version\nexpect missing | version\nrun net\n")
     (first / "lease.nos").write_text("config cluster.toml\nfor host in hosts\n    expect ${host.ip} | ssh ${host} \"net\"\nend\n")
-    (first / "undo.nos").write_text(
-        "for host in hosts\n    do run ssh ${host} \"touch /scratch-${host.name}\" undo run ssh ${host} \"rm /scratch-${host.name}\"\nend\n"
-        "for peer in peers\n    do run ssh ${peer} \"version\" undo run ssh ${peer} \"missingcleanup\"\n"
-        "    do run ssh ${peer} \"cat\" undo run ssh ${peer} \"touch /failed-undo\"\nend\n"
-        "for node in hosts\n    run touch /should-not-exist\nend\n")
-    (first / "bad-undo.nos").write_text(
-        "run touch /should-not-exist\ndo run version undo run reboot\n")
+    (first / "cleanup.nos").write_text("""for host in hosts
+    run ssh ${host} "touch /scratch-${host.name}"
+end
+run ssh b "cat"
+if exit_code != 0
+    let original = exit_code
+    run ssh b "missingcleanup"
+    if exit_code != 0
+        print secondary failure
+    end
+    run ssh b "rm /scratch-b"
+    run rm /scratch-a
+    exit ${original}
+end
+run touch /should-not-exist
+""")
+    (first / "checked.nos").write_text("""fn recover
+    run missingcommand
+    if exit_code == 127
+        print handled
+    else
+        exit 80
+    end
+    if run stat /absent
+        exit 81
+    end
+end
+call recover
+if exit_code != 0
+    exit 82
+end
+let result = run version
+if exit_code == 0
+    assert starts result nos
+else
+    exit 83
+end
+run version
+if exit_code != 0
+    run touch /should-not-exist
+end
+""")
+    (first / "nested.nos").write_text("""fn inner
+    run missingcommand
+    run touch /should-not-exist
+end
+fn outer
+    call inner
+    run touch /should-not-exist
+end
+call outer
+if exit_code != 0
+    print failed
+    exit exit_code
+end
+exit 99
+""")
+    (first / "unhandled.nos").write_text("""fn broken
+    run missingcommand
+end
+call broken
+run touch /should-not-exist
+if exit_code != 0
+    exit 0
+end
+""")
+    (first / "terminate.nos").write_text("""fn stop
+    exit 41
+end
+call stop
+if exit_code != 0
+    run touch /should-not-exist
+end
+""")
+    (first / "capture.nos").write_text("""let result = run cat /missing
+if exit_code != 0
+    let rc = exit_code
+    run touch /handled-capture
+    exit ${rc}
+end
+exit 99
+""")
+    (first / "check-transport.nos").write_text("""run ssh b "version"
+if exit_code != 0
+    let rc = exit_code
+    run touch /handled-transport
+    exit ${rc}
+end
+exit 99
+""")
     (first / "block.nos").write_text(
         "config vnet.toml\n# Original line numbers must survive expansion.\n"
         "for net in networks\n    expect ${net.name} | vnet list\nend\n\n"
-        "for peer in peers\n    do run ssh ${peer} \"touch /temporary\" undo run ssh ${peer} \"rm /temporary\"\n"
-        "    run ssh ${peer} \"missingcommand\"\nend\nrun touch /should-not-exist\n")
-    (first / "ok.nos").write_text("do run touch /committed undo run rm /committed\nexit 0\nrun missingcommand\n")
+        "for peer in peers\n    run ssh ${peer} \"touch /temporary\"\n"
+        "    run ssh ${peer} \"missingcommand\"\n    if exit_code != 0\n"
+        "        let rc = exit_code\n        run ssh ${peer} \"rm /temporary\"\n"
+        "        exit ${rc}\n    end\nend\nrun touch /should-not-exist\n")
+    (first / "ok.nos").write_text("run touch /committed\nexit 0\nrun missingcommand\n")
     # Deliberately omit the peer's cluster module. The remote join must
     # preserve 127 and revoke its exact invitation without logging a token.
     recipes = ROOT / "build/image/setup"
     join = (recipes / "cluster.nos").read_text().replace("include common.nos", "include /lib/setup/common.nos")
     join = join.replace("    call module ${host.name} cluster\nend", "end\ncall module local cluster")
     (first / "join-fail.nos").write_text(join)
-    # Exercise the actual encryption branches of both recipes, then fail.
-    vnet = (recipes / "vnet.nos").read_text().split("for host in hosts")[0]
-    vnet = vnet.replace("config vnet.toml", "config nbs.toml").replace("include common.nos", "include /lib/setup/common.nos")
-    nbs = (recipes / "nbs.nos").read_text().split("let state = run nbs")[1].split("for peer in peers")[0]
-    (first / "restore.nos").write_text(
-        vnet + "call network lan 10.77.10.0/24 1400 no\nlet state = run nbs" + nbs + "run missingcommand\n")
+    # Inject a failure into each shipped recipe after the change. The
+    # already plain backend must stay plain, and lan must be sealed again.
+    for service, line in [("vnet", "run vnet list"), ("nbs", "run nbs hosts")]:
+        body = (recipes / (service + ".nos")).read_text().replace("include common.nos", "include /lib/setup/common.nos")
+        body = body.replace("${net.encryption}", "no")
+        assert "    " + line + "\nend" in body
+        body = body.replace("    " + line + "\nend", "    run missingcommand\nend")
+        (first / ("restore-" + service + ".nos")).write_text(body)
     (first / "override.nos").write_text("args action:name\nexit 46\n")
     (first / "exec.nos").write_text("exec missingcommand\nrun touch /should-not-exist\n")
     (first / "words.nos").write_text(
-        'do run ssh b "write /phrase before undo after" undo run ssh b "rm /phrase"\n'
+        'run ssh b "write /phrase before undo after"\n'
         'expect before undo after | ssh b "cat /phrase"\n'
-        'run missingcommand\n')
+        'run ssh b "rm /phrase"\nrun missingcommand\n')
     (first / "transport.nos").write_text(
         'if run ssh b "version"\n    exit 0\nelse\n    exit 43\nend\n')
     (first / "invalid.nos").write_text("run version\ninvalid\n")
@@ -151,13 +238,16 @@ exit 0
 run touch /should-not-exist
 """)
     (first / "return.nos").write_text("""for n in hosts
-    do run ssh ${n} "touch /revert" undo run ssh ${n} "rm /revert"
+    run ssh ${n} "touch /revert"
 end
 for node in peers
     if run ssh ${node} "missingcommand"
         exit 0
     else
-        exit $?
+        let rc = exit_code
+        run ssh ${node} "rm /revert"
+        run rm /revert
+        exit ${rc}
     end
 end
 run touch /should-not-exist
@@ -173,14 +263,13 @@ end
 """)
     (first / "explicit.nos").write_text(
         "args code:word\nif expect missing | version\n    exit 0\nelse\n"
-        "    do run touch /return-code undo run rm /return-code\n    exit ${code}\nend\n")
+        "    run touch /return-code\n    exit ${code}\nend\n")
     (first / "lib/test").mkdir()
     (first / "lib/test/base.nos").write_text("""fn stamp node path text
     run ssh ${node} "write ${path} ${text}"
 end
 fn reserve path
     run touch ${path}
-    on_error run rm ${path}
 end
 """)
     (first / "lib/test/tools.nos").write_text("""include base.nos
@@ -224,7 +313,13 @@ run missingcommand
         "bad-target": ("run ssh missing \"version\"\n", "unknown host"),
         "dynamic-target": ('let x = run version\nrun ssh ${x} "version"\n', "fixed SSH host"),
         "nested-stop": ('if run version\nelse\nrun ssh b "sshd stop extra"\nend\n', "recursive command"),
-        "nested-undo": ('do run version undo run ssh b "rc add reboot"\n', "recursive command"),
+        "old-undo": ("do run version undo run reboot\n", "invalid step 'do'"),
+        "old-handler": ("fn f\non_error run version\nend\ncall f\n", "invalid step 'on_error'"),
+        "orphan": ("if exit_code != 0\nexit 1\nend\n", "immediately follow"),
+        "bad-code": ("run version\nif exit_code != abc\nexit 0\nend\n", "unsigned exit code"),
+        "bad-cleanup": ("run version\nif exit_code != 0\nrun reboot\nend\n", "recursive command"),
+        "not-status": ("let data = run version\nexit ${data}\n", "expected exit"),
+        "after-loop": ("for h in hosts\nrun version\nend\nif exit_code == 0\nexit 0\nend\n", "immediately follow"),
         "nested-client": ('run ssh b "ssh a version"\n', "recursive command"),
         "double-wrap": ("run ssh b \"'reboot'\"\n", "ssh <node>"),
         "bad-quote": ('run ssh b "version" extra\n', "ssh <node>"),
@@ -259,6 +354,8 @@ run missingcommand
         print("$", cmd, "\n", result.stdout[:1500], result.stderr, flush=True)
         diagnostic = status and cmd.split()[0] in ("ssh", "setup", "script")
         assert result.returncode == status, (cmd, result.returncode)
+        if cmd == "script run checked.nos":
+            assert "step failed (exit 127)" in result.stderr and "script: failed" not in result.stderr
         if diagnostic:
             # exec streams the child's stderr before the script reports its location.
             lines = result.stderr.splitlines()
@@ -380,7 +477,7 @@ run missingcommand
             ssh(0, "setup plan", "vnet create backend 10.77.20.0/24 mtu=1350 encrypt=no")
             assert "10.9.0.1" not in ssh(0, "net")
             failed = ssh(0, "script run /join-fail.nos", ("/join-fail.nos:", "[b]", "cluster join ${token}"), 127)
-            assert "rollback /join-fail.nos:" in failed and "[a] run cluster revoke b ${id}: OK" in failed
+            assert "[a] run cluster revoke b ${id}" in failed
             assert "invited" not in ssh(0, "cluster hosts")
             ssh(0, "setup apply", "done")
             for i in range(2):
@@ -438,18 +535,29 @@ run missingcommand
             ssh(1, "stat /phrase", "not found", 1)
             ssh(0, "script run transport.nos", "ssh -A", 1, forward=False)
             ssh(0, "script run /invalid.nos", "line 2", 1)
-            ssh(0, "script run /bad-undo.nos", "line 2: undo", 1)
-            ssh(0, "script check /undo.nos", "undo on failure: run ssh b \"rm /scratch-b\"")
-            out = ssh(0, "script run /undo.nos", ("/undo.nos:6 [b] step 4/6 (run ssh b \"cat\")", "failed (exit 2)",
-                                            "rollback /undo.nos:5 [b] run ssh b \"missingcleanup\": failed (exit 127)"), 2)
-            assert out.index("[b] run ssh b \"rm /scratch-b\": OK") < out.index("[a] run ssh a \"rm /scratch-a\": OK")
-            ssh(0, "script run /block.nos", "/block.nos:9 [b] step 4/5", 127)
+            ssh(0, "script check /cleanup.nos", ("if exit_code != 0", "exit ${original}"))
+            out = ssh(0, "script run /cleanup.nos", ('/cleanup.nos:4 [b]', 'run ssh b "cat"', "failed (exit 2)",
+                      'failed (exit 127)', 'run ssh b "missingcleanup"'), 2)
+            assert out.index("secondary failure") < out.index('run ssh b "rm /scratch-b"') < out.index('run rm /scratch-a')
+            ssh(0, "script run checked.nos", ("handled", "done"))
+            ssh(0, "script run nested.nos", "/nested.nos:2", 127)
+            ssh(0, "script run unhandled.nos", "/unhandled.nos:2", 127)
+            ssh(0, "script run terminate.nos", "exit 41", 41)
+            ssh(0, "script run capture.nos", "captured output hidden", 1)
+            ssh(0, "stat /handled-capture")
+            ssh(0, "script run check-transport.nos", "ssh -A", 1, forward=False)
+            ssh(0, "stat /handled-transport")
+            ssh(0, "script run /block.nos", "/block.nos:9 [b]", 127)
             ssh(0, "nbs encrypt yes", "traffic encryption on")
-            out = ssh(0, "script run /restore.nos", "/restore.nos:", 127)
-            assert out.index("run nbs encrypt yes: OK") < out.index("run vnet encrypt lan yes: OK")
+            out = ssh(0, "script run restore-nbs.nos", "/restore-nbs.nos:", 127)
+            assert out.index("run nbs encrypt no") < out.index("run nbs encrypt yes")
             ssh(0, "nbs", "traffic encryption on")
-            assert any(line.strip().startswith("lan ") and line.endswith("sealed")
-                       for line in ssh(0, "vnet list").splitlines())
+            out = ssh(0, "script run restore-vnet.nos", "/restore-vnet.nos:", 127)
+            assert out.index("run vnet encrypt lan no") < out.index("run vnet encrypt lan yes")
+            assert "run vnet encrypt backend yes" not in out
+            networks = ssh(0, "vnet list").splitlines()
+            assert any(line.strip().startswith("lan ") and line.endswith("sealed") for line in networks)
+            assert any(line.strip().startswith("backend ") and line.endswith("plain") for line in networks)
             ssh(0, "nbs encrypt no", "traffic encryption off")
             for case in invalid:
                 ssh(0, "script run /" + case + ".nos", "line ", 1)
@@ -468,19 +576,18 @@ run missingcommand
             for i, host in enumerate(["a", "b"]):
                 for net in ("lan", "backend"):
                     ssh(i, "stat /net-" + host + "-" + net)
-            out = ssh(0, "script run /return.nos", ("/return.nos:8 [a]", "if run ssh b \"missingcommand\"", "exit 127"), 127)
-            assert out.index("[b] run ssh b \"rm /revert\": OK") < out.index("[a] run ssh a \"rm /revert\": OK")
+            out = ssh(0, "script run /return.nos", ("/return.nos:11 [a]", "exit 127"), 127)
+            assert out.index('run ssh b "rm /revert"') < out.index("run rm /revert")
             for i in range(2):
                 ssh(i, "stat /revert", "not found", 1)
             ssh(0, "script run /status.nos", "exit 37", 37)
             ssh(0, "script run /explicit.nos 42", "exit 42", 42)
-            ssh(0, "stat /return-code", "not found", 1)
+            ssh(0, "stat /return-code")  # no implicit cleanup on explicit exit
             ssh(0, "script run /ok.nos", "done")
             ssh(0, "stat /committed")
             for i, host in enumerate(["a", "b"]):
                 ssh(i, "stat /scratch-" + host, "not found", 1)
                 ssh(i, "stat /should-not-exist", "not found", 1)
-            ssh(1, "stat /failed-undo", "not found", 1)
             ssh(1, "stat /temporary", "not found", 1)
             assert "eth0" not in ssh(0, "script run /custom.nos nos", "/custom.nos:3", 1)
             ssh(0, "setup --dry-run cluster lab", "preview only", forward=False)

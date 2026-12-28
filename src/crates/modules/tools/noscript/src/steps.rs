@@ -2,20 +2,6 @@
 use super::*;
 use inventory::policy::Command;
 
-pub fn split_undo(rest: &str) -> Option<(&str, &str)> {
-    let mut quote = None;
-    for (i, c) in rest.char_indices() {
-        if let Some(q) = quote {
-            if q == c { quote = None; }
-        } else if matches!(c, '"' | '\'') && (i == 0 || rest.as_bytes()[i - 1].is_ascii_whitespace()) {
-            quote = Some(c);
-        } else if let Some(undo) = rest[i..].strip_prefix(" undo ") {
-            return Some((&rest[..i], undo));
-        }
-    }
-    None
-}
-
 fn parse(cmd: &str) -> Outcome<(&str, Option<&str>)> {
     match split(cmd) {
         ("exec" | "run", rest) => Ok((rest, None)),

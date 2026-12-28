@@ -31,15 +31,17 @@ pub enum Op {
     Else { end: usize },
     End,
     Exit(Option<u8>),
-    OnError(usize),
-    Leave(usize),
+    IfCode { otherwise: usize, equal: bool, code: u32 },
+    SaveCode(usize),
+    ExitSaved(usize),
 }
 
 pub struct Step {
     pub file: usize,
     pub line: usize,
     pub command: String,
-    pub undo: Option<String>,
+    // A following explicit status test can handle this instruction's failure.
+    pub check: Option<usize>,
     pub input: Option<usize>,
     pub op: Op,
 }
@@ -91,11 +93,10 @@ struct Function<'a> {
 }
 
 struct Call<'a> {
-    id: usize,
+    start: usize,
     function: usize,
     args: Vec<(&'a str, String)>,
     caller: Lines<'a>,
-    cleanup: bool,
 }
 
 enum Block<'a> {
@@ -113,7 +114,10 @@ struct Compiler<'a> {
     blocks: Vec<(usize, Block<'a>)>,
     size: usize,
     functions: Vec<Function<'a>>,
-    calls: usize,
+    // Start of the previous statement in this lexical block. In particular
+    // the end of a loop cannot attach a test to its last iteration.
+    previous: Option<usize>,
+    codes: Vec<usize>,
     locals: Vec<(&'a str, usize, usize)>,
     literals: Vec<Option<String>>,
 }
@@ -309,20 +313,18 @@ impl<'a> Compiler<'a> {
             tail = more;
         }
         if !tail.is_empty() { return Err(format!("too many arguments for {}", key).into()); }
-        self.calls += 1;
         let call = Call {
-            id: self.calls, function: index, args: actual, cleanup: false,
+            start: self.plan.steps.len(), function: index, args: actual,
             caller: core::mem::replace(lines, function.body.clone()),
         };
         self.blocks.push((line, Block::Call(call)));
         Ok(())
     }
 
-    fn emit(&mut self, line: usize, op: Op, command: String, undo: Option<String>,
-            input: Option<usize>) -> Outcome<()> {
-        self.size += command.len() + undo.as_ref().map_or(0, String::len);
+    fn emit(&mut self, line: usize, op: Op, command: String, input: Option<usize>) -> Outcome<()> {
+        self.size += command.len();
         if self.size > MAX_TEXT || self.plan.steps.len() >= MAX_STEPS { return Err("script too large".into()); }
-        self.plan.steps.push(Step { file: self.file(), line, command, undo, input, op });
+        self.plan.steps.push(Step { file: self.file(), line, command, check: None, input, op });
         Ok(())
     }
 
@@ -353,7 +355,7 @@ impl<'a> Compiler<'a> {
         };
         let mode = Test { negative, shell: matches!(split(expr).0, "run" | "expect") };
         let op = if prefix == "if" { Op::If { otherwise: 0, test: mode } } else { Op::Assert(mode) };
-        self.emit(line, op, format!("{} {}{}", prefix, if negative { "not " } else { "" }, test), None, input)
+        self.emit(line, op, format!("{} {}{}", prefix, if negative { "not " } else { "" }, test), input)
     }
 
     fn assign(&mut self, line: usize, rest: &'a str) -> Outcome<()> {
@@ -378,11 +380,17 @@ impl<'a> Compiler<'a> {
         };
         let slot = self.plan.slots.len();
         if slot >= MAX_STEPS { return Err("too many variables".into()); }
-        let literal = input.is_none() && !matches!(split(&value).0, "run" | "ask");
+        let save = expr == "exit_code";
+        let literal = !save && input.is_none() && !matches!(split(&value).0, "run" | "ask");
         self.literals.push(literal.then(|| value.clone()));
         self.plan.slots.push(var.into());
         self.locals.push((var, slot, self.blocks.len()));
-        self.emit(line, Op::Let(slot), value, None, input)
+        if save {
+            self.codes.push(slot);
+            self.emit(line, Op::SaveCode(slot), value, None)
+        } else {
+            self.emit(line, Op::Let(slot), value, input)
+        }
     }
 
     fn instruction(&mut self, line: usize, text: &'a str, lines: &mut Lines<'a>) -> Outcome<()> {
@@ -391,59 +399,71 @@ impl<'a> Compiler<'a> {
             return Err("script nesting too deep".into());
         }
         let here = self.plan.steps.len();
+        let previous = self.previous.take();
         match op {
             "print" => {
                 let msg = self.expand(rest)?;
-                self.emit(line, Op::Print, msg, None, None)?;
+                self.emit(line, Op::Print, msg, None)?;
             }
             "exec" => {
                 let cmd = self.expand(rest)?;
                 self.check(&format!("exec {}", cmd))?;
-                self.emit(line, Op::Exec, cmd, None, None)?;
+                self.emit(line, Op::Exec, cmd, None)?;
             }
             "call" => self.call(line, rest, lines)?,
             "let" => self.assign(line, rest)?,
             "assert" => self.test(line, op, rest)?,
-            "on_error" => {
-                let cmd = self.expand(rest)?;
-                self.check(&cmd)?;
-                let call = self.blocks.iter_mut().rev().find_map(|(_, block)| match block {
-                    Block::Call(c) => Some(c), _ => None,
-                }).ok_or("on_error must be in a function")?;
-                call.cleanup = true;
-                let id = call.id;
-                self.emit(line, Op::OnError(id), cmd, None, None)?;
-            }
             "for" => {
                 let binding = self.binding(rest)?;
                 self.blocks.push((line, Block::For { binding, body: lines.clone(), start: here }));
             }
             "if" => {
-                self.test(line, op, rest)?;
+                if let ("exit_code", comparison) = split(rest) {
+                    let start = previous.ok_or("if exit_code must immediately follow run, expect, let, assert or call")?;
+                    let (operator, number) = split(comparison);
+                    let equal = match operator {
+                        "==" => true,
+                        "!=" => false,
+                        _ => return Err("expected if exit_code ==|!= <number>".into()),
+                    };
+                    let code = number.parse::<u32>().map_err(|_| "expected unsigned exit code")?;
+                    // A call expands inline. Preserve checks in the callee
+                    // and skip the rest of the call on an unhandled failure.
+                    for step in &mut self.plan.steps[start..] {
+                        if !matches!(step.op, Op::Exit(_) | Op::ExitSaved(_) | Op::Exec) {
+                            step.check.get_or_insert(here);
+                        }
+                    }
+                    self.emit(line, Op::IfCode { otherwise: 0, equal, code }, text.into(), None)?;
+                } else {
+                    self.test(line, op, rest)?;
+                }
                 self.blocks.push((line, Block::If { branch: here }));
             }
             "else" if rest.is_empty() => {
                 let Some((_, Block::If { branch })) = self.blocks.last_mut() else { return Err("unexpected else".into()) };
-                let Op::If { otherwise, .. } = &mut self.plan.steps[*branch].op else { return Err("duplicate else".into()) };
-                *otherwise = here + 1;
+                match &mut self.plan.steps[*branch].op {
+                    Op::If { otherwise, .. } | Op::IfCode { otherwise, .. } => *otherwise = here + 1,
+                    _ => return Err("duplicate else".into()),
+                }
                 *branch = here;
                 self.locals.retain(|(_, _, depth)| *depth < self.blocks.len());
-                self.emit(line, Op::Else { end: 0 }, "else".into(), None, None)?;
+                self.emit(line, Op::Else { end: 0 }, "else".into(), None)?;
             }
             "end" if rest.is_empty() => {
                 self.locals.retain(|(_, _, depth)| *depth < self.blocks.len());
                 match self.blocks.pop().ok_or("unexpected end")? {
                     (_, Block::Call(call)) => {
                         *lines = call.caller;
-                        if call.cleanup { self.emit(line, Op::Leave(call.id), String::new(), None, None)?; }
+                        self.previous = Some(call.start);
                     }
                     (_, Block::If { branch }) => {
                         match &mut self.plan.steps[branch].op {
-                            Op::If { otherwise, .. } => *otherwise = here + 1,
+                            Op::If { otherwise, .. } | Op::IfCode { otherwise, .. } => *otherwise = here + 1,
                             Op::Else { end } => *end = here + 1,
                             _ => return Err("invalid if block".into()),
                         }
-                        self.emit(line, Op::End, "end".into(), None, None)?;
+                        self.emit(line, Op::End, "end".into(), None)?;
                     }
                     (start_line, Block::For { mut binding, body, start }) => {
                         if binding.index >= binding.limit {
@@ -459,30 +479,29 @@ impl<'a> Compiler<'a> {
             "else" | "end" => return Err(format!("{} takes no arguments", op).into()),
             "exit" => {
                 let value = self.expand(rest)?;
-                let code = match value.as_str() {
-                    "" | "$?" => None,
-                    _ if value.bytes().all(|b| b.is_ascii_digit()) => Some(value.parse::<u8>().map_err(|_| "exit code must be 0..255")?),
-                    _ => return Err("expected exit [0..255|$?]".into()),
-                };
-                self.emit(line, Op::Exit(code), format!("exit {}", code.map_or_else(|| "$?".into(), |n| n.to_string())), None, None)?;
-            }
-            _ => {
-                let (action, undo) = if op == "do" {
-                    let (action, undo) = steps::split_undo(rest).ok_or("expected do run ... undo run ...")?;
-                    if !action.starts_with("run ") || !undo.starts_with("run ") {
-                        return Err("expected do run ... undo run ...".into());
+                let action = match value.as_str() {
+                    "" | "$?" | "exit_code" => Op::Exit(None),
+                    s if s.bytes().all(|b| b.is_ascii_digit()) => {
+                        Op::Exit(Some(s.parse::<u8>().map_err(|_| "exit code must be 0..255")?))
                     }
-                    let undo = self.expand(undo)?;
-                    self.check(&undo).map_err(|e| e.at("undo".into()))?;
-                    (action, Some(undo))
-                } else {
-                    (text, None)
+                    s => {
+                        let slot = s.strip_prefix('\x01').and_then(|s| s.strip_suffix('\x02'))
+                            .and_then(|s| s.parse::<usize>().ok()).filter(|n| self.codes.contains(n))
+                            .ok_or("expected exit [0..255|exit_code|$?|saved code]")?;
+                        Op::ExitSaved(slot)
+                    }
                 };
-                if !matches!(split(action).0, "run" | "expect") { return Err(format!("invalid step '{}'", op).into()); }
-                let cmd = self.expand(action)?;
-                self.check(&cmd)?;
-                self.emit(line, Op::Run, cmd, undo, None)?;
+                self.emit(line, action, format!("exit {}", if value.is_empty() { "$?" } else { &value }), None)?;
             }
+            "run" | "expect" => {
+                let cmd = self.expand(text)?;
+                self.check(&cmd)?;
+                self.emit(line, Op::Run, cmd, None)?;
+            }
+            _ => return Err(format!("invalid step '{}'", op).into()),
+        }
+        if matches!(op, "run" | "expect" | "let" | "assert") {
+            self.previous = Some(here);
         }
         Ok(())
     }
@@ -520,7 +539,7 @@ pub fn compile(files: &[source::File], args: &[&str], supplied: &[Node], recipe:
     let mut compiler = Compiler {
         files,
         plan: Plan { hosts: supplied.to_vec(), ..Plan::default() }, vars: Vec::new(), rest: None, recipe,
-        blocks: Vec::new(), size: 0, functions: Vec::new(), calls: 0, locals: Vec::new(), literals: Vec::new(),
+        blocks: Vec::new(), size: 0, functions: Vec::new(), previous: None, codes: Vec::new(), locals: Vec::new(), literals: Vec::new(),
     };
     let mut header = true;
     let mut body = false;

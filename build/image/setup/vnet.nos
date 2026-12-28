@@ -16,12 +16,22 @@ fn network label subnet mtu encrypt
             end
         else
             if ${mode} != plain
-                do run vnet encrypt ${label} no undo run vnet encrypt ${label} yes
+                run vnet encrypt ${label} no
             end
         end
     else
         expect network ${label} ( | vnet create ${label} ${subnet} mtu=${mtu} encrypt=${encrypt}
     end
+end
+
+fn configure
+    for net in networks
+        call network ${net.name} ${net.subnet} ${net.mtu} ${net.encryption}
+    end
+    for host in hosts
+        call module ${host.name} hv
+    end
+    run vnet list
 end
 
 for host in hosts
@@ -41,10 +51,25 @@ end
 for peer in peers
     call add vnet ${peer.name}
 end
-for net in networks
-    call network ${net.name} ${net.subnet} ${net.mtu} ${net.encryption}
+
+let before = run vnet list
+call configure
+if exit_code != 0
+    let reason = exit_code
+    # Protect existing networks that were sealed before this run.
+    for net in networks
+        if ${net.encryption} == no
+            if row before ${net.name}
+                let entry = row before ${net.name}
+                let mode = word entry last
+                if ${mode} == sealed
+                    run vnet encrypt ${net.name} yes
+                    if exit_code != 0
+                        print Check encryption on ${net.name} with vnet list
+                    end
+                end
+            end
+        end
+    end
+    exit ${reason}
 end
-for host in hosts
-    call module ${host.name} hv
-end
-run vnet list

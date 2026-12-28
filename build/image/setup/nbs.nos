@@ -1,6 +1,13 @@
 config nbs.toml
 include common.nos
 
+fn members
+    for peer in peers
+        call add nbs ${peer.name}
+    end
+    run nbs hosts
+end
+
 for host in hosts
     expect -- node | ssh ${host.name} "cluster"
 end
@@ -19,14 +26,23 @@ if contains state -- member
         end
     else
         if not contains state traffic encryption off
-            do run nbs encrypt no undo run nbs encrypt yes
+            run nbs encrypt no
         end
     end
 else
     expect NBS cluster ${name} made | nbs init ${name} encrypt=${encryption}
 end
 
-for peer in peers
-    call add nbs ${peer.name}
+call members
+if exit_code != 0
+    let reason = exit_code
+    if ${encryption} == no
+        if contains state traffic encryption on
+            run nbs encrypt yes
+            if exit_code != 0
+                print Check traffic encryption with nbs
+            end
+        end
+    end
+    exit ${reason}
 end
-run nbs hosts

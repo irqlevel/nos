@@ -15,6 +15,15 @@ fn ipc node nic
     call persist ${node} ipcnet start
 end
 
+fn abort-join node id
+    let reason = exit_code
+    run cluster revoke ${node} ${id}
+    if exit_code != 0
+        print Check the outstanding invitation for ${node} with cluster hosts
+    end
+    exit ${reason}
+end
+
 fn join node ip
     let members = run cluster hosts
     if row members ${node} node
@@ -24,9 +33,14 @@ fn join node ip
         let key = hex identity 64
         let invite = run cluster invite ${node} ${ip} ${key}
         let id = after invite , invitation
-        on_error run cluster revoke ${node} ${id}
         let token = after invite cluster join
+        if exit_code != 0
+            call abort-join ${node} ${id}
+        end
         expect ${node} joined as node | ssh ${node} "cluster join ${token}"
+        if exit_code != 0
+            call abort-join ${node} ${id}
+        end
     end
 end
 
