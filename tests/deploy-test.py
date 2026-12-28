@@ -81,6 +81,18 @@ def main(tmp):
     (first / "custom.nosh").write_text(
         "args item:name\nexpect ${item} | version\nexpect missing | version\nrun net\n")
     (first / "lease.nosh").write_text("config cluster.toml\nfor host in hosts\n    expect ${host.ip} | ssh ${host} \"net\"\nend\n")
+    (first / "snapshot.nosh").write_text("""run rm /etc/setup/hosts.toml
+run ssh b "version"
+exec ssh b "version"
+""")
+    (first / "plain.nosh").write_text("""for peer in peers
+    print ${peer.name} literal.ip} ignored.disks
+end
+""")
+    (first / "plain-ip.nosh").write_text("""for node in hosts
+    expect ${node.ip} | ssh ${node} "net"
+end
+""")
     (first / "cleanup.nosh").write_text("""for host in hosts
     run ssh ${host} "touch /scratch-${host.name}"
 end
@@ -449,10 +461,21 @@ run missingcommand
             # A general SSH script works before the private NIC has an address.
             ssh(0, "nosh run /remote.nosh", "nos ")
             ssh(0, "nosh run /remote.nosh", "ssh -A", 1, forward=False)
+            # No private interface yet. Literal text must never request live data.
+            ssh(0, "nosh run plain.nosh", "b literal.ip} ignored.disks", forward=False)
+            ssh(0, "nosh check plain-ip.nosh", "preview only", forward=False)
+            ssh(0, "cp /etc/setup/hosts.toml /snapshot.toml")
+            try:
+                # The compiled plan must bind both run and exec to the same peer.
+                snapshot = ssh(0, "nosh run snapshot.nosh", ('[b] run ssh b "version"', '[b] exec ssh b "version"'))
+                assert sum(line.startswith("nos ") for line in snapshot.splitlines()) == 2
+            finally:
+                ssh(0, "cp /snapshot.toml /etc/setup/hosts.toml")
             ssh(0, "setup", "saved", answers="2\ra\rdhcp\reth2\r")
             ssh(0, "setup ip b dhcp eth2", "saved")
             ssh(0, "setup plan", "dhcp pending")
             ssh(0, "nosh run /lease.nosh", "172.26.9.16")
+            ssh(0, "nosh run plain-ip.nosh", "172.26.9.16")
             ssh(0, "setup plan", "172.26.9.")
             for i in range(2):
                 ssh(i, "net private eth2 auto", "172.26.9.")

@@ -3,25 +3,16 @@
 //! both branches are checked even if the first command will exit.
 use super::*;
 
-pub struct Table {
-    pub name: &'static str,
-    pub rows: Vec<Vec<(&'static str, String)>>,
-}
-
-pub struct Recipe<'a> {
-    pub file: &'a str,
-    pub globals: Vec<(&'a str, &'a str)>,
-    pub tables: Vec<Table>,
-}
+use data::Collection;
 
 #[derive(Clone, Copy)]
-pub struct Test {
+pub(crate) struct Test {
     pub negative: bool,
     pub shell: bool,
 }
 
 #[derive(Clone, Copy)]
-pub enum Op {
+pub(crate) enum Op {
     Run,
     Print,
     Exec,
@@ -36,7 +27,7 @@ pub enum Op {
     ExitSaved(usize),
 }
 
-pub struct Step {
+pub(crate) struct Step {
     pub file: usize,
     pub line: usize,
     pub command: String,
@@ -46,19 +37,22 @@ pub struct Step {
     pub op: Op,
 }
 
-#[derive(Default)]
-pub struct Plan {
-    pub quiet: bool,
-    pub hosts: Vec<Node>,
-    pub steps: Vec<Step>,
-    pub slots: Vec<String>,
-    files: Vec<String>,
+pub struct Plan<E> {
+    pub(crate) env: E,
+    pub(crate) quiet: bool,
+    pub(crate) steps: Vec<Step>,
+    pub(crate) slots: Vec<String>,
+    pub(crate) paths: Vec<String>,
+    required: Vec<String>,
 }
 
-impl Plan {
+impl<E: Environment> Plan<E> {
+    pub fn environment(&self) -> &E { &self.env }
+    pub fn into_environment(self) -> E { self.env }
+
     pub fn check_files(&self) -> Outcome<()> {
-        for path in &self.files {
-            if fs::size(path).unwrap_or(0) == 0 { return Err(format!("missing or empty {}", path).into()); }
+        for path in &self.required {
+            self.env.check_file(path)?;
         }
         Ok(())
     }
@@ -70,18 +64,27 @@ const MAX_TEXT: usize = 65536;
 
 type Lines<'a> = core::iter::Enumerate<core::str::Lines<'a>>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Items {
-    Hosts,
-    Table(usize),
-    Disks,
-}
-
+/// Paths contain indices into the environment's ordered snapshot. The
+/// compiler can request another field without retaining a borrow of a row.
 struct Binding<'a> {
     var: &'a str,
-    items: Items,
+    root: &'a str,
+    path: Vec<(usize, &'a str)>,
+    group: Option<String>,
     index: usize,
     limit: usize,
+}
+
+impl Binding<'_> {
+    fn collection<'e>(&self, env: &'e dyn Environment) -> Outcome<&'e Collection> {
+        let mut list = env.variable(self.root).and_then(Value::list)
+            .ok_or_else(|| format!("unknown collection {}", self.root))?;
+        for &(index, field) in &self.path {
+            list = list.row(index)?.field(field).and_then(Value::list)
+                .ok_or_else(|| format!("unknown collection {}", field))?;
+        }
+        Ok(list)
+    }
 }
 
 #[derive(Clone)]
@@ -105,12 +108,10 @@ enum Block<'a> {
     If { branch: usize },
 }
 
-struct Compiler<'a> {
-    files: &'a [source::File],
-    plan: Plan,
+struct Compiler<'a, E> {
+    plan: Plan<E>,
     vars: Vec<(&'a str, &'a str)>,
     rest: Option<(&'a str, &'a [&'a str])>,
-    recipe: Option<Recipe<'a>>,
     blocks: Vec<(usize, Block<'a>)>,
     size: usize,
     functions: Vec<Function<'a>>,
@@ -122,7 +123,7 @@ struct Compiler<'a> {
     literals: Vec<Option<String>>,
 }
 
-impl<'a> Compiler<'a> {
+impl<'a, E: Environment> Compiler<'a, E> {
     fn bindings(&self) -> impl Iterator<Item = &Binding<'a>> {
         self.blocks.iter().filter_map(|(_, block)| match block {
             Block::For { binding, .. } => Some(binding),
@@ -130,14 +131,17 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    fn host(&self) -> Option<&Binding<'a>> {
-        self.bindings().find(|b| b.items == Items::Hosts)
+    fn binding_for(&self, var: &str) -> Option<&Binding<'a>> {
+        self.scope().iter().find_map(|(_, block)| match block {
+            Block::For { binding, .. } if binding.var == var => Some(binding),
+            _ => None,
+        })
     }
 
     fn used(&self, key: &str) -> bool {
         self.vars.iter().any(|(k, _)| *k == key)
             || self.rest.is_some_and(|(k, _)| k == key)
-            || self.recipe.as_ref().is_some_and(|r| r.globals.iter().any(|(k, _)| *k == key))
+            || self.plan.env.variable(key).is_some_and(|v| v.list().is_none())
             || self.scope().iter().any(|(_, block)| matches!(block, Block::For {binding, ..} if binding.var == key))
             || self.parameter(key).is_some() || self.slot(key).is_some()
     }
@@ -159,10 +163,8 @@ impl<'a> Compiler<'a> {
             let &val = args.get(self.vars.len()).ok_or_else(|| format!("expected {}", rest))?;
             let valid = match ty {
                 "name" => name(val),
-                "subnet" => config::valid_subnet(val),
-                "confirm" => val == "confirm",
                 "word" => val.len() <= 255 && val.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-:/".contains(&c)),
-                _ => false,
+                _ => self.plan.env.valid_argument(ty, val),
             };
             if !valid || !name(key) || self.used(key) {
                 return Err(format!("invalid argument {}", field).into());
@@ -176,34 +178,28 @@ impl<'a> Compiler<'a> {
         let (var, clause) = split(rest);
         let ("in", source) = split(clause) else { return Err("expected for <variable> in <collection>".into()) };
         if !name(var) || self.used(var) { return Err(format!("invalid or duplicate variable {}", var).into()); }
-        let (items, index, limit) = match source {
-            "hosts" | "peers" => {
-                if self.plan.hosts.is_empty() {
-                    if self.recipe.is_some() { return Err("no hosts in this recipe".into()); }
-                    self.plan.hosts = inventory(self.files)?;
-                }
-                (Items::Hosts, usize::from(source == "peers"), self.plan.hosts.len())
-            }
-            _ => {
-                if let Some((index, table)) = self.recipe.as_ref().and_then(|r|
-                    r.tables.iter().enumerate().find(|(_, table)| table.name == source))
-                {
-                    if table.rows.is_empty() { return Err(format!("no {} configured", source).into()); }
-                    let items = Items::Table(index);
-                    if self.bindings().any(|b| b.items == items) { return Err("collection already in use".into()); }
-                    return Ok(Binding { var, items, index: 0, limit: table.rows.len() });
-                }
-                let host = self.host().filter(|h| source.strip_suffix(".disks") == Some(h.var))
-                    .ok_or_else(|| format!("unknown collection {}", source))?;
-                let count = self.plan.hosts.get(host.index).map_or(0, |node| node.disks.len());
-                (Items::Disks, 0, count)
-            }
-        };
-        if self.bindings().any(|b| b.items == items) { return Err("collection already in use".into()); }
-        Ok(Binding { var, items, index, limit })
+        let (root, path) = if let Some((parent, field)) = source.split_once('.') {
+            let outer = self.binding_for(parent).ok_or_else(|| format!("unknown collection {}", source))?;
+            let mut path = outer.path.clone();
+            path.push((outer.index, field));
+            (outer.root, path)
+        } else { (source, Vec::new()) };
+        let mut binding = Binding { var, root, path, group: None, index: 0, limit: 0 };
+        let field = binding.path.first().map_or("", |&(_, f)| f);
+        self.plan.env.request(root, field)?;
+        let list = binding.collection(&self.plan.env)?;
+        binding.limit = list.rows.len();
+        binding.group = list.group.clone();
+        if self.bindings().any(|other|
+            (other.root == binding.root && other.path == binding.path)
+            || (binding.group.is_some() && binding.group == other.group))
+        {
+            return Err("collection already in use".into());
+        }
+        Ok(binding)
     }
 
-    fn value(&self, key: &str) -> Outcome<String> {
+    fn value(&mut self, key: &str) -> Outcome<String> {
         if let Some(value) = self.parameter(key) { return Ok(value.into()); }
         if let Some((_, value)) = self.vars.iter().find(|(k, _)| *k == key) { return Ok(String::from(*value)); }
         if let Some((var, args)) = self.rest {
@@ -219,43 +215,21 @@ impl<'a> Compiler<'a> {
         if let Some(slot) = self.slot(key) {
             return Ok(self.literals[slot].clone().unwrap_or_else(|| format!("\x01{}\x02", slot)));
         }
-        if let Some(cfg) = &self.recipe {
-            if let Some((_, value)) = cfg.globals.iter().find(|(k, _)| *k == key) { return Ok((*value).into()); }
-        }
         let (var, field) = key.split_once('.').unwrap_or((key, ""));
         let unknown = || format!("unknown variable {}", key);
-        let b = self.scope().iter().find_map(|(_, block)| match block {
-            Block::For { binding, .. } if binding.var == var => Some(binding),
-            _ => None,
-        }).ok_or_else(unknown)?;
-        match b.items {
-            Items::Hosts => {
-                // An empty peer loop is checked once and its code discarded.
-                let node = self.plan.hosts.get(b.index).or_else(|| self.plan.hosts.first()).ok_or("missing host")?;
-                match field {
-                    "" | "name" => Ok(node.name.clone()),
-                    "nic" => Ok(node.nic.clone()),
-                    "ip" if node.ip.is_unspecified() => Ok("<pending-ip>".into()),
-                    "ip" => Ok(node.ip.to_string()),
-                    _ => Err(unknown().into()),
-                }
+        if let Some(binding) = self.binding_for(var) {
+            if binding.path.is_empty() && !field.is_empty() {
+                let root = binding.root;
+                self.plan.env.request(root, field)?;
             }
-            Items::Table(index) => {
-                let field = if field.is_empty() { "name" } else { field };
-                let row = self.recipe.as_ref().and_then(|r| r.tables.get(index))
-                    .and_then(|table| table.rows.get(b.index)).ok_or_else(unknown)?;
-                row.iter().find(|(k, _)| *k == field).map(|(_, v)| v.clone()).ok_or_else(|| unknown().into())
-            }
-            Items::Disks if field.is_empty() => {
-                if b.limit == 0 { return Ok("disk:pending".into()); }
-                self.host().and_then(|h| self.plan.hosts.get(h.index)).and_then(|n| n.disks.get(b.index))
-                    .cloned().ok_or_else(|| unknown().into())
-            }
-            Items::Disks => Err(unknown().into()),
+            let binding = self.binding_for(var).ok_or_else(unknown)?;
+            let list = binding.collection(&self.plan.env)?;
+            return list.row(binding.index)?.field(field).ok_or_else(unknown)?.word();
         }
+        self.plan.env.variable(var).and_then(|v| v.field(field)).ok_or_else(unknown)?.word()
     }
 
-    fn expand(&self, mut rest: &str) -> Outcome<String> {
+    fn expand(&mut self, mut rest: &str) -> Outcome<String> {
         let mut out = String::new();
         while let Some((before, after)) = rest.split_once("${") {
             out.push_str(before);
@@ -293,7 +267,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn check(&mut self, step: &str) -> Outcome<()> {
-        steps::preflight(step, &mut self.plan.hosts, self.files)
+        self.plan.env.validate(steps::parse(step)?.0)
     }
 
     fn call(&mut self, line: usize, rest: &str, lines: &mut Lines<'a>) -> Outcome<()> {
@@ -303,7 +277,7 @@ impl<'a> Compiler<'a> {
         if self.blocks.iter().any(|(_, b)| matches!(b, Block::Call(c) if c.function == index)) {
             return Err(format!("recursive call to {}", key).into());
         }
-        let function = &self.functions[index];
+        let function = self.functions[index].clone();
         let mut actual = Vec::new();
         let mut tail = args;
         for param in function.params.split_whitespace() {
@@ -315,7 +289,7 @@ impl<'a> Compiler<'a> {
         if !tail.is_empty() { return Err(format!("too many arguments for {}", key).into()); }
         let call = Call {
             start: self.plan.steps.len(), function: index, args: actual,
-            caller: core::mem::replace(lines, function.body.clone()),
+            caller: core::mem::replace(lines, function.body),
         };
         self.blocks.push((line, Block::Call(call)));
         Ok(())
@@ -535,10 +509,13 @@ impl<'a> Compiler<'a> {
     }
 }
 
-pub fn compile(files: &[source::File], args: &[&str], supplied: &[Node], recipe: Option<Recipe<'_>>) -> Outcome<Plan> {
+pub fn compile<E: Environment>(files: &[source::File], args: &[&str], env: E, expected_header: Option<&str>) -> Outcome<Plan<E>> {
     let mut compiler = Compiler {
-        files,
-        plan: Plan { hosts: supplied.to_vec(), ..Plan::default() }, vars: Vec::new(), rest: None, recipe,
+        plan: Plan {
+            env, quiet: false, steps: Vec::new(), slots: Vec::new(),
+            paths: files.iter().map(|f| f.path.clone()).collect(), required: Vec::new(),
+        },
+        vars: Vec::new(), rest: None,
         blocks: Vec::new(), size: 0, functions: Vec::new(), previous: None, codes: Vec::new(), locals: Vec::new(), literals: Vec::new(),
     };
     let mut header = true;
@@ -558,8 +535,8 @@ pub fn compile(files: &[source::File], args: &[&str], supplied: &[Node], recipe:
             }
             if file == 0 && header {
                 header = false;
-                if let Some(cfg) = &compiler.recipe {
-                    if text != format!("config {}.toml", cfg.file) { return Err(format!("expected config {}.toml", cfg.file).into()); }
+                if let Some(expected) = expected_header {
+                    if text != expected { return Err(format!("expected {}", expected).into()); }
                     continue;
                 }
                 if let ("args", rest) = split(text) {
@@ -578,7 +555,7 @@ pub fn compile(files: &[source::File], args: &[&str], supplied: &[Node], recipe:
                     ("require", rest) if file == 0 => {
                         let ("file", path) = split(rest) else { return Err("expected require file /path".into()) };
                         if !path.starts_with('/') || path.contains(char::is_whitespace) { return Err("invalid required file".into()); }
-                        compiler.plan.files.push(path.into());
+                        compiler.plan.required.push(path.into());
                         continue;
                     }
                     _ if file != 0 => return Err(format!("{}:{}: expected include or fn", files[file].path, line).into()),

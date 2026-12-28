@@ -196,28 +196,29 @@ impl Settings {
         Ok(())
     }
 
-    fn compile(&self, kind: &str, source: &[source::File]) -> Outcome<plan::Plan> {
+    fn compile(&self, kind: &str, source: &[source::File]) -> Outcome<plan::Plan<Context>> {
         let group = match kind {
             "cluster" => self.cluster.as_deref(),
             "vnet" => self.vnet.as_deref(),
             "nbs" => self.nbs.as_deref(),
             _ => None,
         };
-        let mut globals = Vec::new();
-        if let Some(value) = group { globals.push(("name", value)); }
-        if kind == "nbs" { globals.push(("encryption", if self.encryption { "yes" } else { "no" })); }
-        let nodes = if kind == "panel" { &[][..] } else { self.nodes.as_slice() };
-        let mut tables = Vec::new();
-        if kind == "vnet" {
-            let rows = self.networks.iter().map(|n| alloc::vec![
-                ("name", n.name.clone()), ("subnet", n.subnet.clone()), ("mtu", n.mtu.to_string()),
-                ("encryption", String::from(if n.encrypted { "yes" } else { "no" })),
-            ]).collect();
-            tables.push(plan::Table { name: "networks", rows });
+        let mut inputs = Object::new();
+        if let Some(value) = group { inputs.insert("name".into(), Input::String(value.into())); }
+        if kind == "nbs" {
+            inputs.insert("encryption".into(), Input::String(if self.encryption { "yes" } else { "no" }.into()));
         }
-        plan::compile(source, &[], nodes, Some(plan::Recipe {
-            file: if kind == "disks" { "nbs" } else { kind }, globals, tables,
-        }))
+        let nodes = if kind == "panel" { &[][..] } else { self.nodes.as_slice() };
+        if kind == "vnet" {
+            let rows = self.networks.iter().map(|n| Input::object([
+                ("", Input::String(n.name.clone())), ("name", Input::String(n.name.clone())),
+                ("subnet", Input::String(n.subnet.clone())), ("mtu", Input::Integer(i64::from(n.mtu))),
+                ("encryption", Input::String(if n.encrypted { "yes" } else { "no" }.into())),
+            ])).collect();
+            inputs.insert("networks".into(), Input::List(Collection::new(rows)));
+        }
+        let file = if kind == "disks" { "nbs" } else { kind };
+        plan::compile(source, &[], Context::recipe(nodes, inputs), Some(&format!("config {}.toml", file)))
     }
 }
 
@@ -262,7 +263,7 @@ impl Admin<'_> {
             });
         let finish = if result.is_ok() { "commit" } else { "undo" };
         let mut failure = result.err().map(|e| e.at("network provisioning".into()));
-        if let Some(error) = &mut failure { error.report(self, "setup"); }
+        if let Some(error) = &mut failure { error.report(&mut self.0, "setup"); }
         for (i, ticket) in changes.into_iter().rev() {
             let n = &settings.nodes[i];
             let line = format!("net private {} {} {}", n.nic, ticket, finish);
@@ -322,14 +323,17 @@ impl Admin<'_> {
             }
         }
         if action == "check" { return Ok("configuration checked\n".into()); }
-        for (path, kind, source, mut plan) in jobs {
-            if !dry && source::uses(&source, ".ip}") {
-                plan = settings.compile(kind, &source).map_err(|e| e.at(path.clone()))?;
-            } else if !plan.hosts.is_empty() {
-                plan.hosts.clone_from(&settings.nodes);
+        if !dry {
+            // Resolve every final plan from the checked settings together,
+            // before running a service. Address changes can affect routing
+            // even for commands which never interpolate an address.
+            for (path, kind, source, plan) in &mut jobs {
+                *plan = settings.compile(kind, source).map_err(|e| e.at(path.clone()))?;
             }
+        }
+        for (_, _, _, plan) in jobs {
             let command = if custom.is_some() { "nosh" } else { "setup" };
-            self.execute_plan(command, &source, plan, preview)?;
+            plan.execute(&mut self.0, command, preview)?;
         }
         if settings.nodes.iter().any(|n| !n.disks.is_empty()) && action != "disks" {
             self.write(b"NBS device initialization is separate: setup disks confirm\n");

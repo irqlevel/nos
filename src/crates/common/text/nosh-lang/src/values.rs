@@ -60,7 +60,7 @@ impl Values {
     }
 
     /// The compiler emits internal slot references with delimiters which
-    /// cannot appear in source, arguments, or inventory fields.
+    /// cannot appear in source, arguments, or input fields.
     pub fn render(&self, mut text: &str, display: Option<&[String]>) -> Outcome<String> {
         let mut result = String::new();
         while let Some((head, rest)) = text.split_once('\x01') {

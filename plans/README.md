@@ -74,7 +74,7 @@ on two such hosts and the next steps for tracing late ACKs.
 [raid1.md](raid1.md) covers local RAID1 and RAID0, installing nos onto
 two disks, booting from either mirror and replacing a failed member.
 
-[nosh.md](nosh.md) proposes separating the scripting language from the
+[nosh.md](nosh.md) describes how the scripting language is separated from the
 deployment inventory, SSH policy and live address checks.
 
 ### Reordering history

@@ -274,6 +274,11 @@ for peer in peers
 end
 ```
 
+These are the collections supplied by nos. An application embedding
+the language can expose other records and nested lists through
+[typed inputs](../src/crates/common/text/nosh-lang/src/data.rs).
+A script can iterate over the data supplied by its environment.
+
 | Collection | Available values |
 |---|---|
 | `hosts` | Coordinator first, then peers. `${host}` and `${host.name}` give the name. `${host.nic}` and `${host.ip}` request private network settings. |
@@ -310,13 +315,13 @@ startup command is checked too.
 
 ## Source map
 
-Four new Rust packages implement the runner and deployment support.
-Two produce loadable modules. The other two are Rust libraries linked
+Five Rust packages implement the runner and deployment support.
+Two produce loadable modules. The other three are Rust libraries linked
 into their consumers. The shell commands run in kernel tasks.
 
 ```
 nosh run /audit.nosh nos
-  nosh.ko -> nosh-lang -> command task -> version
+  nosh.ko -> nosh-lang -> nosh-runtime -> command task -> version
 
 setup plan
   deploy.ko (setup) -> nosh run setup.nosh plan
@@ -329,16 +334,19 @@ run ssh nos2 "version"
 | Package | Source | Role |
 |---|---|---|
 | `mod-nosh` | [tools/nosh](../src/crates/modules/tools/nosh/src/lib.rs) | `nosh.ko` registers `nosh`, resolves paths and delegates a `config` entry to `recipes file`. |
-| `nosh-lang` | [tools/nosh-lang](../src/crates/modules/tools/nosh-lang/src/lib.rs) | Compiler, execution loop and command I/O shared by `mod-nosh` and `mod-deploy`. |
+| `nosh-lang` | [common/text/nosh-lang](../src/crates/common/text/nosh-lang/src/lib.rs) | Kernel-independent compiler, typed inputs, execution loop and status handling. |
+| `nosh-runtime` | [tools/nosh-runtime](../src/crates/modules/tools/nosh-runtime/src/lib.rs) | Binds the language to command tasks, terminal I/O and a [snapshot of the inventory](../src/crates/modules/tools/nosh-runtime/src/context.rs). |
 | `mod-deploy` | [mgmt/deploy](../src/crates/modules/mgmt/deploy/src/lib.rs) and [commands.rs](../src/crates/modules/mgmt/deploy/src/commands.rs) | `deploy.ko` registers `setup`, `inventory` and `recipes`. It supplies settings and checks deployments. |
 | `inventory` | [mgmt/inventory](../src/crates/modules/mgmt/inventory/src/lib.rs) | Host records, [TOML settings](../src/crates/modules/mgmt/inventory/src/config.rs), [SSH destinations](../src/crates/modules/mgmt/inventory/src/client.rs) and [command policy](../src/crates/modules/mgmt/inventory/src/policy.rs). |
 
-The language library loads imports in [source.rs](../src/crates/modules/tools/nosh-lang/src/source.rs),
-expands loops and calls into a plan in [plan.rs](../src/crates/modules/tools/nosh-lang/src/plan.rs),
-and follows its forward jumps in [script.rs](../src/crates/modules/tools/nosh-lang/src/script.rs).
-[values.rs](../src/crates/modules/tools/nosh-lang/src/values.rs) handles
-captures and substitutions. [steps.rs](../src/crates/modules/tools/nosh-lang/src/steps.rs)
-runs commands via the [task I/O interface](rust.md#command-tasks).
+The language library loads imports in [source.rs](../src/crates/common/text/nosh-lang/src/source.rs),
+expands loops and calls into a plan in [plan.rs](../src/crates/common/text/nosh-lang/src/plan.rs),
+and follows its forward jumps in [script.rs](../src/crates/common/text/nosh-lang/src/script.rs).
+[values.rs](../src/crates/common/text/nosh-lang/src/values.rs) handles
+captures and substitutions. [steps.rs](../src/crates/common/text/nosh-lang/src/steps.rs)
+passes commands to the embedding application's `Io` implementation.
+In nos, the [runtime](../src/crates/modules/tools/nosh-runtime/src/steps.rs)
+uses the [task I/O interface](rust.md#command-tasks).
 
 The existing `sshd.ko` supplies the [SSH command](../src/crates/modules/net/sshd/src/client.rs)
 and its [protocol client](../src/crates/common/net/ssh/src/connection/client.rs).
@@ -386,12 +394,17 @@ files and local overrides when upgrading.
 
 ### Dependencies and tests
 
-The current [language manifest](../src/crates/modules/tools/nosh-lang/Cargo.toml)
-depends on `inventory` and `kcore`. Host and disk collections are built
-into the compiler. `networks` already arrives as a table from the
-deployment module. The [proposed separation](../plans/nosh.md) describes
-how to make the language independent of inventory.
+The [language crate](../src/crates/common/text/nosh-lang/Cargo.toml)
+uses only `core` and `alloc`. It defines `Environment` for data, file
+requirements and command policy, and `Io` for execution, prompts,
+output and diagnostics. A plan owns its environment. Both `nosh.ko`
+and `deploy.ko` link `nosh-runtime`, which depends on `inventory` and
+`kcore`. The [design notes](../plans/nosh.md) describe these boundaries.
 
+Run `python3 tests/nosh-test.py` to exercise the language on the host
+without a kernel build. The [tests](../tests/fuzz/nosh/language.rs)
+supply their own data and commands. The collections in the
+[deployment examples](#loops) come from the nos adapter.
 The [SSH test](../tests/sshd-test.py) checks standalone loading,
 the [deployment test](../tests/deploy-test.py) exercises two nodes,
 and the [image test](../tests/image-test.py) checks the installed menu.

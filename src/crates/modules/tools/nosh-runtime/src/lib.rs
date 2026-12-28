@@ -1,65 +1,31 @@
 #![no_std]
-//! Execute local scripts and deployment recipes through the shell.
+//! nos bindings for the language: task I/O, command policy and inventory snapshots.
 
 extern crate alloc;
 
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
+use alloc::{format, string::{String, ToString}, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
-use inventory::{config, legacy, name, split, Node};
-use kcore::cmd::Output;
-use kcore::{fs, task::stdio};
+pub use inventory::split;
+use inventory::Node;
+use kcore::{cmd::Output, task::stdio};
+pub use nosh_lang::{data, plan, source, Failure, Outcome};
+use nosh_lang::{Io, Mode};
 
-pub mod plan;
-mod script;
-pub use script::guard;
-pub mod source;
+mod context;
+pub use context::Context;
 pub mod steps;
-mod values;
 
-pub type Outcome<T> = Result<T, Failure>;
-
-pub struct Failure {
-    pub code: u32,
-    pub message: String,
-    reported: bool,
-    // Only a completed command or expectation can select an "if run"
-    // branch. An explicit exit_code check can also handle transport errors.
-    test_result: bool,
-}
-
-impl From<String> for Failure {
-    fn from(message: String) -> Self {
-        Self::new(1, message)
+static RUNNING: AtomicBool = AtomicBool::new(false);
+pub struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::Release);
     }
 }
 
-impl From<&str> for Failure {
-    fn from(message: &str) -> Self {
-        String::from(message).into()
-    }
-}
-
-impl Failure {
-    pub fn new(code: u32, message: String) -> Self {
-        Self { code, message, reported: false, test_result: false }
-    }
-
-    fn status(code: u32, message: String) -> Self {
-        Self { test_result: true, ..Self::new(code, message) }
-    }
-
-    pub fn at(self, context: String) -> Self {
-        Self { message: format!("{}: {}", context, self.message), ..self }
-    }
-
-    pub fn report(&mut self, runner: &mut Runner<'_>, name: &str) {
-        if !self.reported {
-            runner.write_error(&format!("{}: failed (exit {}): {}\n", name, self.code, self.message));
-            self.reported = true;
-        }
-    }
+pub fn guard() -> Outcome<Guard> {
+    if RUNNING.swap(true, Ordering::Acquire) { return Err("another script is running".into()); }
+    Ok(Guard)
 }
 
 pub struct Runner<'a>(pub &'a mut Output);
@@ -101,18 +67,6 @@ impl kcore::cmd::Session for Runner<'_> {
 
 pub fn read(path: &str) -> Outcome<String> { Ok(inventory::read(path)?) }
 
-fn inventory(files: &[source::File]) -> Outcome<Vec<Node>> {
-    if !config::exists("hosts")? { return Ok(legacy()?); }
-    let mut list = config::hosts()?;
-    if source::uses(files, ".ip}") || source::uses(files, ".nic}") {
-        config::cluster(&mut config::File::load("cluster")?, &mut list)?;
-    }
-    if source::uses(files, ".disks") {
-        config::storage(&mut config::File::load("nbs")?, &mut list)?;
-    }
-    Ok(list)
-}
-
 impl Runner<'_> {
     pub fn ask(&mut self, prompt: &str) -> Outcome<String> {
         use kcore::task::stdio;
@@ -141,5 +95,18 @@ impl Runner<'_> {
             if stdio::disconnected() { return Err("session closed".into()); }
             steps::shell(&node.command(command)).map_err(|e| e.at(format!("[{}] {}", node.name, command)))
         }, |text| self.write(text))
+    }
+}
+
+impl Io for Runner<'_> {
+    fn write(&mut self, bytes: &[u8]) { Runner::write(self, bytes); }
+    fn write_error(&mut self, message: &str) { Runner::write_error(self, message); }
+    fn closed(&self) -> bool { Runner::closed(self) }
+    fn ask(&mut self, prompt: &str) -> Outcome<String> { Runner::ask(self, prompt) }
+    fn execute(&mut self, command: &str, mode: Mode) -> Outcome<String> {
+        match mode {
+            Mode::Capture => steps::shell(command),
+            Mode::Forward => self.forward(command),
+        }
     }
 }

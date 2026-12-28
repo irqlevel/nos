@@ -7,10 +7,6 @@ pub struct File {
     pub text: String,
 }
 
-pub fn uses(files: &[File], field: &str) -> bool {
-    files.iter().any(|file| file.text.lines().any(|line| !line.trim_start().starts_with('#') && line.contains(field)))
-}
-
 struct Pending {
     index: usize,
     imports: alloc::vec::IntoIter<String>,
@@ -33,7 +29,11 @@ fn imports(index: usize, file: &File) -> Outcome<Pending> {
     Ok(Pending { index, imports: list.into_iter() })
 }
 
-pub fn load(path: &str, text: String, resolve: fn(&str) -> Outcome<String>, contents: fn(&str) -> Outcome<String>) -> Outcome<Vec<File>> {
+pub fn load(
+    path: &str, text: String, mut resolve: impl FnMut(&str) -> Outcome<String>,
+    mut contents: impl FnMut(&str) -> Outcome<String>,
+) -> Outcome<Vec<File>> {
+    if text.len() > 32768 { return Err(format!("{} exceeds 32 KiB", path).into()); }
     let mut total = text.len();
     let mut files = alloc::vec![File { path: path.into(), text }];
     let mut stack = alloc::vec![imports(0, &files[0])?];
@@ -48,6 +48,7 @@ pub fn load(path: &str, text: String, resolve: fn(&str) -> Outcome<String>, cont
         }
         if files.len() >= 32 || stack.len() >= 16 { return Err("too many includes".into()); }
         let text = contents(&path)?;
+        if text.len() > 32768 { return Err(format!("{} exceeds 32 KiB", path).into()); }
         total += text.len();
         if total > 131072 { return Err("included scripts exceed 128 KiB".into()); }
         let file = File { path, text };

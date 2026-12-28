@@ -3,9 +3,8 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
-use inventory::{split, Node};
 use kcore::{cmd::Command, error::Error, fs};
-use nosh_lang::{guard, plan, read, source, Failure, Outcome, Runner};
+use nosh_runtime::{guard, plan, read, source, split, Context, Failure, Outcome, Runner};
 
 const HELP: &str = "nosh run|check <file.nosh> [args...]";
 
@@ -60,13 +59,13 @@ fn run(runner: &mut Runner<'_>, args: &str) -> Outcome<String> {
     }
     let params = args.split_whitespace().collect::<Vec<_>>();
     let files = source::load(file, source, |path| Ok(path.into()), read)?;
-    let compile = |hosts: &[Node]| plan::compile(&files, &params, hosts, None).map_err(|e| e.at(file.into()));
-    let mut plan = compile(&[])?;
-    if !dry { plan.check_files()?; }
-    if !dry && !plan.hosts.is_empty() && source::uses(&files, ".ip}") {
-        runner.addresses(&mut plan.hosts, None, false).map_err(|e| e.at(format!("{} preflight", file)))?;
-        // Resolve variables from the checked addresses without re-reading inventory.
-        plan = compile(&plan.hosts)?;
+    let compile = |env| plan::compile(&files, &params, env, None).map_err(|e| e.at(file.into()));
+    let mut plan = compile(Context::plain())?;
+    if !dry && plan.environment().needs_address() {
+        plan.check_files()?;
+        let mut env = plan.into_environment();
+        env.resolve(runner).map_err(|e| e.at(format!("{} preflight", file)))?;
+        plan = compile(env)?;
     }
-    runner.execute_plan("nosh", &files, plan, dry)
+    plan.execute(runner, "nosh", dry)
 }

@@ -8,7 +8,6 @@ name = "mod_nosh"
 crate-type = ["staticlib"]
 
 [dependencies]
-nosh-lang = { path = "../nosh-lang" }
-inventory = { path = "../../mgmt/inventory" }
+nosh-runtime = { path = "../nosh-runtime" }
 kmod = { path = "../../../base/kmod" }
 kcore = { path = "../../../base/kcore" }

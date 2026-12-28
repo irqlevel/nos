@@ -761,7 +761,7 @@ dependencies = [
  "inventory",
  "kcore",
  "kmod",
- "nosh-lang",
+ "nosh-runtime",
 ]
 
 [[package]]
@@ -899,10 +899,9 @@ dependencies = [
 name = "mod-nosh"
 version = "0.1.0"
 dependencies = [
- "inventory",
  "kcore",
  "kmod",
- "nosh-lang",
+ "nosh-runtime",
 ]
 
 [[package]]
@@ -1045,9 +1044,14 @@ version = "0.1.0"
 [[package]]
 name = "nosh-lang"
 version = "0.1.0"
+
+[[package]]
+name = "nosh-runtime"
+version = "0.1.0"
 dependencies = [
  "inventory",
  "kcore",
+ "nosh-lang",
 ]
 
 [[package]]

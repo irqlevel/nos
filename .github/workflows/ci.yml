@@ -142,6 +142,12 @@ jobs:
              python3 tests/hv-passthrough-test.py --bzimage out/hv-guest/bzImage --busybox /bin/busybox \
                --nvmepoke out/hv-guest/nvmepoke'
 
+      - name: nosh language tests (host)
+        if: matrix.arch == 'x86_64'
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          python3 tests/nosh-test.py
+
       # The hypervisor's MMIO decoder turns a guest's bytes into the access
       # it performs for it, and a wrong decode looks like success: checked
       # against the encodings clang gives, on the host.

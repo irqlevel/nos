@@ -1,8 +1,9 @@
 [package]
-name = "nosh-lang"
+name = "nosh-runtime"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+nosh-lang = { path = "../../../common/text/nosh-lang" }
 inventory = { path = "../../mgmt/inventory" }
 kcore = { path = "../../../base/kcore" }
