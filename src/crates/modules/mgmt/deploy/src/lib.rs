@@ -8,7 +8,7 @@ use alloc::{boxed::Box, format, string::{String, ToString}, vec::Vec};
 use core::net::Ipv4Addr;
 use inventory::{config, endpoint, legacy, name, pin, split, Node, HOSTS};
 use kcore::{cmd::Command, error::Error, fs, task::stdio};
-use noscript::{guard, plan, read, source, steps, Failure, Outcome, Runner};
+use nosh_lang::{guard, plan, read, source, steps, Failure, Outcome, Runner};
 
 struct Admin<'a>(Runner<'a>);
 

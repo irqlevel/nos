@@ -8,7 +8,7 @@ name = "mod_deploy"
 crate-type = ["staticlib"]
 
 [dependencies]
-noscript = { path = "../../tools/noscript" }
+nosh-lang = { path = "../../tools/nosh-lang" }
 conf = { path = "../../../common/text/conf" }
 inventory = { path = "../../mgmt/inventory" }
 kmod = { path = "../../../base/kmod" }

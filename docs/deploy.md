@@ -6,14 +6,14 @@ from `/etc/rc` on a fresh system.
 
 | Module | What it provides |
 |---|---|
-| `script.ko` | `script run` and `script check`. Local scripts work with this module alone. |
+| `nosh.ko` | `nosh run` and `nosh check`. Local scripts work with this module alone. |
 | [`sshd.ko`](sshd.md) | The SSH server and the `ssh` shell command. |
-| `deploy.ko` | `inventory` for configuration, `recipes` for checked service deployments and `setup` as a shortcut for `script run setup.nos`. |
+| `deploy.ko` | `inventory` for configuration, `recipes` for checked service deployments and `setup` as a shortcut for `nosh run setup.nosh`. |
 
 Only the coordinator needs the deployment files. A peer needs SSH,
 the administrator's Ed25519 public key in `/etc/ssh/authorized_keys`
 and the service commands the scripts invoke. After a kernel upgrade
-that keeps an older `/etc/rc`, load `insmod script` and `insmod deploy`
+that keeps an older `/etc/rc`, load `insmod nosh` and `insmod deploy`
 and add the missing module loads to `/etc/rc` for future boots.
 
 ## Connect
@@ -255,7 +255,7 @@ For example, the second host is missing a command. The first two steps
 completed. The administrator's SSH client receives 127.
 
 ```text
-script: failed (exit 127): /check.nos:3 [nos2] step 3/3 (run ssh nos2 "missingcommand"): ssh: failed (exit 127): command 'missingcommand' not found
+nosh: failed (exit 127): /check.nosh:3 [nos2] step 3/3 (run ssh nos2 "missingcommand"): ssh: failed (exit 127): command 'missingcommand' not found
 ```
 
 | Code | Meaning |
@@ -329,25 +329,26 @@ The deployment recipes and setup checks have additional safeguards.
 
 ## Writing a script
 
-Save a file such as `/myscript.nos`. Run these commands in the nos shell.
+The nos shell interpreter, **nosh**, runs files with the `.nosh` extension.
+Save a file such as `/myscript.nosh` and use the following commands.
 
 ```text
-script check myscript.nos
-script run myscript.nos
-script run /myscript.nos
+nosh check myscript.nosh
+nosh run myscript.nosh
+nosh run /myscript.nosh
 ```
 
-A bare name ending in `.nos` is looked up in `/etc/setup`, `/lib/setup`
+A bare name ending in `.nosh` is looked up in `/etc/setup`, `/lib/setup`
 and `/`, in that order. An absolute path opens that exact file.
 `check` expands both branches and validates command forms, imports
 and cleanup instructions offline. It cannot verify live services or
 the exit status of a command. `run` performs the checks and executes.
 
 The menu, confirmation prompts, action selection and service order
-are in [setup.nos](../build/image/setup/setup.nos). For example,
-`setup plan` runs `script run setup.nos plan`. To change the menu,
-copy the file to `/etc/setup/setup.nos`, edit it and run
-`script check setup.nos`. Use `setup --dry-run apply` for an offline
+are in [setup.nosh](../build/image/setup/setup.nosh). For example,
+`setup plan` runs `nosh run setup.nosh plan`. To change the menu,
+copy the file to `/etc/setup/setup.nosh`, edit it and run
+`nosh check setup.nosh`. Use `setup --dry-run apply` for an offline
 preview of the configured services. Device initialization requires a
 separate `setup disks confirm`.
 
@@ -361,11 +362,11 @@ command and ends the script with its exit code. For example,
 `exec inventory hosts` checks the logins and forwards its output.
 
 The installer and VM disks put recipes, libraries and examples in
-`/lib/setup`. To customize `setup cluster`, copy `/lib/setup/cluster.nos`
-to `/etc/setup/cluster.nos` on the coordinator and edit it. Use
+`/lib/setup`. To customize `setup cluster`, copy `/lib/setup/cluster.nosh`
+to `/etc/setup/cluster.nosh` on the coordinator and edit it. Use
 `setup --dry-run cluster` to review the expanded steps. The next run
 reads the files again. The same applies to shared libraries such as
-`common.nos`. Treat these files as root code.
+`common.nosh`. Treat these files as root code.
 
 For each setup file, the local copy in `/etc/setup` takes precedence over
 `/lib/setup`. If both are missing, the running deployment module supplies its
@@ -378,9 +379,9 @@ exists. Move each field to the corresponding file before using
 `setup host add` or `setup ip` on such a host.
 
 To customize a recipe, save a copy elsewhere and run it using
-`script run /path/to/recipe.nos`. A `config` header loads the corresponding
+`nosh run /path/to/recipe.nosh`. A `config` header loads the corresponding
 settings and handles private addressing like `setup`. Use
-`script check /path/to/recipe.nos` to inspect it. For example,
+`nosh check /path/to/recipe.nosh` to inspect it. For example,
 after creating the cluster, check each private IP and VM network.
 
 ```text
@@ -396,8 +397,8 @@ end
 ```
 
 An ordinary script can also take positional arguments. Save this as
-`/check.nos` and run `script run /check.nos lan` on the coordinator.
-`script check /check.nos lan` shows both arms of each conditional
+`/check.nosh` and run `nosh run /check.nosh lan` on the coordinator.
+`nosh check /check.nosh lan` shows both arms of each conditional
 without logging in or executing any commands.
 
 ```text
@@ -417,7 +418,7 @@ run cluster hosts
 
 `include` loads functions. Place imports and `fn` declarations after the
 optional `args` or `config` header and before executable statements.
-For example, save this as `/checks/version.nos`.
+For example, save this as `/checks/version.nosh`.
 
 ```text
 fn check-version node expected
@@ -427,10 +428,10 @@ fn check-version node expected
 end
 ```
 
-Save the caller as `/audit.nos`. Only the coordinator needs both files.
+Save the caller as `/audit.nosh`. Only the coordinator needs both files.
 
 ```text
-include checks/version.nos
+include checks/version.nosh
 
 let target = nos2
 call check-version ${target} nos
@@ -539,8 +540,8 @@ initializes selected devices in a second loop.
   `confirm` (the literal word). Expansion uses `${name}`.
 * In a `config` recipe, `${name}` names the group and `${encryption}`
   selects NBS encryption. Encryption values expand to `yes` or `no`.
-* `common.nos` defines `module`, `persist` and `add`. `cluster.nos`
-  defines `ipc` and `join`. `vnet.nos` defines `network`. These are
+* `common.nosh` defines `module`, `persist` and `add`. `cluster.nosh`
+  defines `ipc` and `join`. `vnet.nosh` defines `network`. These are
   functions written in the same language as the examples above.
 * Limits are 16 hosts, 16 nested blocks including calls, 128 functions,
   32 files with up to 32 KiB each and 128 KiB combined, 1024 expanded

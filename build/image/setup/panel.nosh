@@ -1,5 +1,5 @@
 config panel.toml
-include common.nos
+include common.nosh
 require file /etc/api/panel.pass
 require file /lib/panel/bundle
 

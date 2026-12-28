@@ -49,7 +49,7 @@ fn validate(line: &str) -> Outcome<()> {
     }
     if command.is_empty() || command.contains('\x01')
         || (command == "sshd" && split(args).0 == "stop")
-        || matches!(command, "script" | "setup" | "ssh" | "rc" | "rmmod" | "reboot" | "shutdown" | "poweroff")
+        || matches!(command, "nosh" | "setup" | "ssh" | "rc" | "rmmod" | "reboot" | "shutdown" | "poweroff")
     {
         return Err("missing or recursive command".into());
     }

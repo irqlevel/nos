@@ -761,7 +761,7 @@ dependencies = [
  "inventory",
  "kcore",
  "kmod",
- "noscript",
+ "nosh-lang",
 ]
 
 [[package]]
@@ -896,21 +896,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "mod-numabench"
-version = "0.1.0"
-dependencies = [
- "kcore",
- "kmod",
-]
-
-[[package]]
-name = "mod-script"
+name = "mod-nosh"
 version = "0.1.0"
 dependencies = [
  "inventory",
  "kcore",
  "kmod",
- "noscript",
+ "nosh-lang",
+]
+
+[[package]]
+name = "mod-numabench"
+version = "0.1.0"
+dependencies = [
+ "kcore",
+ "kmod",
 ]
 
 [[package]]
@@ -1043,7 +1043,7 @@ name = "netwire"
 version = "0.1.0"
 
 [[package]]
-name = "noscript"
+name = "nosh-lang"
 version = "0.1.0"
 dependencies = [
  "inventory",

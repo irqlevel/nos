@@ -676,7 +676,7 @@ def aarch64(t):
     t.mkrootfs(image, empty)
     with open(os.path.join(t.tmp, "big.txt"), "w") as f:
         f.write(("x" * 63 + "\n") * (BIG // 64))
-    shutil.copy(pt.module_path("aarch64", "script"), os.path.join(t.tmp, "script.ko"))
+    shutil.copy(pt.module_path("aarch64", "nosh"), os.path.join(t.tmp, "nosh.ko"))
     shutil.copy(pt.module_path("aarch64", "sshd"), os.path.join(t.tmp, "sshd.ko"))
     shutil.copy(pt.module_path("aarch64", "edit"), os.path.join(t.tmp, "edit.ko"))
     serve_http(t.tmp)
@@ -699,11 +699,11 @@ def aarch64(t):
             return
         time.sleep(2)
         sh = Shell()
-        sh.run("wget http://10.0.2.2:%d/script.ko /script.ko" % HTTP_PORT)
-        check("standalone script module loads", "loaded" in sh.run("insmod /script.ko"))
-        sh.run("write /local.nos run version")
-        check("script works before sshd loads", "done" in sh.run("script run local.nos"))
-        check("script module has no setup command", "setup [" not in sh.run("help"))
+        sh.run("wget http://10.0.2.2:%d/nosh.ko /nosh.ko" % HTTP_PORT)
+        check("standalone nosh module loads", "loaded" in sh.run("insmod /nosh.ko"))
+        sh.run("write /local.nosh run version")
+        check("script works before sshd loads", "done" in sh.run("nosh run local.nosh"))
+        check("nosh module has no setup command", "setup [" not in sh.run("help"))
         sh.run("wget http://10.0.2.2:%d/sshd.ko /sshd.ko" % HTTP_PORT)
         sh.run("wget http://10.0.2.2:%d/big.txt /big.txt" % HTTP_PORT)
         out = sh.run("insmod /sshd.ko port=2222")
@@ -742,15 +742,15 @@ def aarch64(t):
         check("nested sshd stop cannot join its own session",
               rc == 1 and "wait for itself" in out, out + err)
         sh.run("rc clear")
-        sh.run("write /stop.nos run sshd stop extra")
-        rc, out, err = t.ssh(["script check /stop.nos"], timeout=10 * slow)
+        sh.run("write /stop.nosh run sshd stop extra")
+        rc, out, err = t.ssh(["nosh check /stop.nosh"], timeout=10 * slow)
         check("a scripted stop with extra words is refused",
               rc == 1 and "recursive command" in err, out + err)
         # Check both spellings in dry-run mode so a regression cannot
         # power down the guest in the middle of this gate.
         for verb in ("shutdown", "poweroff"):
-            sh.run("write /halt.nos run " + verb)
-            rc, out, err = t.ssh(["script check /halt.nos"])
+            sh.run("write /halt.nosh run " + verb)
+            rc, out, err = t.ssh(["nosh check /halt.nosh"])
             check("script rejects " + verb, rc == 1 and "recursive command" in err, out + err)
         check("listener still accepts new sessions", t.ssh(["uptime"])[0] == 0)
 
@@ -775,9 +775,9 @@ def aarch64(t):
         time.sleep(3)
         check("rmmod sshd from one of its sessions", "sshd" not in sh.run("lsmod"))
 
-        check("script still works after unloading sshd", "done" in sh.run("script run local.nos"))
-        sh.run("rmmod script")
-        check("unloading script removes the command", "script run|check" not in sh.run("help"))
+        check("script still works after unloading sshd", "done" in sh.run("nosh run local.nosh"))
+        sh.run("rmmod nosh")
+        check("unloading nosh removes the command", "nosh run|check" not in sh.run("help"))
 
         # Loaded again, it knows the keys in the file before any start --
         # and a key denied now stays out of the file for the start after

@@ -1,5 +1,5 @@
 config cluster.toml
-include common.nos
+include common.nosh
 
 fn ipc node nic
     if not run ssh ${node} "stat /etc/ipc/hosts.toml"

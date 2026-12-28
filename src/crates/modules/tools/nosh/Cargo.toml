@@ -1,14 +1,14 @@
 [package]
-name = "mod-script"
+name = "mod-nosh"
 version = "0.1.0"
 edition = "2021"
 
 [lib]
-name = "mod_script"
+name = "mod_nosh"
 crate-type = ["staticlib"]
 
 [dependencies]
-noscript = { path = "../noscript" }
+nosh-lang = { path = "../nosh-lang" }
 inventory = { path = "../../mgmt/inventory" }
 kmod = { path = "../../../base/kmod" }
 kcore = { path = "../../../base/kcore" }

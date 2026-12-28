@@ -71,7 +71,7 @@ fn run(args: &str, out: &mut Output) -> Result<(), (u32, String)> {
     let cmd = client::parse(args).map_err(|e| (1, e))?;
     let Some(line) = resolve(&cmd).map_err(|e| (1, e))? else {
         let local = cmd.command;
-        if matches!(split(local).0, "ssh" | "script" | "setup" | "rmmod") {
+        if matches!(split(local).0, "ssh" | "nosh" | "setup" | "rmmod") {
             return Err((1, "recursive command".into()));
         }
         let code = kcore::cmd::dispatch(local, &mut |data| out.write_bytes(data));

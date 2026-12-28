@@ -22,7 +22,7 @@ fn imports(index: usize, file: &File) -> Outcome<Pending> {
     for (i, text) in file.text.lines().enumerate() {
         let ("include", arg) = split(text) else { continue };
         let relative = arg.strip_prefix('/').unwrap_or(arg);
-        if arg.len() > 255 || !arg.ends_with(".nos") || relative.split('/').any(|p| {
+        if arg.len() > 255 || !arg.ends_with(".nosh") || relative.split('/').any(|p| {
             p.is_empty() || matches!(p, "." | "..") || !p.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
         }) || list.len() >= 32 {
             return Err(format!("{}:{}: invalid include", file.path, i + 1).into());

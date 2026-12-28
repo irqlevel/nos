@@ -164,7 +164,7 @@ EXT4_FEATURES_OK=" has_journal ext_attr resize_inode dir_index filetype extent 6
 # holds the notices of the code the kernel, its modules and the firmware
 # carry, and goes with them
 SYSTEM="boot/kernel64.elf boot/nos.manifest lib/modules lib/hvboot lib/CLOUDHV.fd lib/panel lib/licenses lib/setup VERSION"
-LAYOUT=" $SYSTEM boot/grub/choose.cfg lib/panel/bundle lib/licenses/CRYPTOGAMS lib/licenses/CLOUDHV lib/licenses/MLX4 lib/licenses/MLX4-NOTICE lib/licenses/MLX5 lib/licenses/MLX5-NOTICE boot/grub/nos.cfg etc/rc etc/setup etc/setup/cluster.nos etc/setup/vnet.nos etc/setup/nbs.nos etc/setup/disks.nos etc/setup/panel.nos etc/setup/hosts.example nos-install nos-setup boot boot/grub etc lib "
+LAYOUT=" $SYSTEM boot/grub/choose.cfg lib/panel/bundle lib/licenses/CRYPTOGAMS lib/licenses/CLOUDHV lib/licenses/MLX4 lib/licenses/MLX4-NOTICE lib/licenses/MLX5 lib/licenses/MLX5-NOTICE boot/grub/nos.cfg etc/rc etc/setup etc/setup/setup.nosh etc/setup/common.nosh etc/setup/cluster.nosh etc/setup/vnet.nosh etc/setup/nbs.nosh etc/setup/disks.nosh etc/setup/panel.nosh etc/setup/hosts.example nos-install nos-setup boot boot/grub etc lib "
 # The management panel's lines of /etc/rc (--panel): hv and the host API,
 # then the panel's VM -- made at the first boot, started at every one after
 PANEL_RC=(

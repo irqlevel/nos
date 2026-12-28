@@ -5,29 +5,29 @@ extern crate alloc;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use inventory::{split, Node};
 use kcore::{cmd::Command, error::Error, fs};
-use noscript::{guard, plan, read, source, Failure, Outcome, Runner};
+use nosh_lang::{guard, plan, read, source, Failure, Outcome, Runner};
 
-const SCRIPT: &str = "script run|check <file.nos> [args...]";
+const HELP: &str = "nosh run|check <file.nosh> [args...]";
 
-struct Script { _cmd: Command }
-impl kmod::Module for Script {}
+struct Nosh { _cmd: Command }
+impl kmod::Module for Nosh {}
 
 fn init() -> kcore::error::Result<Box<dyn kmod::Module>> {
-    let cmd = Command::register("script", SCRIPT, |args, out| {
+    let cmd = Command::register("nosh", HELP, |args, out| {
         let mut runner = Runner(out);
-        let result = script(&mut runner, args);
-        runner.finish("script", result);
+        let result = run(&mut runner, args);
+        runner.finish("nosh", result);
     })?;
-    Ok(Box::new(Script { _cmd: cmd }))
+    Ok(Box::new(Nosh { _cmd: cmd }))
 }
 
-kmod::module!(name: "script", init: init);
+kmod::module!(name: "nosh", init: init);
 
 fn locate(file: &str) -> Outcome<String> {
     if file.starts_with('/') { return Ok(file.into()); }
-    if !file.ends_with(".nos") || file.len() > 255 || file.starts_with('.')
+    if !file.ends_with(".nosh") || file.len() > 255 || file.starts_with('.')
         || !file.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)) {
-        return Err(Failure::new(2, SCRIPT.into()));
+        return Err(Failure::new(2, HELP.into()));
     }
     for dir in ["/etc/setup", "/lib/setup", ""] {
         let path = format!("{}/{}", dir, file);
@@ -40,12 +40,12 @@ fn locate(file: &str) -> Outcome<String> {
     Err(format!("{}: script not found", file).into())
 }
 
-fn script(runner: &mut Runner<'_>, args: &str) -> Outcome<String> {
+fn run(runner: &mut Runner<'_>, args: &str) -> Outcome<String> {
     let (verb, rest) = split(args);
     let dry = match verb {
         "run" => false,
         "check" => true,
-        _ => return Err(Failure::new(2, SCRIPT.into())),
+        _ => return Err(Failure::new(2, HELP.into())),
     };
     let (file, args) = split(rest);
     let _guard = guard()?;
@@ -68,5 +68,5 @@ fn script(runner: &mut Runner<'_>, args: &str) -> Outcome<String> {
         // Resolve variables from the checked addresses without re-reading inventory.
         plan = compile(&plan.hosts)?;
     }
-    runner.execute_plan("script", &files, plan, dry)
+    runner.execute_plan("nosh", &files, plan, dry)
 }

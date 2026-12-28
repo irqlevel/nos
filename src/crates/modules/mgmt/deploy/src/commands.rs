@@ -27,7 +27,7 @@ macro_rules! recipe {
     };
 }
 const BUNDLED: &[(&str, &str)] = &[
-    recipe!("setup.nos"), recipe!("common.nos"), recipe!("cluster.nos"), recipe!("vnet.nos"), recipe!("nbs.nos"), recipe!("disks.nos"), recipe!("panel.nos"),
+    recipe!("setup.nosh"), recipe!("common.nosh"), recipe!("cluster.nosh"), recipe!("vnet.nosh"), recipe!("nbs.nosh"), recipe!("disks.nosh"), recipe!("panel.nosh"),
     recipe!("cluster.example"), recipe!("vnet.example"), recipe!("nbs.example"), recipe!("panel.example"),
     recipe!("hosts.example"),
 ];
@@ -301,7 +301,7 @@ impl Admin<'_> {
             let (path, source) = if let Some((path, src)) = custom {
                 (String::from(path), String::from(src))
             } else {
-                let path = resolve(&format!("/lib/setup/{}.nos", kind))?;
+                let path = resolve(&format!("/lib/setup/{}.nosh", kind))?;
                 let text = contents(&path)?;
                 (path, text)
             };
@@ -328,7 +328,7 @@ impl Admin<'_> {
             } else if !plan.hosts.is_empty() {
                 plan.hosts.clone_from(&settings.nodes);
             }
-            let command = if custom.is_some() { "script" } else { "setup" };
+            let command = if custom.is_some() { "nosh" } else { "setup" };
             self.execute_plan(command, &source, plan, preview)?;
         }
         if settings.nodes.iter().any(|n| !n.disks.is_empty()) && action != "disks" {
@@ -338,7 +338,7 @@ impl Admin<'_> {
     }
 
     pub(super) fn config_script(&mut self, kind: &str, path: &str, source: &str, args: &str, dry: bool) -> Outcome<String> {
-        let kind = if matches!(path, "/lib/setup/disks.nos" | "/etc/setup/disks.nos") { "disks" } else { kind };
+        let kind = if matches!(path, "/lib/setup/disks.nosh" | "/etc/setup/disks.nosh") { "disks" } else { kind };
         if !matches!(kind, "cluster" | "vnet" | "nbs" | "panel" | "disks") { return Err("unknown configuration".into()); }
         self.deploy(kind, &args.split_whitespace().collect::<Vec<_>>(), dry, &[], Some((path, source)))
     }
@@ -451,12 +451,12 @@ impl Admin<'_> {
 
     pub(super) fn dispatch(&mut self, name: &str, args: &str) -> Outcome<String> {
         if name == "setup" {
-            let path = resolve("/lib/setup/setup.nos")?;
+            let path = resolve("/lib/setup/setup.nosh")?;
             if matches!(fs::size(&path), Err(Error::NotFound)) {
                 install_missing()?;
             }
             let args = if args.is_empty() && stdio::terminal().is_none() { "help" } else { args };
-            return self.forward(&format!("script run setup.nos {}", args));
+            return self.forward(&format!("nosh run setup.nosh {}", args));
         }
         let _guard = guard()?;
         if name == "recipes" {

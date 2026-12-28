@@ -1,5 +1,5 @@
 config nbs.toml
-include common.nos
+include common.nosh
 
 fn members
     for peer in peers

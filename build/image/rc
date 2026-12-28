@@ -5,7 +5,7 @@
 # /etc/ssh/ssh_host_ed25519_key; it lets in the keys in
 # /etc/ssh/authorized_keys (nos-install --ssh-key). edit is the text
 # editor, for an ssh session with a terminal: edit /etc/rc.
-insmod /lib/modules/script.ko
+insmod /lib/modules/nosh.ko
 insmod /lib/modules/deploy.ko
 insmod /lib/modules/sshd.ko
 sshd start

@@ -1,5 +1,5 @@
 config vnet.toml
-include common.nos
+include common.nosh
 
 fn network label subnet mtu encrypt
     let networks = run vnet list
