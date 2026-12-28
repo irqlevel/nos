@@ -338,6 +338,18 @@ fn task_io() -> Result<()> {
             self.errors += data.len();
         }
 
+        fn request(&mut self, data: &[u8], reply: &mut [u8]) -> Option<stdio::Reply> {
+            match data {
+                b"status" if reply.len() >= 3 => {
+                    reply[..3].copy_from_slice(b"r\0x");
+                    Some(Ok((u32::MAX, 3)))
+                }
+                b"failure" => Some(Err(0)),
+                b"oversized" => Some(Ok((0, reply.len() + 1))),
+                _ => None,
+            }
+        }
+
         fn read(&mut self, buf: &mut [u8], _: u64) -> Option<usize> {
             if !self.input { return None; }
             self.input = false;
@@ -357,6 +369,13 @@ fn task_io() -> Result<()> {
         buf.fill(0x71);
         for _ in 0..80 {
             if !stdio::stderr(&buf) { return 4; }
+        }
+        if stdio::request(b"status", &mut buf) != Some(Ok((u32::MAX, 3))) || &buf[..3] != b"r\0x"
+            || stdio::request(b"failure", &mut []) != Some(Err(0))
+            || stdio::request(b"oversized", &mut buf).is_some()
+            || stdio::request(b"absent", &mut buf).is_some()
+        {
+            return 6;
         }
         if !stdio::stdout(&[0, 1, 2]) { return 5; }
         73

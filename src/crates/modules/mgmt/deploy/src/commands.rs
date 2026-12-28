@@ -23,11 +23,11 @@ setup [--dry-run] panel
 // a bootctl upgrade from an image without /lib/setup can still run setup.
 macro_rules! recipe {
     ($file:literal) => {
-        ($file, include_str!(concat!("../../../../../../../build/image/setup/", $file)))
+        ($file, include_str!(concat!("../../../../../../build/image/setup/", $file)))
     };
 }
 const BUNDLED: &[(&str, &str)] = &[
-    recipe!("common.nos"), recipe!("cluster.nos"), recipe!("vnet.nos"), recipe!("nbs.nos"), recipe!("disks.nos"), recipe!("panel.nos"),
+    recipe!("setup.nos"), recipe!("common.nos"), recipe!("cluster.nos"), recipe!("vnet.nos"), recipe!("nbs.nos"), recipe!("disks.nos"), recipe!("panel.nos"),
     recipe!("cluster.example"), recipe!("vnet.example"), recipe!("nbs.example"), recipe!("panel.example"),
     recipe!("hosts.example"),
 ];
@@ -95,7 +95,7 @@ impl Settings {
                     c.set("", "interface", Value::Str((*iface).into()))?;
                 }
             }
-            ("vnet", [net, subnet]) if name(net) && script::subnet(subnet) => {
+            ("vnet", [net, subnet]) if name(net) && config::valid_subnet(subnet) => {
                 v.set(&format!("networks.{}", net), "subnet", Value::Str((*subnet).into()))?;
             }
             ("nbs", [store]) if name(store) => n.set("", "name", Value::Str((*store).into()))?,
@@ -119,15 +119,25 @@ impl Settings {
         Ok(Self { nodes, cluster, vnet, networks, nbs, encryption, panel, save })
     }
 
-    fn recipes(&self, action: &str) -> Outcome<Vec<&'static str>> {
+    fn recipes(&self, action: &str, order: &[&str]) -> Outcome<Vec<&'static str>> {
         let mut result = Vec::new();
         let all = matches!(action, "apply" | "check" | "plan");
-        for (kind, present) in [
-            ("cluster", self.cluster.is_some()), ("vnet", self.vnet.is_some()),
-            ("nbs", self.nbs.is_some()), ("panel", self.panel),
-        ] {
-            if action == kind && !present { return Err(format!("missing name in {}/{}.toml", config::DIR, kind).into()); }
-            if action == kind || (all && present) { result.push(kind); }
+        if all && order.is_empty() { return Err("expected batch <services...> -- check|plan|apply".into()); }
+        let selected = [action];
+        let mut seen = Vec::new();
+        for &service in if all { order } else { &selected } {
+            let (kind, present) = match service {
+                "cluster" => ("cluster", self.cluster.is_some()),
+                "vnet" => ("vnet", self.vnet.is_some()),
+                "nbs" => ("nbs", self.nbs.is_some()),
+                "panel" => ("panel", self.panel),
+                "disks" if !all => continue,
+                _ => return Err(format!("invalid batch service {}", service).into()),
+            };
+            if seen.contains(&kind) { return Err(format!("duplicate service {}", kind).into()); }
+            seen.push(kind);
+            if !all && !present { return Err(format!("missing name in {}/{}.toml", config::DIR, kind).into()); }
+            if present { result.push(kind); }
         }
         if action == "disks" {
             if self.nodes.iter().all(|n| n.disks.is_empty()) { return Err("missing disk ID, use setup nbs add <host> <device>".into()); }
@@ -234,43 +244,9 @@ fn find_id(disks: &str, device: &str) -> Outcome<String> {
     Ok(id.into())
 }
 
-impl Runner<'_> {
-    fn host_cmd(&mut self, n: &Node, line: &str) -> Outcome<String> {
-        match &n.target {
-            None => steps::shell(line),
-            Some((addr, key)) => self.remote(n.via.as_deref().unwrap_or(""), *addr, key, line),
-        }
-    }
-
-    /// Check all addresses first. Once every host accepts the plan, apply
-    /// pending assignments and collect the actual leases for invitations.
-    pub(super) fn addresses(&mut self, nodes: &mut [Node], mut changes: Option<&mut Vec<(usize, u64)>>,
-                            preview: bool) -> Outcome<()> {
-        let apply = changes.is_some();
-        for i in 0..nodes.len() {
-            if self.closed() { return Err("session closed".into()); }
-            let n = &nodes[i];
-            let command = format!("run net private {} {}{}", n.nic, n.mode, if apply { " stage" } else { "" });
-            let result = self.step(nodes, i, &command).map_err(|e| e.at(format!("[{}] {}", n.name, command)))?;
-            let (addr, status) = split(result.trim());
-            let (state, ticket) = split(status);
-            if !ticket.is_empty() {
-                let ticket = ticket.parse::<u64>().map_err(|_| format!("{}: invalid network ticket", n.name))?;
-                changes.as_mut().ok_or("unexpected network change")?.push((i, ticket));
-            }
-            if !matches!(state, "pending" | "ready") { return Err(format!("{}: {}", n.name, result).into()); }
-            if preview || apply {
-                self.write(format!("[{}] {} {} -> {} {}\n", n.name, n.nic, n.mode, addr, state).as_bytes());
-            }
-            if state == "pending" && !preview { return Err(format!("{}: address pending, run setup apply", n.name).into()); }
-            if addr != "dhcp" {
-                let ip = config::cidr(addr)?.0;
-                if !n.ip.is_unspecified() && ip != n.ip { return Err(format!("{}: expected {}, got {}", n.name, n.ip, addr).into()); }
-                nodes[i].ip = ip;
-                nodes[i].resolved = Some(addr.into());
-            }
-        }
-        config::unique(nodes)
+impl Admin<'_> {
+    fn host_cmd(&mut self, node: &Node, line: &str) -> Outcome<String> {
+        steps::shell(&node.command(line))
     }
 
     /// Commit addresses before services bind them. Until then a failure
@@ -281,7 +257,7 @@ impl Runner<'_> {
             .and_then(|_| settings.check_subnets())
             .and_then(|_| settings.check_registry())
             .and_then(|_| match settings.save.take() {
-                Some((kind, file)) => file.save(kind),
+                Some((kind, file)) => file.save(kind).map_err(Failure::from),
                 None => Ok(()),
             });
         let finish = if result.is_ok() { "commit" } else { "undo" };
@@ -289,9 +265,9 @@ impl Runner<'_> {
         if let Some(error) = &mut failure { error.report(self, "setup"); }
         for (i, ticket) in changes.into_iter().rev() {
             let n = &settings.nodes[i];
-            let line = format!("run net private {} {} {}", n.nic, ticket, finish);
+            let line = format!("net private {} {} {}", n.nic, ticket, finish);
             let task = format!("{} [{}] private network {}", finish, n.name, n.nic);
-            match self.step(&settings.nodes, i, &line).and_then(|text| steps::expect(text, "OK")) {
+            match self.host_cmd(n, &line).and_then(|text| steps::expect(text, "OK")) {
                 Ok(_) => self.write(format!("{}: OK\n", task).as_bytes()),
                 Err(e) => {
                     self.write_error(&format!("{}: failed (exit {}): {}\n", task, e.code, e.message));
@@ -316,10 +292,10 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn deploy(&mut self, action: &str, args: &[&str], dry: bool, custom: Option<(&str, &str)>) -> Outcome<String> {
+    fn deploy(&mut self, action: &str, args: &[&str], dry: bool, order: &[&str], custom: Option<(&str, &str)>) -> Outcome<String> {
         let preview = dry || matches!(action, "plan" | "check");
         let mut settings = Settings::load(action, args)?;
-        let recipes = settings.recipes(action)?;
+        let recipes = settings.recipes(action, order)?;
         let mut jobs = Vec::new();
         for kind in recipes {
             let (path, source) = if let Some((path, src)) = custom {
@@ -329,7 +305,7 @@ impl Runner<'_> {
                 let text = contents(&path)?;
                 (path, text)
             };
-            let source = source::load(&path, source)?;
+            let source = source::load(&path, source, resolve, contents)?;
             let plan = settings.compile(kind, &source).map_err(|e| e.at(path.clone()))?;
             jobs.push((path, kind, source, plan));
         }
@@ -364,7 +340,7 @@ impl Runner<'_> {
     pub(super) fn config_script(&mut self, kind: &str, path: &str, source: &str, args: &str, dry: bool) -> Outcome<String> {
         let kind = if matches!(path, "/lib/setup/disks.nos" | "/etc/setup/disks.nos") { "disks" } else { kind };
         if !matches!(kind, "cluster" | "vnet" | "nbs" | "panel" | "disks") { return Err("unknown configuration".into()); }
-        self.deploy(kind, &args.split_whitespace().collect::<Vec<_>>(), dry, Some((path, source)))
+        self.deploy(kind, &args.split_whitespace().collect::<Vec<_>>(), dry, &[], Some((path, source)))
     }
 
     fn display_hosts(&mut self, status: bool, devices: bool) -> Outcome<String> {
@@ -423,7 +399,12 @@ impl Runner<'_> {
             let key = if let Some(k) = expected {
                 String::from(k)
             } else {
-                let candidate = self.remote(nic, addr, "", "")?;
+                let mut reply = [0; 512];
+                let candidate = match stdio::request(format!("ssh-probe {} {}", addr, nic).as_bytes(), &mut reply) {
+                    Some(Ok((0, len))) => String::from_utf8_lossy(&reply[..len]).into_owned(),
+                    Some(Err(len)) => return Err(String::from_utf8_lossy(&reply[..len]).into_owned().into()),
+                    _ => return Err("connect with ssh -A first".into()),
+                };
                 if !pin(&candidate) { return Err("missing host key".into()); }
                 let note = format!("{} offered {}. Verify this fingerprint on its console.", addr, candidate);
                 if kcore::task::stdio::terminal().is_none() {
@@ -436,7 +417,7 @@ impl Runner<'_> {
             };
             file.set(host, "fingerprint", Value::Str(key.clone()))?;
             file.hosts()?;
-            self.remote(nic, addr, &key, "version")?;
+            steps::shell(&inventory::client::pinned(nic, addr, &key, "version"))?;
         }
         file.hosts()?;
         file.save("hosts")?;
@@ -468,72 +449,41 @@ impl Runner<'_> {
         Ok(format!("{}: {} selected. Review setup --dry-run disks confirm before initializing.\n", host, id))
     }
 
-    fn ask(&mut self, prompt: &str) -> Outcome<String> {
-        use kcore::task::stdio;
-        if !stdio::stdout(prompt.as_bytes()) { return Err("terminal closed".into()); }
-        let mut line = String::new();
-        loop {
-            let mut b = [0];
-            match stdio::stdin(&mut b, 1_000_000_000) {
-                None => return Err("terminal closed".into()),
-                Some(0) => continue,
-                _ => (),
+    pub(super) fn dispatch(&mut self, name: &str, args: &str) -> Outcome<String> {
+        if name == "setup" {
+            let path = resolve("/lib/setup/setup.nos")?;
+            if matches!(fs::size(&path), Err(Error::NotFound)) {
+                install_missing()?;
             }
-            match b[0] {
-                3 | 4 => return Err("cancelled".into()),
-                b'\n' | b'\r' => { self.write(b"\n"); return Ok(line.trim().into()); }
-                8 | 127 if line.pop().is_some() => self.write(b"\x08 \x08"),
-                32..=126 if line.len() < 512 => { line.push(char::from(b[0])); self.write(&b); }
-                _ => (),
+            let args = if args.is_empty() && stdio::terminal().is_none() { "help" } else { args };
+            return self.forward(&format!("script run setup.nos {}", args));
+        }
+        let _guard = guard()?;
+        if name == "recipes" {
+            let (order, args) = if let ("batch", batch) = split(args) {
+                let (order, tail) = batch.split_once(" -- ").ok_or("missing -- before action")?;
+                (order.split_whitespace().collect::<Vec<_>>(), tail)
+            } else { (Vec::new(), args) };
+            let (flag, tail) = split(args);
+            let dry = flag == "--dry-run";
+            let (action, params) = if dry { split(tail) } else { (flag, tail) };
+            if action == "file" && order.is_empty() {
+                let (file, args) = split(params);
+                if !file.starts_with('/') { return Err("expected an absolute recipe path".into()); }
+                let source = read(file)?;
+                let kind = source.lines().map(str::trim).find(|s| !s.is_empty() && !s.starts_with('#'))
+                    .and_then(|s| s.strip_prefix("config ")).and_then(|s| s.strip_suffix(".toml"))
+                    .ok_or("missing config header")?;
+                return self.config_script(kind, file, &source, args, dry);
             }
+            return self.deploy(action, &params.split_whitespace().collect::<Vec<_>>(), dry, &order, None);
         }
-    }
-
-    fn field(&mut self, prompt: &str) -> Outcome<String> {
-        let value = self.ask(prompt)?;
-        if value.is_empty() || value.contains(char::is_whitespace) { return Err("expected one word".into()); }
-        Ok(value)
-    }
-
-    fn wizard(&mut self) -> Outcome<String> {
-        self.write(b"nos setup\n1  Add SSH host\n2  Private network\n3  Cluster\n4  VNet\n5  NBS\n6  Panel\n7  Check\n8  Plan\n9  Apply\n0  Exit\n");
-        let line = match self.ask("Select: ")?.as_str() {
-            "0" | "" => return Ok(String::new()),
-            "1" => format!("host add {} {}", self.field("Host name: ")?, self.field("SSH address or local: ")?),
-            "2" => format!("ip {} {} {}", self.field("Host name: ")?, self.field("IP/prefix, dhcp or auto: ")?,
-                           self.ask("Private interface (empty for cluster default): ")?),
-            "3" => format!("cluster {} --nic {}", self.field("Cluster name: ")?, self.field("Private interface: ")?),
-            "4" => format!("vnet {} {}", self.field("Network name: ")?, self.field("VM subnet: ")?),
-            "5" => format!("nbs {}", self.field("Store name: ")?),
-            "6" => "panel".into(),
-            "7" => "check".into(),
-            "8" => "plan".into(),
-            "9" => "apply".into(),
-            _ => return Err("unknown selection".into()),
-        };
-        if matches!(split(&line).0, "cluster" | "vnet" | "nbs" | "panel" | "apply") &&
-            self.ask(&format!("Run setup {} [yes/no]? ", line))? != "yes" {
-            return Ok("cancelled\n".into());
-        }
-        self.dispatch_setup(&line)
-    }
-
-    pub(super) fn setup(&mut self, args: &str) -> Outcome<String> {
-        if args.is_empty() && kcore::task::stdio::terminal().is_some() { return self.wizard(); }
-        self.dispatch_setup(args)
-    }
-
-    fn dispatch_setup(&mut self, args: &str) -> Outcome<String> {
         let words: Vec<_> = args.split_whitespace().collect();
         match words.as_slice() {
             [] | ["help"] => return Ok(HELP.into()),
             ["hosts"] => return self.display_hosts(false, false),
             ["status"] => return self.display_hosts(true, false),
             ["nbs", "devices"] => return self.display_hosts(false, true),
-            _ => (),
-        }
-        let _guard = script::guard()?;
-        match words.as_slice() {
             ["init"] => {
                 install_missing()?;
                 if !config::exists("hosts")? && fs::size(HOSTS).is_err() {
@@ -543,11 +493,9 @@ impl Runner<'_> {
                 Ok("/etc/setup ready. Use setup host add <name> local or edit hosts.toml.\n".into())
             }
             ["host", "add", host, addr, options @ ..] => self.host_add(host, addr, options),
-            ["ip", host, mode] => self.set_ip(host, mode, None),
+            ["ip", host, mode] | ["ip", host, mode, "-"] => self.set_ip(host, mode, None),
             ["ip", host, mode, nic] => self.set_ip(host, mode, Some(nic)),
             ["nbs", "add", host, device] => self.select_disk(host, device),
-            ["--dry-run", action, args @ ..] => self.deploy(action, args, true, None),
-            [action, args @ ..] => self.deploy(action, args, false, None),
             _ => Err(HELP.into()),
         }
     }

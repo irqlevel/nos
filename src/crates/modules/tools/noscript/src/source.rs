@@ -2,12 +2,12 @@
 //! Iterative DFS rejects cycles and imports a shared dependency only once.
 use super::*;
 
-pub(super) struct File {
+pub struct File {
     pub path: String,
     pub text: String,
 }
 
-pub(super) fn uses(files: &[File], field: &str) -> bool {
+pub fn uses(files: &[File], field: &str) -> bool {
     files.iter().any(|file| file.text.lines().any(|line| !line.trim_start().starts_with('#') && line.contains(field)))
 }
 
@@ -33,13 +33,13 @@ fn imports(index: usize, file: &File) -> Outcome<Pending> {
     Ok(Pending { index, imports: list.into_iter() })
 }
 
-pub(super) fn load(path: &str, text: String) -> Outcome<Vec<File>> {
+pub fn load(path: &str, text: String, resolve: fn(&str) -> Outcome<String>, contents: fn(&str) -> Outcome<String>) -> Outcome<Vec<File>> {
     let mut total = text.len();
     let mut files = alloc::vec![File { path: path.into(), text }];
     let mut stack = alloc::vec![imports(0, &files[0])?];
     while let Some(parent) = stack.last_mut() {
         let Some(path) = parent.imports.next() else { stack.pop(); continue };
-        let path = setup::resolve(&path)?;
+        let path = resolve(&path)?;
         if let Some(index) = files.iter().position(|f| f.path == path) {
             if stack.iter().any(|frame| frame.index == index) {
                 return Err(format!("include cycle at {}", path).into());
@@ -47,7 +47,7 @@ pub(super) fn load(path: &str, text: String) -> Outcome<Vec<File>> {
             continue;
         }
         if files.len() >= 32 || stack.len() >= 16 { return Err("too many includes".into()); }
-        let text = setup::contents(&path)?;
+        let text = contents(&path)?;
         total += text.len();
         if total > 131072 { return Err("included scripts exceed 128 KiB".into()); }
         let file = File { path, text };

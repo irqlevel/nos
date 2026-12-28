@@ -1,0 +1,15 @@
+[package]
+name = "mod-deploy"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mod_deploy"
+crate-type = ["staticlib"]
+
+[dependencies]
+noscript = { path = "../../tools/noscript" }
+conf = { path = "../../../common/text/conf" }
+inventory = { path = "../../mgmt/inventory" }
+kmod = { path = "../../../base/kmod" }
+kcore = { path = "../../../base/kcore" }

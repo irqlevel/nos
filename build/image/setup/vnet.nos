@@ -25,10 +25,10 @@ fn network label subnet mtu encrypt
 end
 
 for host in hosts
-    expect -- node | cluster
+    expect -- node | ssh ${host.name} "cluster"
 end
 for host in hosts
-    call module vnet
+    call module ${host.name} vnet
 end
 
 let state = run vnet
@@ -39,12 +39,12 @@ else
 end
 
 for peer in peers
-    local call add vnet ${peer.name}
+    call add vnet ${peer.name}
 end
 for net in networks
     call network ${net.name} ${net.subnet} ${net.mtu} ${net.encryption}
 end
 for host in hosts
-    call module hv
+    call module ${host.name} hv
 end
 run vnet list

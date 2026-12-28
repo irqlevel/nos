@@ -544,6 +544,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "inventory"
+version = "0.1.0"
+dependencies = [
+ "conf",
+ "kcore",
+]
+
+[[package]]
 name = "ipc"
 version = "0.1.0"
 dependencies = [
@@ -746,6 +754,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mod-deploy"
+version = "0.1.0"
+dependencies = [
+ "conf",
+ "inventory",
+ "kcore",
+ "kmod",
+ "noscript",
+]
+
+[[package]]
 name = "mod-edit"
 version = "0.1.0"
 dependencies = [
@@ -885,6 +904,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mod-script"
+version = "0.1.0"
+dependencies = [
+ "inventory",
+ "kcore",
+ "kmod",
+ "noscript",
+]
+
+[[package]]
 name = "mod-slowexit"
 version = "0.1.0"
 dependencies = [
@@ -896,8 +925,8 @@ dependencies = [
 name = "mod-sshd"
 version = "0.1.0"
 dependencies = [
- "conf",
  "crypto",
+ "inventory",
  "kcore",
  "kmod",
  "sftp",
@@ -1012,6 +1041,14 @@ dependencies = [
 [[package]]
 name = "netwire"
 version = "0.1.0"
+
+[[package]]
+name = "noscript"
+version = "0.1.0"
+dependencies = [
+ "inventory",
+ "kcore",
+]
 
 [[package]]
 name = "num-bigint-dig"

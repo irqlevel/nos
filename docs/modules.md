@@ -633,6 +633,20 @@ and the rest), as well as a provider of its own (`api.status`). And it links
 the TLS server -- `tls` with its `pinned` feature, which the kernel's own build
 leaves off -- the `web` crate's HTTP and WebSocket, and `conf` for api.toml.
 
+## script and deploy
+
+`insmod script` makes `script run` and `script check` available on
+the local shell. A plain script needs only this module and the commands
+it uses. The [SSH module](sshd.md) adds `ssh` for reaching a peer from
+an agent-forwarded session.
+
+`insmod deploy` adds `inventory`, `recipes` and the shortcut `setup`
+for the [installed menu script](deploy.md). The menu and individual
+service recipes live in `/lib/setup`. The two modules share the
+`noscript` library for compilation, command status and rollback.
+The deployment module snapshots all selected recipes and checks them
+before applying any network changes.
+
 ## edit
 
 `edit` (`src/crates/modules/tools/edit`) is a text editor, for a person at an SSH

@@ -2,11 +2,11 @@ config nbs.toml
 
 # Check every member before writing the first device.
 for host in hosts
-    expect -- member | nbs
+    expect -- member | ssh ${host.name} "nbs"
 end
 
 for host in hosts
     for disk in host.disks
-        expect in the metadata | nbs devices add ${disk}
+        expect in the metadata | ssh ${host.name} "nbs devices add ${disk}"
     end
 end

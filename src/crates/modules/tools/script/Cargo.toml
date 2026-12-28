@@ -1,0 +1,14 @@
+[package]
+name = "mod-script"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mod_script"
+crate-type = ["staticlib"]
+
+[dependencies]
+noscript = { path = "../noscript" }
+inventory = { path = "../../mgmt/inventory" }
+kmod = { path = "../../../base/kmod" }
+kcore = { path = "../../../base/kcore" }

@@ -132,7 +132,7 @@ What is in it:
 | `/lib/licenses/CRYPTOGAMS` | the license of the CRYPTOGAMS assembly the kernel and its modules run -- ChaCha20-Poly1305's ([HTTPS](tls.md#the-assembly)) -- which asks a binary handed out to carry it |
 | `/lib/licenses/MLX4`, `MLX4-NOTICE` | the MIT license and hardware-source acknowledgement of stormnic-mlx4, whose ConnectX-3 protocols the `mlx4` driver adapts |
 | `/lib/licenses/MLX5`, `MLX5-NOTICE` | stormnic-mlx5 license and hardware acknowledgements |
-| `/etc/rc` | the default boot script: `insmod /lib/modules/sshd.ko`, `sshd start` |
+| `/etc/rc` | the default boot script loads `script.ko`, `deploy.ko`, `sshd.ko` and `edit.ko` and starts SSH |
 | `/lib/setup/` | [Deployment scripts](deploy.md) and example TOML files |
 | `/etc/setup/` | Local SSH inventory, service settings and recipe overrides, retained during updates |
 | `/nos-install` | the installer, the one that knows this image |

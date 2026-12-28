@@ -42,6 +42,20 @@ pub type InputFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize, u64) -> isi
 pub type TermFn = unsafe extern "C" fn(*mut c_void, *mut CmdTerminal) -> bool;
 pub type IdleFn = unsafe extern "C" fn(*mut c_void, usize) -> bool;
 pub type ChildFn = unsafe extern "C" fn(*mut c_void, usize);
+/// Only the waiting child owns the storage, for this synchronous call.
+/// Use slices of bytes across module boundaries, never Rust objects.
+#[repr(C)]
+pub struct SessionRequest {
+    pub data: *const u8,
+    pub len: usize,
+    pub reply: *mut u8,
+    pub capacity: usize,
+    pub written: usize,
+    pub status: u32,
+    pub handled: bool,
+    pub failed: bool,
+}
+
 pub type ServiceFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
 unsafe extern "C" {

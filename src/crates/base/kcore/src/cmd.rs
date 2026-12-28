@@ -140,25 +140,17 @@ impl Drop for Command {
 
 /// Run on a new command task, with bounded input and output channels.
 pub fn dispatch_session(line: &str, session: &mut dyn Session) -> u32 {
-    run_with("cmd/exec", line, session, |_, _| None, |_, ()| ())
+    run_session("cmd/exec", line, session)
 }
 
-/// Like dispatch_session, with per-session commands and a request channel
-/// for work only the parent can perform (SSH agent forwarding).
-pub fn run_with<Q: Send + 'static, A: Send + 'static, I: Session + ?Sized>(
-    name: &str, line: &str, session: &mut I,
-    handle: fn(&mut crate::task::stdio::Channels<Q, A>, &str) -> Option<u32>,
-    service: fn(&mut I, Q) -> A,
-) -> u32 {
+pub fn run_session(name: &str, line: &str, session: &mut dyn Session) -> u32 {
     let mut copy = alloc::string::String::new();
     if copy.try_reserve_exact(line.len()).is_ok() {
         copy.push_str(line);
-        let result = crate::task::stdio::run_with(name, (copy, handle), |(line, handle), channels| {
-            handle(channels, &line).unwrap_or_else(|| {
-                // SAFETY: line lives until the synchronous handler returns.
-                unsafe { cmd::kernel_cmd_execute(line.as_ptr(), line.len()) }
-            })
-        }, session, service);
+        let result = crate::task::stdio::run(name, copy, |line, _| {
+            // SAFETY: line lives until the synchronous handler returns.
+            unsafe { cmd::kernel_cmd_execute(line.as_ptr(), line.len()) }
+        }, session);
         if let Some(code) = result { return code; }
     }
     session.write(b"cmd: cannot start command task\n");

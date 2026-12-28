@@ -435,6 +435,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "inventory"
+version = "0.1.0"
+dependencies = [
+ "conf",
+ "kcore",
+]
+
+[[package]]
 name = "ipc"
 version = "0.1.0"
 dependencies = [
@@ -534,6 +542,7 @@ dependencies = [
  "ed25519-dalek",
  "ffi",
  "fs",
+ "inventory",
  "ipc",
  "ipc-buffer",
  "ipcwire",

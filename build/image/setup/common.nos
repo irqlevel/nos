@@ -1,21 +1,21 @@
-# Shared functions run on the node selected by the caller.
-fn persist ...line
-    if run stat /etc/rc
-        let entries = run cat /etc/rc
+# Each shared function takes its destination explicitly.
+fn persist host ...line
+    if run ssh ${host} "stat /etc/rc"
+        let entries = run ssh ${host} "cat /etc/rc"
         if not line entries ${line}
-            run rc add ${line}
+            run ssh ${host} "rc add ${line}"
         end
     else
-        run rc add ${line}
+        run ssh ${host} "rc add ${line}"
     end
 end
 
-fn module mod
-    let loaded = run lsmod
+fn module host mod
+    let loaded = run ssh ${host} "lsmod"
     if not row loaded ${mod}
-        run insmod /lib/modules/${mod}.ko
+        run ssh ${host} "insmod /lib/modules/${mod}.ko"
     end
-    call persist insmod /lib/modules/${mod}.ko
+    call persist ${host} insmod /lib/modules/${mod}.ko
 end
 
 fn add service member

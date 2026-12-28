@@ -1,0 +1,104 @@
+args ...argv
+quiet
+
+# Check every selected recipe before applying the first one.
+fn services ...options
+    exec recipes batch cluster vnet nbs panel -- ${options}
+end
+
+fn confirm ...options
+    let answer = ask Run setup ${options} [yes/no]?
+    if ${answer} != yes
+        print cancelled
+        exit 0
+    end
+    call services ${options}
+end
+
+if ${argv.count} == 0
+    print nos setup
+    print 1  Add SSH host
+    print 2  Private network
+    print 3  Cluster
+    print 4  VNet
+    print 5  NBS
+    print 6  Panel
+    print 7  Check
+    print 8  Plan
+    print 9  Apply
+    print 0  Exit
+    let choice = ask Select:
+    if ${choice} == 1
+        let host = ask Host name:
+        let address = ask SSH address or local:
+        exec inventory host add ${host} ${address}
+    end
+    if ${choice} == 2
+        let host = ask Host name:
+        let ip = ask IP/prefix, dhcp or auto:
+        let nic = ask Private interface (empty for cluster default):
+        exec inventory ip ${host} ${ip} ${nic}
+    end
+    if ${choice} == 3
+        let group = ask Cluster name:
+        let nic = ask Private interface:
+        call confirm cluster ${group} --nic ${nic}
+    end
+    if ${choice} == 4
+        let network = ask Network name:
+        let subnet = ask VM subnet:
+        call confirm vnet ${network} ${subnet}
+    end
+    if ${choice} == 5
+        let store = ask Store name:
+        call confirm nbs ${store}
+    end
+    if ${choice} == 6
+        call confirm panel
+    end
+    if ${choice} == 7
+        call services check
+    end
+    if ${choice} == 8
+        call services plan
+    end
+    if ${choice} == 9
+        call confirm apply
+    end
+    if ${choice} == 0
+        exit 0
+    end
+    if ${choice} == -
+        exit 0
+    end
+    print Unknown selection
+    exit 2
+end
+
+if ${argv.1} == help
+    exec inventory help
+end
+if ${argv.1} == init
+    exec inventory ${argv}
+end
+if ${argv.1} == host
+    exec inventory ${argv}
+end
+if ${argv.1} == hosts
+    exec inventory ${argv}
+end
+if ${argv.1} == ip
+    exec inventory ${argv}
+end
+if ${argv.1} == status
+    exec inventory ${argv}
+end
+if ${argv.1} == nbs
+    if ${argv.2} == devices
+        exec inventory ${argv}
+    end
+    if ${argv.2} == add
+        exec inventory ${argv}
+    end
+end
+call services ${argv}

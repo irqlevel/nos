@@ -1,0 +1,8 @@
+[package]
+name = "inventory"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+conf = { path = "../../../common/text/conf" }
+kcore = { path = "../../../base/kcore" }

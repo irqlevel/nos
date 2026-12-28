@@ -19,59 +19,31 @@ fn compare(test: &str, status: u32) -> Outcome<String> {
     }
 }
 
-pub(super) fn subnet(s: &str) -> bool {
-    let Some((ip, prefix)) = s.split_once('/') else { return false };
-    let (Ok(ip), Ok(p @ 1..=30)) = (ip.parse::<Ipv4Addr>(), prefix.parse::<u32>()) else { return false };
-    u32::from(ip) & (u32::MAX >> p) == 0
-}
-
 static RUNNING: AtomicBool = AtomicBool::new(false);
-pub(super) struct Guard;
+pub struct Guard;
 impl Drop for Guard {
     fn drop(&mut self) {
         RUNNING.store(false, Ordering::Release);
     }
 }
 
-pub(super) fn guard() -> Outcome<Guard> {
+pub fn guard() -> Outcome<Guard> {
     if RUNNING.swap(true, Ordering::Acquire) { return Err("another script is running".into()); }
     Ok(Guard)
 }
 
 impl Runner<'_> {
-    pub(super) fn script(&mut self, _kind: &str, args: &str) -> Outcome<String> {
-        let (first, rest) = split(args);
-        let dry = first == "--dry-run";
-        let (file, args) = if dry { split(rest) } else { (first, rest) };
-        if !file.starts_with('/') { return Err(SCRIPT.into()); }
-        let _guard = guard()?;
-        let source = read(file)?;
-        if let Some(kind) = source.lines().map(str::trim).find(|s| !s.is_empty() && !s.starts_with('#'))
-            .and_then(|s| s.strip_prefix("config ")).and_then(|s| s.strip_suffix(".toml"))
-        {
-            return self.config_script(kind, file, &source, args, dry);
-        }
-        let params = args.split_whitespace().collect::<Vec<_>>();
-        let files = source::load(file, source)?;
-        let compile = |hosts: &[Node]| plan::compile(&files, &params, hosts, None).map_err(|e| e.at(file.into()));
-        let mut plan = compile(&[])?;
-        if !dry { plan.check_files()?; }
-        if !dry && !plan.hosts.is_empty() && source::uses(&files, ".ip}") {
-            self.addresses(&mut plan.hosts, None, false).map_err(|e| e.at(format!("{} preflight", file)))?;
-            // Resolve variables from the checked addresses without re-reading inventory.
-            plan = compile(&plan.hosts)?;
-        }
-        self.execute_plan("script", &files, plan, dry)
-    }
-
     fn evaluate(&mut self, hosts: &[Node], step: &Step, values: &mut Values, status: u32) -> Outcome<String> {
         let cmd = values.render(&step.command, None)?;
         match step.op {
             Op::Let(slot) => {
                 let value = if let Some(input) = step.input {
                     values::extract(values.get(input)?, &cmd)?
-                } else if step.command.starts_with("run ") {
-                    self.step(hosts, step.node, &cmd)?
+                } else if split(&step.command).0 == "ask" {
+                    let answer = self.ask(&format!("{} ", split(&cmd).1))?;
+                    if answer.is_empty() { "-".into() } else { answer }
+                } else if split(&step.command).0 == "run" {
+                    steps::run(hosts, &cmd)?
                 } else { cmd };
                 values.put(slot, value)?;
                 Ok(String::new())
@@ -85,7 +57,7 @@ impl Runner<'_> {
                     if values::predicate(values.get(input)?, test) { Ok(String::new()) }
                     else { Err(Failure::status(1, "output did not match".into())) }
                 } else if mode.shell {
-                    self.step(hosts, step.node, test)
+                    steps::run(hosts, test)
                 } else {
                     compare(test, status)
                 };
@@ -95,7 +67,7 @@ impl Runner<'_> {
                     other => other,
                 }
             }
-            Op::Run => self.step(hosts, step.node, &cmd),
+            Op::Run => steps::run(hosts, &cmd),
             _ => Err("unexpected control instruction".into()),
         }
     }
@@ -103,14 +75,14 @@ impl Runner<'_> {
     /// One recipe is one rollback scope. Only steps whose task returned
     /// success can own an undo. A function's on_error handlers expire on
     /// normal return. A failed cleanup never hides the original exit code.
-    pub(super) fn execute_plan(&mut self, name: &str, files: &[source::File], plan: Plan, dry: bool) -> Outcome<String> {
+    pub fn execute_plan(&mut self, name: &str, files: &[source::File], plan: Plan, dry: bool) -> Outcome<String> {
         let hosts = &plan.hosts;
         let mut values = Values::new(plan.slots.len());
         let mut completed: Vec<(&Step, &str)> = Vec::new();
         let mut retained = Vec::new();
         let mut last: Option<Failure> = None;
-        let location = |s: &Step| {
-            let host = hosts.get(s.node).map_or("local", |n| n.name.as_str());
+        let location = |s: &Step, cmd: &str| {
+            let host = steps::label(cmd, hosts);
             format!("{}:{} [{}]", files[s.file].path, s.line, host)
         };
         let mut pc = 0;
@@ -121,20 +93,22 @@ impl Runner<'_> {
                 completed.retain(|(s, _)| !matches!(s.op, Op::OnError(n) if n == id));
                 continue;
             }
-            let at = location(step);
+            let at = location(step, &step.command);
             let show = |s: &str| values.render(s, Some(&plan.slots)).unwrap_or_else(|_| "<expression>".into());
             let text = show(&step.command);
             let shown = match step.op {
+                Op::Print => format!("print {}", text),
+                Op::Exec => format!("exec {}", text),
                 Op::Let(slot) => format!("let {} = {}", plan.slots[slot], text),
                 Op::OnError(_) => format!("on_error {}", text),
                 _ => text,
             };
-            if dry || !matches!(step.op, Op::Else { .. } | Op::End) {
+            if dry || (!plan.quiet && !matches!(step.op, Op::Else { .. } | Op::End | Op::Print)) {
                 self.write(format!("{} {}\n", at, shown).as_bytes());
             }
             if dry {
                 if let Some(undo) = &step.undo {
-                    self.write(format!("{} undo on failure: {}\n", at, show(undo)).as_bytes());
+                    self.write(format!("{} undo on failure: {}\n", location(step, undo), show(undo)).as_bytes());
                 }
                 continue;
             }
@@ -144,6 +118,18 @@ impl Runner<'_> {
                 Err(Failure::from("session closed"))
             } else {
                 match step.op {
+                    Op::Print => values.render(&step.command, None).map(|text| {
+                        self.write(format!("{}\n", text).as_bytes());
+                        String::new()
+                    }),
+                    Op::Exec => {
+                        let outcome = values.render(&step.command, None).and_then(|line| {
+                            let command = inventory::policy::Command::parse(&line)?;
+                            self.forward(&command.bind(hosts)?)
+                        });
+                        if outcome.is_ok() { return outcome; }
+                        outcome
+                    }
                     Op::Run | Op::Let(_) | Op::Assert(_) | Op::If { .. } => {
                         let outcome = self.evaluate(hosts, step, &mut values, last.as_ref().map_or(0, |e| e.code))
                             .map_err(|mut e| {
@@ -194,9 +180,9 @@ impl Runner<'_> {
                         number(&plan.steps), shown));
                     failure.report(self, name);
                     for (done, undo) in completed.into_iter().rev() {
-                        let label = format!("rollback {} {}", location(done),
+                        let label = format!("rollback {} {}", location(done, undo),
                             values.render(undo, Some(&plan.slots)).unwrap_or_else(|_| "<expression>".into()));
-                        let result = values.render(undo, None).and_then(|cmd| self.step(hosts, done.node, &cmd));
+                        let result = values.render(undo, None).and_then(|cmd| steps::run(hosts, &cmd));
                         match result {
                             Ok(_) => self.write(format!("{}: OK\n", label).as_bytes()),
                             Err(e) => {
@@ -207,21 +193,12 @@ impl Runner<'_> {
                     }
                     for done in retained {
                         let cmd = values.render(&done.command, Some(&plan.slots)).unwrap_or_else(|_| "<expression>".into());
-                        self.write_error(&format!("review {} {} (no automatic undo)\n", location(done), cmd));
+                        self.write_error(&format!("review {} {} (no automatic undo)\n", location(done, &done.command), cmd));
                     }
                     return Err(failure);
                 }
             }
         }
-        Ok(if dry { "preview only\n" } else { "done\n" }.into())
-    }
-
-    pub(super) fn step(&mut self, hosts: &[Node], index: usize, cmd: &str) -> Outcome<String> {
-        if index == 0 { return steps::local(cmd); }
-        steps::validate(cmd)?;
-        let n = hosts.get(index).ok_or("no such host")?;
-        let (addr, key) = n.target.as_ref().ok_or("not a peer")?;
-        let nic = n.via.as_deref().unwrap_or(if *addr.ip() == n.ip { hosts[0].nic.as_str() } else { "" });
-        self.remote(nic, *addr, key, &format!("setup step {}", cmd))
+        Ok(if dry { "preview only\n" } else if plan.quiet { "" } else { "done\n" }.into())
     }
 }

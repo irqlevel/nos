@@ -1193,6 +1193,11 @@ def run(tmp, image):
         check("sshd made a host key", first_key is not None)
         if version is not None:
             check("the kernel is the image's", version == want, "%r, the image's VERSION says %r" % (version, want))
+            rc, out = m.ssh(["script", "check", "setup.nos"])
+            check("the installed script module parses setup.nos offline",
+                  rc == 0 and "exec inventory" in out and "preview only" in out, out[-400:])
+            rc, out = m.ssh(["setup", "help"])
+            check("setup runs its installed menu script", rc == 0 and "setup init" in out, out[-400:])
             rc, out = m.ssh(["cat", "/VERSION"])
             check("so is the VERSION on its root", rc == 0 and expected_version(out) == want, out)
             rc, out = m.ssh(["cat", "/proc/cmdline"])

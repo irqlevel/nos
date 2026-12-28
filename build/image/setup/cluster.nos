@@ -2,38 +2,38 @@ config cluster.toml
 include common.nos
 
 fn ipc node nic
-    if not run stat /etc/ipc/hosts.toml
-        expect in cluster | ipcnet init ${node} nic=${nic}
+    if not run ssh ${node} "stat /etc/ipc/hosts.toml"
+        expect in cluster | ssh ${node} "ipcnet init ${node} nic=${nic}"
     end
-    let state = run ipcnet
+    let state = run ssh ${node} "ipcnet"
     if not contains state -- serving
-        expect ipcnet: serving | ipcnet start
+        expect ipcnet: serving | ssh ${node} "ipcnet start"
     end
-    let active = run ipcnet
+    let active = run ssh ${node} "ipcnet"
     assert row active ipcnet: ${node} in cluster
     assert contains active , on ${nic} port
-    call persist ipcnet start
+    call persist ${node} ipcnet start
 end
 
 fn join node ip
     let members = run cluster hosts
     if row members ${node} node
-        remote ${node} expect cluster: ${name} -- node | cluster
+        expect cluster: ${name} -- node | ssh ${node} "cluster"
     else
-        let identity = remote ${node} run ipcnet id
+        let identity = run ssh ${node} "ipcnet id"
         let key = hex identity 64
         let invite = run cluster invite ${node} ${ip} ${key}
         let id = after invite , invitation
         on_error run cluster revoke ${node} ${id}
         let token = after invite cluster join
-        remote ${node} expect ${node} joined as node | cluster join ${token}
+        expect ${node} joined as node | ssh ${node} "cluster join ${token}"
     end
 end
 
 for host in hosts
-    call module ipcnet
+    call module ${host.name} ipcnet
     call ipc ${host.name} ${host.nic}
-    call module cluster
+    call module ${host.name} cluster
 end
 
 let state = run cluster
@@ -44,6 +44,6 @@ else
 end
 
 for peer in peers
-    local call join ${peer.name} ${peer.ip}
+    call join ${peer.name} ${peer.ip}
 end
 run cluster hosts

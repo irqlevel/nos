@@ -3,18 +3,18 @@ include common.nos
 require file /etc/api/panel.pass
 require file /lib/panel/bundle
 
-call module hv
+call module local hv
 expect turned on for cpu | hv on
-call persist hv on
-call module api
+call persist local hv on
+call module local api
 let state = run api
 if not contains state api: serving port
     expect api: serving port | api start
 end
-call persist api start
+call persist local api start
 let result = run api panel create
 if not contains result api: the panel's VM is there
     assert contains result api: the panel's VM is being made: job
 end
-call persist api panel create
+call persist local api panel create
 run api panel

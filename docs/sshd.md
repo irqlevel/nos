@@ -135,6 +135,11 @@ a shell, with or without a terminal, one command (`ssh host dmesg`), or the
 port and X11 forwarding, `env`, and the old `scp -O`, rcp's
 protocol run through a command on the server.
 
+The module registers `sshd` and the client command `ssh`. The latter
+accepts one shell command, for example `ssh nos2 "vnet list"`. A
+[script](deploy.md) uses the same command with `run ssh nos2 "vnet list"`.
+Local scripts need only `script.ko`.
+
 With `ssh -A`, the [deployment commands](deploy.md) can ask the same
 session's agent to sign a login to a pinned host. Each login uses a
 separate agent channel. There is no shared socket.

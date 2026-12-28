@@ -1,10 +1,20 @@
 # Deploying from one nos host
 
-The [SSH module](sshd.md) registers `ssh`, `script` and `setup`. On the
-first host run `setup` in a terminal to pick an operation, or `setup help`
-for the command list. Only this host needs the deployment files. The
-other hosts need the same version of nos, SSH and the administrator's
-Ed25519 public key in `/etc/ssh/authorized_keys`.
+Run `setup` in a terminal on the first host to pick an operation, or
+`setup help` for the command list. The installer loads three modules
+from `/etc/rc` on a fresh system.
+
+| Module | What it provides |
+|---|---|
+| `script.ko` | `script run` and `script check`. Local scripts work with this module alone. |
+| [`sshd.ko`](sshd.md) | The SSH server and the `ssh` shell command. |
+| `deploy.ko` | `inventory` for configuration, `recipes` for checked service deployments and `setup` as a shortcut for `script run setup.nos`. |
+
+Only the coordinator needs the deployment files. A peer needs SSH,
+the administrator's Ed25519 public key in `/etc/ssh/authorized_keys`
+and the service commands the scripts invoke. After a kernel upgrade
+that keeps an older `/etc/rc`, load `insmod script` and `insmod deploy`
+and add the missing module loads to `/etc/rc` for future boots.
 
 ## Connect
 
@@ -17,7 +27,7 @@ setup init
 setup host add nos1 local
 setup host add nos2 192.0.2.12
 setup hosts
-ssh nos2 net
+ssh nos2 "net"
 ```
 
 Compare the offered fingerprint with `sshd` on the second host's console
@@ -42,12 +52,18 @@ fingerprint = "SHA256:REPLACE_WITH_VERIFIED_FINGERPRINT"
 ```
 
 For a single command without an inventory, use
-`ssh root@192.0.2.12 SHA256:<fingerprint> version`. Add `nic=eth2` after
+`ssh root@192.0.2.12 SHA256:<fingerprint> "version"`. Add `nic=eth2` after
 `ssh` to choose another interface. The client runs one command, with
 no terminal or input. It accepts up to 128 KiB of output in three minutes.
 If the initial TCP connection fails in under a second, the client can
 retry the connection once before the SSH handshake. A command that may
 have reached the peer is never replayed automatically.
+
+Write a multiword command inside a single pair of double or single
+quotes. The client also accepts the unquoted remainder of the line.
+The destination can be a named node or a pinned endpoint. The alias
+`local` and the inventory entry with `address = "local"` execute on the
+coordinator without a connection.
 
 Agent access ends with the original session. Only the key used to log in
 can sign a second login. The client checks the pinned Ed25519 host key and
@@ -139,7 +155,7 @@ prerequisites. The panel runs only on the coordinator.
 setup cluster production --nic eth1
 cluster hosts
 setup vnet internal 10.100.0.0/24
-ssh nos2 vnet list
+ssh nos2 "vnet list"
 setup nbs storage
 nbs hosts
 setup status
@@ -239,7 +255,7 @@ For example, the second host is missing a command. The first two steps
 completed. The administrator's SSH client receives 127.
 
 ```text
-script: failed (exit 127): /check.nos:3 [nos2] step 3/3 (run missingcommand): 192.0.2.12:22: command 'missingcommand' not found
+script: failed (exit 127): /check.nos:3 [nos2] step 3/3 (run ssh nos2 "missingcommand"): ssh: failed (exit 127): command 'missingcommand' not found
 ```
 
 | Code | Meaning |
@@ -262,16 +278,16 @@ cluster. Choose a new path reserved for this deployment.
 
 ```text
 for host in hosts
-    do run touch /deploy-${host.name} undo run rm /deploy-${host.name}
+    do run ssh ${host} "touch /deploy-${host.name}" undo run ssh ${host} "rm /deploy-${host.name}"
 end
 for peer in peers
-    expect -- node | cluster
+    expect -- node | ssh ${peer} "cluster"
 end
 ```
 
 The interpreter validates both sides before running any step. A preview
-shows the cleanup commands. Each successful `do` registers its cleanup
-on that same host. A later error runs the registered commands in reverse
+shows the cleanup commands. Each successful `do` registers the cleanup
+with its own explicit destination. A later error runs the registered commands in reverse
 order. A successful script keeps its changes. A failed forward command
 does not register its own cleanup. Split a multi-part operation into
 separate steps so that each completed part has an inverse.
@@ -312,6 +328,37 @@ The deployment recipes and setup checks have additional safeguards.
 
 ## Writing a script
 
+Save a file such as `/myscript.nos`. Run these commands in the nos shell.
+
+```text
+script check myscript.nos
+script run myscript.nos
+script run /myscript.nos
+```
+
+A bare name ending in `.nos` is looked up in `/etc/setup`, `/lib/setup`
+and `/`, in that order. An absolute path opens that exact file.
+`check` expands both branches and validates command forms, imports
+and cleanup instructions offline. It cannot verify live services or
+the exit status of a command. `run` performs the checks and executes.
+
+The menu, confirmation prompts, action selection and service order
+are in [setup.nos](../build/image/setup/setup.nos). For example,
+`setup plan` runs `script run setup.nos plan`. To change the menu,
+copy the file to `/etc/setup/setup.nos`, edit it and run
+`script check setup.nos`. Use `setup --dry-run apply` for an offline
+preview of the configured services. Device initialization requires a
+separate `setup disks confirm`.
+
+The menu uses the same language as other scripts. `args ...argv` accepts
+up to 32 words. `${argv}` expands to the list, `${argv.count}` to its length,
+and `${argv.1}` to the first word. A missing position expands to `-`.
+`quiet` hides the normal trace during execution. `print` displays a line.
+`let choice = ask Select:` reads a line from the terminal and returns
+`-` on empty input. `exec` passes input and both output streams to one
+command and ends the script with its exit code. For example,
+`exec inventory hosts` checks the logins and forwards its output.
+
 The installer and VM disks put recipes, libraries and examples in
 `/lib/setup`. To customize `setup cluster`, copy `/lib/setup/cluster.nos`
 to `/etc/setup/cluster.nos` on the coordinator and edit it. Use
@@ -320,7 +367,7 @@ reads the files again. The same applies to shared libraries such as
 `common.nos`. Treat these files as root code.
 
 For each setup file, the local copy in `/etc/setup` takes precedence over
-`/lib/setup`. If both are missing, the running SSH module supplies its
+`/lib/setup`. If both are missing, the running deployment module supplies its
 bundled copy. A syntax error in a local copy stops deployment.
 `setup init` fills missing files in `/lib/setup`. After `bootctl`
 updates the module, review existing recipes and overrides too.
@@ -330,34 +377,34 @@ exists. Move each field to the corresponding file before using
 `setup host add` or `setup ip` on such a host.
 
 To customize a recipe, save a copy elsewhere and run it using
-`script /path/to/recipe.nos`. A `config` header loads the corresponding
+`script run /path/to/recipe.nos`. A `config` header loads the corresponding
 settings and handles private addressing like `setup`. Use
-`script --dry-run /path/to/recipe.nos` to inspect it. For example,
+`script check /path/to/recipe.nos` to inspect it. For example,
 after creating the cluster, check each private IP and VM network.
 
 ```text
 config vnet.toml
 
 for host in hosts
-    expect -- node | cluster
-    expect ${host.ip} | net
+    expect -- node | ssh ${host} "cluster"
+    expect ${host.ip} | ssh ${host} "net"
     for net in networks
-        expect ${net.name} | vnet list
+        expect ${net.name} | ssh ${host} "vnet list"
     end
 end
 ```
 
 An ordinary script can also take positional arguments. Save this as
-`/check.nos` and run `script /check.nos lan` on the coordinator.
-`script --dry-run /check.nos lan` shows both arms of each conditional
+`/check.nos` and run `script run /check.nos lan` on the coordinator.
+`script check /check.nos lan` shows both arms of each conditional
 without logging in or executing any commands.
 
 ```text
 args network:name
 
 for peer in peers
-    if expect ${network} | vnet list
-        run version
+    if expect ${network} | ssh ${peer} "vnet list"
+        run ssh ${peer} "version"
     else
         exit $?
     end
@@ -372,8 +419,8 @@ optional `args` or `config` header and before executable statements.
 For example, save this as `/checks/version.nos`.
 
 ```text
-fn check-version expected
-    let report = run version
+fn check-version node expected
+    let report = run ssh ${node} "version"
     let system = word report 1
     assert ${system} == ${expected}
 end
@@ -385,8 +432,8 @@ Save the caller as `/audit.nos`. Only the coordinator needs both files.
 include checks/version.nos
 
 let target = nos2
-remote ${target} call check-version nos
-let report = remote ${target} run version
+call check-version ${target} nos
+let report = run ssh ${target} "version"
 assert starts report nos
 ```
 
@@ -394,16 +441,17 @@ assert starts report nos
   Nested imports work. Each library is read once per script. Libraries
   can contain other imports and functions. Top-level commands in a
   library, duplicate function definitions and include cycles are errors.
-* `call` invokes a named function with positional arguments. Use
-  `${parameter}` in its body. A final `...line` parameter accepts the
-  remaining words. Functions end at `end`. A call inherits its target,
-  and local variables expire at the end of their block or function.
-  Recursive calls are rejected before execution.
-* `remote nos2 run version` uses a named, pinned inventory host.
-  `local run version` uses the coordinator even inside a peer loop.
-  A target can prefix `call`, `run`, `expect` or `do`. For a test or
-  capture write `if remote nos2 run ...` or `let x = remote nos2 run ...`.
-  Targets must be known during planning. SSH output cannot select a host.
+* `run` starts a shell command in its own task, waits and checks the
+  exit status. `let x = run version` captures the output.
+* `call` invokes a script function with positional arguments. Its body
+  expands into the caller's plan. Only the commands inside start tasks.
+  Use `${parameter}` in its body. A final `...line` accepts the remaining
+  words. Locals expire at the end of their block or function. Recursive
+  calls are rejected before execution.
+* `run ssh nos2 "version"` invokes the shell's SSH client. The
+  destination must be known during planning. The checked endpoint and
+  fingerprint stay fixed through execution and rollback. A captured
+  value cannot choose the host or executable.
 * `require file /path` declares a nonempty local file prerequisite.
   Setup checks it before changing the network. A dry run is offline.
 
@@ -441,8 +489,8 @@ before advancing to the next. End each loop with `end`. A collection
 with no items runs no commands. Plain SSH loops need only the host inventory.
 Requesting `${host.ip}` also checks the configured private addresses.
 A `config` recipe uses setup's service and network preflight.
-Outside a host loop the target is the coordinator. Each iteration of a host loop
-targets that host, including tests and rollback commands.
+A loop binds variables only. Even in a peer loop, `run version` runs
+on the coordinator. Use `run ssh ${peer} "version"` for that peer.
 
 | Example | Items and values |
 |---|---|

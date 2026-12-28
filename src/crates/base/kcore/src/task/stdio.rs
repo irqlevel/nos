@@ -40,12 +40,16 @@ pub trait Io {
         true
     }
 
+    /// A bounded request from the child. Only an explicit relay can pass
+    /// it up another level. An absent service is the default.
+    fn request(&mut self, _data: &[u8], _reply: &mut [u8]) -> Option<Reply> { None }
+
     /// The child's identity before its first instruction and zero after join.
     fn child(&mut self, _id: usize) {}
 }
 
 /// True for the caller and any parent synchronously waiting on it via
-/// run or run_with. A server must never join one of these tasks.
+/// run. A server must never join one of these tasks.
 pub fn in_chain(id: usize) -> bool {
     task::kernel_task_in_stdio_chain(id)
 }
@@ -79,85 +83,70 @@ pub fn terminal() -> Option<Terminal> {
         .then_some(Terminal { cols: t.cols, rows: t.rows, changes: t.changes })
 }
 
-/// Only the trampoline creates this capability, on its own task. It cannot
-/// cross to a different task or be retyped to a different request protocol.
-pub struct Channels<Q = (), A = ()>(PhantomData<(*mut (), fn(Q, A) -> (Q, A))>);
+/// Success gives a status and byte count. A service failure gives the
+/// length of the diagnostic and is distinct from a command's exit code.
+pub type Reply = Result<(u32, usize), usize>;
 
-struct Message<Q, A> {
-    request: Option<Q>,
-    reply: Option<A>,
+/// Ask the parent of the calling task. No service lookup by task ID.
+pub fn request(data: &[u8], reply: &mut [u8]) -> Option<Reply> {
+    let mut m = task::SessionRequest {
+        data: data.as_ptr(), len: data.len(), reply: reply.as_mut_ptr(), capacity: reply.len(),
+        status: 0, written: 0, handled: false, failed: false,
+    };
+    // SAFETY: both slices live through the synchronous loan. The parent
+    // returns the message before the child can resume, even on disconnect.
+    if !unsafe { task::kernel_task_request(core::ptr::addr_of_mut!(m).cast()) } || !m.handled || m.written > reply.len() {
+        return None;
+    }
+    Some(if m.failed { Err(m.written) } else { Ok((m.status, m.written)) })
 }
 
-impl<Q: Send, A: Send> Channels<Q, A> {
-    pub fn disconnected(&self) -> bool {
-        task::kernel_task_disconnected()
-    }
+pub fn disconnected() -> bool { task::kernel_task_disconnected() }
 
-    /// Synchronously lend the message to the session that started us.
-    pub fn request(&mut self, request: Q) -> Option<A> {
-        let mut message = Message::<Q, A> { request: Some(request), reply: None };
-        // SAFETY: this task was started with service::<I,Q,A>. The kernel
-        // returns only after service releases the message or on disconnect
-        // before delivery. Only the parent accesses it during that loan.
-        unsafe { task::kernel_task_request(core::ptr::addr_of_mut!(message).cast()) };
-        message.reply
-    }
+pub struct Channels(PhantomData<*mut ()>);
+
+impl Channels {
+    pub fn disconnected(&self) -> bool { disconnected() }
 }
 
-impl<Q, A> Io for Channels<Q, A> {
+impl Io for Channels {
     fn write(&mut self, bytes: &[u8]) { let _ = stdout(bytes); }
     fn write_error(&mut self, bytes: &[u8]) { let _ = stderr(bytes); }
     fn read(&mut self, buf: &mut [u8], timeout_ns: u64) -> Option<usize> { stdin(buf, timeout_ns) }
     fn terminal(&mut self) -> Option<Terminal> { terminal() }
 }
 
-struct Start<C, Q, A> {
+struct Start<C> {
     ctx: C,
-    entry: fn(C, &mut Channels<Q, A>) -> u32,
+    entry: fn(C, &mut Channels) -> u32,
 }
 
-struct Parent<'a, I: ?Sized, Q, A> {
+struct Parent<'a, I: ?Sized> {
     io: &'a mut I,
-    service: fn(&mut I, Q) -> A,
 }
 
 /// Run a task with stdin, stdout and stderr. Drain both streams before
 /// joining, even when the child already made its last write.
-pub fn run<C: Send + 'static>(name: &str, ctx: C, entry: fn(C, &mut Channels) -> u32, io: &mut dyn Io) -> Option<u32> {
-    run_with(name, ctx, entry, io, |_, ()| ())
-}
-
-/// Like run with a typed request/reply channel, serviced only by the parent.
-pub fn run_with<C, Q, A, I>(
-    name: &str,
-    ctx: C,
-    entry: fn(C, &mut Channels<Q, A>) -> u32,
-    io: &mut I,
-    service: fn(&mut I, Q) -> A,
-) -> Option<u32>
-where
-    C: Send + 'static,
-    Q: Send + 'static,
-    A: Send + 'static,
-    I: Io + ?Sized,
-{
-    extern "C" fn start<C, Q, A>(arg: *mut c_void) {
+pub fn run<C: Send + 'static, I: Io + ?Sized>(
+    name: &str, ctx: C, entry: fn(C, &mut Channels) -> u32, io: &mut I,
+) -> Option<u32> {
+    extern "C" fn start<C>(arg: *mut c_void) {
         // SAFETY: the parent lends its Option once, until this task exits.
-        let slot = unsafe { &mut *arg.cast::<Option<Start<C, Q, A>>>() };
+        let slot = unsafe { &mut *arg.cast::<Option<Start<C>>>() };
         let Start { ctx, entry } = slot.take().expect("task started twice");
         super::set_exit_code(entry(ctx, &mut Channels(PhantomData)));
     }
 
     let mut slot = Some(Start { ctx, entry });
-    let mut parent = Parent { io, service };
+    let mut parent = Parent { io };
     // SAFETY: the kernel calls start once (or never on failure), exclusively
     // lending it slot. It invokes the other callbacks serially on this task
-    // with parent. Neither pointer escapes the join. C, Q and A are Send.
+    // with parent. Neither pointer escapes the join. C is Send.
     let code = unsafe {
         task::kernel_task_run_stdio(
-            name.as_ptr(), name.len(), start::<C, Q, A>, core::ptr::addr_of_mut!(slot).cast(),
-            core::ptr::addr_of_mut!(parent).cast(), output::<I, Q, A>, input::<I, Q, A>, term::<I, Q, A>,
-            idle::<I, Q, A>, child::<I, Q, A>, serve::<I, Q, A>,
+            name.as_ptr(), name.len(), start::<C>, core::ptr::addr_of_mut!(slot).cast(),
+            core::ptr::addr_of_mut!(parent).cast(), output::<I>, input::<I>, term::<I>,
+            idle::<I>, child::<I>, serve::<I>,
         )
     };
     u32::try_from(code).ok()
@@ -165,44 +154,49 @@ where
 
 // Each callback borrows the same Parent for just one call. The kernel
 // invokes them only on the parent task, never holding the channel lock.
-unsafe extern "C" fn output<I: Io + ?Sized, Q, A>(ctx: *mut c_void, buf: *const u8, len: usize, error: bool) {
-    // SAFETY: run_with's Parent and the kernel's readable output chunk.
-    let p = unsafe { &mut *ctx.cast::<Parent<I, Q, A>>() };
+unsafe extern "C" fn output<I: Io + ?Sized>(ctx: *mut c_void, buf: *const u8, len: usize, error: bool) {
+    // SAFETY: run's Parent and the kernel's readable output chunk.
+    let p = unsafe { &mut *ctx.cast::<Parent<I>>() };
     let bytes = unsafe { core::slice::from_raw_parts(buf, len) };
     if error { p.io.write_error(bytes); } else { p.io.write(bytes); }
 }
 
-unsafe extern "C" fn input<I: Io + ?Sized, Q, A>(ctx: *mut c_void, buf: *mut u8, len: usize, ns: u64) -> isize {
+unsafe extern "C" fn input<I: Io + ?Sized>(ctx: *mut c_void, buf: *mut u8, len: usize, ns: u64) -> isize {
     // SAFETY: the kernel lends the input storage exclusively until return.
-    let p = unsafe { &mut *ctx.cast::<Parent<I, Q, A>>() };
+    let p = unsafe { &mut *ctx.cast::<Parent<I>>() };
     let bytes = unsafe { core::slice::from_raw_parts_mut(buf, len) };
     p.io.read(bytes, ns).map_or(-1, |n| n.min(len) as isize)
 }
 
-unsafe extern "C" fn term<I: Io + ?Sized, Q, A>(ctx: *mut c_void, out: *mut CmdTerminal) -> bool {
-    // SAFETY: run_with's Parent and the kernel's writable terminal record.
-    let p = unsafe { &mut *ctx.cast::<Parent<I, Q, A>>() };
+unsafe extern "C" fn term<I: Io + ?Sized>(ctx: *mut c_void, out: *mut CmdTerminal) -> bool {
+    // SAFETY: run's Parent and the kernel's writable terminal record.
+    let p = unsafe { &mut *ctx.cast::<Parent<I>>() };
     let Some(t) = p.io.terminal() else { return false };
     unsafe { out.write(CmdTerminal { cols: t.cols, rows: t.rows, changes: t.changes }) };
     true
 }
 
-unsafe extern "C" fn idle<I: Io + ?Sized, Q, A>(ctx: *mut c_void, ms: usize) -> bool {
-    // SAFETY: run_with's Parent for this call.
-    unsafe { &mut *ctx.cast::<Parent<I, Q, A>>() }.io.idle(ms as u64)
+unsafe extern "C" fn idle<I: Io + ?Sized>(ctx: *mut c_void, ms: usize) -> bool {
+    // SAFETY: run's Parent for this call.
+    unsafe { &mut *ctx.cast::<Parent<I>>() }.io.idle(ms as u64)
 }
 
-unsafe extern "C" fn child<I: Io + ?Sized, Q, A>(ctx: *mut c_void, id: usize) {
-    // SAFETY: run_with's Parent for this call.
-    unsafe { &mut *ctx.cast::<Parent<I, Q, A>>() }.io.child(id);
+unsafe extern "C" fn child<I: Io + ?Sized>(ctx: *mut c_void, id: usize) {
+    // SAFETY: run's Parent for this call.
+    unsafe { &mut *ctx.cast::<Parent<I>>() }.io.child(id);
 }
 
-unsafe extern "C" fn serve<I: Io + ?Sized, Q, A>(ctx: *mut c_void, raw: *mut c_void) {
-    // SAFETY: only Channels<Q,A>::request on the corresponding child can
-    // supply this message. The child waits for us before touching it again.
-    let p = unsafe { &mut *ctx.cast::<Parent<I, Q, A>>() };
-    let m = unsafe { &mut *raw.cast::<Message<Q, A>>() };
-    if let Some(q) = m.request.take() {
-        m.reply = Some((p.service)(p.io, q));
+unsafe extern "C" fn serve<I: Io + ?Sized>(ctx: *mut c_void, raw: *mut c_void) {
+    // SAFETY: request() lent this record and the non-overlapping slices
+    // until we return. The parent alone touches them during this callback.
+    let p = unsafe { &mut *ctx.cast::<Parent<I>>() };
+    let m = unsafe { &mut *raw.cast::<task::SessionRequest>() };
+    let data = unsafe { core::slice::from_raw_parts(m.data, m.len) };
+    let reply = unsafe { core::slice::from_raw_parts_mut(m.reply, m.capacity) };
+    match p.io.request(data, reply) {
+        Some(Ok((status, n))) => { m.status = status; m.written = n; }
+        Some(Err(n)) => { m.failed = true; m.written = n; }
+        None => return,
     }
+    m.handled = true;
 }

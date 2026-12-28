@@ -19,7 +19,7 @@
 
 extern crate alloc;
 
-mod deploy;
+mod client;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -125,7 +125,7 @@ impl Primitives for Cryptogams {
 
 struct Sshd {
     _cmd: Command,
-    _tools: Vec<Command>,
+    _ssh: Command,
     state: Arc<State>,
 }
 
@@ -187,7 +187,7 @@ fn init() -> kcore::error::Result<Box<dyn kmod::Module>> {
     /* After the drop above sets the stop: the command goes, waiting out a
        call still running, and the server with the last reference to the
        state -- its drop waits for the listener and every session */
-    Ok(Box::new(Sshd { _cmd: cmd, _tools: deploy::register()?, state }))
+    Ok(Box::new(Sshd { _cmd: cmd, _ssh: client::register()?, state }))
 }
 
 kmod::module!(name: "sshd", init: init);
@@ -912,8 +912,7 @@ impl ssh::Shell for KernelShell<'_> {
 
     fn run(&mut self, line: &str, io: &mut dyn ssh::Io) {
         let mut session = SessionIo { shared: self.shared, id: self.id, io };
-        let code = kcore::cmd::run_with("sshd/cmd", line, &mut session, deploy::handle,
-            |session, request| request.execute(session.shared, session.io));
+        let code = kcore::cmd::run_session("sshd/cmd", line, &mut session);
         io.set_status(code);
     }
 
@@ -1058,8 +1057,6 @@ impl sftp::Files for KernelFiles {
    answer; so the command runs on a task of its own, and the session tends
    the connection between moving its output out and the client's typing in. */
 
-type CommandSide = kcore::task::stdio::Channels<deploy::Request, deploy::Reply>;
-
 struct SessionIo<'a> {
     shared: &'a Shared,
     id: u64,
@@ -1067,6 +1064,10 @@ struct SessionIo<'a> {
 }
 
 impl kcore::cmd::Session for SessionIo<'_> {
+    fn request(&mut self, data: &[u8], reply: &mut [u8]) -> Option<kcore::task::stdio::Reply> {
+        client::serve(self.shared, self.io, data, reply)
+    }
+
     fn write(&mut self, bytes: &[u8]) { self.io.write(bytes); }
     fn write_error(&mut self, bytes: &[u8]) { self.io.write_error(bytes); }
 

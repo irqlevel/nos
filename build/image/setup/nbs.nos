@@ -2,12 +2,12 @@ config nbs.toml
 include common.nos
 
 for host in hosts
-    expect -- node | cluster
+    expect -- node | ssh ${host.name} "cluster"
 end
 
 for host in hosts
-    call module nbs-mds
-    call module nbs-cs
+    call module ${host.name} nbs-mds
+    call module ${host.name} nbs-cs
 end
 
 let state = run nbs
@@ -27,6 +27,6 @@ else
 end
 
 for peer in peers
-    local call add nbs ${peer.name}
+    call add nbs ${peer.name}
 end
 run nbs hosts

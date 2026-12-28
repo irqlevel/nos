@@ -2,11 +2,11 @@
 use super::*;
 use conf::Value;
 
-pub(super) const DIR: &str = "/etc/setup";
+pub const DIR: &str = "/etc/setup";
 
 fn path(kind: &str) -> String { format!("{}/{}.toml", DIR, kind) }
 
-pub(super) fn exists(kind: &str) -> Outcome<bool> {
+pub fn exists(kind: &str) -> Outcome<bool> {
     match fs::size(&path(kind)) {
         Ok(_) => Ok(true),
         Err(Error::NotFound) => Ok(false),
@@ -23,7 +23,7 @@ struct Field {
 }
 
 #[derive(Default)]
-pub(super) struct File {
+pub struct File {
     text: String,
     original: Option<String>,
     tables: Vec<(String, usize)>,
@@ -65,7 +65,7 @@ impl File {
     pub fn load(kind: &str) -> Outcome<Self> {
         if !exists(kind)? { return Ok(Self::default()); }
         let path = path(kind);
-        let mut file = Self::parse(read(&path)?).map_err(|e| e.at(path))?;
+        let mut file = Self::parse(read(&path)?).map_err(|e| format!("{}: {}", path, e))?;
         file.original = Some(file.text.clone());
         Ok(file)
     }
@@ -193,11 +193,17 @@ impl File {
     }
 }
 
-pub(super) fn nic(s: &str) -> bool {
+pub fn valid_subnet(s: &str) -> bool {
+    let Some((ip, prefix)) = s.split_once('/') else { return false };
+    let (Ok(ip), Ok(p @ 1..=30)) = (ip.parse::<Ipv4Addr>(), prefix.parse::<u32>()) else { return false };
+    u32::from(ip) & (u32::MAX >> p) == 0
+}
+
+pub fn nic(s: &str) -> bool {
     s.strip_prefix("eth").and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| n < 16 && s == format!("eth{}", n))
 }
 
-pub(super) fn cidr(text: &str) -> Outcome<(Ipv4Addr, u8)> {
+pub fn cidr(text: &str) -> Outcome<(Ipv4Addr, u8)> {
     let bad = || format!("expected private IPv4/prefix, got {}", text);
     let (a, bits) = text.split_once('/').ok_or_else(bad)?;
     let ip = a.parse::<Ipv4Addr>().map_err(|_| bad())?;
@@ -211,9 +217,9 @@ pub(super) fn cidr(text: &str) -> Outcome<(Ipv4Addr, u8)> {
     Ok((ip, p))
 }
 
-pub(super) fn hosts() -> Outcome<Vec<Node>> { File::load("hosts")?.hosts() }
+pub fn hosts() -> Outcome<Vec<Node>> { File::load("hosts")?.hosts() }
 
-pub(super) fn cluster(file: &mut File, nodes: &mut [Node]) -> Outcome<Option<String>> {
+pub fn cluster(file: &mut File, nodes: &mut [Node]) -> Outcome<Option<String>> {
     if file.sections().any(|t| !matches!(t, "nodes" | "interfaces")) {
         return Err("cluster.toml: expected [nodes] or [interfaces]".into());
     }
@@ -237,7 +243,7 @@ pub(super) fn cluster(file: &mut File, nodes: &mut [Node]) -> Outcome<Option<Str
     Ok(group)
 }
 
-pub(super) fn unique(nodes: &[Node]) -> Outcome<()> {
+pub fn unique(nodes: &[Node]) -> Outcome<()> {
     for (i, node) in nodes.iter().enumerate() {
         if !node.ip.is_unspecified() && nodes[..i].iter().any(|n| n.ip == node.ip) {
             return Err(format!("{}: duplicate private IP {}", node.name, node.ip).into());
@@ -246,27 +252,14 @@ pub(super) fn unique(nodes: &[Node]) -> Outcome<()> {
     Ok(())
 }
 
-/// Ordinary remote commands only need the SSH inventory. Read service
-/// settings only for scripts referencing the associated host attributes.
-pub(super) fn nodes(files: &[source::File]) -> Outcome<Vec<Node>> {
-    let mut list = hosts()?;
-    if source::uses(files, ".ip}") || source::uses(files, ".nic}") {
-        cluster(&mut File::load("cluster")?, &mut list)?;
-    }
-    if source::uses(files, ".disks") {
-        storage(&mut File::load("nbs")?, &mut list)?;
-    }
-    Ok(list)
-}
-
-pub(super) struct Network {
+pub struct Network {
     pub name: String,
     pub subnet: String,
     pub mtu: u16,
     pub encrypted: bool,
 }
 
-pub(super) fn networks(file: &mut File) -> Outcome<(Option<String>, Vec<Network>)> {
+pub fn networks(file: &mut File) -> Outcome<(Option<String>, Vec<Network>)> {
     let group = file.string("", "name")?;
     let encrypted = file.boolean("", "encryption", true)?;
     let mtu = file.mtu("", 1400)?;
@@ -274,7 +267,7 @@ pub(super) fn networks(file: &mut File) -> Outcome<(Option<String>, Vec<Network>
     for i in 0..file.tables.len() {
         let t = file.tables[i].0.clone();
         let net = t.strip_prefix("networks.").filter(|s| name(s)).ok_or("expected [networks.<name>]")?;
-        let subnet = file.string(&t, "subnet")?.filter(|s| script::subnet(s))
+        let subnet = file.string(&t, "subnet")?.filter(|s| valid_subnet(s))
             .ok_or_else(|| format!("{}: expected an aligned IPv4 subnet", t))?;
         networks.push(Network { name: net.into(), subnet, mtu: file.mtu(&t, mtu)?,
             encrypted: file.boolean(&t, "encryption", encrypted)? });
@@ -285,7 +278,7 @@ pub(super) fn networks(file: &mut File) -> Outcome<(Option<String>, Vec<Network>
     Ok((group, networks))
 }
 
-pub(super) fn storage(file: &mut File, nodes: &mut [Node]) -> Outcome<(Option<String>, bool)> {
+pub fn storage(file: &mut File, nodes: &mut [Node]) -> Outcome<(Option<String>, bool)> {
     if file.sections().any(|s| s != "devices") { return Err("nbs.toml: expected [devices]".into()); }
     let group = file.string("", "name")?;
     if group.as_ref().is_some_and(|g| !name(g)) { return Err("invalid NBS name".into()); }
@@ -306,14 +299,14 @@ pub(super) fn storage(file: &mut File, nodes: &mut [Node]) -> Outcome<(Option<St
     Ok((group, encrypted))
 }
 
-pub(super) fn panel(file: &mut File) -> Outcome<bool> {
+pub fn panel(file: &mut File) -> Outcome<bool> {
     if !file.tables.is_empty() { return Err("panel.toml: unexpected table".into()); }
     let enabled = file.boolean("", "enabled", false)?;
     file.finish("panel")?;
     Ok(enabled)
 }
 
-pub(super) fn device(id: &str) -> bool {
+pub fn device(id: &str) -> bool {
     id.len() > 5
         && id.len() < 200
         && (id.starts_with("part:") || id.starts_with("disk:"))
