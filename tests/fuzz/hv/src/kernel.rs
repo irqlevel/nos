@@ -360,11 +360,20 @@ pub mod dma {
 /// A shell command's output, as the net crate's commands write theirs.
 pub mod cmd {
     #[derive(Default)]
-    pub struct Output(pub String);
+    pub struct Output {
+        pub text: String,
+        pub status: u32,
+    }
+
+    impl Output {
+        pub fn set_status(&mut self, status: u32) {
+            self.status = status;
+        }
+    }
 
     impl core::fmt::Write for Output {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            self.0.push_str(s);
+            self.text.push_str(s);
             Ok(())
         }
     }

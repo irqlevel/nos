@@ -1994,8 +1994,12 @@ fn allow_op(r: &mut Input, m: &mut NatModel, nat: &nat::Nat) {
     };
     let mut out = crate::cmd::Output::default();
     nat::shell(&args, &mut out);
+    let key = (net & mask, mask);
+    let known = m.allowed.contains(&key);
+    let accepted = if allow { known || m.allowed.len() < nat::ALLOWED_MAX } else { known };
+    let expected = if garbage { 2 } else { u32::from(!accepted) };
+    invariant!(out.status == expected, "nat {:?}: exit {}, expected {}", args, out.status, expected);
     if !garbage {
-        let key = (net & mask, mask);
         if !allow {
             m.allowed.retain(|x| *x != key);
         } else if !m.allowed.contains(&key) && m.allowed.len() < nat::ALLOWED_MAX {
@@ -2008,7 +2012,7 @@ fn allow_op(r: &mut Input, m: &mut NatModel, nat: &nat::Nat) {
     let mut want = m.allowed.clone();
     got.sort_unstable();
     want.sort_unstable();
-    invariant!(got == want, "nat {:?}: NAT lets {:?} through, the model {:?} ({:?})", args, got, want, out.0);
+    invariant!(got == want, "nat {:?}: NAT lets {:?} through, the model {:?} ({:?})", args, got, want, out.text);
 }
 
 /// What NAT answered a guest with for a packet it denied: to the guest's MAC
@@ -2749,7 +2753,7 @@ pub fn nat_target(r: &mut Input) {
                     }
                     let mut out = crate::cmd::Output::default();
                     nat::shell("", &mut out);
-                    invariant!(out.0.starts_with("nat: on"), "nat said {:?}", out.0.lines().next());
+                    invariant!(out.status == 0 && out.text.starts_with("nat: on"), "nat said {:?}", out.text.lines().next());
                 }
                 1 => {
                     let on = r.bool();
@@ -2782,7 +2786,7 @@ pub fn nat_target(r: &mut Input) {
                         nat::kernel_net_nat_disable(HV0.handle());
                         let mut out = crate::cmd::Output::default();
                         nat::shell("", &mut out);
-                        invariant!(out.0.starts_with("nat: off"), "nat said {:?} when off", out.0.lines().next());
+                        invariant!(out.status == 0 && out.text.starts_with("nat: off"), "nat said {:?} when off", out.text.lines().next());
                         let gw = ETH0.gw();
                         ETH0.set(ETH0_MAC, ETH0.ip(), ETH0.mask(), 0);
                         invariant!(nat::kernel_net_nat_enable(0, HV0.handle()).code == 1, "NAT on with no uplink");
