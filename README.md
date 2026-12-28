@@ -59,6 +59,8 @@ Tools:
 - [UDP remote shell](docs/udp-shell.md) — `udpshell=PORT` + `scripts/udpsh.py`
 - [Netconsole](docs/netconsole.md) — `netconsole=ip:port` + `scripts/netconsole.py`
 - [Shell commands](docs/shell-commands.md) — the full command reference
+- [nosh](docs/nosh.md) — write, check and run nos scripts, share functions and handle failures
+- [Deployment](docs/deploy.md) — set up a cluster, VNet, NBS and the panel from one coordinator
 - [Project layout](docs/project-layout.md) — where things live in `src/`
 
 The roadmap — a bare-metal cloud node running Linux guests under a Rust

@@ -283,7 +283,7 @@ and the number of bytes written. `Io::request` defaults to no service.
 A script explicitly relays the request to its own parent. Only the
 originating SSH session has the connection and agent. It accepts a
 pinned command or a host-key probe. A service failure bypasses an
-`if run` condition. An explicit [status check](deploy.md#explicit-cleanup)
+`if run` condition. An explicit [status check](nosh.md#explicit-cleanup)
 after the command can handle either a service error or a remote status.
 
 The C++ entry point is `Task::run_stdio` in `kernel/task_stdio.cpp`.
@@ -330,7 +330,7 @@ that delegates work to a child task must propagate its result after
 joining it. The task publishes its code on exit.
 `Task::wait()` and `TaskHandle::wait()` return it, including on repeated
 waits. `TaskHandle::join()` also releases the caller's reference.
-See [deployment scripts](deploy.md) for what the caller sees.
+See [nosh status checks](nosh.md#conditions-and-exit) for what the caller sees.
 
 ## Writing a driver
 

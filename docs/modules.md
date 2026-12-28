@@ -635,7 +635,7 @@ leaves off -- the `web` crate's HTTP and WebSocket, and `conf` for api.toml.
 
 ## nosh and deploy
 
-`insmod nosh` makes `nosh run` and `nosh check` available on
+`insmod nosh` makes [`nosh run` and `nosh check`](nosh.md) available on
 the local shell. A plain script needs only this module and the commands
 it uses. The [SSH module](sshd.md) adds `ssh` for reaching a peer from
 an agent-forwarded session.

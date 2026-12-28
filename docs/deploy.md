@@ -243,71 +243,25 @@ quorum. Use three voters to tolerate losing one.
 
 ## Exit codes
 
-Every command waits for its task locally or over SSH. A nonzero
-status stops execution by default. A command in an [if statement](#conditions-and-exit)
-or an explicit [status check](#explicit-cleanup) can handle the failure. The diagnostic on
-stderr includes the original file and line, host, step number in the
-expanded recipe, operation and exit code. A failed `expect` returns 1
-if the command succeeded but the expected text is missing. Otherwise
-the command's own status wins, even if its output matches.
-
-For example, the second host is missing a command. The first two steps
-completed. The administrator's SSH client receives 127.
+The [nosh reference](nosh.md#conditions-and-exit) explains how to
+test a command's result, preserve the original status across cleanup
+and return it to the caller. A failed recipe stops `setup apply`.
+The diagnostic identifies the source file, line, node, step and status.
+For example, a missing command on the second host returns 127.
 
 ```text
 nosh: failed (exit 127): /check.nosh:3 [nos2] step 3/3 (run ssh nos2 "missingcommand"): ssh: failed (exit 127): command 'missingcommand' not found
 ```
 
-| Code | Meaning |
-|---|---|
-| 0 | Success |
-| 1 | Operation failed, including an unmet expectation |
-| 2 | Invalid arguments on commands that distinguish usage errors |
-| 125 | Could not start the task or allocate its output buffer |
-| 127 | Unknown command |
-
-Handlers can return other codes. Read the previous result with
-`echo $?` in a [terminal](shell-commands.md#exit-status).
+Read the last result with `echo $?` in a [terminal](shell-commands.md#exit-status).
 Boot continues through failures in `/etc/rc` so later services can still start.
 
 ## Explicit cleanup
 
-Write `if exit_code != 0` immediately after the operation that may
-fail. The check and the cleanup are ordinary steps in the preview.
-For example, reserve a new marker path on a peer and remove it if the
-health check fails.
-
-```text
-run ssh nos2 "touch /deploy-check"
-expect -- node | ssh nos2 "cluster"
-if exit_code != 0
-    let original = exit_code
-    run ssh nos2 "rm /deploy-check"
-    if exit_code != 0
-        print Check /deploy-check on nos2
-    end
-    exit ${original}
-end
-```
-
-The interpreter reports each failing command with its location and
-status. Saving the code before cleanup lets the script return the first
-failure even if cleanup has a different result. Handle a cleanup error
-explicitly too. An unchecked cleanup error ends the script immediately.
-
-Use `if exit_code == 0`, `if exit_code != 0` or compare with a specific
-unsigned code. The test applies to the immediately preceding `run`,
-`expect`, `let`, `assert` or `call` in the same block. It consumes that
-statement's failure and runs the matching branch. Use `exit exit_code`
-to propagate it immediately. On failure a captured result is unavailable.
-A failed command inside a checked function skips the remainder of the
-call and reaches the caller's check. A closer check inside the function
-takes precedence. A normal return from a function is success. An explicit
-`exit` or `exec` always ends the whole script.
-
-The interpreter never schedules cleanup on its own. If a node becomes
-unreachable or the coordinator reboots, inspect `setup status` and the
-affected hosts before resuming.
+Recipes can place an [explicit cleanup branch](nosh.md#explicit-cleanup)
+next to an operation that needs recovery. If connectivity is lost or the
+coordinator reboots, inspect `setup status` and the affected hosts
+before resuming.
 
 The deployment recipes and setup checks have additional safeguards.
 
@@ -329,20 +283,10 @@ The deployment recipes and setup checks have additional safeguards.
 
 ## Writing a script
 
-The nos shell interpreter, **nosh**, runs files with the `.nosh` extension.
-Save a file such as `/myscript.nosh` and use the following commands.
-
-```text
-nosh check myscript.nosh
-nosh run myscript.nosh
-nosh run /myscript.nosh
-```
-
-A bare name ending in `.nosh` is looked up in `/etc/setup`, `/lib/setup`
-and `/`, in that order. An absolute path opens that exact file.
-`check` expands both branches and validates command forms, imports
-and cleanup instructions offline. It cannot verify live services or
-the exit status of a command. `run` performs the checks and executes.
+Start with the [nosh language guide](nosh.md) for a local example,
+[functions and imports](nosh.md#functions-and-include) and
+[status checks](nosh.md#conditions-and-exit). The following details
+apply to scripts that use deployment settings.
 
 The menu, confirmation prompts, action selection and service order
 are in [setup.nosh](../build/image/setup/setup.nosh). For example,
@@ -352,14 +296,10 @@ copy the file to `/etc/setup/setup.nosh`, edit it and run
 preview of the configured services. Device initialization requires a
 separate `setup disks confirm`.
 
-The menu uses the same language as other scripts. `args ...argv` accepts
-up to 32 words. `${argv}` expands to the list, `${argv.count}` to its length,
-and `${argv.1}` to the first word. A missing position expands to `-`.
-`quiet` hides the normal trace during execution. `print` displays a line.
-`let choice = ask Select:` reads a line from the terminal and returns
-`-` on empty input. `exec` passes input and both output streams to one
-command and ends the script with its exit code. For example,
-`exec inventory hosts` checks the logins and forwards its output.
+The menu uses [variadic arguments](nosh.md#file-structure-and-arguments)
+to route command-line options. With a terminal and no arguments, it
+prompts the operator and asks for confirmation before applying changes.
+`exec` hands control to `inventory` or `recipes` and returns its status.
 
 The installer and VM disks put recipes, libraries and examples in
 `/lib/setup`. To customize `setup cluster`, copy `/lib/setup/cluster.nosh`
@@ -414,136 +354,25 @@ end
 run cluster hosts
 ```
 
-### Functions and include
+### Recipe inputs
 
-`include` loads functions. Place imports and `fn` declarations after the
-optional `args` or `config` header and before executable statements.
-For example, save this as `/checks/version.nosh`.
+The [loop reference](nosh.md#loops) lists all fields. A loop binds
+data only. Use `run ssh ${host} "version"` for the selected host and
+`run version` for the coordinator. The deployment adapter checks the
+host list and pins the same destinations throughout the invocation.
+The `local` destination works without an agent.
 
-```text
-fn check-version node expected
-    let report = run ssh ${node} "version"
-    let system = word report 1
-    assert ${system} == ${expected}
-end
-```
-
-Save the caller as `/audit.nosh`. Only the coordinator needs both files.
-
-```text
-include checks/version.nosh
-
-let target = nos2
-call check-version ${target} nos
-let report = run ssh ${target} "version"
-assert starts report nos
-```
-
-* An import is relative to the importing file or an absolute path.
-  Nested imports work. Each library is read once per script. Libraries
-  can contain other imports and functions. Top-level commands in a
-  library, duplicate function definitions and include cycles are errors.
-* `run` starts a shell command in its own task, waits and checks the
-  exit status. `let x = run version` captures the output.
-* `call` invokes a script function with positional arguments. Its body
-  expands into the caller's plan. Only the commands inside start tasks.
-  Use `${parameter}` in its body. A final `...line` accepts the remaining
-  words. Locals expire at the end of their block or function. Recursive
-  calls are rejected before execution.
-* `run ssh nos2 "version"` invokes the shell's SSH client. The
-  destination must be known during planning. The checked endpoint and
-  fingerprint stay fixed during execution, including cleanup. A captured
-  value cannot choose the host or executable.
-* `require file /path` declares a nonempty local file prerequisite.
-  Setup checks it before changing the network. A dry run is offline.
-
-### Variables and checks
-
-`let key = word report 1` binds a value for the rest of the block.
-Names cannot be reassigned in the same scope. A literal value is a
-single word. `let report = run version` captures output silently and
-still checks the command status. Use the variable name directly for
-predicates and selectors, and `${key}` to insert a word into a command.
-
-| Expression | Result |
+| File in `/lib/setup/` | Inputs and work |
 |---|---|
-| `let entry = row report nos2 node` | First line whose first words exactly match the given words |
-| `let addr = word entry 5` | Fifth whitespace-separated word, counting from one. `last` selects the final word |
-| `let token = after reply cluster join` | First word after the literal marker |
-| `let key = hex reply 64` | First complete line of 64 hexadecimal digits |
-| `if row report nos2 node` | A matching row exists |
-| `if line report ipcnet start` | An entire trimmed line matches |
-| `if contains report -- serving` | The text occurs anywhere in the output |
-| `if starts report nos` | The output starts with the text |
+| [setup.nosh](../build/image/setup/setup.nosh) | Menu, confirmations and service order |
+| [common.nosh](../build/image/setup/common.nosh) | Shared `module`, `persist` and `add` functions |
+| [cluster.nosh](../build/image/setup/cluster.nosh) | `cluster.toml`, node addresses, IPC, invitations and joins |
+| [vnet.nosh](../build/image/setup/vnet.nosh) | `vnet.toml`, its `networks` table, MTU and encryption |
+| [nbs.nosh](../build/image/setup/nbs.nosh) | `nbs.toml`, service membership and traffic encryption |
+| [disks.nosh](../build/image/setup/disks.nosh) | Devices in `nbs.toml`. Checks all members before initializing any device. Requires `setup disks confirm`. |
+| [panel.nosh](../build/image/setup/panel.nosh) | `panel.toml`, local panel bundle and password file |
 
-A missing field fails the step. `not` negates a test. `assert` uses
-the same tests as `if` and stops on failure. The interpreter checks
-commands before dispatch and allows only a single safe word from
-captured output in an argument. It never evaluates captured text as
-script code. Logs retain placeholder names and suppress the output of
-commands using captured words. Keep secrets out of literal script text,
-arguments, inventory and commands that explicitly save them to files.
-
-### Loops
-
-`for <variable> in <collection>` executes the whole block for one item
-before advancing to the next. End each loop with `end`. A collection
-with no items runs no commands. Plain SSH loops need only the host inventory.
-Requesting `${host.ip}` also checks the configured private addresses.
-A `config` recipe uses setup's service and network preflight.
-A loop binds variables only. Even in a peer loop, `run version` runs
-on the coordinator. Use `run ssh ${peer} "version"` for that peer.
-
-| Example | Items and values |
-|---|---|
-| `for host in hosts` | The coordinator first, then peers in inventory order. Use `${host.name}`, `${host.nic}` or `${host.ip}`. |
-| `for peer in peers` | Only remote hosts. `${peer}` is shorthand for `${peer.name}`. |
-| `for net in networks` | The networks in `vnet.toml`, with `${net.name}`, `${net.subnet}`, `${net.mtu}` and `${net.encryption}`. |
-| `for disk in host.disks` | Inside a host loop, each selected NBS device on that host. `${disk}` is the stable ID. |
-
-Variable names are local to the loop. Use different names when nesting
-loops and iterate over a collection only once at a time. To select a
-specific host, test `if ${host.name} == nos2` inside a host loop.
-Use separate loops when all hosts must pass a check before the first
-host is changed. The disk recipe checks every member in one loop and
-initializes selected devices in a second loop.
-
-### Conditions and exit
-
-* `if run <command>` tests the command's status. Zero selects the
-  first branch. Any other command status selects the optional `else`
-  branch. End the conditional with `end`. The test captures its output.
-  SSH connection and authentication failures bypass this kind of
-  condition. Use an explicit status check after `run ssh` to handle them.
-* `if expect <text> | <command>` also requires a literal substring in
-  the output. For example, `if expect -- node | cluster` checks whether
-  the target is a member. An unchecked `run` or `expect` stops on failure.
-* `if <word> == <word>` and `if <word> != <word>` compare two single
-  words after variable expansion. A match for the requested comparison
-  sets the status to 0, otherwise 1. Use `if $? == 127` inside `else`
-  to identify a missing command.
-* `exit 0` ends the whole current script successfully, even inside a
-  loop. `exit 1` through `exit 255` fail the script. `exit`, `exit exit_code`
-  and `exit $?` propagate the current status, initially zero. A new
-  command replaces it. Use [a saved code](#explicit-cleanup) to keep
-  the original status across commands. Reaching the end means success.
-* A failed recipe stops `setup apply`. A successful recipe lets it
-  continue with the next configured service. The interpreter checks the
-  syntax of all branches before the first command.
-
-### Arguments and limits
-
-* Blank lines and lines beginning with `#` are ignored. An optional
-  `args` header declares positional arguments. Types are `word` (letters,
-  digits, dot, underscore, hyphen, colon and slash), `name` (lowercase
-  letters, digits and hyphen), `subnet` (aligned IPv4 network) or
-  `confirm` (the literal word). Expansion uses `${name}`.
-* In a `config` recipe, `${name}` names the group and `${encryption}`
-  selects NBS encryption. Encryption values expand to `yes` or `no`.
-* `common.nosh` defines `module`, `persist` and `add`. `cluster.nosh`
-  defines `ipc` and `join`. `vnet.nosh` defines `network`. These are
-  functions written in the same language as the examples above.
-* Limits are 16 hosts, 16 nested blocks including calls, 128 functions,
-  32 files with up to 32 KiB each and 128 KiB combined, 1024 expanded
-  instructions including branch markers, 1023 bytes per line, 64 KiB
-  of expanded text and 256 KiB for captured values.
+In service recipes `${name}` is the configured group name. The NBS
+`${encryption}` and per-network `${net.encryption}` expand to `yes`
+or `no`. The coordinator supports up to 16 hosts. Only the coordinator
+needs the recipe files and `hosts.toml`.

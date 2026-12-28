@@ -137,7 +137,7 @@ protocol run through a command on the server.
 
 The module registers `sshd` and the client command `ssh`. The latter
 accepts one shell command, for example `ssh nos2 "vnet list"`. A
-[script](deploy.md) uses the same command with `run ssh nos2 "vnet list"`.
+[script](nosh.md) uses the same command with `run ssh nos2 "vnet list"`.
 Local scripts need only `nosh.ko`.
 
 With `ssh -A`, the [deployment commands](deploy.md) can ask the same
@@ -149,7 +149,7 @@ separate agent channel. There is no shared socket.
 SSH, console, boot and UDP shell commands share the
 [command task runner](rust.md#command-tasks). SSH returns the command's
 exit code in `exit-status`. Within one SSH shell, `echo $?` prints the
-previous command's code. A [script](deploy.md#conditions-and-exit)
+previous command's code. A [script](nosh.md#conditions-and-exit)
 can branch on a command's result, return an explicit status or propagate
 its first unhandled failure.
 SSH sends explicit stderr writes as extended channel data (type 1)
