@@ -16,11 +16,11 @@ pub(crate) fn parse(cmd: &str) -> Outcome<(&str, Option<&str>)> {
 /// Keep the destination of an exec (whose AST stores the raw command)
 /// and ignore command-like text in print and literal expressions.
 pub(crate) fn label<'a>(step: &'a plan::Step, env: &'a dyn Environment) -> &'a str {
-    use plan::Op;
+    use plan::{Assignment, Op};
     let cmd = step.command.as_str();
     let line = match step.op {
         Op::Exec => Some(cmd),
-        Op::Run | Op::Let(_) => parse(cmd).ok().map(|(line, _)| line),
+        Op::Run | Op::Let(_, Assignment::Capture) => parse(cmd).ok().map(|(line, _)| line),
         Op::If { test, .. } | Op::Assert(test) if test.shell => {
             let body = split(cmd).1;
             parse(if test.negative { split(body).1 } else { body }).ok().map(|(line, _)| line)

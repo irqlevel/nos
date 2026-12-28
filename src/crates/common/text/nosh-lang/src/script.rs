@@ -1,7 +1,7 @@
 //! A bounded, line-oriented script. Parse and expand the whole plan before
 //! the first command. Values are single words, never parsed as directives.
 use super::*;
-use plan::{Op, Plan, Step};
+use plan::{Assignment, Op, Plan, Step};
 use values::Values;
 
 /// Only operands can read the previous status. Never substitute command
@@ -23,15 +23,16 @@ impl<E: Environment> Plan<E> {
     fn evaluate(&self, io: &mut dyn Io, step: &Step, values: &mut Values, status: u32) -> Outcome<String> {
         let cmd = values.render(&step.command, None)?;
         match step.op {
-            Op::Let(slot) => {
-                let value = if let Some(input) = step.input {
-                    values::extract(values.get(input)?, &cmd)?
-                } else if split(&step.command).0 == "ask" {
-                    let answer = io.ask(&format!("{} ", split(&cmd).1))?;
-                    if answer.is_empty() { "-".into() } else { answer }
-                } else if split(&step.command).0 == "run" {
-                    steps::run(io, &self.env, &cmd)?
-                } else { cmd };
+            Op::Let(slot, kind) => {
+                let value = match kind {
+                    Assignment::Literal => cmd,
+                    Assignment::Extract(input) => values::extract(values.get(input)?, &cmd)?,
+                    Assignment::Capture => steps::run(io, &self.env, &cmd)?,
+                    Assignment::Ask => {
+                        let answer = io.ask(&format!("{} ", split(&cmd).1))?;
+                        if answer.is_empty() { "-".into() } else { answer }
+                    }
+                };
                 values.put(slot, value)?;
                 Ok(String::new())
             }
@@ -66,18 +67,21 @@ impl<E: Environment> Plan<E> {
         let mut values = Values::new(self.slots.len());
         let mut caught = None;
         let mut last: Option<Failure> = None;
-        let number = |list: &[Step]| list.iter().filter(|s| !matches!(s.op, Op::Else { .. } | Op::End)).count();
+        let number = |list: &[Step]| list.iter().filter(|s| s.op.counted()).count();
         let mut pc = 0;
         while let Some(step) = self.steps.get(pc) {
             let i = pc;
             pc += 1;
+            // A normal function return always succeeds. Unhandled failures
+            // jump directly to their handler, skipping this boundary.
+            if matches!(step.op, Op::Return) { last = None; continue; }
             let host = steps::label(step, &self.env);
             let at = format!("{}:{} [{}]", self.paths[step.file], step.line, host);
             let text = values.render(&step.command, Some(&self.slots)).unwrap_or_else(|_| "<expression>".into());
             let shown = match step.op {
                 Op::Print => format!("print {}", text),
                 Op::Exec => format!("exec {}", text),
-                Op::Let(slot) | Op::SaveCode(slot) => format!("let {} = {}", self.slots[slot], text),
+                Op::Let(slot, _) | Op::SaveCode(slot) => format!("let {} = {}", self.slots[slot], text),
                 _ => text,
             };
             if dry || (!self.quiet && !matches!(step.op, Op::Else { .. } | Op::End | Op::Print)) {
@@ -85,7 +89,7 @@ impl<E: Environment> Plan<E> {
             }
             if dry { continue; }
 
-            let hidden = step.command.contains('\x01') || matches!(step.op, Op::Let(_));
+            let hidden = step.command.contains('\x01') || matches!(step.op, Op::Let(..));
             let result = if io.closed() {
                 Err(Failure::from("session closed"))
             } else {
@@ -101,7 +105,7 @@ impl<E: Environment> Plan<E> {
                         if outcome.is_ok() { return outcome; }
                         outcome
                     }
-                    Op::Run | Op::Let(_) | Op::Assert(_) | Op::If { .. } => {
+                    Op::Run | Op::Let(..) | Op::Assert(_) | Op::If { .. } => {
                         let outcome = self.evaluate(io, step, &mut values, last.as_ref().map_or(0, |e| e.code))
                             .map_err(|mut e| {
                                 if hidden && e.test_result { e.message = "captured output hidden".into(); }
@@ -132,7 +136,7 @@ impl<E: Environment> Plan<E> {
                         values.put(slot, status.to_string()).map(|_| String::new())
                     }
                     Op::Else { end } => { pc = end; continue; }
-                    Op::End => continue,
+                    Op::End | Op::Return => continue,
                     Op::Exit(None) => match last.take() {
                         Some(error) => Err(error),
                         None => break,

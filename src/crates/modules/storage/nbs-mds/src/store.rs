@@ -130,10 +130,13 @@ fn wipe_first(claim: &DiskClaim, page: &mut DmaBuffer) -> Result<(), String> {
 /// Device `word` of this host's added to its cs -- with `wipe`, whatever is
 /// on it: its id, its slots and its number in the metadata, and whether it
 /// was wiped.
-pub fn device_add(state: &ModState, word: &str, wipe: bool) -> Result<(String, u32, u32, bool), Failure> {
+pub fn device_add(state: &ModState, word: &str, wipe: bool, expected: Option<&str>) -> Result<(String, u32, u32, bool), Failure> {
     let v = caught_up(state)?;
     let host = this_host(&v)?;
     let cluster = v.state.cluster().map(|c| c.id).ok_or_else(|| String::from("no NBS cluster yet"))?;
+    if expected.is_some_and(|id| id != codec::hex(&cluster)) {
+        return Err(Failure::Other(String::from("NBS cluster ID changed before device registration")));
+    }
     let disk = find(word)?;
     let Some(ident) = disk.ident() else {
         return Err(Failure::Other(alloc::format!(

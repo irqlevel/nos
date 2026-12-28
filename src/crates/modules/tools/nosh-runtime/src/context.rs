@@ -16,15 +16,16 @@ pub struct Context {
     source: Source,
     nodes: Vec<Node>,
     needs_address: bool,
+    disks_confirmed: bool,
 }
 
 impl Context {
     pub fn plain() -> Self {
-        Self { vars: Object::new(), source: Source::Unloaded, nodes: Vec::new(), needs_address: false }
+        Self { vars: Object::new(), source: Source::Unloaded, nodes: Vec::new(), needs_address: false, disks_confirmed: false }
     }
 
-    pub fn recipe(nodes: &[Node], vars: Object) -> Self {
-        Self { vars, source: Source::Fixed, nodes: nodes.to_vec(), needs_address: false }
+    pub fn recipe(nodes: &[Node], vars: Object, disks_confirmed: bool) -> Self {
+        Self { vars, source: Source::Fixed, nodes: nodes.to_vec(), needs_address: false, disks_confirmed }
     }
 
     fn load(&mut self) -> Outcome<()> {
@@ -131,7 +132,7 @@ impl Environment for Context {
     fn validate(&mut self, template: &str) -> Outcome<()> {
         let cmd = Command::parse(template)?;
         if cmd.needs_hosts() { self.load()?; }
-        cmd.bind(&self.nodes)?;
+        cmd.bind(&self.nodes, self.disks_confirmed)?;
         Ok(())
     }
 
@@ -141,6 +142,6 @@ impl Environment for Context {
     }
 
     fn bind<'a>(&self, line: &'a str) -> Outcome<Cow<'a, str>> {
-        Ok(Command::parse(line)?.bind(&self.nodes)?)
+        Ok(Command::parse(line)?.bind(&self.nodes, self.disks_confirmed)?)
     }
 }

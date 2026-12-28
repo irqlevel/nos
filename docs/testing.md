@@ -1047,13 +1047,22 @@ crates, then links the [test harness](../tests/fuzz/nosh/language.rs).
 The tests use projects and files as nested inputs, including empty
 lists with a sample row. They check variable scope, typed scalars,
 inactive branches, preview versus execution, safe substitution, file
-requirements and the status returned after an error.
+requirements and the status returned after an error. They also cover
+literal assignment of command words, function fallthrough and the
+installed cluster recipe expanded for 16 hosts. A simulated second
+NBS member reports a different cluster, host or incarnation, or a
+stopped member. None of these conditions may write the first disk.
 
 `python3 tests/deploy-test.py` exercises the nos adapter. It removes
 the coordinator's host file temporarily in a disposable guest. Both
 `run ssh` and `exec ssh` must still use the verified destination bound
 during planning. The test also reads a live DHCP address and checks
-that literal text containing `.ip}` requests no address.
+that literal text containing `.ip}` requests no address. A second boot
+offers a non-private lease to a private interface. Other cases verify
+the final SSH command length, disk confirmation through alternate
+paths and NBS membership before device registration. A DHCP lease
+that takes the command one byte past the limit must restore both
+nodes' network files and the existing lease on the coordinator.
 
 ### `sshd-test.py` -- the listening side, and modules
 

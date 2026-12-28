@@ -208,13 +208,31 @@ impl Dhcp {
         self.running.load(Ordering::Acquire)
     }
 
+    /// Adopt an already running DHCP client only if the lease we checked
+    /// is still current. Serialize the policy change with incoming ACKs.
+    pub(crate) fn restrict(&self, ip: u32, mask: u32) -> Result<bool, &'static str> {
+        let mut state = self.state.lock();
+        if !self.is_ready() || (state.lease.ip, state.lease.mask) != (ip, mask) {
+            return Err("DHCP lease changed, retry private setup");
+        }
+        let changed = !state.private;
+        state.private = true;
+        Ok(changed)
+    }
+
+    pub(crate) fn undo_restriction(&self) {
+        self.state.lock().private = false;
+    }
+
     pub fn lease(&self) -> Lease {
         self.state.lock().lease
     }
 
     /// Start the client on `nic`. False when one is running already.
     pub fn start(&'static self, nic: Nic) -> bool {
-        self.launch(nic, false)
+        let private = nic.device().eth_index().is_some_and(|i|
+            crate::settings::current().interface(i).dhcp == crate::settings::Dhcp::Private);
+        self.launch(nic, private)
     }
 
     pub(crate) fn start_private(&'static self, nic: Nic) -> bool {
@@ -616,6 +634,7 @@ impl Dhcp {
         }
 
         let mut state = self.state.lock();
+        if state.private != private { return false; }
         if kind == OFFER {
             state.offered_ip = yiaddr;
             state.server_id = found.server_ip;

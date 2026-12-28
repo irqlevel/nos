@@ -199,3 +199,100 @@ fn file_requirements_and_limits() {
         assert!(compile(&files, &[], env, None).is_err());
     }
 }
+
+#[test]
+fn assigned_words_do_not_become_operations() {
+    let source = [File { path: "/literal.nosh".into(),
+        text: "args label:word\nlet word = ${label}\nlet copy = ${word}\nprint Got-${copy}".into() }];
+    for arg in ["run", "ask", "exit_code", "normal"] {
+        let mut io = Console::default();
+        let plan = compile(&source, &[arg], Fixture::new(), None).unwrap();
+        plan.execute(&mut io, "test", false).unwrap();
+        assert!(io.output.contains(&format!("Got-{arg}\n")));
+        assert!(io.captures.is_empty());
+    }
+}
+
+#[test]
+fn function_status_on_fallthrough() {
+    for body in ["if run fail\nprint unreachable\nend", "if a == b\nprint unreachable\nend",
+                 "run fail\nif exit_code != 0\nprint recovered\nend"] {
+        for end in ["exit exit_code", "let rc = exit_code\nexit ${rc}",
+                    "if exit_code != 0\nexit 91\nend", "if $? != 0\nexit 92\nend"] {
+            let text = format!("fn test\n{body}\nend\ncall test\n{end}");
+            let mut io = Console::default();
+            program(&text).unwrap().execute(&mut io, "test", false).unwrap();
+            assert!(!io.output.contains("unreachable"));
+        }
+    }
+    let mut io = Console::default();
+    let nested = "fn first\nrun fail\nend\nfn second\ncall first\nend\ncall second\nif exit_code != 0\nexit exit_code\nend";
+    assert_eq!(program(nested).unwrap().execute(&mut io, "test", false).unwrap_err().code, 57);
+}
+
+#[test]
+fn cluster_recipe_fits_full_inventory() {
+    let files = source::load("/cluster.nosh", include_str!("../../../build/image/setup/cluster.nosh").into(),
+        |path| Ok(path.into()), |path| {
+            assert_eq!(path, "/common.nosh");
+            Ok(include_str!("../../../build/image/setup/common.nosh").into())
+        }).unwrap();
+    let mut env = Fixture::default();
+    env.vars.insert("name".into(), word("lab"));
+    for (key, first) in [("hosts", 1), ("peers", 2)] {
+        let rows = (first..=16).map(|i| Value::object([
+            ("name", word(&format!("node{i:059}"))), ("nic", word("eth15")),
+            ("ip", word(&format!("192.168.100.{}", 100+i))),
+        ])).collect();
+        env.vars.insert(key.into(), Value::List(Collection::new(rows)));
+    }
+    let plan = compile(&files, &[], env, Some("config cluster.toml")).unwrap();
+    let mut io = Console::default();
+    plan.execute(&mut io, "test", true).unwrap();
+    assert_eq!(io.output.matches("run cluster invite ").count(), 15);
+    assert!(io.output.contains("192.168.100.116"));
+}
+
+#[test]
+fn disk_recipe_checks_every_member_before_writing() {
+    struct Members<'a> {
+        peer: Option<&'a str>,
+        writes: usize,
+    }
+    impl Io for Members<'_> {
+        fn write(&mut self, _: &[u8]) {}
+        fn execute(&mut self, command: &str, _: Mode) -> Outcome<String> {
+            match command {
+                "nbs member store" | "ssh a \"nbs member store\"" => Ok("group1 a 41".into()),
+                "nbs hosts" => Ok("a member 41 voter\nb member 42 voter\n".into()),
+                "ssh b \"nbs member store\"" => self.peer.map(String::from)
+                    .ok_or_else(|| Failure::status(1, "stopped member".into())),
+                "ssh a \"nbs devices add part:test cluster=group1\"" => {
+                    self.writes += 1;
+                    Ok("in the metadata".into())
+                }
+                _ => panic!("unexpected command {command}"),
+            }
+        }
+    }
+
+    let files = [File { path: "/copy.nosh".into(),
+        text: include_str!("../../../build/image/setup/disks.nosh").into() }];
+    for peer in [None, Some("group2 b 42"), Some("group1 c 42"), Some("group1 b 99"), Some("group1 b 42")] {
+        let mut env = Fixture::default();
+        env.vars.insert("name".into(), word("store"));
+        let hosts = ["a", "b"].into_iter().map(|name| Value::object([
+            ("name", word(name)),
+            ("disks", Value::List(Collection {
+                rows: if name == "a" { vec![word("part:test")] } else { Vec::new() },
+                sample: Some(Box::new(word("part:pending"))), group: None,
+            })),
+        ])).collect();
+        env.vars.insert("hosts".into(), Value::List(Collection::new(hosts)));
+        let plan = compile(&files, &[], env, Some("config disks nbs.toml")).unwrap();
+        let mut io = Members { peer, writes: 0 };
+        let success = peer == Some("group1 b 42");
+        assert_eq!(plan.execute(&mut io, "setup", false).is_ok(), success);
+        assert_eq!(io.writes, usize::from(success));
+    }
+}

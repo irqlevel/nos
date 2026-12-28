@@ -67,6 +67,16 @@ fn install_missing() -> Outcome<()> {
     Ok(())
 }
 
+// Both named and copied recipes use the same mapping. A service recipe
+// cannot claim disk initialization just by sharing its settings file.
+const HEADERS: &[(&str, &str)] = &[
+    ("cluster", "config cluster.toml"),
+    ("vnet", "config vnet.toml"),
+    ("nbs", "config nbs.toml"),
+    ("panel", "config panel.toml"),
+    ("disks", "config disks nbs.toml"),
+];
+
 struct Settings {
     nodes: Vec<Node>,
     cluster: Option<String>,
@@ -140,6 +150,7 @@ impl Settings {
             if present { result.push(kind); }
         }
         if action == "disks" {
+            if self.nbs.is_none() { return Err("missing name in nbs.toml".into()); }
             if self.nodes.iter().all(|n| n.disks.is_empty()) { return Err("missing disk ID, use setup nbs add <host> <device>".into()); }
             result.push("disks");
         }
@@ -200,7 +211,7 @@ impl Settings {
         let group = match kind {
             "cluster" => self.cluster.as_deref(),
             "vnet" => self.vnet.as_deref(),
-            "nbs" => self.nbs.as_deref(),
+            "nbs" | "disks" => self.nbs.as_deref(),
             _ => None,
         };
         let mut inputs = Object::new();
@@ -217,8 +228,8 @@ impl Settings {
             ])).collect();
             inputs.insert("networks".into(), Input::List(Collection::new(rows)));
         }
-        let file = if kind == "disks" { "nbs" } else { kind };
-        plan::compile(source, &[], Context::recipe(nodes, inputs), Some(&format!("config {}.toml", file)))
+        let &(_, header) = HEADERS.iter().find(|(service, _)| *service == kind).ok_or("unknown configuration")?;
+        plan::compile(source, &[], Context::recipe(nodes, inputs, kind == "disks"), Some(header))
     }
 }
 
@@ -252,11 +263,12 @@ impl Admin<'_> {
 
     /// Commit addresses before services bind them. Until then a failure
     /// on any host restores every earlier change in reverse order.
-    fn provision(&mut self, settings: &mut Settings) -> Outcome<()> {
+    fn provision(&mut self, settings: &mut Settings, resolve: impl FnOnce(&Settings) -> Outcome<()>) -> Outcome<()> {
         let mut changes = Vec::new();
         let result = self.addresses(&mut settings.nodes, Some(&mut changes), false)
             .and_then(|_| settings.check_subnets())
             .and_then(|_| settings.check_registry())
+            .and_then(|_| resolve(settings))
             .and_then(|_| match settings.save.take() {
                 Some((kind, file)) => file.save(kind).map_err(Failure::from),
                 None => Ok(()),
@@ -317,20 +329,23 @@ impl Admin<'_> {
             settings.check_registry().map_err(|e| e.at("registry check".into()))?;
             if matches!(action, "disks" | "apply" | "check" | "plan") { self.validate_disks(&settings.nodes).map_err(|e| e.at("disk check".into()))?; }
             for (_, _, _, plan) in &jobs { plan.check_files()?; }
-            if !preview {
+            // Leases can change both substitutions and the interface used
+            // by pinned SSH. Validate those final lines while every staged
+            // network change can still be rolled back.
+            let mut resolve = |settings: &Settings| -> Outcome<()> {
+                for (path, kind, source, plan) in &mut jobs {
+                    *plan = settings.compile(kind, source).map_err(|e| e.at(path.clone()))?;
+                }
+                Ok(())
+            };
+            if preview {
+                resolve(&settings)?;
+            } else {
                 if custom.is_some() { settings.save = None; }
-                self.provision(&mut settings)?;
+                self.provision(&mut settings, resolve)?;
             }
         }
         if action == "check" { return Ok("configuration checked\n".into()); }
-        if !dry {
-            // Resolve every final plan from the checked settings together,
-            // before running a service. Address changes can affect routing
-            // even for commands which never interpolate an address.
-            for (path, kind, source, plan) in &mut jobs {
-                *plan = settings.compile(kind, source).map_err(|e| e.at(path.clone()))?;
-            }
-        }
         for (_, _, _, plan) in jobs {
             let command = if custom.is_some() { "nosh" } else { "setup" };
             plan.execute(&mut self.0, command, preview)?;
@@ -339,12 +354,6 @@ impl Admin<'_> {
             self.write(b"NBS device initialization is separate: setup disks confirm\n");
         }
         Ok(if preview { "preview only\n" } else { "done\n" }.into())
-    }
-
-    pub(super) fn config_script(&mut self, kind: &str, path: &str, source: &str, args: &str, dry: bool) -> Outcome<String> {
-        let kind = if matches!(path, "/lib/setup/disks.nosh" | "/etc/setup/disks.nosh") { "disks" } else { kind };
-        if !matches!(kind, "cluster" | "vnet" | "nbs" | "panel" | "disks") { return Err("unknown configuration".into()); }
-        self.deploy(kind, &args.split_whitespace().collect::<Vec<_>>(), dry, &[], Some((path, source)))
     }
 
     fn display_hosts(&mut self, status: bool, devices: bool) -> Outcome<String> {
@@ -475,10 +484,10 @@ impl Admin<'_> {
                 let (file, args) = split(params);
                 if !file.starts_with('/') { return Err("expected an absolute recipe path".into()); }
                 let source = read(file)?;
-                let kind = source.lines().map(str::trim).find(|s| !s.is_empty() && !s.starts_with('#'))
-                    .and_then(|s| s.strip_prefix("config ")).and_then(|s| s.strip_suffix(".toml"))
+                let header = source.lines().map(str::trim).find(|s| !s.is_empty() && !s.starts_with('#'))
                     .ok_or("missing config header")?;
-                return self.config_script(kind, file, &source, args, dry);
+                let &(kind, _) = HEADERS.iter().find(|(_, value)| *value == header).ok_or("unknown configuration")?;
+                return self.deploy(kind, &args.split_whitespace().collect::<Vec<_>>(), dry, &[], Some((file, &source)));
             }
             return self.deploy(action, &params.split_whitespace().collect::<Vec<_>>(), dry, &order, None);
         }

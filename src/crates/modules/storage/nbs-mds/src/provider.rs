@@ -329,7 +329,7 @@ fn device_add(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status {
     if let Err(e) = p.finish() {
         return invalid(call, e);
     }
-    match store::device_add(state, device, wipe) {
+    match store::device_add(state, device, wipe, None) {
         Ok((ident, slots, id, wiped)) => answer(call, |w| {
             w.begin_object();
             w.field_str("id", &ident);

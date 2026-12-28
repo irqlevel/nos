@@ -76,6 +76,7 @@ And then:
 ```
 nbs                        this host's member: incarnation, role, term, leader, what it applied, members and voters; and traffic encryption on or off
 nbs encrypt yes|no         traffic encryption of the cluster on or off, live on every member (`yes`/`on`, `no`/`off`)
+nbs member <name>          check active membership and print the cluster ID, host and member ID
 nbs hosts                  every member: its incarnation, voter or learner, the leader, a member that lost its state
 nbs host remove <host>     <host>'s member out, for good: its incarnation never taken again
 nbs host replace <host>    <host>, which lost its state, back as a new member
@@ -84,7 +85,7 @@ nbs host replace <host>    <host>, which lost its state, back as a new member
 What is stored, on any member:
 
 ```
-nbs devices add <id|name> [wipe]   a device of this host's for its chunk server, by its id or its name
+nbs devices add <id|name> [wipe|cluster=<id>]   a device of this host's for its chunk server, by its id or its name
 nbs devices drain <id>     the device takes no new chunks
 nbs replica bad <set> <host>   <host>'s cs taken down in <set>, to join its place again and copy it anew --
                                the member the scrub found unlike the two others
@@ -122,6 +123,11 @@ not. Refused:
   filesystem, a partition table, a boot sector, another cluster's cs. `wipe`
   takes it all the same: its first 8 KiB are zeroed once the metadata has
   it, and its cs formats it.
+
+The [deployment recipe](deploy.md#services) reads `nbs member <name>` on
+each host and passes `cluster=<id>` to `nbs devices add`. A mismatch
+stops registration before the device is opened. The command accepts
+one of `cluster=<id>` and `wipe` at a time.
 
 A device added again as it is -- the one its cs holds -- is answered with its
 number, nothing read or written.

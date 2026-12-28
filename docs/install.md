@@ -1024,6 +1024,12 @@ old keys remain equivalent to `ip_eth0`, `gw_eth0` and `dhcp_eth0` (except
 that an empty file retains the original DHCP-on-eth0 behaviour).
 Only the default interface supplies DNS through DHCP. Set `dns` explicitly
 if the management network uses a static address and needs a resolver.
+For private DHCP on a secondary link, set `dhcp_eth1 = "private"`
+with the intended interface number. The DHCP client then requires a
+private IPv4 subnet with room for peers at boot and on every renewal.
+This mode is invalid on the default interface. Ordinary DHCP uses
+`dhcp_eth1 = true`. Older kernels that only accept boolean DHCP values
+will reject the whole file, so review it before rolling back.
 After installation, [setup ip](deploy.md#management-and-private-addresses)
 can configure an unused private port on each host over SSH.
 

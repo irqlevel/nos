@@ -28,14 +28,27 @@ impl<'a> Command<'a> {
         matches!(self, Self::Client(cmd) if cmd.named())
     }
 
-    pub fn bind(&self, hosts: &[Node]) -> Outcome<Cow<'a, str>> {
-        match self {
-            Self::Local(line) => Ok(Cow::Borrowed(line)),
-            Self::Client(cmd) => match cmd.target(hosts)? {
-                Some((nic, addr, key)) => Ok(Cow::Owned(client::pinned(nic, addr, key, cmd.command))),
-                None => Ok(Cow::Borrowed(cmd.command)),
-            },
+    pub fn bind(&self, hosts: &[Node], disks_confirmed: bool) -> Outcome<Cow<'a, str>> {
+        let body = match self { Self::Local(line) => *line, Self::Client(cmd) => cmd.command };
+        let mut words = body.split_whitespace();
+        let startup = split(body).0 == "rc";
+        if startup { words.next(); words.next(); }
+        if words.take(3).eq(["nbs", "devices", "add"]) && (startup || !disks_confirmed) {
+            return Err("NBS device initialization requires setup disks confirm".into());
         }
+        let bound = match self {
+            Self::Local(line) => Cow::Borrowed(*line),
+            Self::Client(cmd) => match cmd.target(hosts)? {
+                Some((nic, addr, key)) => Cow::Owned(client::pinned(nic, addr, key, cmd.command)),
+                None => Cow::Borrowed(cmd.command),
+            },
+        };
+        // Cmd::execute sees the entire pinned command, including the
+        // endpoint, interface and fingerprint added by the inventory.
+        if bound.len() > 1023 {
+            return Err(format!("command too long after binding ({} bytes, maximum 1023)", bound.len()));
+        }
+        Ok(bound)
     }
 }
 

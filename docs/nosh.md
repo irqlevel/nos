@@ -219,6 +219,9 @@ unsigned decimal code. The comparison preserves the checked status.
 A failed command inside a checked function skips the rest of the call
 and reaches the nearest applicable check. The interpreter reports
 the failing step even when a branch recovers and returns 0.
+A function that reaches its end returns 0, even when its last
+conditional tested false. An explicit `exit` ends the whole script.
+A word assigned from an argument stays a word, including `run` and `ask`.
 
 Save this example in `/probe.nosh`. It reserves a temporary file at
 the path you supply. Use a new path such as `/nosh-probe`.
@@ -303,13 +306,17 @@ Treat a script like commands typed by the administrator. The runner
 checks command names and substitutions during planning and execution.
 It rejects recursive invocations, `setup`, `rmmod`, `sshd stop`, reboot
 and shutdown commands. Only `rc add` is accepted for `rc`, and the
-startup command is checked too.
+startup command is checked too. NBS device registration requires
+a [confirmed disk recipe](deploy.md#services). For SSH, the line
+limit includes the resolved endpoint, interface and fingerprint.
+The runner checks known lengths before execution and checks
+substitutions from captured output when those values become available.
 
 | Resource | Bound |
 |---|---|
 | Entry file and libraries | 32 files, 32 KiB per file, 128 KiB combined, import depth 16 |
 | Functions and blocks | 128 functions, 16 nested blocks including calls |
-| Statements and plan | 1,023 bytes per line, 1,024 expanded steps, 64 KiB of expanded text |
+| Statements and plan | 1,023 bytes per line, 1,024 executable steps, 2,048 instructions including control flow, 64 KiB of expanded text |
 | Captured output | 64 KiB per command, 256 KiB for stored values |
 | Deployment inventory | 16 hosts |
 

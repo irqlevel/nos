@@ -12,11 +12,15 @@ pub(crate) struct Test {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum Assignment { Literal, Ask, Capture, Extract(usize) }
+
+#[derive(Clone, Copy)]
 pub(crate) enum Op {
     Run,
     Print,
     Exec,
-    Let(usize),
+    Let(usize, Assignment),
+    Return,
     Assert(Test),
     If { otherwise: usize, test: Test },
     Else { end: usize },
@@ -25,6 +29,12 @@ pub(crate) enum Op {
     IfCode { otherwise: usize, equal: bool, code: u32 },
     SaveCode(usize),
     ExitSaved(usize),
+}
+
+impl Op {
+    pub(crate) fn counted(self) -> bool {
+        !matches!(self, Self::Else { .. } | Self::End | Self::Return)
+    }
 }
 
 pub(crate) struct Step {
@@ -114,6 +124,7 @@ struct Compiler<'a, E> {
     rest: Option<(&'a str, &'a [&'a str])>,
     blocks: Vec<(usize, Block<'a>)>,
     size: usize,
+    actions: usize,
     functions: Vec<Function<'a>>,
     // Start of the previous statement in this lexical block. In particular
     // the end of a loop cannot attach a test to its last iteration.
@@ -297,7 +308,12 @@ impl<'a, E: Environment> Compiler<'a, E> {
 
     fn emit(&mut self, line: usize, op: Op, command: String, input: Option<usize>) -> Outcome<()> {
         self.size += command.len();
-        if self.size > MAX_TEXT || self.plan.steps.len() >= MAX_STEPS { return Err("script too large".into()); }
+        // A branch end or an inlined return is not a user-visible step.
+        // Bound both the work and the memory occupied by control flow.
+        self.actions += usize::from(op.counted());
+        if self.size > MAX_TEXT || self.actions > MAX_STEPS || self.plan.steps.len() >= MAX_STEPS * 2 {
+            return Err("script too large".into());
+        }
         self.plan.steps.push(Step { file: self.file(), line, command, check: None, input, op });
         Ok(())
     }
@@ -338,24 +354,26 @@ impl<'a, E: Environment> Compiler<'a, E> {
         if !name(var) || self.used(var) { return Err(format!("invalid or duplicate local {}", var).into()); }
         let expr = rhs;
         let value = self.expand(expr)?;
-        let input = match split(expr) {
-            ("ask", prompt) if !prompt.is_empty() => None,
-            ("run", _) => { self.check(&value)?; None }
+        // Decide from the source expression. Arguments named "ask" or
+        // "run" are data, even when the compiler can fold their values.
+        let kind = match split(expr) {
+            ("ask", prompt) if !prompt.is_empty() => Assignment::Ask,
+            ("run", _) => { self.check(&value)?; Assignment::Capture }
             (kind @ ("row" | "after" | "hex" | "word"), data) => {
                 let (_, arg) = split(data);
                 let numbered = matches!(arg.parse::<usize>(), Ok(1..=1023));
                 if arg.is_empty() || (kind == "word" && !numbered && arg != "last") || (kind == "hex" && !numbered) {
                     return Err(format!("invalid {} selector", kind).into());
                 }
-                Some(self.input(data)?)
+                Assignment::Extract(self.input(data)?)
             }
-            _ if !value.is_empty() && !value.contains(char::is_whitespace) => None,
+            _ if !value.is_empty() && !value.contains(char::is_whitespace) => Assignment::Literal,
             _ => return Err("expected run, a single word, row, after, word or hex".into()),
         };
         let slot = self.plan.slots.len();
         if slot >= MAX_STEPS { return Err("too many variables".into()); }
         let save = expr == "exit_code";
-        let literal = !save && input.is_none() && !matches!(split(&value).0, "run" | "ask");
+        let literal = !save && matches!(kind, Assignment::Literal);
         self.literals.push(literal.then(|| value.clone()));
         self.plan.slots.push(var.into());
         self.locals.push((var, slot, self.blocks.len()));
@@ -363,7 +381,7 @@ impl<'a, E: Environment> Compiler<'a, E> {
             self.codes.push(slot);
             self.emit(line, Op::SaveCode(slot), value, None)
         } else {
-            self.emit(line, Op::Let(slot), value, input)
+            self.emit(line, Op::Let(slot, kind), value, None)
         }
     }
 
@@ -428,6 +446,7 @@ impl<'a, E: Environment> Compiler<'a, E> {
                 self.locals.retain(|(_, _, depth)| *depth < self.blocks.len());
                 match self.blocks.pop().ok_or("unexpected end")? {
                     (_, Block::Call(call)) => {
+                        self.emit(line, Op::Return, String::new(), None)?;
                         *lines = call.caller;
                         self.previous = Some(call.start);
                     }
@@ -516,7 +535,7 @@ pub fn compile<E: Environment>(files: &[source::File], args: &[&str], env: E, ex
             paths: files.iter().map(|f| f.path.clone()).collect(), required: Vec::new(),
         },
         vars: Vec::new(), rest: None,
-        blocks: Vec::new(), size: 0, functions: Vec::new(), previous: None, codes: Vec::new(), locals: Vec::new(), literals: Vec::new(),
+        blocks: Vec::new(), size: 0, actions: 0, functions: Vec::new(), previous: None, codes: Vec::new(), locals: Vec::new(), literals: Vec::new(),
     };
     let mut header = true;
     let mut body = false;

@@ -73,11 +73,17 @@ pub enum Dhcp {
     /// As the boot starts: `dhcp=auto`, the file's `dhcp = true` -- and a
     /// file that says nothing of an address.
     Boot,
+    /// A secondary DHCP client restricted to private subnets on every ACK.
+    Private,
     /// When the `dhcp` command is run: `dhcp=on`, the command line's
     /// default; the file's `dhcp = false`, or its `ip`.
     Command,
     /// Never, the command refused too: `dhcp=off`.
     Off,
+}
+
+impl Dhcp {
+    pub(crate) fn at_boot(self) -> bool { matches!(self, Self::Boot | Self::Private) }
 }
 
 /// A static address: eth0's, its subnet's mask and its gateway -- 0 for
@@ -114,7 +120,7 @@ impl Interface {
     const NONE: Interface = Interface { address: None, dhcp: Dhcp::Command };
 
     fn configured(&self) -> bool {
-        self.address.is_some() || self.dhcp == Dhcp::Boot
+        self.address.is_some() || self.dhcp.at_boot()
     }
 }
 
@@ -178,6 +184,7 @@ impl fmt::Display for Settings {
                 }
             }
             (None, Dhcp::Boot) => f.write_str("DHCP")?,
+            (None, Dhcp::Private) => f.write_str("private DHCP")?,
             (None, Dhcp::Command) => f.write_str("no address until the dhcp command")?,
             (None, Dhcp::Off) => f.write_str("no address, DHCP off")?,
         }
@@ -202,6 +209,7 @@ impl fmt::Display for Interface {
                 Ok(())
             }
             (None, Dhcp::Boot) => f.write_str("DHCP"),
+            (None, Dhcp::Private) => f.write_str("private DHCP"),
             (None, Dhcp::Command) => f.write_str("no address until the dhcp command"),
             (None, Dhcp::Off) => f.write_str("no address, DHCP off"),
         }
@@ -343,7 +351,7 @@ fn command_line(refuse: &mut dyn FnMut(&str, &str, &str)) -> Settings {
 struct NicReader {
     ip: Option<(u32, u32, usize)>,
     gw: Option<(u32, usize)>,
-    dhcp: Option<(bool, usize)>,
+    dhcp: Option<(Dhcp, usize)>,
 }
 
 impl NicReader {
@@ -465,13 +473,17 @@ impl conf::Keys for Reader {
         }
         let text = match value {
             Value::Bool(on) if bare == "dhcp" => {
-                self.nics[index].dhcp = Some((on, line));
+                self.nics[index].dhcp = Some((if on { Dhcp::Boot } else { Dhcp::Command }, line));
+                return Ok(());
+            }
+            Value::Str(text) if bare == "dhcp" && text == "private" => {
+                self.nics[index].dhcp = Some((Dhcp::Private, line));
                 return Ok(());
             }
             Value::Str(text) if bare != "dhcp" => text,
             other => {
                 let want = match bare {
-                    "dhcp" => "true or false",
+                    "dhcp" => "true, false or private",
                     "ip" => "a string, \"A.B.C.D/N\"",
                     _ => "a string, \"A.B.C.D\"",
                 };
@@ -508,7 +520,7 @@ pub fn from_file(text: &str) -> Result<Settings, String> {
             }
             (None, None) => None,
             (Some((ip, mask, _)), gw) => {
-                if let Some((true, line)) = given.dhcp {
+                if let Some((Dhcp::Boot | Dhcp::Private, line)) = given.dhcp {
                     return Err(error(line, &alloc::format!("dhcp = true beside an ip: eth{}'s address is the one, or DHCP's", index)));
                 }
                 let mut a = Address { ip, mask, gw: 0 };
@@ -520,8 +532,9 @@ pub fn from_file(text: &str) -> Result<Settings, String> {
             }
         };
         let dhcp = match (address, given.dhcp, index) {
-            (Some(_), _, _) | (None, Some((false, _)), _) => Dhcp::Command,
-            (None, None, 0) | (None, Some((true, _)), _) => Dhcp::Boot,
+            (Some(_), _, _) => Dhcp::Command,
+            (None, Some((mode, _)), _) => mode,
+            (None, None, 0) => Dhcp::Boot,
             (None, None, _) => Dhcp::Command,
         };
         if index == 0 {
@@ -534,13 +547,17 @@ pub fn from_file(text: &str) -> Result<Settings, String> {
 
     if let Some((n, line)) = r.default {
         let i = s.interface(n);
-        if i.address.is_none() && i.dhcp != Dhcp::Boot {
+        if i.address.is_none() && !i.dhcp.at_boot() {
             return Err(error(line, &alloc::format!("default = \"eth{}\", which has no address or DHCP", n)));
         }
         if i.address.is_some_and(|a| a.gw == 0) {
             return Err(error(line, &alloc::format!("default = \"eth{}\", whose static address has no gateway", n)));
         }
         s.default = n;
+    }
+    if s.interface(s.default).dhcp == Dhcp::Private {
+        let line = r.nics[s.default].dhcp.map_or(1, |(_, line)| line);
+        return Err(error(line, "private DHCP cannot supply the default route"));
     }
     for (index, a) in (0..MAX_INTERFACES).filter_map(|n| s.interface(n).address.map(|a| (n, a))) {
         for (other, b) in (index + 1..MAX_INTERFACES).filter_map(|n| s.interface(n).address.map(|a| (n, a))) {
@@ -553,7 +570,7 @@ pub fn from_file(text: &str) -> Result<Settings, String> {
     for (at, route) in r.routes[..r.route_count].iter().enumerate().filter_map(|(at, r)| r.map(|r| (at, r))) {
         let line = r.route_lines[at];
         let i = s.interface(route.dev);
-        if i.address.is_none() && i.dhcp != Dhcp::Boot {
+        if i.address.is_none() && !i.dhcp.at_boot() {
             return Err(error(line, &alloc::format!("a route through eth{}, which has no address or DHCP", route.dev)));
         }
         if let Some(a) = i.address {
@@ -630,6 +647,7 @@ pub(crate) struct Change {
     live: Address,
     started: bool,
     activated: bool,
+    restricted: bool,
     was_multi: bool,
 }
 
@@ -706,6 +724,9 @@ pub(crate) fn private(name: &str, mode: Option<&str>, action: Option<&str>) -> R
                     return Err("could not restore net.toml".into());
                 }
             }
+            if change.restricted {
+                if let Some(client) = abi::dhcp_if_made(dev) { client.undo_restriction(); }
+            }
             if change.activated { restore(dev, change.old, change.was_multi, change.started); }
         }
         *slot = None;
@@ -732,19 +753,19 @@ pub(crate) fn private(name: &str, mode: Option<&str>, action: Option<&str>) -> R
     let file = from_file(&text)?;
     let saved = file.interface(index);
     let dhcp = abi::dhcp_if_made(dev);
-    if file.default == index || (static_ip.is_some() && (saved.dhcp == Dhcp::Boot ||
-        current().interface(index).dhcp == Dhcp::Boot || dhcp.is_some_and(|d| d.running())))
+    if file.default == index || (static_ip.is_some() && (saved.dhcp.at_boot() ||
+        current().interface(index).dhcp.at_boot() || dhcp.is_some_and(|d| d.running())))
         || saved.address.is_some_and(|a| Some((a.ip, a.mask)) != static_ip)
         || (live.0 != 0 && Some(live) != static_ip && !(static_ip.is_none() && dhcp.is_some_and(|d| d.is_ready())))
     {
         return Err(format!("{} has a different address or mode, check {}", name, PATH));
     }
-    let pending = saved.address.is_none() && saved.dhcp != Dhcp::Boot;
+    let pending = saved.address.is_none() && saved.dhcp != Dhcp::Private;
     let candidate = if pending {
         let key = format!("dhcp_{}", name);
         let line = match static_ip {
             Some(_) => format!("ip_{} = \"{}\"\n", name, mode),
-            None => format!("{} = true\n", key),
+            None => format!("{} = \"private\"\n", key),
         };
         // An inactive eth0 may be spelled either dhcp_eth0 or dhcp.
         // Leave the short key alone when it belongs to management.
@@ -792,9 +813,20 @@ pub(crate) fn private(name: &str, mode: Option<&str>, action: Option<&str>) -> R
             }
         }
     }
+    // A previous boot or the shell may have started ordinary DHCP.
+    // Upgrade its renewal policy together with the persisted settings.
+    let restricted = if static_ip.is_none() && !started {
+        let client = dhcp.ok_or("no DHCP client")?;
+        let (ip, mask) = (dev.ip(), dev.mask());
+        desired = private_cidr(dev, ip, mask)?;
+        client.restrict(ip, mask)?
+    } else { false };
     if let Some(updated) = &candidate {
         if !matches!(read(vfs), Found::Text(now) if now == text) || !fs::files::replace_file(PATH, updated.as_bytes()) {
             if started { restore(dev, old, was_multi, true); }
+            if restricted {
+                if let Some(client) = dhcp { client.undo_restriction(); }
+            }
             return Err("net.toml changed or could not be saved".into());
         }
     }
@@ -811,7 +843,7 @@ pub(crate) fn private(name: &str, mode: Option<&str>, action: Option<&str>) -> R
         // A lost SSH session must not block a future setup indefinitely.
         *slot = Some(Change {
             ticket, expires: now.saturating_add(600_000_000_000), index, before, after, old,
-            live: address_of(dev), started, activated: started || (static_ip.is_some() && old.ip == 0), was_multi,
+            live: address_of(dev), started, restricted, activated: started || (static_ip.is_some() && old.ip == 0), was_multi,
         });
         return Ok(format!("{} ready {}\n", desired, ticket));
     }
@@ -997,6 +1029,12 @@ pub fn selftest() -> bool {
     for dhcp in ["dhcp = true\n", "", "# nothing said\n"] {
         ok &= check(dhcp, from_file(dhcp).map(|s| (s.dhcp, s.address, s.lease_dns)) == Ok((Dhcp::Boot, None, true)));
     }
+    ok &= check("private DHCP on secondary", from_file("dhcp_eth1 = \"private\"")
+        .is_ok_and(|s| s.interface(1).dhcp == Dhcp::Private && s.is_multi()));
+    ok &= check("private DHCP on eth0", from_file("dhcp_eth0 = \"private\"\ndhcp_eth1 = true\ndefault = \"eth1\"")
+        .is_ok_and(|s| s.dhcp == Dhcp::Private && s.default == 1));
+    ok &= check("no private management DHCP", from_file("dhcp_eth1 = \"private\"\ndefault = \"eth1\"").is_err());
+    ok &= check("private DHCP beside static IP", from_file("ip_eth1 = \"10.0.0.5/24\"\ndhcp_eth1 = \"private\"").is_err());
     ok &= check("dhcp = false", from_file("dhcp = false").map(|s| (s.dhcp, s.address)) == Ok((Dhcp::Command, None)));
 
     let mut multi = Settings {

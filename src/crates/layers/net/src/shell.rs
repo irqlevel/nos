@@ -138,7 +138,7 @@ pub fn net(args: &str, out: &mut Output) {
     };
     for index in 1..settings::MAX_INTERFACES {
         let interface = given.interface(index);
-        if interface.address.is_none() && interface.dhcp != Dhcp::Boot {
+        if interface.address.is_none() && !interface.dhcp.at_boot() {
             continue;
         }
         let _ = writeln!(out, "eth{} settings: {} ({})", index, interface, settings::PATH);
@@ -592,7 +592,7 @@ pub unsafe extern "C" fn rust_net_dhcp_auto(printer: *mut core::ffi::c_void) {
 
     for index in 0..settings::MAX_INTERFACES {
         let interface = settings.interface(index);
-        if interface.dhcp != Dhcp::Boot {
+        if !interface.dhcp.at_boot() {
             continue;
         }
         if let Some(given) = interface.address {

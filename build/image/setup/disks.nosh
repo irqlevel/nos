@@ -1,12 +1,18 @@
-config nbs.toml
+config disks nbs.toml
 
-# Check every member before writing the first device.
+# Verify the same group and each incarnation against the coordinator.
+let local = run nbs member ${name}
+let group = word local 1
+let members = run nbs hosts
 for host in hosts
-    expect -- member | ssh ${host.name} "nbs"
+    let identity = run ssh ${host.name} "nbs member ${name}"
+    assert row identity ${group} ${host.name}
+    let id = word identity 3
+    assert row members ${host.name} member ${id}
 end
 
 for host in hosts
     for disk in host.disks
-        expect in the metadata | ssh ${host.name} "nbs devices add ${disk}"
+        expect in the metadata | ssh ${host.name} "nbs devices add ${disk} cluster=${group}"
     end
 end

@@ -17,7 +17,7 @@
 //!     nbs recover [<name>]       on the last member standing: what it does, then -- the NBS
 //!                                cluster's name given -- this host's member the one voter
 //!     nbs                        this host's member: role, term, leader, what it applied
-//!     nbs devices add <id|name> [wipe]   a device of this host's for its chunk server; wipe: whatever is
+//!     nbs devices add <id|name> [wipe|cluster=<id>]   a device of this host's for its chunk server; wipe: whatever is
 //!                                on it -- or a device its cs found blank where it had formatted it
 //!     nbs devices drain <id>     given no new chunks
 //!     nbs replica bad <set> <host>   <host>'s cs taken down in <set>, for its join back to copy it again
@@ -112,6 +112,7 @@ const _: () = assert!(HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it s
 const USAGE: &str = "usage: nbs                          this host's member: incarnation, role, leader, what it applied\n\
                      \x20      nbs init <name> [encrypt=no]   an NBS cluster of this host alone, named <name>\n\
                      \x20      nbs encrypt yes|no         traffic encryption on or off, live on every member\n\
+                     \x20      nbs member <name>          check active membership and print cluster ID, host and member ID\n\
                      \x20      nbs hosts                  every member: incarnation, vote, the leader\n\
                      \x20      nbs host add <host>        <host>, a host of the cluster registry, a member: a learner\n\
                      \x20                                 until it holds the log, then a voter while fewer than five vote\n\
@@ -119,7 +120,7 @@ const USAGE: &str = "usage: nbs                          this host's member: inc
                      \x20      nbs host replace <host>    <host>, which lost its state, back as a new member\n\
                      \x20      nbs recover [<name>]       on the last member standing: what it does, then -- the\n\
                      \x20                                 NBS cluster's name given -- this host's member the one voter\n\
-                     \x20      nbs devices add <id|name> [wipe]   a device of this host's for its chunk server: \
+                     \x20      nbs devices add <id|name> [wipe|cluster=<id>]   a device of this host's for its chunk server: \
                      with wipe,\n\
                      \x20                                 even one with something else on it, or one its cs\n\
                      \x20                                 found blank where it had formatted it\n\
@@ -414,6 +415,19 @@ fn run(state: &Arc<ModState>, args: &str, out: &mut Output) -> Result<(), String
                              if on { "" } else { " -- bulk links cleartext after TLS handshake" });
             Ok(())
         }
+        ["member", name] => {
+            let v = caught_up(state)?;
+            let host = store::this_host(&v)?;
+            let cluster = v.state.cluster().ok_or("no NBS cluster yet")?;
+            if cluster.name != *name {
+                return Err(alloc::format!("expected NBS cluster {}, found {}", name, cluster.name));
+            }
+            if !v.membership.voters.contains(&v.node) && !v.membership.learners.contains(&v.node) {
+                return Err(alloc::format!("{} is not an active NBS member", host));
+            }
+            let _ = writeln!(out, "{} {} {}", codec::hex(&cluster.id), host, v.node);
+            Ok(())
+        }
         ["hosts"] => hosts(state, out),
         ["host", "add", host] => {
             let id = op_add(state, host, &|| false)?;
@@ -434,12 +448,13 @@ fn run(state: &Arc<ModState>, args: &str, out: &mut Output) -> Result<(), String
         ["recover"] => recover(state, None, out),
         ["recover", name] => recover(state, Some(name), out),
         ["devices", "add", word, rest @ ..] => {
-            let wipe = match rest {
-                [] => false,
-                ["wipe"] => true,
+            let (wipe, expected) = match rest {
+                [] => (false, None),
+                ["wipe"] => (true, None),
+                [opt] => (false, Some(opt.strip_prefix("cluster=").ok_or(USAGE)?)),
                 _ => return Err(String::from(USAGE)),
             };
-            let (ident, slots, id, wiped) = store::device_add(state, word, wipe).map_err(|f| f.says())?;
+            let (ident, slots, id, wiped) = store::device_add(state, word, wipe, expected).map_err(|f| f.says())?;
             let _ = writeln!(out, "nbs: device {} of this host's chunk server, {} -- device {} in the metadata{}; its \
                                    cs takes it in", ident, store::Mib(u64::from(slots) * u64::from(nbsmeta::CHUNK_MIB)),
                              id, if wiped { ", its first pages wiped" } else { "" });

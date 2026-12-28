@@ -91,7 +91,7 @@ default = "eth0"
 ip_eth0 = "192.0.2.12/24"
 gw_eth0 = "192.0.2.1"
 dns = "192.0.2.53"
-dhcp_eth1 = true
+dhcp_eth1 = "private"
 ```
 
 You can leave the private interface unconfigured at installation.
@@ -141,6 +141,10 @@ nos2 = "dhcp"
   default interface, a conflicting live or saved address or mode, and
   overlapping connected subnets. It preserves the management gateway
   and DNS. Only the default interface can supply a DHCP resolver.
+  Applying `dhcp` upgrades an existing ordinary client and saves
+  `dhcp_ethN = "private"`. The client checks the entire offered subnet
+  at boot and on renewal. Use `auto` to inspect an existing address
+  without changing its DHCP policy.
 * To inspect a single host use `net private eth1 auto`. To preview
   a new assignment use `net private eth1 dhcp` or
   `net private eth1 10.77.0.1/24`. Add `apply` to activate and save.
@@ -210,7 +214,15 @@ encryption = true
 **Device initialization is separate.** `setup apply` leaves selected
 disks alone. Verify that each device is dedicated and empty, inspect
 `setup --dry-run disks confirm`, then run `setup disks confirm`.
-This writes NBS metadata and never requests `wipe`.
+This writes NBS metadata and never requests `wipe`. The recipe checks
+the store name, cluster ID, host name and active member ID on every
+host against the coordinator before the first addition. Each addition
+also carries the expected cluster ID.
+
+Keep the header `config disks nbs.toml` when copying this recipe.
+`nosh check /copy.nosh confirm` previews a copy. Both preview and
+execution require `confirm` regardless of the path. Other scripts
+cannot issue `nbs devices add` directly or through `ssh` or `rc add`.
 
 * `panel.toml` with `enabled = true` includes the panel in `setup apply`.
 * `setup panel` acts locally. It requires virtualization support, a

@@ -78,6 +78,14 @@ def main(tmp):
         'encryption = true\n[networks.lan]\nsubnet = "10.77.10.0/24"\n'
         '[networks.backend]\nsubnet = "10.77.20.0/24"\nmtu = 1350\nencryption = false\n')
     (first / "etc/setup/nbs.toml").write_text('name = "store"\nencryption = false\n')
+    # The pending IP fits the bound SSH line exactly. The real lease
+    # adds a byte, which must fail while both network tickets still work.
+    prefix = f"ssh root@10.0.2.2:{guest[1]} {pins[1]} print "
+    padding = "x" * (1023 - len(prefix) - len("<pending-ip>"))
+    (first / "lease-limit.nosh").write_text(
+        'config cluster.toml\nfor host in peers\nrun ssh b "print ' + padding + '${host.ip}"\nend\n')
+    (first / "long-ssh.nosh").write_text('run touch /too-early\nrun ssh b "print ' + 'x' * 974 + '"\n')
+    (first / "old-disks.nosh").write_text('config nbs.toml\nrun ssh a "nbs devices add vdb1"\n')
     (first / "custom.nosh").write_text(
         "args item:name\nexpect ${item} | version\nexpect missing | version\nrun net\n")
     (first / "lease.nosh").write_text("config cluster.toml\nfor host in hosts\n    expect ${host.ip} | ssh ${host} \"net\"\nend\n")
@@ -413,7 +421,7 @@ run missingcommand
                 "-device", "virtio-net-pci,netdev=mgmt,disable-legacy=on",
                 "-netdev", lan.netdev(i),
                 "-device", "virtio-net-pci,netdev=lan,mac=%s,disable-legacy=on" % lan.mac(i),
-                "-netdev", "user,id=lease,net=172.26.9.0/24,dhcpstart=172.26.9.%d" % (i + 15),
+                "-netdev", "user,id=lease,net=172.26.109.0/24,dhcpstart=172.26.109.%d" % (i + 15),
                 "-device", "virtio-net-pci,netdev=lease,mac=52:54:00:12:22:0%d,disable-legacy=on" % i,
                 "-netdev", "user,id=overlap",
                 "-device", "virtio-net-pci,netdev=overlap,mac=52:54:00:13:22:0%d,disable-legacy=on" % i])
@@ -458,6 +466,9 @@ run missingcommand
             assert "[b]" not in ssh(0, "cat /etc/setup/hosts.toml", "[a]")
             ssh(0, peer + " " + pins[1], "added")
             ssh(0, "setup hosts", "[b]")
+            for action in ("check", "run"):
+                ssh(0, f"nosh {action} long-ssh.nosh", "command too long after binding", 1, forward=False)
+            ssh(0, "stat /too-early", "not found", 1)
             # A general SSH script works before the private NIC has an address.
             ssh(0, "nosh run /remote.nosh", "nos ")
             ssh(0, "nosh run /remote.nosh", "ssh -A", 1, forward=False)
@@ -471,16 +482,29 @@ run missingcommand
                 assert sum(line.startswith("nos ") for line in snapshot.splitlines()) == 2
             finally:
                 ssh(0, "cp /snapshot.toml /etc/setup/hosts.toml")
+            # Adopt an existing ordinary client. Rollback must preserve its lease.
+            ssh(0, "dhcp eth2", "172.26.109.15")
+            original = ssh(0, "cat /etc/net.toml")
+            change = ssh(0, "net private eth2 dhcp stage", "ready").split()[-1]
+            ssh(0, "net private eth2 " + change + " undo", "OK")
+            assert original == ssh(0, "cat /etc/net.toml")
+            ssh(0, "net private eth2 auto", "172.26.109.15")
             ssh(0, "setup", "saved", answers="2\ra\rdhcp\reth2\r")
             ssh(0, "setup ip b dhcp eth2", "saved")
             ssh(0, "setup plan", "dhcp pending")
-            ssh(0, "nosh run /lease.nosh", "172.26.9.16")
-            ssh(0, "nosh run plain-ip.nosh", "172.26.9.16")
-            ssh(0, "setup plan", "172.26.9.")
+            # b is booted from the recovered .new file until the first write.
+            before = [ssh(0, "cat /etc/net.toml"), ssh(1, "cat /etc/net.toml.new")]
+            ssh(0, "nosh check lease-limit.nosh", "preview only")
+            ssh(0, "nosh run lease-limit.nosh", ("network provisioning", "command too long after binding"), 1)
+            assert before == [ssh(i, "cat /etc/net.toml") for i in range(2)]
+            ssh(1, "net private eth2 auto", "has no address", 1)
+            ssh(0, "nosh run /lease.nosh", "172.26.109.16")
+            ssh(0, "nosh run plain-ip.nosh", "172.26.109.16")
+            ssh(0, "setup plan", "172.26.109.")
             for i in range(2):
-                ssh(i, "net private eth2 auto", "172.26.9.")
+                ssh(i, "net private eth2 auto", "172.26.109.")
                 ssh(i, "net private eth2 10.9.0.1/24 apply", "different", 1)
-                assert "dhcp_eth2 = true" in ssh(i, "cat /etc/net.toml", "# management")
+                assert 'dhcp_eth2 = "private"' in ssh(i, "cat /etc/net.toml", "# management")
             ssh(0, "setup ip a 10.9.0.1/24 eth1", "saved")
             ssh(0, "setup ip b 10.9.0.1/24 eth1", "duplicate private IP", 1)
             ssh(0, "setup ip b 10.77.0.3/30 eth1", "private IPv4", 1)
@@ -510,7 +534,7 @@ run missingcommand
             for i in range(2):
                 ip = "10.9.0.%d/24" % (i + 1)
                 ssh(i, "net", ip)
-                saved = ssh(i, "cat /etc/net.toml", "dhcp_eth1 = true" if i else ip)
+                saved = ssh(i, "cat /etc/net.toml", 'dhcp_eth1 = "private"' if i else ip)
                 assert "# management" in saved and saved.count("ip_eth1") == (0 if i else 1)
                 assert ("dhcp_eth0 = true" if i else 'gw_eth0 = "10.0.2.2"') in saved
             assert lan.acked == {1}
@@ -647,18 +671,34 @@ run missingcommand
                 ssh(0, "setup nbs add a " + device, "selected")
             selection = ssh(0, "cat /etc/setup/nbs.toml", "[devices]")
             assert selection.count("part:") == 2 and "vdb" not in selection
+            ssh(0, "cp /lib/setup/disks.nosh /copy.nosh")
+            for path in ["disks.nosh", "/lib/setup//disks.nosh", "/lib/setup/./disks.nosh", "/copy.nosh", "/old-disks.nosh"]:
+                ssh(0, "nosh check " + path, "setup disks confirm", 1, forward=False)
+            ssh(0, "nosh check /copy.nosh confirm", "nbs devices add part:", forward=False)
             preview = ssh(0, "setup --dry-run disks confirm", "preview only")
             assert preview.count("nbs devices add part:") == 2
             ssh(0, "setup apply", "initialization is separate")
             assert "part:" not in ssh(0, "nbs devices")
+            group, host, incarnation = ssh(0, "nbs member store").split()
+            other, peer_name, peer_id = ssh(1, "nbs member store").split()
+            assert group == other and (host, peer_name) == ("a", "b") and incarnation != peer_id
+            ssh(1, "nbs member wrong", "expected NBS cluster", 1)
+            ssh(0, "nbs devices add vdb1 cluster=" + "0"*32, "cluster ID changed", 1)
+            assert "part:" not in ssh(0, "nbs devices")
             ssh(0, "setup disks confirm", "in the metadata")
+            assert ssh(0, "nbs devices").count("part:") >= 2
             for i in range(2):
                 ssh(i, "poweroff")
                 procs[i].wait(timeout=45)
+            # Reboot b on an isolated DHCP segment outside RFC 1918.
+            machines[1] = [arg.replace("172.26.109.", "198.51.100.") if isinstance(arg, str) else arg
+                           for arg in machines[1]]
             boot()
             for i in range(2):
                 ssh(i, "net private eth1 auto", "10.9.0.%d/24" % (i + 1))
-                ssh(i, "net private eth2 dhcp", "172.26.9.%d" % (i + 15))
+            ssh(0, "net private eth2 auto", "172.26.109.15")
+            ssh(1, "net private eth2 auto", "has no address", 1)
+            assert "198.51.100.16" not in ssh(1, "net", "private DHCP")
             ssh(0, "setup hosts", "[b]")
             # A general SSH script works before the private NIC has an address.
             ssh(0, "nosh run /remote.nosh", "nos ")
