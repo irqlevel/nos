@@ -79,30 +79,101 @@ def main(tmp):
     (first / "etc/setup/nbs.toml").write_text('name = "store"\nencryption = false\n')
     (first / "custom.nos").write_text(
         "args item:name\nexpect ${item} | version\nexpect missing | version\nrun net\n")
-    (first / "lease.nos").write_text("config cluster.toml\non all\n    expect ${ip} | net\nend\n")
+    (first / "lease.nos").write_text("config cluster.toml\nfor host in hosts\n    expect ${host.ip} | net\nend\n")
     (first / "undo.nos").write_text(
-        "hosts\non all do run touch /scratch-${host} undo run rm /scratch-${host}\n"
-        "on peers do run version undo run missingcleanup\n"
-        "on peers do run cat undo run touch /failed-undo\n"
-        "on all run touch /should-not-exist\n")
+        "for host in hosts\n    do run touch /scratch-${host.name} undo run rm /scratch-${host.name}\nend\n"
+        "for peer in peers\n    do run version undo run missingcleanup\n"
+        "    do run cat undo run touch /failed-undo\nend\n"
+        "for node in hosts\n    run touch /should-not-exist\nend\n")
     (first / "bad-undo.nos").write_text(
         "run touch /should-not-exist\ndo run version undo run reboot\n")
     (first / "block.nos").write_text(
         "config vnet.toml\n# Original line numbers must survive expansion.\n"
         "for net in networks\n    expect ${net.name} | vnet list\nend\n\n"
-        "on peers\n    do run touch /temporary undo run rm /temporary\n"
+        "for peer in peers\n    do run touch /temporary undo run rm /temporary\n"
         "    run missingcommand\nend\nrun touch /should-not-exist\n")
-    (first / "ok.nos").write_text("do run touch /committed undo run rm /committed\n")
+    (first / "ok.nos").write_text("do run touch /committed undo run rm /committed\nexit 0\nrun missingcommand\n")
     # Deliberately omit the peer's cluster module. The remote join must
     # preserve 127 and revoke its exact invitation without logging a token.
     (first / "join-fail.nos").write_text(
-        "config cluster.toml\non all\n    module ipcnet\n    ipc ${host} ${nic}\nend\n"
-        "module cluster\ngroup cluster ${name}\non peers join\nrun touch /should-not-exist\n")
+        "config cluster.toml\nfor h in hosts\n    module ipcnet\n    ipc ${h.name} ${h.nic}\nend\n"
+        "module cluster\ngroup cluster ${name}\nfor peer in peers\n    join\nend\nrun touch /should-not-exist\n")
     (first / "restore.nos").write_text(
-        "hosts\nnetwork lan 10.77.10.0/24 1400 no\ngroup nbs store no\nrun missingcommand\n")
+        "config nbs.toml\nnetwork lan 10.77.10.0/24 1400 no\ngroup nbs store no\nrun missingcommand\n")
     (first / "invalid.nos").write_text("module cluster\ninvalid\n")
     (first / "fail.nos").write_text("run missingcommand\nrun touch /should-not-exist\n")
-    (first / "peer.nos").write_text("hosts\non peers run missingcommand\nrun touch /should-not-exist\n")
+    (first / "peer.nos").write_text("for peer in peers\n    run missingcommand\nend\nrun touch /should-not-exist\n")
+    (first / "flow.nos").write_text("""config vnet.toml
+for node in hosts
+    if ${node.name} == a
+        if run stat /etc/net.toml
+            run touch /first-${node}
+        else
+            exit 81
+        end
+    else
+        if run stat /absent
+            exit 82
+        else
+            run touch /other-${node.name}
+        end
+    end
+    for vmnet in networks
+        if expect ${vmnet.name} | vnet list
+            run touch /net-${node.name}-${vmnet.name}
+        else
+            exit $?
+        end
+    end
+end
+for peer in peers
+    if ${peer.name} != b
+        exit 83
+    end
+    run touch /only-peer
+end
+exit 0
+run touch /should-not-exist
+""")
+    (first / "return.nos").write_text("""for n in hosts
+    do run touch /revert undo run rm /revert
+end
+for remote in peers
+    if run missingcommand
+        exit 0
+    else
+        exit $?
+    end
+end
+run touch /should-not-exist
+""")
+    (first / "status.nos").write_text("""if run missingcommand
+    exit 1
+else
+    if $? == 127
+        exit 37
+    end
+    exit 2
+end
+""")
+    (first / "explicit.nos").write_text(
+        "args code:word\nif expect missing | version\n    exit 0\nelse\n"
+        "    do run touch /return-code undo run rm /return-code\n    exit ${code}\nend\n")
+    invalid = {
+        "unreachable": "if run version\nexit 0\nelse\nrun reboot\nend",
+        "double-else": "if run version\nelse\nelse\nend",
+        "unclosed": "for h in hosts\nif run version\nend",
+        "bad-exit": "exit 256",
+        "bad-negative": "exit -1",
+        "unknown-loop": "for h in unknown\nrun version\nend",
+        "bad-nesting": "for h in hosts\nfor p in peers\nrun version\nend\nend",
+        "out-of-scope": "for h in hosts\nrun version\nend\nrun stat /${h.name}",
+        "old-syntax": "on all run version",
+        "deep": "if run version\n" * 17 + "end\n" * 17,
+        "oversized": "for h in hosts\n" + "run version\n" * 129 + "end",
+    }
+    for case, body in invalid.items():
+        (first / (case + ".nos")).write_text("run touch /should-not-exist\n" + body + "\n")
 
     def ssh(i, cmd, expect="", status=0, forward=True, answers=None):
         result = sp.run(["ssh", "-F", "/dev/null", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
@@ -176,6 +247,7 @@ def main(tmp):
             ssh(0, "net private eth3 10.79.0.0/31", "pending")
             ssh(0, "setup init", "ready")
             ssh(0, "setup", "a added to hosts.toml", answers="1\ra\rlocal\r")
+            assert "missingcommand" not in ssh(0, "script --dry-run /peer.nos", "preview only")
             peer = "setup host add b 10.0.2.2:%s" % guest[1]
             ssh(0, peer, pins[1], 1)
             ssh(0, peer + " " + pins[0], "host key verification failed", 1)
@@ -213,7 +285,7 @@ def main(tmp):
             ssh(0, "setup check", "configuration checked")
             ssh(0, "setup plan", "network backend 10.77.20.0/24 1350 no")
             assert "10.9.0.1" not in ssh(0, "net")
-            failed = ssh(0, "script /join-fail.nos", ("/join-fail.nos:8 [b]", "join failed"), 127)
+            failed = ssh(0, "script /join-fail.nos", ("/join-fail.nos:9 [b]", "join failed"), 127)
             assert "rollback [a] cluster revoke b " in failed and ": OK" in failed
             assert "invited" not in ssh(0, "cluster hosts")
             ssh(0, "setup apply", "done")
@@ -247,10 +319,10 @@ def main(tmp):
             ssh(0, "script /fail.nos", ("/fail.nos:1 [local] step 1/2", "run missingcommand"), 127)
             ssh(0, "script /peer.nos", ("/peer.nos:2 [b] step 1/2", "run missingcommand"), 127)
             ssh(0, "script /invalid.nos", "line 2", 1)
-            ssh(0, "script /bad-undo.nos", "line 2 undo", 1)
+            ssh(0, "script /bad-undo.nos", "line 2: undo", 1)
             ssh(0, "script --dry-run /undo.nos", "undo on failure: run rm /scratch-b")
-            out = ssh(0, "script /undo.nos", ("/undo.nos:4 [b] step 4/6 (run cat)", "failed (exit 2)",
-                                            "rollback /undo.nos:3 [b] run missingcleanup: failed (exit 127)"), 2)
+            out = ssh(0, "script /undo.nos", ("/undo.nos:6 [b] step 4/6 (run cat)", "failed (exit 2)",
+                                            "rollback /undo.nos:5 [b] run missingcleanup: failed (exit 127)"), 2)
             assert out.index("[b] run rm /scratch-b: OK") < out.index("[a] run rm /scratch-a: OK")
             ssh(0, "script /block.nos", "/block.nos:9 [b] step 4/5", 127)
             ssh(0, "nbs encrypt yes", "traffic encryption on")
@@ -260,6 +332,28 @@ def main(tmp):
             assert any(line.strip().startswith("lan ") and line.endswith("sealed")
                        for line in ssh(0, "vnet list").splitlines())
             ssh(0, "nbs encrypt no", "traffic encryption off")
+            for case in invalid:
+                ssh(0, "script /" + case + ".nos", "line ", 1)
+            preview = ssh(0, "script --dry-run /flow.nos", ("if a == a", "else", "exit 82"), forward=False)
+            assert "run touch /first-a" in preview and "run touch /other-a" in preview
+            ssh(0, "stat /first-a", "not found", 1)
+            result = ssh(0, "script /flow.nos", "done")
+            assert result.index("/net-a-backend") < result.index("/other-b")
+            assert "exit 8" not in result and "/should-not-exist" not in result
+            ssh(0, "stat /first-a")
+            ssh(1, "stat /other-b")
+            ssh(0, "stat /only-peer", "not found", 1)
+            ssh(1, "stat /only-peer")
+            for i, host in enumerate(["a", "b"]):
+                for net in ("lan", "backend"):
+                    ssh(i, "stat /net-" + host + "-" + net)
+            out = ssh(0, "script /return.nos", ("/return.nos:8 [b]", "if run missingcommand", "exit 127"), 127)
+            assert out.index("[b] run rm /revert: OK") < out.index("[a] run rm /revert: OK")
+            for i in range(2):
+                ssh(i, "stat /revert", "not found", 1)
+            ssh(0, "script /status.nos", "exit 37", 37)
+            ssh(0, "script /explicit.nos 42", "exit 42", 42)
+            ssh(0, "stat /return-code", "not found", 1)
             ssh(0, "script /ok.nos", "done")
             ssh(0, "stat /committed")
             for i, host in enumerate(["a", "b"]):

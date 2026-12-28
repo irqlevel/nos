@@ -59,7 +59,7 @@ pub(super) fn shell(line: &str) -> Outcome<String> {
     }
     let out = String::from_utf8_lossy(&bytes).into_owned();
     if code != 0 {
-        return Err(Failure::new(code, out.trim().into()));
+        return Err(Failure::status(code, out.trim().into()));
     }
     Ok(out)
 }
@@ -68,7 +68,7 @@ pub(super) fn expect(out: String, text: &str) -> Outcome<String> {
     if out.contains(text) {
         Ok(out)
     } else {
-        Err(format!("expected '{}', got {}", text, out.trim()).into())
+        Err(Failure::status(1, format!("expected '{}', got {}", text, out.trim())))
     }
 }
 

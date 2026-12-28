@@ -1,13 +1,22 @@
 config vnet.toml
-require cluster
 
-on all module vnet
+for host in hosts
+    expect -- node | cluster
+end
+
+for host in hosts
+    module vnet
+end
 group vnet ${name}
-on peers add vnet ${host}
+for peer in peers
+    add vnet ${peer.name}
+end
 
 for net in networks
     network ${net.name} ${net.subnet} ${net.mtu} ${net.encryption}
 end
 
-on all module hv
+for host in hosts
+    module hv
+end
 run vnet list

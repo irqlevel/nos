@@ -144,7 +144,9 @@ separate agent channel. There is no shared socket.
 SSH, console, boot and UDP shell commands share the
 [command task runner](rust.md#command-tasks). SSH returns the command's
 exit code in `exit-status`. Within one SSH shell, `echo $?` prints the
-previous command's code. A script reports its first failing step.
+previous command's code. A [script](deploy.md#conditions-and-exit)
+can branch on a command's result, return an explicit status or propagate
+its first unhandled failure.
 SSH sends explicit stderr writes as extended channel data (type 1)
 without a PTY. With a PTY they go to the terminal in order with stdout.
 Existing handlers that print a diagnostic with their normal printer

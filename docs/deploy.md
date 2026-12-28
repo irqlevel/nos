@@ -45,6 +45,10 @@ For a single command without an inventory, use
 `ssh root@192.0.2.12 SHA256:<fingerprint> version`. Add `nic=eth2` after
 `ssh` to choose another interface. The client runs one command, with
 no terminal or input. It accepts up to 128 KiB of output in three minutes.
+If the initial TCP connection fails in under a second, the client can
+retry the connection once before the SSH handshake. A command that may
+have reached the peer is never replayed automatically.
+
 Agent access ends with the original session. Only the key used to log in
 can sign a second login. The client checks the pinned Ed25519 host key and
 its signature before asking the agent. It never requests forwarding at
@@ -223,8 +227,9 @@ quorum. Use three voters to tolerate losing one.
 
 ## Exit codes
 
-Every script step waits for its command task locally or over SSH.
-The first nonzero result stops normal execution. The diagnostic on
+Every command waits for its task locally or over SSH. A nonzero
+status stops normal execution unless the command is the test of
+an [if statement](#conditions-and-exit). The diagnostic on
 stderr includes the original file and line, host, step number in the
 expanded recipe, operation and exit code. A failed `expect` returns 1
 if the command succeeded but the expected text is missing. Otherwise
@@ -256,9 +261,12 @@ operation. For example, create a marker on each host and check the
 cluster. Choose a new path reserved for this deployment.
 
 ```text
-hosts
-on all do run touch /deploy-${host} undo run rm /deploy-${host}
-on peers expect -- node | cluster
+for host in hosts
+    do run touch /deploy-${host.name} undo run rm /deploy-${host.name}
+end
+for peer in peers
+    expect -- node | cluster
+end
 ```
 
 The interpreter validates both sides before running any step. A preview
@@ -312,52 +320,96 @@ after creating the cluster, check each private IP and VM network.
 
 ```text
 config vnet.toml
-require cluster
-on all
-    expect ${ip} | net
-end
-for net in networks
-    expect ${net.name} | vnet list
+
+for host in hosts
+    expect -- node | cluster
+    expect ${host.ip} | net
+    for net in networks
+        expect ${net.name} | vnet list
+    end
 end
 ```
 
-Configuration scripts support one block at a time. `on all` and
-`on peers` select hosts. `for net in networks` expands each step with
-`${net.name}`, `${net.subnet}`, `${net.mtu}` and `${net.encryption}`.
-`${name}` names the group and `${encryption}` selects NBS encryption.
-
-Ordinary scripts can instead take arguments and read the inventory.
-Save this as `/check.nos` and run `script /check.nos lan` on the first
-host. Use `script --dry-run /check.nos lan` to inspect the expansion.
+An ordinary script can also take positional arguments. Save this as
+`/check.nos` and run `script /check.nos lan` on the coordinator.
+`script --dry-run /check.nos lan` shows both arms of each conditional
+without logging in or executing any commands.
 
 ```text
-# Check the network on every host
 args network:name
-hosts
-on all expect ${network} | vnet list
-on peers run version
+
+for peer in peers
+    if expect ${network} | vnet list
+        run version
+    else
+        exit $?
+    end
+end
 run cluster hosts
 ```
 
+### Loops
+
+`for <variable> in <collection>` executes the whole block for one item
+before advancing to the next. End each loop with `end`. A collection
+with no items runs no commands. Host loops read the inventory and
+preflight logins and private addresses before execution. Outside a host
+loop the target is the coordinator. Each iteration of a host loop
+targets that host, including tests and rollback commands.
+
+| Example | Items and values |
+|---|---|
+| `for host in hosts` | The coordinator first, then peers in inventory order. Use `${host.name}`, `${host.nic}` or `${host.ip}`. |
+| `for peer in peers` | Only remote hosts. `${peer}` is shorthand for `${peer.name}`. |
+| `for net in networks` | The networks in `vnet.toml`, with `${net.name}`, `${net.subnet}`, `${net.mtu}` and `${net.encryption}`. |
+| `for disk in host.disks` | Inside a host loop, each selected NBS device on that host. `${disk}` is the stable ID. |
+
+Variable names are local to the loop. Use different names when nesting
+loops and iterate over a collection only once at a time. To select a
+specific host, test `if ${host.name} == nos2` inside a host loop.
+Use separate loops when all hosts must pass a check before the first
+host is changed. The disk recipe checks every member in one loop and
+initializes selected devices in a second loop.
+
+### Conditions and exit
+
+* `if run <command>` tests the command's status. Zero selects the
+  first branch. Any other command status selects the optional `else`
+  branch. End the conditional with `end`. The test captures its output.
+  SSH connection and authentication failures stop the script.
+* `if expect <text> | <command>` also requires a literal substring in
+  the output. For example, `if expect -- node | cluster` checks whether
+  the target is a member. Outside a condition, `run` and `expect`
+  stop on their first failure.
+* `if <word> == <word>` and `if <word> != <word>` compare two single
+  words after variable expansion. A match for the requested comparison
+  sets the status to 0, otherwise 1. Use `if $? == 127` inside `else`
+  to identify a missing command.
+* `exit 0` ends the whole current script successfully, even inside a
+  loop. `exit 1` through `exit 255` fail the script and trigger
+  [rollback](#rollback). `exit` and `exit $?` use the most recent
+  command or test status, initially zero. To preserve a failed test's
+  code, use `exit $?` immediately inside `else`. Another successful
+  command would reset it to zero. Reaching the end means success.
+* A failed recipe stops `setup apply`. A successful recipe lets it
+  continue with the next configured service. The interpreter checks the
+  syntax of all branches and undo actions before the first command.
+
+### Arguments and limits
+
 * Blank lines and lines beginning with `#` are ignored. An optional
-  `args` declares positional arguments. Types are `word` (letters,
+  `args` header declares positional arguments. Types are `word` (letters,
   digits, dot, underscore, hyphen, colon and slash), `name` (lowercase
   letters, digits and hyphen), `subnet` (aligned IPv4 network) or
   `confirm` (the literal word). Expansion uses `${name}`.
-* `hosts` reads the inventory. Before running any steps it checks every
-  login and configured address. A preview only parses and expands.
-  `on all`, `on peers` and `on <host>` select nodes in file order.
-  Unqualified steps run locally. Per-host values are `${host}`,
-  `${nic}`, `${ip}` and `${disk}`.
-* `run <command>` invokes a nos command. `expect <text> | <command>`
-  also requires a literal substring in its output. Use it to check a
-  specific result, such as a peer being up. The first failure stops the script
-  with its line and node. See [rollback](#rollback) for cleanup.
+* In a `config` recipe, `${name}` names the group and `${encryption}`
+  selects NBS encryption. Encryption values expand to `yes` or `no`.
 * The bundled files show the additional operations. `module` loads and
   persists a module. `ipc` checks the identity and interface. `group`
   initializes a service. `join` and `add` operate from the coordinator
   for each selected peer. `network` creates or checks the named subnet.
-* Limits are 16 hosts, 32 KiB of source, 256 expanded steps, 1024 bytes
-  per line and 64 KiB total expanded text. Treat scripts as administrator
+* Limits are 16 hosts, 16 nested blocks, 32 KiB of source, 256 expanded
+  instructions including branch markers, 1023 bytes per line and
+  64 KiB total expanded text. Treat scripts as administrator
   code. The preview and execution log contain expanded arguments.
   Keep secrets out of scripts, arguments and inventory.

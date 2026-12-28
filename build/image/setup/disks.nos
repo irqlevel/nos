@@ -1,4 +1,12 @@
 config nbs.toml
-# Only devices selected in [devices], after setup disks confirm.
-on all expect -- member | nbs
-on all disk ${disk} confirm
+
+# Check every member before writing the first device.
+for host in hosts
+    expect -- member | nbs
+end
+
+for host in hosts
+    for disk in host.disks
+        disk ${disk} confirm
+    end
+end

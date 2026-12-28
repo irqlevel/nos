@@ -45,8 +45,6 @@ fn install_missing() -> Outcome<()> {
     Ok(())
 }
 
-fn on(b: bool) -> &'static str { if b { "yes" } else { "no" } }
-
 struct Settings {
     nodes: Vec<Node>,
     cluster: Option<String>,
@@ -166,68 +164,16 @@ impl Settings {
         Ok(())
     }
 
-    /// Compile configuration blocks to the same validated steps as a
-    /// user script. Only validated identifiers and addresses are expanded.
-    fn compile(&self, kind: &str, source: &str) -> Outcome<script::Plan> {
+    fn compile(&self, kind: &str, source: &str) -> Outcome<plan::Plan> {
         let group = match kind {
             "cluster" => self.cluster.as_deref(),
             "vnet" => self.vnet.as_deref(),
             "nbs" => self.nbs.as_deref(),
             _ => None,
         };
-        let mut text = String::new();
-        let mut origins = Vec::new();
-        let mut emit = |i: usize, cmd: &str| -> Outcome<()> {
-            if text.len() + cmd.len() + 1 > 65536 { return Err("expanded recipe too large".into()); }
-            origins.push(i);
-            text.push_str(cmd);
-            text.push('\n');
-            Ok(())
-        };
-        let mut block = None;
-        let mut header = false;
-        for (i, line) in source.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') { continue; }
-            if line.len() > 1023 { return Err(format!("line {} too long", i + 1).into()); }
-            if !header {
-                let config = if kind == "disks" { "nbs" } else { kind };
-                if line != format!("config {}.toml", config) { return Err(format!("expected config {}.toml", config).into()); }
-                header = true;
-                if kind != "panel" { emit(i, "hosts")?; }
-                continue;
-            }
-            match line {
-                "on all" | "on peers" | "for net in networks" if block.is_none() => {
-                    block = Some(line);
-                    continue;
-                }
-                "end" if block.take().is_some() => continue,
-                "require cluster" if block.is_none() => {
-                    emit(i, "on all expect -- node | cluster")?;
-                    continue;
-                }
-                "end" | "on all" | "on peers" | "for net in networks" => {
-                    return Err(format!("line {}: invalid block", i + 1).into());
-                }
-                _ => (),
-            }
-            let line = line.replace("${name}", group.unwrap_or("")).replace("${encryption}", on(self.encryption));
-            match block {
-                Some("for net in networks") => {
-                    if kind != "vnet" || self.networks.is_empty() { return Err("no VNet networks configured".into()); }
-                    for net in &self.networks {
-                        let step = line.replace("${net.name}", &net.name).replace("${net.subnet}", &net.subnet)
-                            .replace("${net.mtu}", &net.mtu.to_string()).replace("${net.encryption}", on(net.encrypted));
-                        emit(i, &step)?;
-                    }
-                }
-                Some(prefix) => emit(i, &format!("{} {}", prefix, line))?,
-                None => emit(i, &line)?,
-            }
-        }
-        if block.is_some() { return Err("missing end".into()); }
-        script::plan(origins.into_iter().zip(text.lines()), &[], &self.nodes)
+        plan::compile(source, &[], &self.nodes, Some(plan::Recipe {
+            kind, group, encryption: self.encryption, networks: &self.networks,
+        }))
     }
 }
 
@@ -368,7 +314,7 @@ impl Runner<'_> {
         }
         if action == "check" { return Ok("configuration checked\n".into()); }
         for (path, kind, source, mut plan) in jobs {
-            if !dry && source.contains("${ip}") {
+            if !dry && source.contains(".ip}") {
                 plan = settings.compile(kind, &source).map_err(|e| e.at(path.clone()))?;
             } else if !plan.hosts.is_empty() {
                 plan.hosts.clone_from(&settings.nodes);

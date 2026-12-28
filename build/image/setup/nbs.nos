@@ -1,11 +1,16 @@
 config nbs.toml
-require cluster
 
-on all
+for host in hosts
+    expect -- node | cluster
+end
+
+for host in hosts
     module nbs-mds
     module nbs-cs
 end
 
 group nbs ${name} ${encryption}
-on peers add nbs ${host}
+for peer in peers
+    add nbs ${peer.name}
+end
 run nbs hosts

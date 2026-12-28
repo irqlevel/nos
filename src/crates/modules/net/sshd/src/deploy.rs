@@ -5,6 +5,7 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use kcore::fs;
 
 mod config;
+mod plan;
 mod setup;
 mod script;
 mod steps;
@@ -15,6 +16,9 @@ struct Failure {
     code: u32,
     message: String,
     reported: bool,
+    // Only a completed command or expectation can select an else arm.
+    // A lost SSH session is a failure of the script itself.
+    test_result: bool,
     invitation: Option<u64>,
 }
 
@@ -32,7 +36,11 @@ impl From<&str> for Failure {
 
 impl Failure {
     fn new(code: u32, message: String) -> Self {
-        Self { code, message, reported: false, invitation: None }
+        Self { code, message, reported: false, test_result: false, invitation: None }
+    }
+
+    fn status(code: u32, message: String) -> Self {
+        Self { test_result: true, ..Self::new(code, message) }
     }
 
     fn at(self, context: String) -> Self {
@@ -73,8 +81,20 @@ impl Request {
             Nic::find(&self.nic).ok_or("no such SSH interface")?
         };
         let addr = self.addr;
-        let stream = TcpStream::connect(&nic, u32::from(*addr.ip()), addr.port())
-            .ok_or_else(|| format!("cannot connect to {}", addr))?;
+        // A burst of loop iterations can hit TCP's slot reclamation before
+        // the sweep has released a closing connection. Retry a fast failure
+        // once, before the handshake. Never replay a remote command.
+        let start = boot_time_ns();
+        let connect = || TcpStream::connect(&nic, u32::from(*addr.ip()), addr.port());
+        let stream = connect().or_else(|| {
+            if boot_time_ns().saturating_sub(start) < NS_PER_SEC && io.idle(POLL_MS)
+                && !shared.stop.load(Ordering::Acquire)
+            {
+                connect()
+            } else {
+                None
+            }
+        }).ok_or_else(|| format!("cannot connect to {}", addr))?;
         let mut link = KernelLink { stream, shared };
         if self.key.is_empty() && self.command.is_empty() {
             return io.probe(&mut link).map(|key| (0, key)).map_err(|e| format!("{}: {}", addr, e));
@@ -251,7 +271,7 @@ impl Runner<'_> {
         if code == 0 {
             return Ok(text);
         }
-        Err(Failure::new(code, format!("{}: {}", addr, text.trim())))
+        Err(Failure::status(code, format!("{}: {}", addr, text.trim())))
     }
 
     fn ssh(&mut self, args: &str) -> Outcome<String> {

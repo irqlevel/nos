@@ -1,11 +1,13 @@
 config cluster.toml
 
-on all
+for host in hosts
     module ipcnet
-    ipc ${host} ${nic}
+    ipc ${host.name} ${host.nic}
     module cluster
 end
 
 group cluster ${name}
-on peers join
+for peer in peers
+    join
+end
 run cluster hosts

@@ -1,153 +1,27 @@
 //! A bounded, line-oriented script. Parse and expand the whole plan before
 //! the first command. Values are single words, never parsed as directives.
 use super::*;
+use plan::{Op, Plan, Step};
 
-struct Step {
-    line: usize,
-    node: usize,
-    command: String,
-    undo: Option<String>,
-}
-
-pub(super) struct Plan {
-    pub hosts: Vec<Node>,
-    steps: Vec<Step>,
-}
-
-fn expand(line: &str, vars: &[(&str, &str)], node: Option<&Node>, slot: usize) -> Outcome<String> {
-    let mut rest = line;
-    let mut out = String::new();
-    while let Some((before, after)) = rest.split_once("${") {
-        out.push_str(before);
-        let (key, tail) = after.split_once('}').ok_or("unfinished variable")?;
-        match (key, node) {
-            ("host", Some(n)) => out.push_str(&n.name),
-            ("nic", Some(n)) => out.push_str(&n.nic),
-            ("ip", Some(n)) if n.ip.is_unspecified() => out.push_str("<pending-ip>"),
-            ("ip", Some(n)) => out.push_str(&n.ip.to_string()),
-            ("disk", Some(n)) => out.push_str(n.disks.get(slot).map(String::as_str).ok_or_else(|| format!("{}: missing disk ID", n.name))?),
-            _ => {
-                out.push_str(vars.iter().find(|(k, _)| *k == key).ok_or_else(|| format!("unknown variable {}", key))?.1)
-            }
-        }
-        if out.len() > 1023 {
-            return Err("line too long".into());
-        }
-        rest = tail;
+/// Only operands can read the previous status. Never substitute command
+/// output into a script or parse an expanded value as a directive.
+fn compare(test: &str, status: u32) -> Outcome<String> {
+    let (left, tail) = split(test);
+    let (op, right) = split(tail);
+    let code = status.to_string();
+    let left = if left == "$?" { &code } else { left };
+    let right = if right == "$?" { &code } else { right };
+    if (left == right) == (op == "==") {
+        Ok(String::new())
+    } else {
+        Err(Failure::status(1, "comparison was false".into()))
     }
-    out.push_str(rest);
-    Ok(out)
 }
 
 pub(super) fn subnet(s: &str) -> bool {
     let Some((ip, prefix)) = s.split_once('/') else { return false };
     let (Ok(ip), Ok(p @ 1..=30)) = (ip.parse::<Ipv4Addr>(), prefix.parse::<u32>()) else { return false };
     u32::from(ip) & (u32::MAX >> p) == 0
-}
-
-/// Keep source positions through config expansion, including repeated
-/// networks and hosts. Check the forward and undo commands before running.
-pub(super) fn plan<'a>(lines: impl Iterator<Item = (usize, &'a str)>, args: &[&str], supplied: &[Node]) -> Outcome<Plan> {
-    let mut has_disk = false;
-    let mut vars = Vec::new();
-    let mut hosts = Vec::new();
-    let mut steps = Vec::new();
-    let mut size = 0;
-    for (i, text) in lines {
-        let line = i + 1;
-        let text = text.trim();
-        if text.is_empty() || text.starts_with('#') {
-            continue;
-        }
-        if text.len() > 1023 || !text.bytes().all(|c| (32..127).contains(&c)) {
-            return Err(format!("line {}: expected printable ASCII, at most 1023 bytes", line).into());
-        }
-        let (op, rest) = split(text);
-        if op == "args" && vars.is_empty() && steps.is_empty() {
-            for field in rest.split_whitespace() {
-                let (key, ty) = field.split_once(':').unwrap_or((field, "word"));
-                let &val = args.get(vars.len()).ok_or_else(|| format!("expected {}", rest))?;
-                let valid = match ty {
-                    "name" => name(val),
-                    "subnet" => subnet(val),
-                    "confirm" => val == "confirm",
-                    "word" => {
-                        val.len() <= 255 && val.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-:/".contains(&c))
-                    }
-                    _ => false,
-                };
-                if !valid
-                    || !name(key)
-                    || matches!(key, "host" | "nic" | "ip" | "disk")
-                    || vars.iter().any(|(k, _)| *k == key)
-                {
-                    return Err(format!("line {}: invalid argument {}", line, field).into());
-                }
-                vars.push((key, val));
-            }
-            continue;
-        }
-        if args.len() != vars.len() {
-            return Err("unexpected arguments".into());
-        }
-        if text == "hosts" && steps.is_empty() && hosts.is_empty() {
-            hosts = if supplied.is_empty() { inventory()? } else { supplied.to_vec() };
-            continue;
-        }
-        let (selector, command) = if op == "on" { split(rest) } else { ("local", text) };
-        if op == "on" && hosts.is_empty() {
-            return Err(format!("line {}: use hosts first", line).into());
-        }
-        let (command, undo) = if let Some(pair) = command.strip_prefix("do ") {
-            let (action, undo) = pair.split_once(" undo ").ok_or_else(|| format!("line {}: expected do run ... undo run ...", line))?;
-            if !action.starts_with("run ") || !undo.starts_with("run ") {
-                return Err(format!("line {}: expected do run ... undo run ...", line).into());
-            }
-            (action, Some(undo))
-        } else {
-            (command, None)
-        };
-        has_disk |= command == "disk ${disk} confirm";
-        let mut matched = false;
-        for index in 0..hosts.len().max(1) {
-            let node = hosts.get(index);
-            let take = match selector {
-                "local" => index == 0,
-                "all" => true,
-                "peers" => index > 0,
-                _ => node.is_some_and(|n| n.name == selector),
-            };
-            if !take {
-                continue;
-            }
-            matched = true;
-            let copies = if command == "disk ${disk} confirm" {
-                node.map_or(0, |n| n.disks.len())
-            } else { 1 };
-            for slot in 0..copies {
-                let mut checked = |text: &str| -> Outcome<String> {
-                    let cmd = expand(text, &vars, node, slot)?;
-                    steps::validate(&cmd, index)?;
-                    size += cmd.len();
-                    if cmd.len() > 1023 || steps.len() >= 256 || size > 65536 {
-                        return Err("script too large".into());
-                    }
-                    Ok(cmd)
-                };
-                let command = checked(command).map_err(|e| e.at(format!("line {}", line)))?;
-                let undo = undo.map(checked).transpose().map_err(|e| e.at(format!("line {} undo", line)))?;
-                steps.push(Step { line, node: index, command, undo });
-            }
-        }
-        if !matched && selector != "peers" {
-            return Err(format!("line {}: unknown host {}", line, selector).into());
-        }
-    }
-    if steps.is_empty() {
-        if has_disk { return Err("missing disk ID".into()); }
-        return Err("empty script".into());
-    }
-    Ok(Plan { hosts, steps })
 }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -177,7 +51,7 @@ impl Runner<'_> {
             return self.config_script(kind, file, &source, args, dry);
         }
         let params = args.split_whitespace().collect::<Vec<_>>();
-        let compile = |hosts: &[Node]| plan(source.lines().enumerate(), &params, hosts).map_err(|e| e.at(file.into()));
+        let compile = |hosts: &[Node]| plan::compile(&source, &params, hosts, None).map_err(|e| e.at(file.into()));
         let mut plan = compile(&[])?;
         if !dry && !plan.hosts.is_empty() {
             self.addresses(&mut plan.hosts, None, false).map_err(|e| e.at(format!("{} preflight", file)))?;
@@ -194,10 +68,16 @@ impl Runner<'_> {
         let hosts = &plan.hosts;
         let mut completed: Vec<(&Step, String)> = Vec::new();
         let mut retained = Vec::new();
-        for (i, step) in plan.steps.iter().enumerate() {
+        let mut last: Option<Failure> = None;
+        let mut pc = 0;
+        while let Some(step) = plan.steps.get(pc) {
+            let i = pc;
+            pc += 1;
             let label = hosts.get(step.node).map_or("local", |n| n.name.as_str());
             let location = format!("{}:{} [{}]", path, step.line, label);
-            self.write(format!("{} {}\n", location, step.command).as_bytes());
+            if dry || !matches!(step.op, Op::Else { .. } | Op::End) {
+                self.write(format!("{} {}\n", location, step.command).as_bytes());
+            }
             if dry {
                 if let Some(undo) = &step.undo {
                     self.write(format!("{} undo on failure: {}\n", location, undo).as_bytes());
@@ -208,10 +88,40 @@ impl Runner<'_> {
             let result = if self.closed() {
                 Err(Failure::from("session closed"))
             } else {
-                self.step(hosts, step.node, &step.command)
+                match step.op {
+                    Op::Run => self.step(hosts, step.node, &step.command),
+                    Op::If { otherwise, comparison } => {
+                        let (_, test) = split(&step.command);
+                        let outcome = if comparison {
+                            compare(test, last.as_ref().map_or(0, |error| error.code))
+                        } else {
+                            self.step(hosts, step.node, test)
+                        };
+                        match outcome {
+                            Ok(_) => { last = None; continue; }
+                            Err(e) if e.test_result => {
+                                last = Some(e.at(format!("{} ({})", location, step.command)));
+                                pc = otherwise;
+                                continue;
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Op::Else { end } => { pc = end; continue; }
+                    Op::End => continue,
+                    Op::Exit(code) => match code {
+                        Some(0) => break,
+                        Some(n) => Err(Failure::new(u32::from(n), "explicit exit".into())),
+                        None => match last.take() {
+                            Some(error) => Err(error),
+                            None => break,
+                        },
+                    },
+                }
             };
             match result {
                 Ok(out) => {
+                    last = None;
                     self.write(out.as_bytes());
                     if let Some(undo) = &step.undo {
                         completed.push((step, undo.clone()));
@@ -222,7 +132,9 @@ impl Runner<'_> {
                     }
                 }
                 Err(error) => {
-                    let mut failure = error.at(format!("{} step {}/{} ({})", location, i + 1, plan.steps.len(), step.command));
+                    let number = |list: &[Step]| list.iter().filter(|s| !matches!(s.op, Op::Else { .. } | Op::End)).count();
+                    let mut failure = error.at(format!("{} step {}/{} ({})", location, number(&plan.steps[..=i]),
+                        number(&plan.steps), step.command));
                     failure.report(self, name);
                     if let Some(id) = failure.invitation {
                         let revoke = format!("cluster revoke {} {}", label, id);
