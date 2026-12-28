@@ -148,8 +148,9 @@ private network settings, selected device IDs and required panel files.
 report a pending DHCP lease. `setup --dry-run apply` expands offline
 without contacting peers. `setup apply` checks every host before
 assigning addresses, resolves leases and then runs the configured
-services in order. Fix an error and repeat to resume. Completed steps
-remain in effect. Removing an entry does not delete a deployed service.
+services in order. Each recipe has its own [rollback](#rollback) scope.
+Fix an error and repeat to resume. Removing an entry does not delete
+a deployed service.
 
 * `cluster.toml` starts ipcnet on each specified interface, initializes
   the registry and joins peers with their own ipcnet keys. Invitations
@@ -222,10 +223,19 @@ quorum. Use three voters to tolerate losing one.
 
 ## Exit codes
 
-An SSH command reports the task's exit code. `run` and `expect` stop
-the script on a nonzero result and propagate it through remote steps.
-A failed expectation is itself an error. For example, a missing command
-on the second host returns 127 on the administrator's machine.
+Every script step waits for its command task locally or over SSH.
+The first nonzero result stops normal execution. The diagnostic on
+stderr includes the original file and line, host, step number in the
+expanded recipe, operation and exit code. A failed `expect` returns 1
+if the command succeeded but the expected text is missing. Otherwise
+the command's own status wins, even if its output matches.
+
+For example, the second host is missing a command. The first two steps
+completed. The administrator's SSH client receives 127.
+
+```text
+script: failed (exit 127): /check.nos:3 [nos2] step 3/3 (run missingcommand): 192.0.2.12:22: command 'missingcommand' not found
+```
 
 | Code | Meaning |
 |---|---|
@@ -238,6 +248,51 @@ on the second host returns 127 on the administrator's machine.
 Handlers can return other codes. Read the previous result with
 `echo $?` in a [terminal](shell-commands.md#exit-status).
 Boot continues through failures in `/etc/rc` so later services can still start.
+
+## Rollback
+
+Use `do run <command> undo run <cleanup>` to specify the inverse of an
+operation. For example, create a marker on each host and check the
+cluster. Choose a new path reserved for this deployment.
+
+```text
+hosts
+on all do run touch /deploy-${host} undo run rm /deploy-${host}
+on peers expect -- node | cluster
+```
+
+The interpreter validates both sides before running any step. A preview
+shows the cleanup commands. Each successful `do` registers its cleanup
+on that same host. A later error runs the registered commands in reverse
+order. A successful script keeps its changes. A failed forward command
+does not register its own cleanup. Split a multi-part operation into
+separate steps so that each completed part has an inverse.
+
+The script reports each rollback failure, continues the remaining
+cleanup and exits with the **original** failure code. Inspect any
+`review` lines for operations without automatic cleanup. The list of
+undo actions lives in memory for one recipe. Loss of SSH connectivity,
+a crash or a reboot can leave incomplete work. Check `setup status` and
+the affected hosts before resuming.
+
+Built-in deployment steps have additional safeguards.
+
+* Private addresses are staged across the inventory. If assigning or
+  validating them fails, setup asks hosts that returned a change ticket
+  to restore their previous `/etc/net.toml` and interface state. It refuses
+  to overwrite a changed file or address. A ticket expires in ten minutes.
+  Once network setup succeeds, the addresses stay in place for services
+  that bind them.
+* A failed `join` attempts to revoke only the invitation issued by that
+  step. An accepted member stays in the cluster. Check `cluster hosts`
+  if the join reply or the revocation failed.
+* If the current recipe turned off encryption on an existing VNet or
+  NBS group, a later error requests encryption again. An already matching
+  configuration needs no change.
+* Successful earlier recipes, service configuration, loaded modules,
+  cluster membership, new networks, panel jobs and device metadata can
+  remain. Setup never guesses an inverse for an arbitrary shell command,
+  removes members or wipes storage during automatic rollback.
 
 ## Writing a script
 
@@ -297,7 +352,7 @@ run cluster hosts
 * `run <command>` invokes a nos command. `expect <text> | <command>`
   also requires a literal substring in its output. Use it to check a
   specific result, such as a peer being up. The first failure stops the script
-  with its line and node. Steps already completed remain in effect.
+  with its line and node. See [rollback](#rollback) for cleanup.
 * The bundled files show the additional operations. `module` loads and
   persists a module. `ipc` checks the identity and interface. `group`
   initializes a service. `join` and `add` operate from the coordinator

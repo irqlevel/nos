@@ -176,6 +176,14 @@ impl Settings {
             _ => None,
         };
         let mut text = String::new();
+        let mut origins = Vec::new();
+        let mut emit = |i: usize, cmd: &str| -> Outcome<()> {
+            if text.len() + cmd.len() + 1 > 65536 { return Err("expanded recipe too large".into()); }
+            origins.push(i);
+            text.push_str(cmd);
+            text.push('\n');
+            Ok(())
+        };
         let mut block = None;
         let mut header = false;
         for (i, line) in source.lines().enumerate() {
@@ -186,7 +194,7 @@ impl Settings {
                 let config = if kind == "disks" { "nbs" } else { kind };
                 if line != format!("config {}.toml", config) { return Err(format!("expected config {}.toml", config).into()); }
                 header = true;
-                if kind != "panel" { text.push_str("hosts\n"); }
+                if kind != "panel" { emit(i, "hosts")?; }
                 continue;
             }
             match line {
@@ -196,7 +204,7 @@ impl Settings {
                 }
                 "end" if block.take().is_some() => continue,
                 "require cluster" if block.is_none() => {
-                    text.push_str("on all expect -- node | cluster\n");
+                    emit(i, "on all expect -- node | cluster")?;
                     continue;
                 }
                 "end" | "on all" | "on peers" | "for net in networks" => {
@@ -211,17 +219,15 @@ impl Settings {
                     for net in &self.networks {
                         let step = line.replace("${net.name}", &net.name).replace("${net.subnet}", &net.subnet)
                             .replace("${net.mtu}", &net.mtu.to_string()).replace("${net.encryption}", on(net.encrypted));
-                        let _ = writeln!(text, "{}", step);
-                        if text.len() > 65536 { return Err("expanded recipe too large".into()); }
+                        emit(i, &step)?;
                     }
                 }
-                Some(prefix) => { let _ = writeln!(text, "{} {}", prefix, line); }
-                None => { let _ = writeln!(text, "{}", line); }
+                Some(prefix) => emit(i, &format!("{} {}", prefix, line))?,
+                None => emit(i, &line)?,
             }
-            if text.len() > 65536 { return Err("expanded recipe too large".into()); }
         }
         if block.is_some() { return Err("missing end".into()); }
-        script::plan(&text, &[], &self.nodes)
+        script::plan(origins.into_iter().zip(text.lines()), &[], &self.nodes)
     }
 }
 
@@ -258,13 +264,20 @@ impl Runner<'_> {
 
     /// Check all addresses first. Once every host accepts the plan, apply
     /// pending assignments and collect the actual leases for invitations.
-    pub(super) fn addresses(&mut self, nodes: &mut [Node], apply: bool, preview: bool) -> Outcome<()> {
+    pub(super) fn addresses(&mut self, nodes: &mut [Node], mut changes: Option<&mut Vec<(usize, u64)>>,
+                            preview: bool) -> Outcome<()> {
+        let apply = changes.is_some();
         for i in 0..nodes.len() {
             if self.closed() { return Err("session closed".into()); }
             let n = &nodes[i];
-            let command = format!("run net private {} {}{}", n.nic, n.mode, if apply { " apply" } else { "" });
-            let result = self.step(nodes, i, &command).map_err(|e| e.at(n.name.clone()))?;
-            let (addr, state) = split(result.trim());
+            let command = format!("run net private {} {}{}", n.nic, n.mode, if apply { " stage" } else { "" });
+            let result = self.step(nodes, i, &command).map_err(|e| e.at(format!("[{}] {}", n.name, command)))?;
+            let (addr, status) = split(result.trim());
+            let (state, ticket) = split(status);
+            if !ticket.is_empty() {
+                let ticket = ticket.parse::<u64>().map_err(|_| format!("{}: invalid network ticket", n.name))?;
+                changes.as_mut().ok_or("unexpected network change")?.push((i, ticket));
+            }
             if !matches!(state, "pending" | "ready") { return Err(format!("{}: {}", n.name, result).into()); }
             if preview || apply {
                 self.write(format!("[{}] {} {} -> {} {}\n", n.name, n.nic, n.mode, addr, state).as_bytes());
@@ -280,9 +293,41 @@ impl Runner<'_> {
         config::unique(nodes)
     }
 
+    /// Commit addresses before services bind them. Until then a failure
+    /// on any host restores every earlier change in reverse order.
+    fn provision(&mut self, settings: &mut Settings) -> Outcome<()> {
+        let mut changes = Vec::new();
+        let result = self.addresses(&mut settings.nodes, Some(&mut changes), false)
+            .and_then(|_| settings.check_subnets())
+            .and_then(|_| settings.check_registry())
+            .and_then(|_| match settings.save.take() {
+                Some((kind, file)) => file.save(kind),
+                None => Ok(()),
+            });
+        let finish = if result.is_ok() { "commit" } else { "undo" };
+        let mut failure = result.err().map(|e| e.at("network provisioning".into()));
+        if let Some(error) = &mut failure { error.report(self, "setup"); }
+        for (i, ticket) in changes.into_iter().rev() {
+            let n = &settings.nodes[i];
+            let line = format!("run net private {} {} {}", n.nic, ticket, finish);
+            let task = format!("{} [{}] private network {}", finish, n.name, n.nic);
+            match self.step(&settings.nodes, i, &line).and_then(|text| steps::expect(text, "OK")) {
+                Ok(_) => self.write(format!("{}: OK\n", task).as_bytes()),
+                Err(e) => {
+                    self.write_error(&format!("{}: failed (exit {}): {}\n", task, e.code, e.message));
+                    failure.get_or_insert_with(|| e.at(task));
+                }
+            }
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     fn validate_disks(&mut self, nodes: &[Node]) -> Outcome<()> {
         for n in nodes.iter().filter(|n| !n.disks.is_empty()) {
-            let disks = self.host_cmd(n, "disks")?;
+            let disks = self.host_cmd(n, "disks").map_err(|e| e.at(format!("[{}] disks", n.name)))?;
             for id in &n.disks {
                 find_id(&disks, id).map_err(|e| e.at(n.name.clone()))?;
                 self.write(format!("[{}] NBS device {}\n", n.name, id).as_bytes());
@@ -307,20 +352,18 @@ impl Runner<'_> {
             let plan = settings.compile(kind, &source).map_err(|e| e.at(path.clone()))?;
             jobs.push((path, kind, source, plan));
         }
-        settings.check_subnets()?;
+        settings.check_subnets().map_err(|e| e.at("subnet check".into()))?;
         if !dry {
-            self.addresses(&mut settings.nodes, false, true)?;
-            settings.check_subnets()?;
-            settings.check_registry()?;
-            if matches!(action, "disks" | "apply" | "check" | "plan") { self.validate_disks(&settings.nodes)?; }
-            if settings.panel && matches!(action, "plan" | "apply" | "check" | "panel") { steps::local("panel-files")?; }
+            self.addresses(&mut settings.nodes, None, true).map_err(|e| e.at("network check".into()))?;
+            settings.check_subnets().map_err(|e| e.at("subnet check".into()))?;
+            settings.check_registry().map_err(|e| e.at("registry check".into()))?;
+            if matches!(action, "disks" | "apply" | "check" | "plan") { self.validate_disks(&settings.nodes).map_err(|e| e.at("disk check".into()))?; }
+            if settings.panel && matches!(action, "plan" | "apply" | "check" | "panel") {
+                steps::local("panel-files").map_err(|e| e.at("panel check [local] panel-files".into()))?;
+            }
             if !preview {
-                if custom.is_none() {
-                    if let Some((kind, file)) = settings.save.take() { file.save(kind)?; }
-                }
-                self.addresses(&mut settings.nodes, true, false)?;
-                settings.check_subnets()?;
-                settings.check_registry()?;
+                if custom.is_some() { settings.save = None; }
+                self.provision(&mut settings)?;
             }
         }
         if action == "check" { return Ok("configuration checked\n".into()); }
@@ -330,7 +373,8 @@ impl Runner<'_> {
             } else if !plan.hosts.is_empty() {
                 plan.hosts.clone_from(&settings.nodes);
             }
-            self.execute_plan(&path, plan, preview)?;
+            let command = if custom.is_some() { "script" } else { "setup" };
+            self.execute_plan(command, &path, plan, preview)?;
         }
         if settings.nodes.iter().any(|n| !n.disks.is_empty()) && action != "disks" {
             self.write(b"NBS device initialization is separate: setup disks confirm\n");
@@ -346,15 +390,15 @@ impl Runner<'_> {
 
     fn display_hosts(&mut self, status: bool, devices: bool) -> Outcome<String> {
         let hosts = if config::exists("hosts")? { config::hosts()? } else { legacy()? };
-        let mut failed = false;
+        let mut failed = None;
         for n in &hosts {
             let addr = n.target.as_ref().map_or_else(|| "local".into(), |(addr, _)| addr.to_string());
             let command = if devices { "lsblk" } else { "version" };
             match self.host_cmd(n, command) {
                 Ok(msg) => self.write(format!("[{}] {}  {}\n", n.name, addr, msg.trim_end()).as_bytes()),
                 Err(e) => {
-                    failed = true;
-                    self.write(format!("[{}] {}  {}\n", n.name, addr, e.message).as_bytes());
+                    failed.get_or_insert(e.code);
+                    self.write_error(&format!("[{}] {} {} failed (exit {}): {}\n", n.name, addr, command, e.code, e.message));
                     continue;
                 }
             }
@@ -363,12 +407,15 @@ impl Runner<'_> {
                     match self.host_cmd(n, cmd) {
                         Ok(msg) => self.write(msg.as_bytes()),
                         Err(e) if e.code == 127 => self.write(format!("{}: not loaded\n", cmd).as_bytes()),
-                        Err(e) => { failed = true; self.write(format!("{}\n", e.message).as_bytes()); }
+                        Err(e) => {
+                            failed.get_or_insert(e.code);
+                            self.write_error(&format!("[{}] {} failed (exit {}): {}\n", n.name, cmd, e.code, e.message));
+                        }
                     }
                 }
             }
         }
-        if failed { return Err("one or more checks failed".into()); }
+        if let Some(code) = failed { return Err(Failure::new(code, "one or more checks failed".into())); }
         Ok(String::new())
     }
 

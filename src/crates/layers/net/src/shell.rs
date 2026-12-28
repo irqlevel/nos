@@ -42,12 +42,12 @@ pub fn net(args: &str, out: &mut Output) {
             let _ = writeln!(out, "usage: net private ethN [auto|dhcp|IP/prefix [apply]]");
             return;
         };
-        if mode.is_some() && mode != Some("apply") {
+        if !matches!(mode, None | Some("apply" | "stage" | "undo" | "commit")) {
             out.set_status(2);
             let _ = writeln!(out, "usage: net private ethN [auto|dhcp|IP/prefix [apply]]");
             return;
         }
-        match settings::private(nic, cidr, mode.is_some()) {
+        match settings::private(nic, cidr, mode) {
             Ok(msg) => out.write_bytes(msg.as_bytes()),
             Err(e) => { out.set_status(1); let _ = writeln!(out, "net: {}", e); }
         }

@@ -377,7 +377,7 @@ fn invite(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status {
         return invalid(call, e);
     }
     match op_invite(state, host, ip, port, key) {
-        Ok(token) => answer(call, |w| {
+        Ok((_, token)) => answer(call, |w| {
             w.begin_object();
             w.field_str("host", host);
             w.field_str("token", &token);

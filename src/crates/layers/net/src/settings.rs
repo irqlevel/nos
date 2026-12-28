@@ -616,7 +616,37 @@ fn read(vfs: &Vfs) -> Found {
 
 /// Serialize provisioning and the shell's DHCP start. Boot DHCP is
 /// excluded separately by the boot settings, before its client exists.
-pub(crate) static CONFIGURE: kcore::sync::TryLock<()> = kcore::sync::TryLock::new(());
+pub(crate) static CONFIGURE: kcore::sync::TryLock<Option<Change>> = kcore::sync::TryLock::new(None);
+
+/// At most one private interface per host is being provisioned by setup.
+/// No lock is held while the coordinator checks the other hosts.
+pub(crate) struct Change {
+    ticket: u64,
+    expires: u64,
+    index: usize,
+    before: Option<String>,
+    after: String,
+    old: Address,
+    live: Address,
+    started: bool,
+    activated: bool,
+    was_multi: bool,
+}
+
+fn address_of(dev: &crate::device::Device) -> Address {
+    Address { ip: dev.ip(), mask: dev.mask(), gw: dev.gw() }
+}
+
+fn restore(dev: &'static crate::device::Device, old: Address, was_multi: bool, started: bool) {
+    if started {
+        if let Some(client) = crate::abi::dhcp_if_made(dev) { client.stop(); }
+    }
+    dev.set_ip(0);
+    dev.set_mask(old.mask);
+    dev.set_gw(old.gw);
+    dev.set_ip(old.ip);
+    EXTRA_NIC.store(was_multi, core::sync::atomic::Ordering::Release);
+}
 
 /// Validate an offer before publishing the lease. A secondary DHCP
 /// interface must not capture traffic for another connected subnet.
@@ -651,16 +681,39 @@ static EXTRA_NIC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 
 /// Plan or provision a secondary interface. The management address, DNS
 /// and default route always come from the operator's existing file.
-pub(crate) fn private(name: &str, mode: Option<&str>, apply: bool) -> Result<String, String> {
+pub(crate) fn private(name: &str, mode: Option<&str>, action: Option<&str>) -> Result<String, String> {
     use crate::{abi, device::DEVICES};
     use alloc::format;
-    let _guard = CONFIGURE.try_lock().ok_or("network configuration busy")?;
+    let mut slot = CONFIGURE.try_lock().ok_or("network configuration busy")?;
     let dev = DEVICES.find(name.as_bytes()).ok_or("unknown network interface")?;
     let index = dev.eth_index().filter(|n| *n < MAX_INTERFACES).ok_or("expected ethN")?;
     if name != format!("eth{}", index) || index == default_index() {
         return Err(format!("{} is not a dedicated private interface", name));
     }
-    let live = (dev.ip(), dev.mask());
+    let now = kcore::time::boot_time_ns();
+    if slot.as_ref().is_some_and(|c| now >= c.expires) { *slot = None; }
+    if matches!(action, Some("undo" | "commit")) {
+        let ticket = mode.and_then(|m| m.parse::<u64>().ok());
+        let change = slot.as_ref().filter(|c| Some(c.ticket) == ticket && c.index == index)
+            .ok_or("private network change no longer pending")?;
+        if action == Some("undo") {
+            let vfs = fs::vfs_instance().ok_or("no root filesystem")?;
+            if address_of(dev) != change.live || !matches!(read(vfs), Found::Text(s) if s == change.after) {
+                return Err("interface or net.toml changed, refusing rollback".into());
+            }
+            if let Some(before) = &change.before {
+                if !fs::files::replace_file(PATH, before.as_bytes()) {
+                    return Err("could not restore net.toml".into());
+                }
+            }
+            if change.activated { restore(dev, change.old, change.was_multi, change.started); }
+        }
+        *slot = None;
+        return Ok("OK\n".into());
+    }
+    if action.is_some() && slot.is_some() { return Err("private network change pending".into()); }
+    let old = address_of(dev);
+    let live = (old.ip, old.mask);
     let Some(mode) = mode.filter(|m| *m != "auto") else {
         if live.0 == 0 { return Err(format!("{} has no address, choose dhcp or IP/prefix", name)); }
         return Ok(format!("{} ready\n", private_cidr(dev, live.0, live.1)?));
@@ -710,27 +763,38 @@ pub(crate) fn private(name: &str, mode: Option<&str>, apply: bool) -> Result<Str
         None if live.0 != 0 => private_cidr(dev, live.0, live.1)?,
         None => String::from("dhcp"),
     };
-    if !apply {
+    if action.is_none() {
         let state = if pending || live.0 == 0 { "pending" } else { "ready" };
         return Ok(format!("{} {}\n", desired, state));
     }
+    let ticket = if action == Some("stage") && (pending || live.0 == 0) {
+        Some(kcore::random::random_u64().ok_or("cannot allocate private network ticket")?)
+    } else { None };
+    let was_multi = EXTRA_NIC.load(core::sync::atomic::Ordering::Acquire);
+    let mut started = false;
     if static_ip.is_none() && live.0 == 0 {
         let client = abi::dhcp(dev).ok_or("cannot allocate DHCP client")?;
-        EXTRA_NIC.store(true, core::sync::atomic::Ordering::Release);
-        let started = !client.running();
+        started = !client.running();
         if started && !client.start_private(dev.as_nic()) { return Err("cannot start DHCP".into()); }
+        EXTRA_NIC.store(true, core::sync::atomic::Ordering::Release);
         for _ in 0..100 {
             if client.is_ready() { break; }
             kcore::task::sleep_ms(100);
         }
-        if !client.is_ready() {
-            if started { client.stop(); }
-            return Err(format!("{} DHCP timeout, check the DHCP server", name));
+        let lease = if client.is_ready() { private_cidr(dev, dev.ip(), dev.mask()) } else {
+            Err(format!("{} DHCP timeout, check the DHCP server", name))
+        };
+        match lease {
+            Ok(addr) => desired = addr,
+            Err(error) => {
+                if started { restore(dev, old, was_multi, true); }
+                return Err(error);
+            }
         }
-        desired = private_cidr(dev, dev.ip(), dev.mask())?;
     }
-    if let Some(updated) = candidate {
+    if let Some(updated) = &candidate {
         if !matches!(read(vfs), Found::Text(now) if now == text) || !fs::files::replace_file(PATH, updated.as_bytes()) {
+            if started { restore(dev, old, was_multi, true); }
             return Err("net.toml changed or could not be saved".into());
         }
     }
@@ -738,6 +802,18 @@ pub(crate) fn private(name: &str, mode: Option<&str>, apply: bool) -> Result<Str
         EXTRA_NIC.store(true, core::sync::atomic::Ordering::Release);
         dev.set_mask(mask);
         dev.set_ip(ip);
+    }
+    if let Some(ticket) = ticket {
+        let (before, after) = match candidate {
+            Some(updated) => (Some(text), updated),
+            None => (None, text),
+        };
+        // A lost SSH session must not block a future setup indefinitely.
+        *slot = Some(Change {
+            ticket, expires: now.saturating_add(600_000_000_000), index, before, after, old,
+            live: address_of(dev), started, activated: started || (static_ip.is_some() && old.ip == 0), was_multi,
+        });
+        return Ok(format!("{} ready {}\n", desired, ticket));
     }
     Ok(format!("{} ready\n", desired))
 }

@@ -14,11 +14,13 @@ type Outcome<T> = Result<T, Failure>;
 struct Failure {
     code: u32,
     message: String,
+    reported: bool,
+    invitation: Option<u64>,
 }
 
 impl From<String> for Failure {
     fn from(message: String) -> Self {
-        Self { code: 1, message }
+        Self::new(1, message)
     }
 }
 
@@ -29,8 +31,19 @@ impl From<&str> for Failure {
 }
 
 impl Failure {
+    fn new(code: u32, message: String) -> Self {
+        Self { code, message, reported: false, invitation: None }
+    }
+
     fn at(self, context: String) -> Self {
-        Self { code: self.code, message: format!("{}: {}", context, self.message) }
+        Self { message: format!("{}: {}", context, self.message), ..self }
+    }
+
+    fn report(&mut self, runner: &mut Runner<'_>, name: &str) {
+        if !self.reported {
+            runner.write_error(&format!("{}: failed (exit {}): {}\n", name, self.code, self.message));
+            self.reported = true;
+        }
     }
 }
 const HOSTS: &str = "/etc/setup/hosts";
@@ -107,14 +120,24 @@ impl Runner<'_> {
         }
     }
 
+    fn write_error(&mut self, message: &str) {
+        match self {
+            Self::Console(out) => out.write_error(message.as_bytes()),
+            Self::Session(side) => kcore::cmd::Session::write_error(*side, message.as_bytes()),
+        }
+    }
+
     fn closed(&self) -> bool {
         matches!(self, Self::Session(side) if side.disconnected())
     }
 
     fn run(&mut self, name: &str, args: &str) -> u32 {
+        // The private RPC returns the command's diagnostic and SSH status.
+        // Only the coordinator adds the step and exit code to stderr.
+        let internal = name == "setup" && args.starts_with("step ");
         let result = match name {
             "ssh" => self.ssh(args),
-            "setup" if args.starts_with("step ") => steps::local(&args[5..]),
+            "setup" if internal => steps::local(&args[5..]),
             "setup" => self.setup(args),
             _ => self.script(name, args),
         };
@@ -123,11 +146,11 @@ impl Runner<'_> {
                 self.write(text.as_bytes());
                 0
             }
-            Err(problem) => {
-                let message = format!("{}: {}\n", name, problem.message);
-                match self {
-                    Self::Console(out) => out.write_error(message.as_bytes()),
-                    Self::Session(side) => kcore::cmd::Session::write_error(*side, message.as_bytes()),
+            Err(mut problem) => {
+                if internal {
+                    self.write_error(&format!("{}\n", problem.message));
+                } else {
+                    problem.report(self, name);
                 }
                 problem.code
             }
@@ -228,7 +251,7 @@ impl Runner<'_> {
         if code == 0 {
             return Ok(text);
         }
-        Err(Failure { code, message: format!("{}: exit {}: {}", addr, code, text.trim()) })
+        Err(Failure::new(code, format!("{}: {}", addr, text.trim())))
     }
 
     fn ssh(&mut self, args: &str) -> Outcome<String> {

@@ -55,11 +55,11 @@ pub(super) fn shell(line: &str) -> Outcome<String> {
         }
     });
     if overflow {
-        return Err("command output too long".into());
+        return Err(Failure::new(code.max(1), "command output too long".into()));
     }
     let out = String::from_utf8_lossy(&bytes).into_owned();
     if code != 0 {
-        return Err(Failure { code, message: format!("exit {}: {}", code, out.trim()) });
+        return Err(Failure::new(code, out.trim().into()));
     }
     Ok(out)
 }
@@ -69,6 +69,34 @@ pub(super) fn expect(out: String, text: &str) -> Outcome<String> {
         Ok(out)
     } else {
         Err(format!("expected '{}', got {}", text, out.trim()).into())
+    }
+}
+
+/// Only arm a restore when the operation actually changed a setting.
+/// In particular, reapplying a matching configuration returns the group's
+/// status or the existing network row. Neither response arms an undo.
+pub(super) fn compensation(cmd: &str, out: &str) -> Option<String> {
+    let (op, args) = split(cmd);
+    let (name, _) = split(args);
+    match op {
+        "group" if name == "nbs" && out.starts_with("nbs: traffic encryption off") =>
+            Some("run nbs encrypt yes".into()),
+        "network" if out.starts_with(&format!("vnet: network {} (", name)) && out.contains(") encryption off") =>
+            Some(format!("run vnet encrypt {} yes", name)),
+        _ => None,
+    }
+}
+
+/// A script may leave persistent state, including successful work that
+/// cannot safely be reversed (member removal permanently retires a key).
+pub(super) fn needs_review(cmd: &str, out: &str) -> bool {
+    match split(cmd).0 {
+        "module" | "ipc" | "panel" | "disk" | "run" => true,
+        "group" => out.contains(" made") || out.starts_with("nbs: traffic encryption "),
+        "network" => out.starts_with("vnet: network "),
+        "join" => out.contains(" joined as node "),
+        "add" => !out.contains("already joined"),
+        _ => false,
     }
 }
 

@@ -6,6 +6,7 @@ struct Step {
     line: usize,
     node: usize,
     command: String,
+    undo: Option<String>,
 }
 
 pub(super) struct Plan {
@@ -44,12 +45,15 @@ pub(super) fn subnet(s: &str) -> bool {
     u32::from(ip) & (u32::MAX >> p) == 0
 }
 
-pub(super) fn plan(source: &str, args: &[&str], supplied: &[Node]) -> Outcome<Plan> {
+/// Keep source positions through config expansion, including repeated
+/// networks and hosts. Check the forward and undo commands before running.
+pub(super) fn plan<'a>(lines: impl Iterator<Item = (usize, &'a str)>, args: &[&str], supplied: &[Node]) -> Outcome<Plan> {
+    let mut has_disk = false;
     let mut vars = Vec::new();
     let mut hosts = Vec::new();
     let mut steps = Vec::new();
     let mut size = 0;
-    for (i, text) in source.lines().enumerate() {
+    for (i, text) in lines {
         let line = i + 1;
         let text = text.trim();
         if text.is_empty() || text.starts_with('#') {
@@ -94,6 +98,16 @@ pub(super) fn plan(source: &str, args: &[&str], supplied: &[Node]) -> Outcome<Pl
         if op == "on" && hosts.is_empty() {
             return Err(format!("line {}: use hosts first", line).into());
         }
+        let (command, undo) = if let Some(pair) = command.strip_prefix("do ") {
+            let (action, undo) = pair.split_once(" undo ").ok_or_else(|| format!("line {}: expected do run ... undo run ...", line))?;
+            if !action.starts_with("run ") || !undo.starts_with("run ") {
+                return Err(format!("line {}: expected do run ... undo run ...", line).into());
+            }
+            (action, Some(undo))
+        } else {
+            (command, None)
+        };
+        has_disk |= command == "disk ${disk} confirm";
         let mut matched = false;
         for index in 0..hosts.len().max(1) {
             let node = hosts.get(index);
@@ -111,13 +125,18 @@ pub(super) fn plan(source: &str, args: &[&str], supplied: &[Node]) -> Outcome<Pl
                 node.map_or(0, |n| n.disks.len())
             } else { 1 };
             for slot in 0..copies {
-                let command = expand(command, &vars, node, slot).map_err(|e| e.at(format!("line {}", line)))?;
-                steps::validate(&command, index).map_err(|e| e.at(format!("line {}", line)))?;
-                size += command.len();
-                if command.len() > 1023 || steps.len() >= 256 || size > 65536 {
-                    return Err("script too large".into());
-                }
-                steps.push(Step { line, node: index, command });
+                let mut checked = |text: &str| -> Outcome<String> {
+                    let cmd = expand(text, &vars, node, slot)?;
+                    steps::validate(&cmd, index)?;
+                    size += cmd.len();
+                    if cmd.len() > 1023 || steps.len() >= 256 || size > 65536 {
+                        return Err("script too large".into());
+                    }
+                    Ok(cmd)
+                };
+                let command = checked(command).map_err(|e| e.at(format!("line {}", line)))?;
+                let undo = undo.map(checked).transpose().map_err(|e| e.at(format!("line {} undo", line)))?;
+                steps.push(Step { line, node: index, command, undo });
             }
         }
         if !matched && selector != "peers" {
@@ -125,7 +144,7 @@ pub(super) fn plan(source: &str, args: &[&str], supplied: &[Node]) -> Outcome<Pl
         }
     }
     if steps.is_empty() {
-        if source.contains("disk ${disk}") { return Err("missing disk ID".into()); }
+        if has_disk { return Err("missing disk ID".into()); }
         return Err("empty script".into());
     }
     Ok(Plan { hosts, steps })
@@ -157,30 +176,76 @@ impl Runner<'_> {
         {
             return self.config_script(kind, file, &source, args, dry);
         }
-        let mut plan = plan(&source, &args.split_whitespace().collect::<Vec<_>>(), &[]).map_err(|e| e.at(file.into()))?;
+        let params = args.split_whitespace().collect::<Vec<_>>();
+        let compile = |hosts: &[Node]| plan(source.lines().enumerate(), &params, hosts).map_err(|e| e.at(file.into()));
+        let mut plan = compile(&[])?;
         if !dry && !plan.hosts.is_empty() {
-            self.addresses(&mut plan.hosts, false, false)?;
+            self.addresses(&mut plan.hosts, None, false).map_err(|e| e.at(format!("{} preflight", file)))?;
             // Resolve variables from the checked addresses without re-reading inventory.
-            plan = script::plan(&source, &args.split_whitespace().collect::<Vec<_>>(), &plan.hosts)?;
+            plan = compile(&plan.hosts)?;
         }
-        self.execute_plan(file, plan, dry)
+        self.execute_plan("script", file, plan, dry)
     }
 
-    pub(super) fn execute_plan(&mut self, path: &str, plan: Plan, dry: bool) -> Outcome<String> {
+    /// One recipe is one rollback scope. Only steps whose task returned
+    /// success can own an undo. Never substitute an undo's status for the
+    /// original failure, even if a remote node becomes unreachable.
+    pub(super) fn execute_plan(&mut self, name: &str, path: &str, plan: Plan, dry: bool) -> Outcome<String> {
         let hosts = &plan.hosts;
-        for step in plan.steps {
+        let mut completed: Vec<(&Step, String)> = Vec::new();
+        let mut retained = Vec::new();
+        for (i, step) in plan.steps.iter().enumerate() {
             let label = hosts.get(step.node).map_or("local", |n| n.name.as_str());
-            self.write(format!("{}:{} [{}] {}\n", path, step.line, label, step.command).as_bytes());
+            let location = format!("{}:{} [{}]", path, step.line, label);
+            self.write(format!("{} {}\n", location, step.command).as_bytes());
             if dry {
+                if let Some(undo) = &step.undo {
+                    self.write(format!("{} undo on failure: {}\n", location, undo).as_bytes());
+                }
                 continue;
             }
-            if self.closed() {
-                return Err("session closed".into());
+
+            let result = if self.closed() {
+                Err(Failure::from("session closed"))
+            } else {
+                self.step(hosts, step.node, &step.command)
+            };
+            match result {
+                Ok(out) => {
+                    self.write(out.as_bytes());
+                    if let Some(undo) = &step.undo {
+                        completed.push((step, undo.clone()));
+                    } else if let Some(undo) = steps::compensation(&step.command, &out) {
+                        completed.push((step, undo));
+                    } else if steps::needs_review(&step.command, &out) {
+                        retained.push(step);
+                    }
+                }
+                Err(error) => {
+                    let mut failure = error.at(format!("{} step {}/{} ({})", location, i + 1, plan.steps.len(), step.command));
+                    failure.report(self, name);
+                    if let Some(id) = failure.invitation {
+                        let revoke = format!("cluster revoke {} {}", label, id);
+                        match steps::shell(&revoke) {
+                            Ok(_) => self.write(format!("rollback [{}] {}: OK\n", hosts[0].name, revoke).as_bytes()),
+                            Err(e) => self.write_error(&format!("rollback {}: failed (exit {}): {}\n", revoke, e.code, e.message)),
+                        }
+                    }
+                    for (done, undo) in completed.into_iter().rev() {
+                        let host = hosts.get(done.node).map_or("local", |n| n.name.as_str());
+                        let label = format!("rollback {}:{} [{}] {}", path, done.line, host, undo);
+                        match self.step(hosts, done.node, &undo) {
+                            Ok(_) => self.write(format!("{}: OK\n", label).as_bytes()),
+                            Err(e) => self.write_error(&format!("{}: failed (exit {}): {}\n", label, e.code, e.message)),
+                        }
+                    }
+                    for done in retained {
+                        let host = hosts.get(done.node).map_or("local", |n| n.name.as_str());
+                        self.write_error(&format!("review {}:{} [{}] {} (no automatic undo)\n", path, done.line, host, done.command));
+                    }
+                    return Err(failure);
+                }
             }
-            let out = self
-                .step(hosts, step.node, &step.command)
-                .map_err(|e| e.at(format!("{}:{} [{}]", path, step.line, label)))?;
-            self.write(out.as_bytes());
         }
         Ok(if dry { "preview only\n" } else { "done\n" }.into())
     }
@@ -209,15 +274,24 @@ impl Runner<'_> {
                 .find(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                 .ok_or("no ipcnet identity")?;
             let invite = steps::shell(&format!("cluster invite {} {} {}", n.name, n.ip, fingerprint))?;
-            let token = invite
-                .split_once("cluster join nos1-")
+            let id = invite.split_once(", invitation ").and_then(|(_, tail)| split(tail).0.parse::<u64>().ok())
+                .ok_or("cannot identify invitation, check cluster hosts")?;
+            let join = invite.split_once("cluster join nos1-")
                 .map(|(_, v)| v.trim())
                 .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or("cluster invitation failed, check cluster hosts")?;
-            let joined = self
-                .remote(nic, *addr, key, &format!("cluster join nos1-{}", token))
-                .map_err(|_| String::from("join failed, check cluster hosts"))?;
-            return steps::expect(joined, &format!("{} joined as node ", n.name));
+                .ok_or_else(|| Failure::from("missing token"))
+                .and_then(|token| self.remote(nic, *addr, key, &format!("cluster join nos1-{}", token)));
+            // A peer could echo the secret. Never copy a failed response
+            // into a diagnostic, even for an unexpected successful reply.
+            let code = match join {
+                Ok(out) if out.contains(&format!("{} joined as node ", n.name)) => return Ok(out),
+                Ok(_) => 1,
+                Err(error) => error.code,
+            };
+            let mut error = Failure::new(code, format!("join failed from {} to {}, check ipcnet and cluster hosts",
+                n.ip, hosts[0].ip));
+            error.invitation = Some(id);
+            return Err(error);
         }
         self.remote(nic, *addr, key, &format!("setup step {}", cmd))
     }

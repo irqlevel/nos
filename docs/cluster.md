@@ -40,7 +40,7 @@ Then, on any member:
 cluster                         this member: node, role, term, leader, what it applied, hosts and voters
 cluster hosts                   every host: node, voter or learner, addresses, key, maintenance -- and the invitations open
 cluster remove <host>           a host out, for good: its key refused from then on
-cluster revoke <host>           its open invitation taken back, its token good for nothing
+cluster revoke <host> [id]      revoke the pending invitation, optionally only if its number matches
 cluster maintenance <host> on|off   a host being worked on, or back
 cluster address <host> <role> <ip[:port]|none>   a host's address for ipc, underlay or public
 cluster rekey                   this host moved to a new key, no connection lost

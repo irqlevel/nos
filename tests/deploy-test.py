@@ -80,6 +80,26 @@ def main(tmp):
     (first / "custom.nos").write_text(
         "args item:name\nexpect ${item} | version\nexpect missing | version\nrun net\n")
     (first / "lease.nos").write_text("config cluster.toml\non all\n    expect ${ip} | net\nend\n")
+    (first / "undo.nos").write_text(
+        "hosts\non all do run touch /scratch-${host} undo run rm /scratch-${host}\n"
+        "on peers do run version undo run missingcleanup\n"
+        "on peers do run cat undo run touch /failed-undo\n"
+        "on all run touch /should-not-exist\n")
+    (first / "bad-undo.nos").write_text(
+        "run touch /should-not-exist\ndo run version undo run reboot\n")
+    (first / "block.nos").write_text(
+        "config vnet.toml\n# Original line numbers must survive expansion.\n"
+        "for net in networks\n    expect ${net.name} | vnet list\nend\n\n"
+        "on peers\n    do run touch /temporary undo run rm /temporary\n"
+        "    run missingcommand\nend\nrun touch /should-not-exist\n")
+    (first / "ok.nos").write_text("do run touch /committed undo run rm /committed\n")
+    # Deliberately omit the peer's cluster module. The remote join must
+    # preserve 127 and revoke its exact invitation without logging a token.
+    (first / "join-fail.nos").write_text(
+        "config cluster.toml\non all\n    module ipcnet\n    ipc ${host} ${nic}\nend\n"
+        "module cluster\ngroup cluster ${name}\non peers join\nrun touch /should-not-exist\n")
+    (first / "restore.nos").write_text(
+        "hosts\nnetwork lan 10.77.10.0/24 1400 no\ngroup nbs store no\nrun missingcommand\n")
     (first / "invalid.nos").write_text("module cluster\ninvalid\n")
     (first / "fail.nos").write_text("run missingcommand\nrun touch /should-not-exist\n")
     (first / "peer.nos").write_text("hosts\non peers run missingcommand\nrun touch /should-not-exist\n")
@@ -93,7 +113,11 @@ def main(tmp):
         print("$", cmd, "\n", result.stdout[:1500], result.stderr, flush=True)
         diagnostic = status and cmd.split()[0] in ("ssh", "setup", "script")
         assert result.returncode == status, (cmd, result.returncode)
-        assert expect in (result.stderr if diagnostic else result.stdout), (cmd, expect)
+        if diagnostic:
+            assert "(exit %d)" % status in result.stderr.splitlines()[0], (cmd, result.stderr)
+            assert "nos1-" not in result.stderr + result.stdout
+        for part in (expect if isinstance(expect, tuple) else (expect,)):
+            assert part in (result.stderr if diagnostic else result.stdout), (cmd, part)
         return result.stdout
 
     with contextlib.ExitStack() as stack:
@@ -173,10 +197,25 @@ def main(tmp):
             ssh(0, "setup ip b dhcp eth9", "saved")
             ssh(0, "setup apply", "unknown network interface", 1)
             assert "10.9.0.1" not in ssh(0, "net")
+            # A real failure on b after a has saved and activated its address.
+            before = ssh(0, "cat /etc/net.toml")
+            ssh(0, "setup ip b dhcp eth3", "saved")
+            ssh(0, "setup apply", ("network provisioning", "[b]", "DHCP timeout"), 1)
+            assert before == ssh(0, "cat /etc/net.toml")
+            ssh(0, "net private eth1 auto", "has no address", 1)
+            # Undo refuses to overwrite a subsequent operator edit.
+            ticket = ssh(0, "net private eth3 10.79.0.0/31 stage", "ready").split()[-1]
+            ssh(0, "append /etc/net.toml # keep-this-comment", "appended")
+            ssh(0, "net private eth3 " + ticket + " undo", "refusing rollback", 1)
+            ssh(0, "net private eth3 " + ticket + " commit", "OK")
+            ssh(0, "cat /etc/net.toml", "keep-this-comment")
             ssh(0, "setup ip b dhcp eth1", "saved")
             ssh(0, "setup check", "configuration checked")
             ssh(0, "setup plan", "network backend 10.77.20.0/24 1350 no")
             assert "10.9.0.1" not in ssh(0, "net")
+            failed = ssh(0, "script /join-fail.nos", ("/join-fail.nos:8 [b]", "join failed"), 127)
+            assert "rollback [a] cluster revoke b " in failed and ": OK" in failed
+            assert "invited" not in ssh(0, "cluster hosts")
             ssh(0, "setup apply", "done")
             for i in range(2):
                 ip = "10.9.0.%d/24" % (i + 1)
@@ -205,10 +244,29 @@ def main(tmp):
                 ssh(0, cmd, status=1)
             ssh(0, "stat /absent", "not found", 1)
             ssh(0, "ssh b missingcommand", "exit 127", 127)
-            ssh(0, "script /fail.nos", "/fail.nos:1", 127)
-            ssh(0, "script /peer.nos", "/peer.nos:2", 127)
-            ssh(0, "stat /should-not-exist", "not found", 1)
+            ssh(0, "script /fail.nos", ("/fail.nos:1 [local] step 1/2", "run missingcommand"), 127)
+            ssh(0, "script /peer.nos", ("/peer.nos:2 [b] step 1/2", "run missingcommand"), 127)
             ssh(0, "script /invalid.nos", "line 2", 1)
+            ssh(0, "script /bad-undo.nos", "line 2 undo", 1)
+            ssh(0, "script --dry-run /undo.nos", "undo on failure: run rm /scratch-b")
+            out = ssh(0, "script /undo.nos", ("/undo.nos:4 [b] step 4/6 (run cat)", "failed (exit 2)",
+                                            "rollback /undo.nos:3 [b] run missingcleanup: failed (exit 127)"), 2)
+            assert out.index("[b] run rm /scratch-b: OK") < out.index("[a] run rm /scratch-a: OK")
+            ssh(0, "script /block.nos", "/block.nos:9 [b] step 4/5", 127)
+            ssh(0, "nbs encrypt yes", "traffic encryption on")
+            out = ssh(0, "script /restore.nos", "/restore.nos:4", 127)
+            assert out.index("run nbs encrypt yes: OK") < out.index("run vnet encrypt lan yes: OK")
+            ssh(0, "nbs", "traffic encryption on")
+            assert any(line.strip().startswith("lan ") and line.endswith("sealed")
+                       for line in ssh(0, "vnet list").splitlines())
+            ssh(0, "nbs encrypt no", "traffic encryption off")
+            ssh(0, "script /ok.nos", "done")
+            ssh(0, "stat /committed")
+            for i, host in enumerate(["a", "b"]):
+                ssh(i, "stat /scratch-" + host, "not found", 1)
+                ssh(i, "stat /should-not-exist", "not found", 1)
+            ssh(1, "stat /failed-undo", "not found", 1)
+            ssh(1, "stat /temporary", "not found", 1)
             assert "eth0" not in ssh(0, "script /custom.nos nos", "/custom.nos:3", 1)
             ssh(0, "setup --dry-run cluster lab", "preview only", forward=False)
             ssh(0, "setup disks confirm", "missing disk ID", 1)

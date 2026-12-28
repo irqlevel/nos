@@ -59,7 +59,7 @@ const USAGE: &str = "usage: cluster                          this member: its no
                      \x20      cluster join <token>            on the host invited: into the cluster, as the token says\n\
                      \x20      cluster hosts                   every host: node, vote, addresses, key\n\
                      \x20      cluster remove <host>           a host out, for good\n\
-                     \x20      cluster revoke <host>           its invitation taken back, unused\n\
+                     \x20      cluster revoke <host> [id]      take back a pending invitation, optionally by number\n\
                      \x20      cluster maintenance <host> on|off   a host being worked on, or back\n\
                      \x20      cluster address <host> <ipc|underlay|public> <ip[:port]|none>   a host's address for a role\n\
                      \x20      cluster rekey                   this host moved to a new key, no connection lost\n\
@@ -234,7 +234,7 @@ fn op_revoke(state: &ModState, host: &str) -> Result<(), String> {
 /// `host` invited from `ip` -- called at `port`, 0 for ipcnet's own --
 /// with `key`: the token, which `cluster join` takes there -- shown once,
 /// and kept nowhere.
-fn op_invite(state: &ModState, host: &str, ip: u32, port: u16, key: [u8; 32]) -> Result<String, String> {
+fn op_invite(state: &ModState, host: &str, ip: u32, port: u16, key: [u8; 32]) -> Result<(u64, String), String> {
     let v = member_view(state)?;
     let id = identity()?;
     let me = v.state.host(&id.name).ok_or_else(|| String::from("this host is not in the registry yet"))?;
@@ -252,7 +252,7 @@ fn op_invite(state: &ModState, host: &str, ip: u32, port: u16, key: [u8; 32]) ->
     let at = if me.ipc_port() != 0 { me.ipc_port() } else { IPC_PORT };
     let t = Token { cluster, member: id.name.clone(), ip: me.ipc(), port: at, key: id.key,
                     host: String::from(host), invitation, secret };
-    Ok(t.encode())
+    Ok((invitation, t.encode()))
 }
 
 /// This host moved to a new key, from wherever an earlier rekey stopped:
@@ -372,6 +372,18 @@ fn run(state: &ModState, args: &str, out: &mut Output) -> Result<(), String> {
             let _ = writeln!(out, "cluster: {} (node {}) removed, for good", host, node);
             Ok(())
         }
+        // Rollback addresses the exact invitation. A join that committed
+        // despite a lost reply, or a later invite, must never be undone.
+        ["revoke", host, id] => {
+            let invitation = id.parse::<u64>().map_err(|_| String::from("expected invitation number"))?;
+            let v = member_view(state)?;
+            if !v.state.invitations().iter().any(|i| i.id == invitation && i.host == *host) {
+                return Err(String::from("invitation no longer pending, check cluster hosts"));
+            }
+            done(ask(state, &Command::Revoke { now: now(), invitation })?)?;
+            let _ = writeln!(out, "cluster: {}'s invitation taken back", host);
+            Ok(())
+        }
         ["revoke", host] => {
             op_revoke(state, host)?;
             let _ = writeln!(out, "cluster: {}'s invitation taken back", host);
@@ -464,9 +476,9 @@ fn invite(state: &ModState, host: &str, ip: &str, key: &str, out: &mut Output) -
         .ok_or_else(|| alloc::format!("\"{}\" is not an IPv4 address, with a port or not", ip))?;
     let key = files::unhex::<32>(key)
         .ok_or_else(|| alloc::format!("\"{}\" is not a key: 64 hex digits, as `ipcnet id` says them", key))?;
-    let token = op_invite(state, host, ip, port, key)?;
-    let _ = writeln!(out, "cluster: {} invited from {} for {} minutes -- on it: cluster join {}", host,
-                     IpPort(ip, port), INVITE_SECS / 60, token);
+    let (id, token) = op_invite(state, host, ip, port, key)?;
+    let _ = writeln!(out, "cluster: {} invited from {} for {} minutes, invitation {} -- on it: cluster join {}", host,
+                     IpPort(ip, port), INVITE_SECS / 60, id, token);
     Ok(())
 }
 
