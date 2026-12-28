@@ -7,6 +7,6 @@ end
 
 for host in hosts
     for disk in host.disks
-        disk ${disk} confirm
+        expect in the metadata | nbs devices add ${disk}
     end
 end

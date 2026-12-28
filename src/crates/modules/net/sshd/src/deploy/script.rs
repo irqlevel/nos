@@ -2,6 +2,7 @@
 //! the first command. Values are single words, never parsed as directives.
 use super::*;
 use plan::{Op, Plan, Step};
+use values::Values;
 
 /// Only operands can read the previous status. Never substitute command
 /// output into a script or parse an expanded value as a directive.
@@ -51,64 +52,122 @@ impl Runner<'_> {
             return self.config_script(kind, file, &source, args, dry);
         }
         let params = args.split_whitespace().collect::<Vec<_>>();
-        let compile = |hosts: &[Node]| plan::compile(&source, &params, hosts, None).map_err(|e| e.at(file.into()));
+        let files = source::load(file, source)?;
+        let compile = |hosts: &[Node]| plan::compile(&files, &params, hosts, None).map_err(|e| e.at(file.into()));
         let mut plan = compile(&[])?;
-        if !dry && !plan.hosts.is_empty() {
+        if !dry { plan.check_files()?; }
+        if !dry && !plan.hosts.is_empty() && source::uses(&files, ".ip}") {
             self.addresses(&mut plan.hosts, None, false).map_err(|e| e.at(format!("{} preflight", file)))?;
             // Resolve variables from the checked addresses without re-reading inventory.
             plan = compile(&plan.hosts)?;
         }
-        self.execute_plan("script", file, plan, dry)
+        self.execute_plan("script", &files, plan, dry)
+    }
+
+    fn evaluate(&mut self, hosts: &[Node], step: &Step, values: &mut Values, status: u32) -> Outcome<String> {
+        let cmd = values.render(&step.command, None)?;
+        match step.op {
+            Op::Let(slot) => {
+                let value = if let Some(input) = step.input {
+                    values::extract(values.get(input)?, &cmd)?
+                } else if step.command.starts_with("run ") {
+                    self.step(hosts, step.node, &cmd)?
+                } else { cmd };
+                values.put(slot, value)?;
+                Ok(String::new())
+            }
+            Op::If { test: mode, .. } | Op::Assert(mode) => {
+                // Use the parsed test kind even when an operand expands
+                // to the literal word "run" or "not".
+                let rest = split(&cmd).1;
+                let test = if mode.negative { split(rest).1 } else { rest };
+                let result = if let Some(input) = step.input {
+                    if values::predicate(values.get(input)?, test) { Ok(String::new()) }
+                    else { Err(Failure::status(1, "output did not match".into())) }
+                } else if mode.shell {
+                    self.step(hosts, step.node, test)
+                } else {
+                    compare(test, status)
+                };
+                match result {
+                    Ok(_) if mode.negative => Err(Failure::status(1, "negated test matched".into())),
+                    Err(e) if mode.negative && e.test_result => Ok(String::new()),
+                    other => other,
+                }
+            }
+            Op::Run => self.step(hosts, step.node, &cmd),
+            _ => Err("unexpected control instruction".into()),
+        }
     }
 
     /// One recipe is one rollback scope. Only steps whose task returned
-    /// success can own an undo. Never substitute an undo's status for the
-    /// original failure, even if a remote node becomes unreachable.
-    pub(super) fn execute_plan(&mut self, name: &str, path: &str, plan: Plan, dry: bool) -> Outcome<String> {
+    /// success can own an undo. A function's on_error handlers expire on
+    /// normal return. A failed cleanup never hides the original exit code.
+    pub(super) fn execute_plan(&mut self, name: &str, files: &[source::File], plan: Plan, dry: bool) -> Outcome<String> {
         let hosts = &plan.hosts;
-        let mut completed: Vec<(&Step, String)> = Vec::new();
+        let mut values = Values::new(plan.slots.len());
+        let mut completed: Vec<(&Step, &str)> = Vec::new();
         let mut retained = Vec::new();
         let mut last: Option<Failure> = None;
+        let location = |s: &Step| {
+            let host = hosts.get(s.node).map_or("local", |n| n.name.as_str());
+            format!("{}:{} [{}]", files[s.file].path, s.line, host)
+        };
         let mut pc = 0;
         while let Some(step) = plan.steps.get(pc) {
             let i = pc;
             pc += 1;
-            let label = hosts.get(step.node).map_or("local", |n| n.name.as_str());
-            let location = format!("{}:{} [{}]", path, step.line, label);
+            if let Op::Leave(id) = step.op {
+                completed.retain(|(s, _)| !matches!(s.op, Op::OnError(n) if n == id));
+                continue;
+            }
+            let at = location(step);
+            let show = |s: &str| values.render(s, Some(&plan.slots)).unwrap_or_else(|_| "<expression>".into());
+            let text = show(&step.command);
+            let shown = match step.op {
+                Op::Let(slot) => format!("let {} = {}", plan.slots[slot], text),
+                Op::OnError(_) => format!("on_error {}", text),
+                _ => text,
+            };
             if dry || !matches!(step.op, Op::Else { .. } | Op::End) {
-                self.write(format!("{} {}\n", location, step.command).as_bytes());
+                self.write(format!("{} {}\n", at, shown).as_bytes());
             }
             if dry {
                 if let Some(undo) = &step.undo {
-                    self.write(format!("{} undo on failure: {}\n", location, undo).as_bytes());
+                    self.write(format!("{} undo on failure: {}\n", at, show(undo)).as_bytes());
                 }
                 continue;
             }
 
+            let hidden = step.command.contains('\x01') || matches!(step.op, Op::Let(_));
             let result = if self.closed() {
                 Err(Failure::from("session closed"))
             } else {
                 match step.op {
-                    Op::Run => self.step(hosts, step.node, &step.command),
-                    Op::If { otherwise, comparison } => {
-                        let (_, test) = split(&step.command);
-                        let outcome = if comparison {
-                            compare(test, last.as_ref().map_or(0, |error| error.code))
-                        } else {
-                            self.step(hosts, step.node, test)
-                        };
-                        match outcome {
-                            Ok(_) => { last = None; continue; }
-                            Err(e) if e.test_result => {
-                                last = Some(e.at(format!("{} ({})", location, step.command)));
-                                pc = otherwise;
-                                continue;
+                    Op::Run | Op::Let(_) | Op::Assert(_) | Op::If { .. } => {
+                        let outcome = self.evaluate(hosts, step, &mut values, last.as_ref().map_or(0, |e| e.code))
+                            .map_err(|mut e| {
+                                if hidden && e.test_result { e.message = "captured output hidden".into(); }
+                                e
+                            });
+                        if let Op::If { otherwise, .. } = step.op {
+                            match outcome {
+                                Ok(_) => { last = None; continue; }
+                                Err(e) if e.test_result => {
+                                    last = Some(e.at(format!("{} ({})", at, shown)));
+                                    pc = otherwise;
+                                    continue;
+                                }
+                                Err(e) => Err(e),
                             }
-                            Err(e) => Err(e),
-                        }
+                        } else { outcome }
+                    }
+                    Op::OnError(_) => {
+                        completed.push((step, &step.command));
+                        continue;
                     }
                     Op::Else { end } => { pc = end; continue; }
-                    Op::End => continue,
+                    Op::End | Op::Leave(_) => continue,
                     Op::Exit(code) => match code {
                         Some(0) => break,
                         Some(n) => Err(Failure::new(u32::from(n), "explicit exit".into())),
@@ -122,38 +181,33 @@ impl Runner<'_> {
             match result {
                 Ok(out) => {
                     last = None;
-                    self.write(out.as_bytes());
+                    if !hidden { self.write(out.as_bytes()); }
                     if let Some(undo) = &step.undo {
-                        completed.push((step, undo.clone()));
-                    } else if let Some(undo) = steps::compensation(&step.command, &out) {
                         completed.push((step, undo));
-                    } else if steps::needs_review(&step.command, &out) {
+                    } else if matches!(step.op, Op::Run) {
                         retained.push(step);
                     }
                 }
                 Err(error) => {
-                    let number = |list: &[Step]| list.iter().filter(|s| !matches!(s.op, Op::Else { .. } | Op::End)).count();
-                    let mut failure = error.at(format!("{} step {}/{} ({})", location, number(&plan.steps[..=i]),
-                        number(&plan.steps), step.command));
+                    let number = |list: &[Step]| list.iter().filter(|s| !matches!(s.op, Op::Else { .. } | Op::End | Op::Leave(_))).count();
+                    let mut failure = error.at(format!("{} step {}/{} ({})", at, number(&plan.steps[..=i]),
+                        number(&plan.steps), shown));
                     failure.report(self, name);
-                    if let Some(id) = failure.invitation {
-                        let revoke = format!("cluster revoke {} {}", label, id);
-                        match steps::shell(&revoke) {
-                            Ok(_) => self.write(format!("rollback [{}] {}: OK\n", hosts[0].name, revoke).as_bytes()),
-                            Err(e) => self.write_error(&format!("rollback {}: failed (exit {}): {}\n", revoke, e.code, e.message)),
-                        }
-                    }
                     for (done, undo) in completed.into_iter().rev() {
-                        let host = hosts.get(done.node).map_or("local", |n| n.name.as_str());
-                        let label = format!("rollback {}:{} [{}] {}", path, done.line, host, undo);
-                        match self.step(hosts, done.node, &undo) {
+                        let label = format!("rollback {} {}", location(done),
+                            values.render(undo, Some(&plan.slots)).unwrap_or_else(|_| "<expression>".into()));
+                        let result = values.render(undo, None).and_then(|cmd| self.step(hosts, done.node, &cmd));
+                        match result {
                             Ok(_) => self.write(format!("{}: OK\n", label).as_bytes()),
-                            Err(e) => self.write_error(&format!("{}: failed (exit {}): {}\n", label, e.code, e.message)),
+                            Err(e) => {
+                                let why = if undo.contains('\x01') { "captured output hidden" } else { &e.message };
+                                self.write_error(&format!("{}: failed (exit {}): {}\n", label, e.code, why));
+                            }
                         }
                     }
                     for done in retained {
-                        let host = hosts.get(done.node).map_or("local", |n| n.name.as_str());
-                        self.write_error(&format!("review {}:{} [{}] {} (no automatic undo)\n", path, done.line, host, done.command));
+                        let cmd = values.render(&done.command, Some(&plan.slots)).unwrap_or_else(|_| "<expression>".into());
+                        self.write_error(&format!("review {} {} (no automatic undo)\n", location(done), cmd));
                     }
                     return Err(failure);
                 }
@@ -163,48 +217,11 @@ impl Runner<'_> {
     }
 
     pub(super) fn step(&mut self, hosts: &[Node], index: usize, cmd: &str) -> Outcome<String> {
-        if index == 0 {
-            return steps::local(cmd);
-        }
-        let n = &hosts[index];
+        if index == 0 { return steps::local(cmd); }
+        steps::validate(cmd)?;
+        let n = hosts.get(index).ok_or("no such host")?;
         let (addr, key) = n.target.as_ref().ok_or("not a peer")?;
         let nic = n.via.as_deref().unwrap_or(if *addr.ip() == n.ip { hosts[0].nic.as_str() } else { "" });
-        if cmd.starts_with("add ") {
-            return steps::local(cmd);
-        }
-        if cmd == "join" {
-            let members = steps::shell("cluster hosts")?;
-            if steps::member(&members, "node", &n.name) {
-                let status = self.remote(nic, *addr, key, "cluster")?;
-                let local = steps::shell("cluster")?;
-                let cluster = local.split_once(" -- node ").ok_or("local cluster not ready")?.0;
-                return steps::expect(status, &format!("{} -- node ", cluster));
-            }
-            let id = self.remote(nic, *addr, key, "ipcnet id")?;
-            let fingerprint = id
-                .lines()
-                .find(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or("no ipcnet identity")?;
-            let invite = steps::shell(&format!("cluster invite {} {} {}", n.name, n.ip, fingerprint))?;
-            let id = invite.split_once(", invitation ").and_then(|(_, tail)| split(tail).0.parse::<u64>().ok())
-                .ok_or("cannot identify invitation, check cluster hosts")?;
-            let join = invite.split_once("cluster join nos1-")
-                .map(|(_, v)| v.trim())
-                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or_else(|| Failure::from("missing token"))
-                .and_then(|token| self.remote(nic, *addr, key, &format!("cluster join nos1-{}", token)));
-            // A peer could echo the secret. Never copy a failed response
-            // into a diagnostic, even for an unexpected successful reply.
-            let code = match join {
-                Ok(out) if out.contains(&format!("{} joined as node ", n.name)) => return Ok(out),
-                Ok(_) => 1,
-                Err(error) => error.code,
-            };
-            let mut error = Failure::new(code, format!("join failed from {} to {}, check ipcnet and cluster hosts",
-                n.ip, hosts[0].ip));
-            error.invitation = Some(id);
-            return Err(error);
-        }
         self.remote(nic, *addr, key, &format!("setup step {}", cmd))
     }
 }

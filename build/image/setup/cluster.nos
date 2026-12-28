@@ -1,13 +1,49 @@
 config cluster.toml
+include common.nos
 
-for host in hosts
-    module ipcnet
-    ipc ${host.name} ${host.nic}
-    module cluster
+fn ipc node nic
+    if not run stat /etc/ipc/hosts.toml
+        expect in cluster | ipcnet init ${node} nic=${nic}
+    end
+    let state = run ipcnet
+    if not contains state -- serving
+        expect ipcnet: serving | ipcnet start
+    end
+    let active = run ipcnet
+    assert row active ipcnet: ${node} in cluster
+    assert contains active , on ${nic} port
+    call persist ipcnet start
 end
 
-group cluster ${name}
+fn join node ip
+    let members = run cluster hosts
+    if row members ${node} node
+        remote ${node} expect cluster: ${name} -- node | cluster
+    else
+        let identity = remote ${node} run ipcnet id
+        let key = hex identity 64
+        let invite = run cluster invite ${node} ${ip} ${key}
+        let id = after invite , invitation
+        on_error run cluster revoke ${node} ${id}
+        let token = after invite cluster join
+        remote ${node} expect ${node} joined as node | cluster join ${token}
+    end
+end
+
+for host in hosts
+    call module ipcnet
+    call ipc ${host.name} ${host.nic}
+    call module cluster
+end
+
+let state = run cluster
+if contains state -- node
+    assert row state cluster: ${name} --
+else
+    expect cluster: ${name} made, | cluster init ${name}
+end
+
 for peer in peers
-    join
+    local call join ${peer.name} ${peer.ip}
 end
 run cluster hosts

@@ -8,7 +8,9 @@ mod config;
 mod plan;
 mod setup;
 mod script;
+mod source;
 mod steps;
+mod values;
 
 type Outcome<T> = Result<T, Failure>;
 
@@ -19,7 +21,6 @@ struct Failure {
     // Only a completed command or expectation can select an else arm.
     // A lost SSH session is a failure of the script itself.
     test_result: bool,
-    invitation: Option<u64>,
 }
 
 impl From<String> for Failure {
@@ -36,7 +37,7 @@ impl From<&str> for Failure {
 
 impl Failure {
     fn new(code: u32, message: String) -> Self {
-        Self { code, message, reported: false, test_result: false, invitation: None }
+        Self { code, message, reported: false, test_result: false }
     }
 
     fn status(code: u32, message: String) -> Self {
@@ -216,8 +217,8 @@ struct Node {
     via: Option<String>,
 }
 
-fn inventory() -> Outcome<Vec<Node>> {
-    if config::exists("hosts")? { return config::nodes(); }
+fn inventory(files: &[source::File]) -> Outcome<Vec<Node>> {
+    if config::exists("hosts")? { return config::nodes(files); }
     legacy()
 }
 
@@ -240,7 +241,7 @@ fn legacy() -> Outcome<Vec<Node>> {
             addr => Some((endpoint(addr)?, words.next().filter(|s| pin(s)).ok_or_else(bad)?.into())),
         };
         let disk = words.next();
-        if disk.is_some_and(|s| !steps::device(s))
+        if disk.is_some_and(|s| !config::device(s))
             || words.next().is_some()
             || nodes.len() >= 16
             || nodes.is_empty() != target.is_none()

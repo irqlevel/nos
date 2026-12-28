@@ -246,10 +246,16 @@ pub(super) fn unique(nodes: &[Node]) -> Outcome<()> {
     Ok(())
 }
 
-pub(super) fn nodes() -> Outcome<Vec<Node>> {
+/// Ordinary remote commands only need the SSH inventory. Read service
+/// settings only for scripts referencing the associated host attributes.
+pub(super) fn nodes(files: &[source::File]) -> Outcome<Vec<Node>> {
     let mut list = hosts()?;
-    cluster(&mut File::load("cluster")?, &mut list)?;
-    storage(&mut File::load("nbs")?, &mut list)?;
+    if source::uses(files, ".ip}") || source::uses(files, ".nic}") {
+        cluster(&mut File::load("cluster")?, &mut list)?;
+    }
+    if source::uses(files, ".disks") {
+        storage(&mut File::load("nbs")?, &mut list)?;
+    }
     Ok(list)
 }
 
@@ -289,7 +295,7 @@ pub(super) fn storage(file: &mut File, nodes: &mut [Node]) -> Outcome<(Option<St
             let Value::List(ids) = v else { return Err("devices must be an array of stable IDs".into()) };
             if ids.len() > 32 { return Err("at most 32 devices per node".into()); }
             for (i, id) in ids.iter().enumerate() {
-                if !steps::device(id) || ids[..i].iter().any(|s| s.eq_ignore_ascii_case(id)) {
+                if !device(id) || ids[..i].iter().any(|s| s.eq_ignore_ascii_case(id)) {
                     return Err(format!("{}: invalid or duplicate device ID", n.name).into());
                 }
             }
@@ -305,4 +311,11 @@ pub(super) fn panel(file: &mut File) -> Outcome<bool> {
     let enabled = file.boolean("", "enabled", false)?;
     file.finish("panel")?;
     Ok(enabled)
+}
+
+pub(super) fn device(id: &str) -> bool {
+    id.len() > 5
+        && id.len() < 200
+        && (id.starts_with("part:") || id.starts_with("disk:"))
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
 }

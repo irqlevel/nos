@@ -283,7 +283,15 @@ undo actions lives in memory for one recipe. Loss of SSH connectivity,
 a crash or a reboot can leave incomplete work. Check `setup status` and
 the affected hosts before resuming.
 
-Built-in deployment steps have additional safeguards.
+Inside a function, `on_error run <cleanup>` registers cleanup for that
+call. It runs if an error escapes before the function finishes. On a
+normal return, the interpreter discards that handler. A `do ... undo`
+inside a function still applies to the whole script. For example, the
+`join` function in `cluster.nos` arms a revocation while its invitation
+is outstanding. After joining, the function returns and a later error
+cannot revoke a different invitation.
+
+The deployment recipes and setup checks have additional safeguards.
 
 * Private addresses are staged across the inventory. If assigning or
   validating them fails, setup asks hosts that returned a change ticket
@@ -304,10 +312,19 @@ Built-in deployment steps have additional safeguards.
 
 ## Writing a script
 
-The installer and VM disks put readable recipes and examples in
-`/lib/setup`. `setup` uses the matching copies built into the running
-SSH module, including after a `bootctl` update. `setup init` creates
-missing examples and recipes without overwriting existing files.
+The installer and VM disks put recipes, libraries and examples in
+`/lib/setup`. To customize `setup cluster`, copy `/lib/setup/cluster.nos`
+to `/etc/setup/cluster.nos` on the coordinator and edit it. Use
+`setup --dry-run cluster` to review the expanded steps. The next run
+reads the files again. The same applies to shared libraries such as
+`common.nos`. Treat these files as root code.
+
+For each setup file, the local copy in `/etc/setup` takes precedence over
+`/lib/setup`. If both are missing, the running SSH module supplies its
+bundled copy. A syntax error in a local copy stops deployment.
+`setup init` fills missing files in `/lib/setup`. After `bootctl`
+updates the module, review existing recipes and overrides too.
+
 The previous `/etc/setup/hosts` remains readable until `hosts.toml`
 exists. Move each field to the corresponding file before using
 `setup host add` or `setup ip` on such a host.
@@ -348,13 +365,83 @@ end
 run cluster hosts
 ```
 
+### Functions and include
+
+`include` loads functions. Place imports and `fn` declarations after the
+optional `args` or `config` header and before executable statements.
+For example, save this as `/checks/version.nos`.
+
+```text
+fn check-version expected
+    let report = run version
+    let system = word report 1
+    assert ${system} == ${expected}
+end
+```
+
+Save the caller as `/audit.nos`. Only the coordinator needs both files.
+
+```text
+include checks/version.nos
+
+let target = nos2
+remote ${target} call check-version nos
+let report = remote ${target} run version
+assert starts report nos
+```
+
+* An import is relative to the importing file or an absolute path.
+  Nested imports work. Each library is read once per script. Libraries
+  can contain other imports and functions. Top-level commands in a
+  library, duplicate function definitions and include cycles are errors.
+* `call` invokes a named function with positional arguments. Use
+  `${parameter}` in its body. A final `...line` parameter accepts the
+  remaining words. Functions end at `end`. A call inherits its target,
+  and local variables expire at the end of their block or function.
+  Recursive calls are rejected before execution.
+* `remote nos2 run version` uses a named, pinned inventory host.
+  `local run version` uses the coordinator even inside a peer loop.
+  A target can prefix `call`, `run`, `expect` or `do`. For a test or
+  capture write `if remote nos2 run ...` or `let x = remote nos2 run ...`.
+  Targets must be known during planning. SSH output cannot select a host.
+* `require file /path` declares a nonempty local file prerequisite.
+  Setup checks it before changing the network. A dry run is offline.
+
+### Variables and checks
+
+`let key = word report 1` binds a value for the rest of the block.
+Names cannot be reassigned in the same scope. A literal value is a
+single word. `let report = run version` captures output silently and
+still checks the command status. Use the variable name directly for
+predicates and selectors, and `${key}` to insert a word into a command.
+
+| Expression | Result |
+|---|---|
+| `let entry = row report nos2 node` | First line whose first words exactly match the given words |
+| `let addr = word entry 5` | Fifth whitespace-separated word, counting from one. `last` selects the final word |
+| `let token = after reply cluster join` | First word after the literal marker |
+| `let key = hex reply 64` | First complete line of 64 hexadecimal digits |
+| `if row report nos2 node` | A matching row exists |
+| `if line report ipcnet start` | An entire trimmed line matches |
+| `if contains report -- serving` | The text occurs anywhere in the output |
+| `if starts report nos` | The output starts with the text |
+
+A missing field fails the step. `not` negates a test. `assert` uses
+the same tests as `if` and stops on failure. The interpreter checks
+commands before dispatch and allows only a single safe word from
+captured output in an argument. It never evaluates captured text as
+script code. Logs retain placeholder names and suppress the output of
+commands using captured words. Keep secrets out of literal script text,
+arguments, inventory and commands that explicitly save them to files.
+
 ### Loops
 
 `for <variable> in <collection>` executes the whole block for one item
 before advancing to the next. End each loop with `end`. A collection
-with no items runs no commands. Host loops read the inventory and
-preflight logins and private addresses before execution. Outside a host
-loop the target is the coordinator. Each iteration of a host loop
+with no items runs no commands. Plain SSH loops need only the host inventory.
+Requesting `${host.ip}` also checks the configured private addresses.
+A `config` recipe uses setup's service and network preflight.
+Outside a host loop the target is the coordinator. Each iteration of a host loop
 targets that host, including tests and rollback commands.
 
 | Example | Items and values |
@@ -404,12 +491,10 @@ initializes selected devices in a second loop.
   `confirm` (the literal word). Expansion uses `${name}`.
 * In a `config` recipe, `${name}` names the group and `${encryption}`
   selects NBS encryption. Encryption values expand to `yes` or `no`.
-* The bundled files show the additional operations. `module` loads and
-  persists a module. `ipc` checks the identity and interface. `group`
-  initializes a service. `join` and `add` operate from the coordinator
-  for each selected peer. `network` creates or checks the named subnet.
-* Limits are 16 hosts, 16 nested blocks, 32 KiB of source, 256 expanded
-  instructions including branch markers, 1023 bytes per line and
-  64 KiB total expanded text. Treat scripts as administrator
-  code. The preview and execution log contain expanded arguments.
-  Keep secrets out of scripts, arguments and inventory.
+* `common.nos` defines `module`, `persist` and `add`. `cluster.nos`
+  defines `ipc` and `join`. `vnet.nos` defines `network`. These are
+  functions written in the same language as the examples above.
+* Limits are 16 hosts, 16 nested blocks including calls, 128 functions,
+  32 files with up to 32 KiB each and 128 KiB combined, 1024 expanded
+  instructions including branch markers, 1023 bytes per line, 64 KiB
+  of expanded text and 256 KiB for captured values.

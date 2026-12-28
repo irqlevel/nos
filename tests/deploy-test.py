@@ -95,12 +95,17 @@ def main(tmp):
     (first / "ok.nos").write_text("do run touch /committed undo run rm /committed\nexit 0\nrun missingcommand\n")
     # Deliberately omit the peer's cluster module. The remote join must
     # preserve 127 and revoke its exact invitation without logging a token.
-    (first / "join-fail.nos").write_text(
-        "config cluster.toml\nfor h in hosts\n    module ipcnet\n    ipc ${h.name} ${h.nic}\nend\n"
-        "module cluster\ngroup cluster ${name}\nfor peer in peers\n    join\nend\nrun touch /should-not-exist\n")
+    recipes = ROOT / "build/image/setup"
+    join = (recipes / "cluster.nos").read_text().replace("include common.nos", "include /lib/setup/common.nos")
+    join = join.replace("    call module cluster\nend", "end\ncall module cluster")
+    (first / "join-fail.nos").write_text(join)
+    # Exercise the actual encryption branches of both recipes, then fail.
+    vnet = (recipes / "vnet.nos").read_text().split("for host in hosts")[0]
+    vnet = vnet.replace("config vnet.toml", "config nbs.toml").replace("include common.nos", "include /lib/setup/common.nos")
+    nbs = (recipes / "nbs.nos").read_text().split("let state = run nbs")[1].split("for peer in peers")[0]
     (first / "restore.nos").write_text(
-        "config nbs.toml\nnetwork lan 10.77.10.0/24 1400 no\ngroup nbs store no\nrun missingcommand\n")
-    (first / "invalid.nos").write_text("module cluster\ninvalid\n")
+        vnet + "call network lan 10.77.10.0/24 1400 no\nlet state = run nbs" + nbs + "run missingcommand\n")
+    (first / "invalid.nos").write_text("run version\ninvalid\n")
     (first / "fail.nos").write_text("run missingcommand\nrun touch /should-not-exist\n")
     (first / "peer.nos").write_text("for peer in peers\n    run missingcommand\nend\nrun touch /should-not-exist\n")
     (first / "flow.nos").write_text("""config vnet.toml
@@ -159,6 +164,58 @@ end
     (first / "explicit.nos").write_text(
         "args code:word\nif expect missing | version\n    exit 0\nelse\n"
         "    do run touch /return-code undo run rm /return-code\n    exit ${code}\nend\n")
+    (first / "lib/test").mkdir()
+    (first / "lib/test/base.nos").write_text("""fn stamp path text
+    run write ${path} ${text}
+end
+fn reserve path
+    run touch ${path}
+    on_error run rm ${path}
+end
+""")
+    (first / "lib/test/tools.nos").write_text("""include base.nos
+fn inspect target
+    let response = remote ${target} run version
+    let os = word response 1
+    assert ${os} == nos
+    remote ${target} call stamp /from-function ${os}
+end
+""")
+    (first / "remote.nos").write_text("remote b run version\n")
+    (first / "library.nos").write_text("""include lib/test/tools.nos
+include /lib/test/base.nos
+let peer = b
+call inspect ${peer}
+call inspect a
+call reserve /keep
+run missingcommand
+""")
+    (first / "lib/test/cycle1.nos").write_text("include cycle2.nos\n")
+    (first / "lib/test/cycle2.nos").write_text("include cycle1.nos\n")
+    (first / "lib/test/conflict.nos").write_text("fn stamp name\nrun version\nend\n")
+    (first / "lib/test/side-effect.nos").write_text("run touch /should-not-exist\n")
+    (first / "sensitive").write_text("TEST-CAPTURE-VALUE\n")
+    (first / "sensitive.nos").write_text(
+        "let token = run cat /sensitive\nremote b run stat /${token}\n")
+    (first / "multi").write_text("version\nrun touch /should-not-exist\n")
+    (first / "multi.nos").write_text("let token = run cat /multi\nrun stat /${token}\n")
+    (first / "data.nos").write_text(
+        "let flag = run cat /verb\nassert ${flag} == run\nrun version\n")
+    (first / "verb").write_text("run\n")
+    library_errors = {
+        "cycle": ("include lib/test/cycle1.nos\n", "include cycle"),
+        "conflict": ("include lib/test/tools.nos\ninclude lib/test/conflict.nos\n", "duplicate function"),
+        "executable": ("include lib/test/side-effect.nos\n", "expected include or fn"),
+        "escape": ("include ../lib/test/base.nos\n", "invalid include"),
+        "recursive": ("fn f\ncall g\nend\nfn g\ncall f\nend\ncall f\n", "recursive call"),
+        "arity": ("include lib/test/base.nos\ncall stamp /bad\n", "missing argument"),
+        "isolation": ("fn f\nlet x = abc\nend\ncall f\nrun stat /${x}\n", "unknown variable"),
+        "unknown": ("run touch /should-not-exist\ncall absent\n", "unknown function"),
+        "bad-target": ("remote missing run version\n", "unknown host"),
+        "unsafe-command": ("let text = run version\nrun ${text}\n", "recursive command"),
+    }
+    for case, (body, _) in library_errors.items():
+        (first / (case + ".nos")).write_text(body + "run touch /should-not-exist\n")
     invalid = {
         "unreachable": "if run version\nexit 0\nelse\nrun reboot\nend",
         "double-else": "if run version\nelse\nelse\nend",
@@ -170,7 +227,7 @@ end
         "out-of-scope": "for h in hosts\nrun version\nend\nrun stat /${h.name}",
         "old-syntax": "on all run version",
         "deep": "if run version\n" * 17 + "end\n" * 17,
-        "oversized": "for h in hosts\n" + "run version\n" * 129 + "end",
+        "oversized": "for h in hosts\n" + "run version\n" * 513 + "end",
     }
     for case, body in invalid.items():
         (first / (case + ".nos")).write_text("run touch /should-not-exist\n" + body + "\n")
@@ -187,6 +244,7 @@ end
         if diagnostic:
             assert "(exit %d)" % status in result.stderr.splitlines()[0], (cmd, result.stderr)
             assert "nos1-" not in result.stderr + result.stdout
+            assert "TEST-CAPTURE-VALUE" not in result.stderr + result.stdout
         for part in (expect if isinstance(expect, tuple) else (expect,)):
             assert part in (result.stderr if diagnostic else result.stdout), (cmd, part)
         return result.stdout
@@ -254,6 +312,9 @@ end
             assert "[b]" not in ssh(0, "cat /etc/setup/hosts.toml", "[a]")
             ssh(0, peer + " " + pins[1], "added")
             ssh(0, "setup hosts", "[b]")
+            # A general SSH script works before the private NIC has an address.
+            ssh(0, "script /remote.nos", "nos ")
+            ssh(0, "script /remote.nos", "ssh -A", 1, forward=False)
             ssh(0, "setup", "saved", answers="2\ra\rdhcp\reth2\r")
             ssh(0, "setup ip b dhcp eth2", "saved")
             ssh(0, "setup plan", "dhcp pending")
@@ -283,10 +344,10 @@ end
             ssh(0, "cat /etc/net.toml", "keep-this-comment")
             ssh(0, "setup ip b dhcp eth1", "saved")
             ssh(0, "setup check", "configuration checked")
-            ssh(0, "setup plan", "network backend 10.77.20.0/24 1350 no")
+            ssh(0, "setup plan", "vnet create backend 10.77.20.0/24 mtu=1350 encrypt=no")
             assert "10.9.0.1" not in ssh(0, "net")
-            failed = ssh(0, "script /join-fail.nos", ("/join-fail.nos:9 [b]", "join failed"), 127)
-            assert "rollback [a] cluster revoke b " in failed and ": OK" in failed
+            failed = ssh(0, "script /join-fail.nos", ("/join-fail.nos:", "[b]", "cluster join ${token}"), 127)
+            assert "rollback /join-fail.nos:" in failed and "[a] run cluster revoke b ${id}: OK" in failed
             assert "invited" not in ssh(0, "cluster hosts")
             ssh(0, "setup apply", "done")
             for i in range(2):
@@ -316,6 +377,20 @@ end
                 ssh(0, cmd, status=1)
             ssh(0, "stat /absent", "not found", 1)
             ssh(0, "ssh b missingcommand", "exit 127", 127)
+            for case, (_, diagnostic) in library_errors.items():
+                ssh(0, "script /" + case + ".nos", diagnostic, 1)
+            ssh(0, "script /library.nos", "run missingcommand", 127)
+            for i in range(2):
+                ssh(i, "cat /from-function", "nos")
+            ssh(0, "stat /keep")
+            ssh(0, "script /sensitive.nos", "captured output hidden", 1)
+            ssh(0, "script /multi.nos", "single word", 1)
+            ssh(0, "script /data.nos", "done")
+            # An operator copy replaces the builtin for this invocation.
+            ssh(0, "cp /lib/setup/nbs.nos /etc/setup/nbs.nos")
+            ssh(0, "append /etc/setup/nbs.nos exit 45")
+            ssh(0, "setup nbs", ("/etc/setup/nbs.nos:", "exit 45"), 45)
+            ssh(0, "rm /etc/setup/nbs.nos")
             ssh(0, "script /fail.nos", ("/fail.nos:1 [local] step 1/2", "run missingcommand"), 127)
             ssh(0, "script /peer.nos", ("/peer.nos:2 [b] step 1/2", "run missingcommand"), 127)
             ssh(0, "script /invalid.nos", "line 2", 1)
@@ -326,7 +401,7 @@ end
             assert out.index("[b] run rm /scratch-b: OK") < out.index("[a] run rm /scratch-a: OK")
             ssh(0, "script /block.nos", "/block.nos:9 [b] step 4/5", 127)
             ssh(0, "nbs encrypt yes", "traffic encryption on")
-            out = ssh(0, "script /restore.nos", "/restore.nos:4", 127)
+            out = ssh(0, "script /restore.nos", "/restore.nos:", 127)
             assert out.index("run nbs encrypt yes: OK") < out.index("run vnet encrypt lan yes: OK")
             ssh(0, "nbs", "traffic encryption on")
             assert any(line.strip().startswith("lan ") and line.endswith("sealed")
@@ -393,7 +468,7 @@ end
             selection = ssh(0, "cat /etc/setup/nbs.toml", "[devices]")
             assert selection.count("part:") == 2 and "vdb" not in selection
             preview = ssh(0, "setup --dry-run disks confirm", "preview only")
-            assert preview.count("disk part:") == 2
+            assert preview.count("nbs devices add part:") == 2
             ssh(0, "setup apply", "initialization is separate")
             assert "part:" not in ssh(0, "nbs devices")
             ssh(0, "setup disks confirm", "in the metadata")
@@ -405,6 +480,9 @@ end
                 ssh(i, "net private eth1 auto", "10.9.0.%d/24" % (i + 1))
                 ssh(i, "net private eth2 dhcp", "172.26.9.%d" % (i + 15))
             ssh(0, "setup hosts", "[b]")
+            # A general SSH script works before the private NIC has an address.
+            ssh(0, "script /remote.nos", "nos ")
+            ssh(0, "script /remote.nos", "ssh -A", 1, forward=False)
             ssh(0, "setup check", "configuration checked")
             print("deploy-test: all passed")
         except Exception:

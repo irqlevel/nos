@@ -176,7 +176,7 @@ suppressed while the shell is active (it still lands in `dmesg`).
 | `netblk list` / `netblk stop <port>\|all` | The instances served and their counters; stop one, or all -- waiting for what the disk still has in flight |
 | `lsmod` | List the modules: name, size, load address, how many kernel functions each binds to, and which are permanent, still loading or still unloading, each in a column. Never waits on a load or unload in progress |
 | `ssh <node> <command>` | Run one command over a second SSH connection with a pinned host key and the incoming session's agent. See [Deployment](deploy.md). |
-| `script [--dry-run] <path> [args...]` | Run a [script](deploy.md#writing-a-script) on a separate task. Use [loops](deploy.md#loops) to select hosts and [conditions](deploy.md#conditions-and-exit) to handle statuses. Unhandled failures trigger [rollback](deploy.md#rollback). |
+| `script [--dry-run] <path> [args...]` | Run a [script](deploy.md#writing-a-script) on a separate task. Use [functions and include](deploy.md#functions-and-include) to reuse code, [loops](deploy.md#loops) to select hosts and [conditions](deploy.md#conditions-and-exit) to handle statuses. Unhandled failures trigger [rollback](deploy.md#rollback). |
 | `setup` / `setup help` / `setup init` | Open the [deployment](deploy.md) menu, list commands or prepare `/etc/setup`. |
 | `setup host add <name> <local or endpoint> [SHA256:...] [via=ethN]` / `setup hosts` | Add a coordinator or a verified SSH peer to `hosts.toml`, or test all logins. |
 | `setup ip <host> <IP/prefix\|dhcp\|auto> [ethN]` | Save the host's private network settings in `cluster.toml`. |

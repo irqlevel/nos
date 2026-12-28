@@ -1,16 +1,32 @@
 config nbs.toml
+include common.nos
 
 for host in hosts
     expect -- node | cluster
 end
 
 for host in hosts
-    module nbs-mds
-    module nbs-cs
+    call module nbs-mds
+    call module nbs-cs
 end
 
-group nbs ${name} ${encryption}
+let state = run nbs
+if contains state -- member
+    assert row state nbs: ${name}
+    if ${encryption} == yes
+        if not contains state traffic encryption on
+            run nbs encrypt yes
+        end
+    else
+        if not contains state traffic encryption off
+            do run nbs encrypt no undo run nbs encrypt yes
+        end
+    end
+else
+    expect NBS cluster ${name} made | nbs init ${name} encrypt=${encryption}
+end
+
 for peer in peers
-    add nbs ${peer.name}
+    local call add nbs ${peer.name}
 end
 run nbs hosts

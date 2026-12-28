@@ -27,10 +27,32 @@ macro_rules! recipe {
     };
 }
 const BUNDLED: &[(&str, &str)] = &[
-    recipe!("cluster.nos"), recipe!("vnet.nos"), recipe!("nbs.nos"), recipe!("disks.nos"), recipe!("panel.nos"),
+    recipe!("common.nos"), recipe!("cluster.nos"), recipe!("vnet.nos"), recipe!("nbs.nos"), recipe!("disks.nos"), recipe!("panel.nos"),
     recipe!("cluster.example"), recipe!("vnet.example"), recipe!("nbs.example"), recipe!("panel.example"),
     recipe!("hosts.example"),
 ];
+
+/// Administrator overrides take priority over installed recipes. Only
+/// a missing file can fall back to the copy in the running module.
+pub(super) fn resolve(path: &str) -> Outcome<String> {
+    let Some(file) = path.strip_prefix("/lib/setup/").or_else(|| path.strip_prefix("/etc/setup/"))
+        else { return Ok(path.into()) };
+    let custom = format!("/etc/setup/{}", file);
+    match fs::size(&custom) {
+        Ok(_) => Ok(custom),
+        Err(Error::NotFound) => Ok(format!("/lib/setup/{}", file)),
+        Err(e) => Err(format!("{}: {}", custom, e).into()),
+    }
+}
+
+pub(super) fn contents(path: &str) -> Outcome<String> {
+    if let Some(file) = path.strip_prefix("/lib/setup/") {
+        if matches!(fs::size(path), Err(Error::NotFound)) {
+            if let Some((_, body)) = BUNDLED.iter().find(|(name, _)| *name == file) { return Ok((*body).into()); }
+        }
+    }
+    read(path)
+}
 
 fn install_missing() -> Outcome<()> {
     for dir in ["/etc", config::DIR, "/lib", "/lib/setup"] {
@@ -164,15 +186,27 @@ impl Settings {
         Ok(())
     }
 
-    fn compile(&self, kind: &str, source: &str) -> Outcome<plan::Plan> {
+    fn compile(&self, kind: &str, source: &[source::File]) -> Outcome<plan::Plan> {
         let group = match kind {
             "cluster" => self.cluster.as_deref(),
             "vnet" => self.vnet.as_deref(),
             "nbs" => self.nbs.as_deref(),
             _ => None,
         };
-        plan::compile(source, &[], &self.nodes, Some(plan::Recipe {
-            kind, group, encryption: self.encryption, networks: &self.networks,
+        let mut globals = Vec::new();
+        if let Some(value) = group { globals.push(("name", value)); }
+        if kind == "nbs" { globals.push(("encryption", if self.encryption { "yes" } else { "no" })); }
+        let nodes = if kind == "panel" { &[][..] } else { self.nodes.as_slice() };
+        let mut tables = Vec::new();
+        if kind == "vnet" {
+            let rows = self.networks.iter().map(|n| alloc::vec![
+                ("name", n.name.clone()), ("subnet", n.subnet.clone()), ("mtu", n.mtu.to_string()),
+                ("encryption", String::from(if n.encrypted { "yes" } else { "no" })),
+            ]).collect();
+            tables.push(plan::Table { name: "networks", rows });
+        }
+        plan::compile(source, &[], nodes, Some(plan::Recipe {
+            file: if kind == "disks" { "nbs" } else { kind }, globals, tables,
         }))
     }
 }
@@ -193,7 +227,7 @@ fn find_id(disks: &str, device: &str) -> Outcome<String> {
         let mut words = line.split_whitespace();
         let name = words.next()?;
         let id = words.last()?;
-        (steps::device(id) && (name == device || id.eq_ignore_ascii_case(device))).then_some(id)
+        (config::device(id) && (name == device || id.eq_ignore_ascii_case(device))).then_some(id)
     });
     let id = matching.next().ok_or_else(|| format!("{}: no device with a stable ID", device))?;
     if matching.next().is_some() { return Err("ambiguous device".into()); }
@@ -291,10 +325,11 @@ impl Runner<'_> {
             let (path, source) = if let Some((path, src)) = custom {
                 (String::from(path), String::from(src))
             } else {
-                let file = format!("{}.nos", kind);
-                let (_, source) = BUNDLED.iter().find(|(name, _)| *name == file).ok_or("missing recipe")?;
-                (format!("/lib/setup/{}", file), String::from(*source))
+                let path = resolve(&format!("/lib/setup/{}.nos", kind))?;
+                let text = contents(&path)?;
+                (path, text)
             };
+            let source = source::load(&path, source)?;
             let plan = settings.compile(kind, &source).map_err(|e| e.at(path.clone()))?;
             jobs.push((path, kind, source, plan));
         }
@@ -304,9 +339,7 @@ impl Runner<'_> {
             settings.check_subnets().map_err(|e| e.at("subnet check".into()))?;
             settings.check_registry().map_err(|e| e.at("registry check".into()))?;
             if matches!(action, "disks" | "apply" | "check" | "plan") { self.validate_disks(&settings.nodes).map_err(|e| e.at("disk check".into()))?; }
-            if settings.panel && matches!(action, "plan" | "apply" | "check" | "panel") {
-                steps::local("panel-files").map_err(|e| e.at("panel check [local] panel-files".into()))?;
-            }
+            for (_, _, _, plan) in &jobs { plan.check_files()?; }
             if !preview {
                 if custom.is_some() { settings.save = None; }
                 self.provision(&mut settings)?;
@@ -314,13 +347,13 @@ impl Runner<'_> {
         }
         if action == "check" { return Ok("configuration checked\n".into()); }
         for (path, kind, source, mut plan) in jobs {
-            if !dry && source.contains(".ip}") {
+            if !dry && source::uses(&source, ".ip}") {
                 plan = settings.compile(kind, &source).map_err(|e| e.at(path.clone()))?;
             } else if !plan.hosts.is_empty() {
                 plan.hosts.clone_from(&settings.nodes);
             }
             let command = if custom.is_some() { "script" } else { "setup" };
-            self.execute_plan(command, &path, plan, preview)?;
+            self.execute_plan(command, &source, plan, preview)?;
         }
         if settings.nodes.iter().any(|n| !n.disks.is_empty()) && action != "disks" {
             self.write(b"NBS device initialization is separate: setup disks confirm\n");
@@ -329,7 +362,7 @@ impl Runner<'_> {
     }
 
     pub(super) fn config_script(&mut self, kind: &str, path: &str, source: &str, args: &str, dry: bool) -> Outcome<String> {
-        let kind = if path == "/lib/setup/disks.nos" { "disks" } else { kind };
+        let kind = if matches!(path, "/lib/setup/disks.nos" | "/etc/setup/disks.nos") { "disks" } else { kind };
         if !matches!(kind, "cluster" | "vnet" | "nbs" | "panel" | "disks") { return Err("unknown configuration".into()); }
         self.deploy(kind, &args.split_whitespace().collect::<Vec<_>>(), dry, Some((path, source)))
     }

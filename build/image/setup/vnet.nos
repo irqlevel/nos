@@ -1,22 +1,50 @@
 config vnet.toml
+include common.nos
+
+fn network label subnet mtu encrypt
+    let networks = run vnet list
+    if row networks ${label}
+        let entry = row networks ${label}
+        let current = word entry 3
+        let size = word entry 5
+        let mode = word entry last
+        assert ${current} == ${subnet}
+        assert ${size} == ${mtu}
+        if ${encrypt} == yes
+            if ${mode} != sealed
+                run vnet encrypt ${label} yes
+            end
+        else
+            if ${mode} != plain
+                do run vnet encrypt ${label} no undo run vnet encrypt ${label} yes
+            end
+        end
+    else
+        expect network ${label} ( | vnet create ${label} ${subnet} mtu=${mtu} encrypt=${encrypt}
+    end
+end
 
 for host in hosts
     expect -- node | cluster
 end
-
 for host in hosts
-    module vnet
+    call module vnet
 end
-group vnet ${name}
+
+let state = run vnet
+if contains state -- member
+    assert row state vnet: ${name}
+else
+    expect vnet: ${name} made | vnet init ${name}
+end
+
 for peer in peers
-    add vnet ${peer.name}
+    local call add vnet ${peer.name}
 end
-
 for net in networks
-    network ${net.name} ${net.subnet} ${net.mtu} ${net.encryption}
+    call network ${net.name} ${net.subnet} ${net.mtu} ${net.encryption}
 end
-
 for host in hosts
-    module hv
+    call module hv
 end
 run vnet list

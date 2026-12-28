@@ -3,37 +3,65 @@
 //! both branches are checked even if the first command will exit.
 use super::*;
 
+pub(super) struct Table {
+    pub name: &'static str,
+    pub rows: Vec<Vec<(&'static str, String)>>,
+}
+
 pub(super) struct Recipe<'a> {
-    pub kind: &'a str,
-    pub group: Option<&'a str>,
-    pub encryption: bool,
-    pub networks: &'a [config::Network],
+    pub file: &'a str,
+    pub globals: Vec<(&'a str, &'a str)>,
+    pub tables: Vec<Table>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Test {
+    pub negative: bool,
+    pub shell: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Op {
     Run,
-    If { otherwise: usize, comparison: bool },
+    Let(usize),
+    Assert(Test),
+    If { otherwise: usize, test: Test },
     Else { end: usize },
     End,
     Exit(Option<u8>),
+    OnError(usize),
+    Leave(usize),
 }
 
 pub(super) struct Step {
+    pub file: usize,
     pub line: usize,
     pub node: usize,
     pub command: String,
     pub undo: Option<String>,
+    pub input: Option<usize>,
     pub op: Op,
 }
 
+#[derive(Default)]
 pub(super) struct Plan {
     pub hosts: Vec<Node>,
     pub steps: Vec<Step>,
+    pub slots: Vec<String>,
+    files: Vec<String>,
+}
+
+impl Plan {
+    pub fn check_files(&self) -> Outcome<()> {
+        for path in &self.files {
+            if fs::size(path).unwrap_or(0) == 0 { return Err(format!("missing or empty {}", path).into()); }
+        }
+        Ok(())
+    }
 }
 
 const MAX_DEPTH: usize = 16;
-const MAX_STEPS: usize = 256;
+const MAX_STEPS: usize = 1024;
 const MAX_TEXT: usize = 65536;
 
 type Lines<'a> = core::iter::Enumerate<core::str::Lines<'a>>;
@@ -41,7 +69,7 @@ type Lines<'a> = core::iter::Enumerate<core::str::Lines<'a>>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Items {
     Hosts,
-    Networks,
+    Table(usize),
     Disks,
 }
 
@@ -52,20 +80,41 @@ struct Binding<'a> {
     limit: usize,
 }
 
+#[derive(Clone)]
+struct Function<'a> {
+    name: &'a str,
+    params: &'a str,
+    file: usize,
+    body: Lines<'a>,
+}
+
+struct Call<'a> {
+    id: usize,
+    function: usize,
+    args: Vec<(&'a str, String)>,
+    caller: Lines<'a>,
+    target: usize,
+    cleanup: bool,
+}
+
 enum Block<'a> {
+    Call(Call<'a>),
     For { binding: Binding<'a>, body: Lines<'a>, start: usize },
     If { branch: usize },
 }
 
 struct Compiler<'a> {
+    files: &'a [source::File],
     plan: Plan,
     vars: Vec<(&'a str, &'a str)>,
     recipe: Option<Recipe<'a>>,
     blocks: Vec<(usize, Block<'a>)>,
     size: usize,
+    functions: Vec<Function<'a>>,
+    calls: usize,
+    locals: Vec<(&'a str, usize, usize)>,
+    literals: Vec<Option<String>>,
 }
-
-fn yes(b: bool) -> &'static str { if b { "yes" } else { "no" } }
 
 impl<'a> Compiler<'a> {
     fn bindings(&self) -> impl Iterator<Item = &Binding<'a>> {
@@ -80,8 +129,10 @@ impl<'a> Compiler<'a> {
     }
 
     fn used(&self, key: &str) -> bool {
-        self.vars.iter().any(|(k, _)| *k == key) || self.bindings().any(|b| b.var == key)
-            || (self.recipe.is_some() && matches!(key, "name" | "encryption"))
+        self.vars.iter().any(|(k, _)| *k == key)
+            || self.recipe.as_ref().is_some_and(|r| r.globals.iter().any(|(k, _)| *k == key))
+            || self.scope().iter().any(|(_, block)| matches!(block, Block::For {binding, ..} if binding.var == key))
+            || self.parameter(key).is_some() || self.slot(key).is_some()
     }
 
     fn arguments(&mut self, rest: &'a str, args: &[&'a str]) -> Outcome<()> {
@@ -111,16 +162,19 @@ impl<'a> Compiler<'a> {
             "hosts" | "peers" => {
                 if self.plan.hosts.is_empty() {
                     if self.recipe.is_some() { return Err("no hosts in this recipe".into()); }
-                    self.plan.hosts = inventory()?;
+                    self.plan.hosts = inventory(self.files)?;
                 }
                 (Items::Hosts, usize::from(source == "peers"), self.plan.hosts.len())
             }
-            "networks" => {
-                let cfg = self.recipe.as_ref().filter(|r| r.kind == "vnet" && !r.networks.is_empty())
-                    .ok_or("no VNet networks configured")?;
-                (Items::Networks, 0, cfg.networks.len())
-            }
             _ => {
+                if let Some((index, table)) = self.recipe.as_ref().and_then(|r|
+                    r.tables.iter().enumerate().find(|(_, table)| table.name == source))
+                {
+                    if table.rows.is_empty() { return Err(format!("no {} configured", source).into()); }
+                    let items = Items::Table(index);
+                    if self.bindings().any(|b| b.items == items) { return Err("collection already in use".into()); }
+                    return Ok(Binding { var, items, index: 0, limit: table.rows.len() });
+                }
                 let host = self.host().filter(|h| source.strip_suffix(".disks") == Some(h.var))
                     .ok_or_else(|| format!("unknown collection {}", source))?;
                 let count = self.plan.hosts.get(host.index).map_or(0, |node| node.disks.len());
@@ -132,14 +186,20 @@ impl<'a> Compiler<'a> {
     }
 
     fn value(&self, key: &str) -> Outcome<String> {
+        if let Some(value) = self.parameter(key) { return Ok(value.into()); }
         if let Some((_, value)) = self.vars.iter().find(|(k, _)| *k == key) { return Ok(String::from(*value)); }
+        if let Some(slot) = self.slot(key) {
+            return Ok(self.literals[slot].clone().unwrap_or_else(|| format!("\x01{}\x02", slot)));
+        }
         if let Some(cfg) = &self.recipe {
-            if key == "name" { return cfg.group.map(String::from).ok_or_else(|| "missing group name".into()); }
-            if key == "encryption" && cfg.kind == "nbs" { return Ok(yes(cfg.encryption).into()); }
+            if let Some((_, value)) = cfg.globals.iter().find(|(k, _)| *k == key) { return Ok((*value).into()); }
         }
         let (var, field) = key.split_once('.').unwrap_or((key, ""));
         let unknown = || format!("unknown variable {}", key);
-        let b = self.bindings().find(|b| b.var == var).ok_or_else(unknown)?;
+        let b = self.scope().iter().find_map(|(_, block)| match block {
+            Block::For { binding, .. } if binding.var == var => Some(binding),
+            _ => None,
+        }).ok_or_else(unknown)?;
         match b.items {
             Items::Hosts => {
                 // An empty peer loop is checked once and its code discarded.
@@ -152,15 +212,11 @@ impl<'a> Compiler<'a> {
                     _ => Err(unknown().into()),
                 }
             }
-            Items::Networks => {
-                let net = self.recipe.as_ref().and_then(|r| r.networks.get(b.index)).ok_or_else(unknown)?;
-                match field {
-                    "" | "name" => Ok(net.name.clone()),
-                    "subnet" => Ok(net.subnet.clone()),
-                    "mtu" => Ok(net.mtu.to_string()),
-                    "encryption" => Ok(yes(net.encrypted).into()),
-                    _ => Err(unknown().into()),
-                }
+            Items::Table(index) => {
+                let field = if field.is_empty() { "name" } else { field };
+                let row = self.recipe.as_ref().and_then(|r| r.tables.get(index))
+                    .and_then(|table| table.rows.get(b.index)).ok_or_else(unknown)?;
+                row.iter().find(|(k, _)| *k == field).map(|(_, v)| v.clone()).ok_or_else(|| unknown().into())
             }
             Items::Disks if field.is_empty() => {
                 if b.limit == 0 { return Ok("disk:pending".into()); }
@@ -185,41 +241,182 @@ impl<'a> Compiler<'a> {
         Ok(out)
     }
 
-    fn emit(&mut self, line: usize, op: Op, command: String, undo: Option<String>) -> Outcome<()> {
-        self.size += command.len() + undo.as_ref().map_or(0, String::len);
-        if self.size > MAX_TEXT || self.plan.steps.len() >= MAX_STEPS { return Err("script too large".into()); }
-        let node = self.host().map_or(0, |h| h.index);
-        self.plan.steps.push(Step { line, node, command, undo, op });
+    fn current(&self) -> Option<&Call<'a>> {
+        self.blocks.iter().rev().find_map(|(_, block)| match block { Block::Call(c) => Some(c), _ => None })
+    }
+
+    fn file(&self) -> usize {
+        self.current().map_or(0, |c| self.functions[c.function].file)
+    }
+
+    fn depth(&self) -> usize {
+        self.blocks.iter().rposition(|(_, block)| matches!(block, Block::Call(_))).map_or(0, |i| i + 1)
+    }
+
+    fn scope(&self) -> &[(usize, Block<'a>)] { &self.blocks[self.depth()..] }
+
+    fn parameter(&self, key: &str) -> Option<&str> {
+        self.current()?.args.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str())
+    }
+
+    fn slot(&self, key: &str) -> Option<usize> {
+        let start = self.depth();
+        self.locals.iter().rev().find(|(k, _, depth)| *depth >= start && *k == key).map(|(_, slot, _)| *slot)
+    }
+
+    fn target(&self) -> usize {
+        self.blocks.iter().rev().find_map(|(_, block)| match block {
+            Block::For { binding, .. } if binding.items == Items::Hosts => Some(binding.index),
+            Block::Call(c) => Some(c.target),
+            _ => None,
+        }).unwrap_or(0)
+    }
+
+    fn select<'b>(&mut self, text: &'b str) -> Outcome<(usize, &'b str)> {
+        match split(text) {
+            ("local", rest) => Ok((0, rest)),
+            ("remote", rest) => {
+                let (key, cmd) = split(rest);
+                let host = self.expand(key)?;
+                if self.plan.hosts.is_empty() && self.recipe.is_none() { self.plan.hosts = inventory(self.files)?; }
+                let index = self.plan.hosts.iter().position(|n| n.name == host)
+                    .ok_or_else(|| format!("unknown host {}", key))?;
+                Ok((index, cmd))
+            }
+            _ => Ok((self.target(), text)),
+        }
+    }
+
+    fn call(&mut self, line: usize, node: usize, rest: &str, lines: &mut Lines<'a>) -> Outcome<()> {
+        let (key, args) = split(rest);
+        let index = self.functions.iter().position(|f| f.name == key)
+            .ok_or_else(|| format!("unknown function {}", key))?;
+        if self.blocks.iter().any(|(_, b)| matches!(b, Block::Call(c) if c.function == index)) {
+            return Err(format!("recursive call to {}", key).into());
+        }
+        let function = &self.functions[index];
+        let mut actual = Vec::new();
+        let mut tail = args;
+        for param in function.params.split_whitespace() {
+            if tail.is_empty() { return Err(format!("missing argument {}", param).into()); }
+            let (value, more) = if param.starts_with("...") { (tail, "") } else { split(tail) };
+            actual.push((param.trim_start_matches("..."), self.expand(value)?));
+            tail = more;
+        }
+        if !tail.is_empty() { return Err(format!("too many arguments for {}", key).into()); }
+        self.calls += 1;
+        let call = Call {
+            id: self.calls, function: index, args: actual, target: node, cleanup: false,
+            caller: core::mem::replace(lines, function.body.clone()),
+        };
+        self.blocks.push((line, Block::Call(call)));
         Ok(())
     }
 
+    fn emit(&mut self, line: usize, node: usize, op: Op, command: String, undo: Option<String>,
+            input: Option<usize>) -> Outcome<()> {
+        self.size += command.len() + undo.as_ref().map_or(0, String::len);
+        if self.size > MAX_TEXT || self.plan.steps.len() >= MAX_STEPS { return Err("script too large".into()); }
+        self.plan.steps.push(Step { file: self.file(), line, node, command, undo, input, op });
+        Ok(())
+    }
+
+    fn input(&self, expr: &str) -> Outcome<usize> {
+        let (var, _) = split(expr);
+        self.slot(var).ok_or_else(|| format!("unknown local {}", var).into())
+    }
+
+    fn test(&mut self, line: usize, node: usize, prefix: &str, rest: &str) -> Outcome<()> {
+        let (negative, raw) = match split(rest) { ("not", s) => (true, s), _ => (false, rest) };
+        let (target, expr) = match split(raw).0 {
+            "remote" | "local" => self.select(raw)?,
+            _ => (node, raw),
+        };
+        let test = self.expand(expr)?;
+        let input = match split(expr) {
+            ("run" | "expect", _) => { steps::validate(&test)?; None }
+            ("line" | "row" | "starts" | "contains", data) => {
+                if split(data).1.is_empty() { return Err("missing pattern".into()); }
+                Some(self.input(data)?)
+            }
+            _ => {
+                let (left, tail) = split(&test);
+                let (operator, right) = split(tail);
+                if left.is_empty() || !matches!(operator, "==" | "!=") || right.is_empty()
+                    || right.contains(char::is_whitespace)
+                {
+                    return Err("expected command, predicate or <word> ==|!= <word>".into());
+                }
+                None
+            }
+        };
+        let mode = Test { negative, shell: matches!(split(expr).0, "run" | "expect") };
+        let op = if prefix == "if" { Op::If { otherwise: 0, test: mode } } else { Op::Assert(mode) };
+        self.emit(line, target, op, format!("{} {}{}", prefix, if negative { "not " } else { "" }, test), None, input)
+    }
+
+    fn assign(&mut self, line: usize, node: usize, rest: &'a str) -> Outcome<()> {
+        let (var, rhs) = split(rest);
+        let ("=", rhs) = split(rhs) else { return Err("expected let <name> = <expression>".into()) };
+        if !name(var) || self.used(var) { return Err(format!("invalid or duplicate local {}", var).into()); }
+        let (target, expr) = match split(rhs).0 {
+            "remote" | "local" => self.select(rhs)?,
+            _ => (node, rhs),
+        };
+        let value = self.expand(expr)?;
+        let input = match split(expr) {
+            ("run", _) => { steps::validate(&value)?; None }
+            (kind @ ("row" | "after" | "hex" | "word"), data) => {
+                let (_, arg) = split(data);
+                let numbered = matches!(arg.parse::<usize>(), Ok(1..=1023));
+                if arg.is_empty() || (kind == "word" && !numbered && arg != "last") || (kind == "hex" && !numbered) {
+                    return Err(format!("invalid {} selector", kind).into());
+                }
+                Some(self.input(data)?)
+            }
+            _ if !value.is_empty() && !value.contains(char::is_whitespace) => None,
+            _ => return Err("expected run, a single word, row, after, word or hex".into()),
+        };
+        let slot = self.plan.slots.len();
+        if slot >= MAX_STEPS { return Err("too many variables".into()); }
+        let literal = input.is_none() && !value.starts_with("run ");
+        self.literals.push(literal.then(|| value.clone()));
+        self.plan.slots.push(var.into());
+        self.locals.push((var, slot, self.blocks.len()));
+        self.emit(line, target, Op::Let(slot), value, None, input)
+    }
+
     fn instruction(&mut self, line: usize, text: &'a str, lines: &mut Lines<'a>) -> Outcome<()> {
+        let targeted = matches!(split(text).0, "remote" | "local");
+        let (node, text) = self.select(text)?;
         let (op, rest) = split(text);
-        if matches!(op, "for" | "if") && self.blocks.len() >= MAX_DEPTH {
+        if targeted && !matches!(op, "run" | "expect" | "call" | "do") {
+            return Err("expected run, expect, call or do after a target".into());
+        }
+        if matches!(op, "for" | "if" | "call") && self.blocks.len() >= MAX_DEPTH {
             return Err("script nesting too deep".into());
         }
-        let node = self.host().map_or(0, |h| h.index);
         let here = self.plan.steps.len();
         match op {
+            "call" => self.call(line, node, rest, lines)?,
+            "let" => self.assign(line, node, rest)?,
+            "assert" => self.test(line, node, op, rest)?,
+            "on_error" => {
+                let cmd = self.expand(rest)?;
+                steps::validate(&cmd)?;
+                let call = self.blocks.iter_mut().rev().find_map(|(_, block)| match block {
+                    Block::Call(c) => Some(c), _ => None,
+                }).ok_or("on_error must be in a function")?;
+                call.cleanup = true;
+                let id = call.id;
+                self.emit(line, node, Op::OnError(id), cmd, None, None)?;
+            }
             "for" => {
                 let binding = self.binding(rest)?;
                 self.blocks.push((line, Block::For { binding, body: lines.clone(), start: here }));
             }
             "if" => {
-                let comparison = !matches!(split(rest).0, "run" | "expect");
-                let test = self.expand(rest)?;
-                if comparison {
-                    let (left, tail) = split(&test);
-                    let (operator, right) = split(tail);
-                    if left.is_empty() || !matches!(operator, "==" | "!=") || right.is_empty()
-                        || right.contains(char::is_whitespace)
-                    {
-                        return Err("expected if run ..., if expect ..., or if <word> ==|!= <word>".into());
-                    }
-                } else {
-                    steps::validate(&test, node)?;
-                }
-                self.emit(line, Op::If { otherwise: 0, comparison }, format!("if {}", test), None)?;
+                self.test(line, node, op, rest)?;
                 self.blocks.push((line, Block::If { branch: here }));
             }
             "else" if rest.is_empty() => {
@@ -227,17 +424,23 @@ impl<'a> Compiler<'a> {
                 let Op::If { otherwise, .. } = &mut self.plan.steps[*branch].op else { return Err("duplicate else".into()) };
                 *otherwise = here + 1;
                 *branch = here;
-                self.emit(line, Op::Else { end: 0 }, "else".into(), None)?;
+                self.locals.retain(|(_, _, depth)| *depth < self.blocks.len());
+                self.emit(line, node, Op::Else { end: 0 }, "else".into(), None, None)?;
             }
             "end" if rest.is_empty() => {
+                self.locals.retain(|(_, _, depth)| *depth < self.blocks.len());
                 match self.blocks.pop().ok_or("unexpected end")? {
+                    (_, Block::Call(call)) => {
+                        *lines = call.caller;
+                        if call.cleanup { self.emit(line, node, Op::Leave(call.id), String::new(), None, None)?; }
+                    }
                     (_, Block::If { branch }) => {
                         match &mut self.plan.steps[branch].op {
                             Op::If { otherwise, .. } => *otherwise = here + 1,
                             Op::Else { end } => *end = here + 1,
                             _ => return Err("invalid if block".into()),
                         }
-                        self.emit(line, Op::End, "end".into(), None)?;
+                        self.emit(line, node, Op::End, "end".into(), None, None)?;
                     }
                     (start_line, Block::For { mut binding, body, start }) => {
                         if binding.index >= binding.limit {
@@ -258,7 +461,7 @@ impl<'a> Compiler<'a> {
                     _ if value.bytes().all(|b| b.is_ascii_digit()) => Some(value.parse::<u8>().map_err(|_| "exit code must be 0..255")?),
                     _ => return Err("expected exit [0..255|$?]".into()),
                 };
-                self.emit(line, Op::Exit(code), format!("exit {}", code.map_or_else(|| "$?".into(), |n| n.to_string())), None)?;
+                self.emit(line, node, Op::Exit(code), format!("exit {}", code.map_or_else(|| "$?".into(), |n| n.to_string())), None, None)?;
             }
             _ => {
                 let (action, undo) = if op == "do" {
@@ -267,56 +470,105 @@ impl<'a> Compiler<'a> {
                         return Err("expected do run ... undo run ...".into());
                     }
                     let undo = self.expand(undo)?;
-                    steps::validate(&undo, node).map_err(|e| e.at("undo".into()))?;
+                    steps::validate(&undo).map_err(|e| e.at("undo".into()))?;
                     (action, Some(undo))
                 } else {
                     (text, None)
                 };
-                // Substitutions can supply operands, never the directive.
-                if split(action).0.contains('$') { return Err("expected a literal step".into()); }
+                if !matches!(split(action).0, "run" | "expect") { return Err(format!("invalid step '{}'", op).into()); }
                 let cmd = self.expand(action)?;
-                steps::validate(&cmd, node)?;
-                self.emit(line, Op::Run, cmd, undo)?;
+                steps::validate(&cmd)?;
+                self.emit(line, node, Op::Run, cmd, undo, None)?;
             }
         }
         Ok(())
     }
+
+    fn definition(&mut self, file: usize, signature: &'a str, lines: &mut Lines<'a>) -> Outcome<()> {
+        let (key, params) = split(signature);
+        if !name(key) || self.functions.iter().any(|f| f.name == key) {
+            return Err(format!("invalid or duplicate function {}", key).into());
+        }
+        if self.functions.len() >= 128 { return Err("too many functions".into()); }
+        let mut seen = Vec::new();
+        let mut words = params.split_whitespace().peekable();
+        while let Some(p) = words.next() {
+            let var = p.strip_prefix("...").unwrap_or(p);
+            if !name(var) || seen.contains(&var) || (p != var && words.peek().is_some()) {
+                return Err(format!("invalid parameter {}", p).into());
+            }
+            seen.push(var);
+        }
+        self.functions.push(Function { name: key, params, file, body: lines.clone() });
+        let mut depth = 1;
+        for (_, line) in lines {
+            match split(line).0 {
+                "fn" => return Err("nested function declaration".into()),
+                "for" | "if" => depth += 1,
+                "end" => { depth -= 1; if depth == 0 { return Ok(()); } }
+                _ => (),
+            }
+        }
+        Err(format!("function {} missing end", key).into())
+    }
 }
 
-pub(super) fn compile(source: &str, args: &[&str], supplied: &[Node], recipe: Option<Recipe<'_>>) -> Outcome<Plan> {
-    let hosts = if recipe.as_ref().is_some_and(|r| r.kind == "panel") { Vec::new() } else { supplied.to_vec() };
+pub(super) fn compile(files: &[source::File], args: &[&str], supplied: &[Node], recipe: Option<Recipe<'_>>) -> Outcome<Plan> {
     let mut compiler = Compiler {
-        plan: Plan { hosts, steps: Vec::new() }, vars: Vec::new(), recipe, blocks: Vec::new(), size: 0,
+        files,
+        plan: Plan { hosts: supplied.to_vec(), ..Plan::default() }, vars: Vec::new(), recipe,
+        blocks: Vec::new(), size: 0, functions: Vec::new(), calls: 0, locals: Vec::new(), literals: Vec::new(),
     };
     let mut header = true;
     let mut body = false;
-    let mut lines = source.lines().enumerate();
-    // Bound repeated work even for empty loops with large comment blocks.
     let mut budget = MAX_TEXT;
-    while let Some((i, text)) = lines.next() {
-        let line = i + 1;
-        if budget == 0 { return Err("too many expanded lines".into()); }
-        budget -= 1;
-        let text = text.trim();
-        if text.is_empty() || text.starts_with('#') { continue; }
-        if text.len() > 1023 || !text.bytes().all(|c| (32..127).contains(&c)) {
-            return Err(format!("line {}: expected printable ASCII, at most 1023 bytes", line).into());
-        }
-        if header {
-            header = false;
-            if let Some(cfg) = &compiler.recipe {
-                let file = if cfg.kind == "disks" { "nbs" } else { cfg.kind };
-                if text != format!("config {}.toml", file) { return Err(format!("expected config {}.toml", file).into()); }
-                continue;
+    // Libraries contain declarations only. All calls expand before dispatch.
+    for file in (0..files.len()).rev() {
+        let mut lines = files[file].text.lines().enumerate();
+        while let Some((i, text)) = lines.next() {
+            let line = i + 1;
+            if budget == 0 { return Err("too many expanded lines".into()); }
+            budget -= 1;
+            let text = text.trim();
+            if text.is_empty() || text.starts_with('#') { continue; }
+            if text.len() > 1023 || !text.bytes().all(|c| (32..127).contains(&c)) {
+                return Err(format!("line {}: expected printable ASCII, at most 1023 bytes", line).into());
             }
-            if let ("args", rest) = split(text) {
-                compiler.arguments(rest, args).map_err(|e| e.at(format!("line {}", line)))?;
-                continue;
+            if file == 0 && header {
+                header = false;
+                if let Some(cfg) = &compiler.recipe {
+                    if text != format!("config {}.toml", cfg.file) { return Err(format!("expected config {}.toml", cfg.file).into()); }
+                    continue;
+                }
+                if let ("args", rest) = split(text) {
+                    compiler.arguments(rest, args).map_err(|e| e.at(format!("line {}", line)))?;
+                    continue;
+                }
             }
+            if !body {
+                match split(text) {
+                    ("include", _) => continue,
+                    ("fn", params) => {
+                        compiler.definition(file, params, &mut lines).map_err(|e| e.at(format!("{}:{}", files[file].path, line)))?;
+                        continue;
+                    }
+                    ("require", rest) if file == 0 => {
+                        let ("file", path) = split(rest) else { return Err("expected require file /path".into()) };
+                        if !path.starts_with('/') || path.contains(char::is_whitespace) { return Err("invalid required file".into()); }
+                        compiler.plan.files.push(path.into());
+                        continue;
+                    }
+                    _ if file != 0 => return Err(format!("{}:{}: expected include or fn", files[file].path, line).into()),
+                    _ => (),
+                }
+            }
+            if args.len() != compiler.vars.len() { return Err("unexpected arguments".into()); }
+            body = true;
+            let origin = compiler.file();
+            compiler.instruction(line, text, &mut lines).map_err(|e| e.at(if origin == 0 {
+                format!("line {}", line)
+            } else { format!("{}:{}", files[origin].path, line) }))?;
         }
-        if args.len() != compiler.vars.len() { return Err("unexpected arguments".into()); }
-        compiler.instruction(line, text, &mut lines).map_err(|e| e.at(format!("line {}", line)))?;
-        body = true;
     }
     if let Some((line, _)) = compiler.blocks.last() {
         return Err(format!("line {}: missing end", line).into());
