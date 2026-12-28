@@ -728,9 +728,10 @@ def run(tmp, image):
         if version is not None:
             rc, out = m.ssh(["cat", "/proc/cmdline"])
             check("with the netconsole the answers asked for", rc == 0 and ("netconsole=" + NETCONSOLE) in out, out)
+            timer_rc, timer = m.ssh(["deadman"])
             check("a malformed bootctl option leaves an ordinary boot usable",
                   rc == 0 and "bootctl=badvalueta" in out.split() and
-                  "deadman: off" in m.ssh(["deadman"])[1], out)
+                  timer_rc == 0 and "deadman: off" in timer, out + timer)
             check("and none of the network's words", rc == 0 and " ip=" not in out and " gw=" not in out, out)
             rc, out = m.ssh(["net"])
             check("on the static address the answers gave, from /etc/net.toml",
@@ -757,10 +758,11 @@ def run(tmp, image):
 
 def bootctl_trials(m, disks, firmware):
     """Use the installed ABI, copy via OpenSSH, boot each ESP and let a trial expire."""
-    def expect(command, *markers):
+    def expect(command, *markers, expected_rc=0):
         rc, output = m.ssh(command.split(), timeout=240)
         return check(command + " -> " + ", ".join(markers),
-                     rc == 0 and all(s in output for s in markers), output)
+                     rc == expected_rc and all(s in output for s in markers),
+                     f"exit {rc} (expected {expected_rc}), {output}")
 
     def transfer(src, dst):
         proc = subprocess.run(["scp", "-s", "-q", "-P", str(m.ssh_port), "-i", m.key,
@@ -782,8 +784,8 @@ def bootctl_trials(m, disks, firmware):
         if not start("stage"):
             return
         expect("bootctl status", "running=x trial=false")
-        expect("bootctl commit", "requires the running trial")
-        expect("bootctl stage /VERSION", "unsupported image size")
+        expect("bootctl commit", "requires the running trial", expected_rc=1)
+        expect("bootctl stage /VERSION", "unsupported image size", expected_rc=1)
         local = os.path.join(m.tmp, "candidate.elf")
         if not transfer("root@127.0.0.1:/boot/kernel64.elf", local):
             return
@@ -793,7 +795,7 @@ def bootctl_trials(m, disks, firmware):
             return
         if not expect("bootctl try", "trial a armed"):
             return
-        expect("bootctl stage /candidate.elf", "trial already armed")
+        expect("bootctl stage /candidate.elf", "trial already armed", expected_rc=1)
         expect("bootctl status", "(boot) active=x previous=- staged=a once=a", "staged=a once=x")
         if not halt() or not start("confirm"):
             return
@@ -827,7 +829,7 @@ def bootctl_trials(m, disks, firmware):
         expect("deadman", "deadman: off")
         expect("bootctl cancel", "permanent kernel unchanged")
         expect("bootctl rollback", "rollback to x selected")
-        m.ssh(["rm", "/candidate.elf"])
+        check("remove trial image", m.ssh(["rm", "/candidate.elf"])[0] == 0)
         if not halt() or not start("rollback"):
             return
         expect("bootctl status", "running=x trial=false", "active=x previous=a")
@@ -964,14 +966,16 @@ def raid(tmp, image, level, large=False):
                 return
             status, text = m.ssh(["raid", "status", "md0"])
             if name.startswith("solo-"):
-                check("no updates on a degraded mirror", "needs a healthy" in m.ssh(["bootctl", "try"])[1])
+                rc, refusal = m.ssh(["bootctl", "try"])
+                check("no updates on a degraded mirror", rc == 1 and "needs a healthy" in refusal, refusal)
             if name in ("resume", "healthy"):
                 until = time.monotonic() + BOOT_TIMEOUT
                 while "Rebuild" in text and time.monotonic() < until:
                     time.sleep(3)
                     status, text = m.ssh(["raid", "status", "md0"])
             if name == "healthy":
-                check("bootctl sees both ESPs", "running=x trial=false" in m.ssh(["bootctl", "status"])[1])
+                rc, report = m.ssh(["bootctl", "status"])
+                check("bootctl sees both ESPs", rc == 0 and "running=x trial=false" in report, report)
                 rc, tree = m.ssh(["lsblk", "-b"])
                 check("lsblk shows both disks and RAID parents", rc == 0 and
                       all(re.search(r"\b%s3\s+part\s+\d+\s+\d+\s+active.*\n\s*\| `-md0 " % disk, tree)
@@ -987,8 +991,8 @@ def raid(tmp, image, level, large=False):
                 check("independent data array", rc == 0 and "md1 md-" in listing and
                       "RAID%d healthy" % (1 - level) in listing, listing)
                 check("load block test", m.ssh(["insmod", "/lib/modules/blkload.ko"])[0] == 0)
-                _, refusal = m.ssh(["blkload", "md0", "randread", "aio", "qd=8", "secs=1"])
-                check("mounted array rejects raw queue", "in use by a mounted filesystem" in refusal, refusal)
+                rc, refusal = m.ssh(["blkload", "md0", "randread", "aio", "qd=8", "secs=1"])
+                check("mounted array rejects raw queue", rc == 1 and "in use by a mounted filesystem" in refusal, refusal)
                 mirror, stripe = (text, listing) if level else (listing, text)
                 check("only RAID1 reports bitmap geometry and marked chunks",
                       re.search(r"MD bitmap v4: enabled, \d+ KiB chunks, \d+/\d+ marked", mirror)
@@ -996,16 +1000,16 @@ def raid(tmp, image, level, large=False):
                 if level == 1:
                     test = ["blkload", "scratch=/raid-aio", "randwrite", "aio", "qd=1", "secs=1"]
                     for invalid, problem in (("qd=0", "qd from 1"), ("secs=0", "secs from 1")):
-                        _, refusal = m.ssh(test + ["adaptive", invalid])
-                        check("reject " + invalid + " before creating scratch", problem in refusal, refusal)
+                        rc, refusal = m.ssh(test + ["adaptive", invalid])
+                        check("reject " + invalid + " before creating scratch", rc == 1 and problem in refusal, refusal)
                     rc, report = m.ssh(test)
                     check("asynchronous writes on a new file", rc == 0 and "flush done" in report
                           and "error" not in report and re.search(r"\b[1-9]\d* requests queued", report), report)
-                    _, refusal = m.ssh(test)
-                    check("existing scratch file protected", "needs a new file" in refusal, refusal)
+                    rc, refusal = m.ssh(test)
+                    check("existing scratch file protected", rc == 1 and "needs a new file" in refusal, refusal)
                     check("remove test file", m.ssh(["rm", "/raid-aio"])[0] == 0)
-                    _, report = m.ssh(["raid", "status", "md0"])
-                    check("direct completions", re.search(r"completed inline [1-9]", report), report)
+                    rc, report = m.ssh(["raid", "status", "md0"])
+                    check("direct completions", rc == 0 and re.search(r"completed inline [1-9]", report), report)
                 rc, report = m.ssh(["blkload", device, "randread", "aio", "qd=8", "secs=1"])
                 check("async reads through " + device, rc == 0 and "through its queue" in report
                       and "IOPS" in report, report)

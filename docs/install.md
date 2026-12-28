@@ -766,8 +766,8 @@ update. The kernel-only path leaves `/VERSION`, modules and data alone.
 
 With a healthy idle pair, copy the file to a fresh path on the root
 filesystem. Run the following commands individually, checking each
-reply before proceeding. The SSH shell can return success even when a
-command prints a refusal.
+exit code and reply before proceeding. A refused `bootctl` command
+returns 1 over SSH. Older kernels may return 0 even on refusal.
 
 ```sh
 ssh root@HOST 'bootctl status'
