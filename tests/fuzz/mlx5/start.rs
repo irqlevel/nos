@@ -63,9 +63,12 @@ mod eth {
 
 // Use the kernel wrapper too. Boot cannot join a worker or put its
 // handle twice. Its trampoline may run only after registration returns.
+// Load task as a child of src so Rust finds task/stdio.rs as in kcore.
 #[allow(dead_code)]
-#[path = "../../../src/crates/base/kcore/src/task.rs"]
-mod worker;
+#[path = "../../../src/crates/base/kcore/src"]
+mod wrappers {
+    pub mod task;
+}
 
 mod cpu {
     pub struct CpuSet(pub [u64; 4]);
@@ -78,8 +81,11 @@ mod time {
         pub fn as_nanos(&self) -> u64 { self.0 }
     }
 }
+#[allow(dead_code)]
+#[path = "../../../src/crates/base/ffi/src/cmd.rs"]
+mod cmd;
 mod task {
-    pub use crate::worker::spawn_with;
+    pub use crate::wrappers::task::spawn_with;
     include!("../../../src/crates/base/ffi/src/task.rs");
 }
 
