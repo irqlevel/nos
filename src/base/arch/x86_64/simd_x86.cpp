@@ -174,6 +174,30 @@ void restore(u32 mask, const void* area)
 {
     asm volatile("xrstor64 (%0)" : : "r"(area), "a"(mask), "d"(0) : "memory");
 }
+
+/* Retain every register that policy.rs reads from structured subleaves.
+   A different last subleaf can hide a feature even when all data is zero. */
+constexpr void structured_caps(SimdLayout& layout, CpuidResult root, CpuidResult one, CpuidResult two)
+{
+    auto& caps = layout.capabilities;
+    caps[0] = root.ebx;
+    caps[1] = root.ecx;
+    caps[2] = root.edx;
+    caps[3] = one.eax;
+    caps[15] = root.eax;
+    caps[16] = one.edx;
+    caps[17] = two.edx;
+}
+
+constexpr SimdLayout test_caps(u32 last, u32 edx1, u32 edx2)
+{
+    SimdLayout layout{};
+    structured_caps(layout, {last, 0, 0, 0}, {0, 0, 0, edx1}, {0, 0, 0, edx2});
+    return layout;
+}
+static_assert(test_caps(2, 0, 0) != test_caps(1, 0, 0));
+static_assert(test_caps(2, 0, 0) != test_caps(2, 1U << 4, 0));
+static_assert(test_caps(2, 0, 0) != test_caps(2, 0, 1U << 5));
 }
 
 /* Check standard-format offsets on this CPU. Gaps (e.g. MPX) are
@@ -239,11 +263,8 @@ SimdLayout simd_layout(SimdProfile profile)
         layout.capabilities[14] = pkru.ecx;
     }
     auto& caps = layout.capabilities;
-    caps[0] = flags.ebx;
-    caps[1] = flags.ecx;
-    caps[2] = flags.edx;
-    if (flags.eax)
-        caps[3] = cpuid(LEAF_STRUCTURED, 1).eax;
+    structured_caps(layout, flags, flags.eax >= 1 ? cpuid(LEAF_STRUCTURED, 1) : CpuidResult{},
+        flags.eax >= 2 ? cpuid(LEAF_STRUCTURED, 2) : CpuidResult{});
     caps[4] = cpuid(LEAF_XSAVE, 1).eax;
     caps[5] = cpuid(LEAF_XSAVE, 9).ebx;
     caps[6] = cpuid(LEAF_FEATURES).ecx;

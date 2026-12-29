@@ -47,7 +47,7 @@ X86_REGISTER = re.compile(r"%(?:[xyz]mm[0-9]+|mm[0-7]|tmm[0-7]|st(?:\([0-7]\))?|
 # x86-64: x87's instructions -- every mnemonic that starts with an f, but
 # the state switches -- and those that change vector state naming no
 # register.
-X86_MNEMONIC = re.compile(r"^(?:f(?!xsave|xrstor)[a-z0-9]*|vzeroall|vzeroupper|emms|ldmxcsr|stmxcsr|ldtilecfg|sttilecfg|tilerelease)$")
+X86_MNEMONIC = re.compile(r"^(?:f(?!xsave|xrstor)[a-z0-9]*|vzeroall|vzeroupper|emms|v?(?:ld|st)mxcsr|ldtilecfg|sttilecfg|tilerelease)$")
 # arm64: an operand that is an Advanced SIMD or FP register at any width,
 # an SVE vector or predicate, SME's array, or FP's control and status.
 A64_REGISTER = re.compile(r"(?<![A-Za-z0-9_])(?:[vqdshbz][0-9]+|p[0-9]+|za|(?i:fpcr|fpsr))(?![A-Za-z0-9_])")

@@ -47,7 +47,7 @@ struct SimdLayout
     u32 bytes;
     u32 offsets[5]; // components 5, 6, 7, 17 and 18 in standard XSAVE
     // Conservative equality for wide VM profiles on heterogeneous hosts.
-    u32 capabilities[16] = {};
+    u32 capabilities[18] = {};
     bool operator==(const SimdLayout& other) const = default;
 };
 

@@ -17,5 +17,6 @@ def reject(target, instructions, directory):
 
 with tempfile.TemporaryDirectory() as temporary:
     reject("x86_64-none-elf", "vpxor %ymm0,%ymm0,%ymm0\nkmovw %eax,%k1\ntilezero %tmm0\n"
+           "ldmxcsr (%rax)\nstmxcsr (%rax)\nvldmxcsr (%rax)\nvstmxcsr (%rax)\n"
            "ldtilecfg (%rax)\nsttilecfg (%rax)\ntilerelease\n", temporary)
     reject("aarch64-none-elf", "movi v0.16b,#0\nmrs x1,fpcr\n", temporary)
