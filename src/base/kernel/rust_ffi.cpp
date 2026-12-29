@@ -450,6 +450,27 @@ unsigned long kernel_task_spawn_on(const unsigned char* name, unsigned long name
     return (unsigned long)t;
 }
 
+unsigned long kernel_task_spawn_simd(const unsigned char* name, unsigned long name_len,
+    void (*func)(void*), void* ctx, const unsigned long* mask, unsigned int profile, int* status)
+{
+    auto* task = new_rust_task(name, name_len);
+    if (!task)
+    {
+        *status = (int)kernel::simd::Start::NoMemory;
+        return 0;
+    }
+    kernel::CpuSet requested;
+    stdlib::mem_cpy(requested.words, mask, sizeof(requested.words));
+    auto result = task->start_simd(func, ctx, (hal::SimdProfile)profile, requested);
+    *status = (int)result;
+    if (result != kernel::simd::Start::Ok)
+    {
+        task->put();
+        return 0;
+    }
+    return (unsigned long)task;
+}
+
 long kernel_task_run_stdio(const unsigned char* name, unsigned long name_len,
     void (*func)(void*), void* arg, void* ctx, RustSession::OutputFn output, RustSession::InputFn input,
     RustSession::TermFn term, RustSession::IdleFn idle, RustSession::ChildFn child, RustSession::ServiceFn service)
@@ -2867,6 +2888,51 @@ void kernel_simd_end()
     kernel::simd::end();
 }
 
+unsigned int kernel_simd_dot(const short* left, const short* right)
+{
+    const auto* ctx = kernel::Task::get_current_task()->simd_context();
+    BUG_ON(ctx == nullptr);
+#ifdef __x86_64__
+    if (kernel::simd::profile(ctx) != hal::SimdProfile::Avx2)
+        return hal::simd_dot512(left, right);
+#endif
+    return hal::simd_dot(left, right);
+}
+
+int kernel_simd_matmul(const signed char* left, const signed char* right, int* result)
+{
+#ifdef __x86_64__
+    const auto* ctx = kernel::Task::get_current_task()->simd_context();
+    if (ctx && kernel::simd::profile(ctx) == hal::SimdProfile::Amx)
+    {
+        hal::simd_matmul(left, right, result);
+        return 1;
+    }
+#else
+    (void)left;
+    (void)right;
+    (void)result;
+#endif
+    return 0;
+}
+
+int kernel_simd_busy()
+{
+    return kernel::simd::busy(hal::get_current_cpu_hw_id()) ? 1 : 0;
+}
+
+unsigned int kernel_simd_uniform_size(unsigned int profile)
+{
+    return kernel::simd::uniform_size((hal::SimdProfile)profile);
+}
+
+unsigned int kernel_simd_area_size(unsigned int cpu, unsigned int profile)
+{
+    if (!kernel::CpuTable::get_instance().get_running_cpus_no_lock().contains(cpu))
+        return 0;
+    return kernel::simd::area_size(cpu, (hal::SimdProfile)profile);
+}
+
 /* Whose x87, SSE and AVX registers a CPU holds, for hv's guests (hvarch's
    fp.rs through kcore::simd): whether guest `id`'s, as its last exit there
    left them; that its entry there has just put them in; that the CPU's are
@@ -2874,6 +2940,10 @@ void kernel_simd_end()
    the guest's back. A cpu out of range holds nobody's. */
 int kernel_simd_guest_is(unsigned int cpu, unsigned long long id)
 {
+    // A single query decides both admission and whether XRSTOR is
+    // necessary. The caller keeps interrupts masked through the save.
+    if (kernel::simd::busy(cpu))
+        return -1;
     return kernel::simd::guest_registers_are(cpu, id) ? 1 : 0;
 }
 

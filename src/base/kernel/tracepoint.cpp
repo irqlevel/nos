@@ -1045,6 +1045,12 @@ const Field IPCNET_BOUNCE_FIELDS[] = {
     { "pid", __builtin_offsetof(IpcnetBounce, pid), sizeof(u32), Kind::Pid, nullptr, 0 },
 };
 
+const Field SIMD_OWNER_FIELDS[] = {
+    { "cpu", __builtin_offsetof(SimdOwner, cpu), sizeof(u32), Kind::Cpu, nullptr, 0 },
+    { "from", __builtin_offsetof(SimdOwner, from), sizeof(u32), Kind::Unsigned, nullptr, 0 },
+    { "to", __builtin_offsetof(SimdOwner, to), sizeof(u32), Kind::Unsigned, nullptr, 0 },
+};
+
 /* Sized by its lines, not by COUNT: an event added to tp::Id without its line
    here would be a description of zeroes -- a null name printed -- where now it
    is a build that fails. */
@@ -1209,6 +1215,8 @@ const Event EVENTS[] = {
       sizeof(TcpListen), sizeof(TCP_LISTEN_FIELDS) / sizeof(TCP_LISTEN_FIELDS[0]), TCP_LISTEN_FIELDS },
     { "vnet_io", "vnetio", "a stage of a packet's way between a guest and another host",
       sizeof(VnetIo), sizeof(VNET_IO_FIELDS) / sizeof(VNET_IO_FIELDS[0]), VNET_IO_FIELDS },
+    { "simd_owner", "simd", "register ownership (0 free, 1 guest, 2 worker, 3 section)",
+      sizeof(SimdOwner), sizeof(SIMD_OWNER_FIELDS) / sizeof(SIMD_OWNER_FIELDS[0]), SIMD_OWNER_FIELDS },
 };
 static_assert(sizeof(EVENTS) / sizeof(EVENTS[0]) == COUNT, "every event has its description, in tp::Id's order");
 
@@ -2556,7 +2564,7 @@ void test_records(stdlib::Printer& con, ulong n)
    interrupts and the counter, the slot's stores -- so that a record is
    straight-line code with no call in it. */
 inline __attribute__((always_inline)) void write_through(TraceRing* const* table, ulong n, ulong size,
-    const u64 (&words)[TraceRing::PAYLOAD_WORDS])
+    const u64 (&words)[TraceRing::PAYLOAD_WORDS], u64 stamp = 0)
 {
     ulong flags = hal::irq_save();
     ulong cpu = hal::get_current_cpu_hw_id();
@@ -2564,7 +2572,7 @@ inline __attribute__((always_inline)) void write_through(TraceRing* const* table
     {
         TraceRing* ring = __atomic_load_n(&table[cpu], __ATOMIC_ACQUIRE);
         if (likely(ring != nullptr))
-            ring->write_words((u16)n, hal::read_cycle_counter_unordered(), size, words);
+            ring->write_words((u16)n, stamp ? stamp : hal::read_cycle_counter_unordered(), size, words);
     }
     hal::irq_restore(flags);
 }
@@ -2572,13 +2580,13 @@ inline __attribute__((always_inline)) void write_through(TraceRing* const* table
 /* A record of event `n`, `size` bytes of it in `words`, into the kernel's
    rings: what record() and the kernel's own sites' builders (put) do. */
 inline __attribute__((always_inline)) void record_in(ulong n, ulong size,
-    const u64 (&words)[TraceRing::PAYLOAD_WORDS])
+    const u64 (&words)[TraceRing::PAYLOAD_WORDS], u64 stamp = 0)
 {
     if (BUG_ON(n >= COUNT || size != EVENTS[n].size))
         return;
     if (unlikely(__atomic_load_n(&frozen, __ATOMIC_RELAXED)))
         return;
-    write_through(rings, n, size, words);
+    write_through(rings, n, size, words, stamp);
 }
 
 /* What `trace bench` measured: picoseconds an iteration, and the CPU it ran
@@ -3659,11 +3667,11 @@ namespace
    in line (record_in) -- what the builders below do, where a caller of
    emit() reaches record() with a call. */
 template <typename T>
-inline __attribute__((always_inline)) void put(Id id, const T& payload)
+inline __attribute__((always_inline)) void put(Id id, const T& payload, u64 stamp = 0)
 {
     u64 w[TraceRing::PAYLOAD_WORDS] = {};
     payload_words(payload, w);
-    record_in((ulong)id, sizeof(T), w);
+    record_in((ulong)id, sizeof(T), w, stamp);
 }
 
 static_assert(COMM_BYTES <= TASK_NAME_LEN, "a record's name is the start of a task's");
@@ -3692,7 +3700,21 @@ u32 task_pid(Task* task)
 
 }
 
-void emit_sched_switch(Task* prev, Task* next, ulong cpu, u8 state, u8 reason)
+/* The most recent traced switch on each CPU. Both producers run on
+   that CPU with interrupts masked. Keep the scheduler's timestamp as
+   well, since sched_block can be enabled independently or mid-run. */
+namespace
+{
+struct alignas(64) SwitchStamp
+{
+    ulong start_ns;
+    u64 cycles;
+    u32 pid;
+};
+constinit SwitchStamp switch_stamps[MAX_CPUS] = {};
+}
+
+void emit_sched_switch(Task* prev, Task* next, ulong cpu, u8 state, u8 reason, ulong switched_in_ns)
 {
     SchedSwitch s = {};
     s.prev_pid = task_pid(prev);
@@ -3702,7 +3724,10 @@ void emit_sched_switch(Task* prev, Task* next, ulong cpu, u8 state, u8 reason)
     s.next_cpu = (u32)cpu;
     s.prev_state = state;
     s.reason = reason;
-    put(Id::SchedSwitch, s);
+    const u64 stamp = hal::read_cycle_counter();
+    if (cpu < MAX_CPUS)
+        switch_stamps[cpu] = SwitchStamp{switched_in_ns, stamp, s.next_pid};
+    put(Id::SchedSwitch, s, stamp);
 }
 
 void emit_sched_wakeup(Task* task, ulong cpu, bool deadline, Task* waker, ulong late_ns)
@@ -3717,15 +3742,27 @@ void emit_sched_wakeup(Task* task, ulong cpu, bool deadline, Task* waker, ulong 
     put(Id::SchedWakeup, w);
 }
 
-void emit_sched_block(Task* task, ulong cpu, ulong ran_ns)
+void emit_sched_block(Task* task, ulong cpu, ulong switched_in_ns)
 {
     SchedBlock b = {};
     b.pid = task_pid(task);
     put_comm(b.comm, task);
     b.cpu = (u32)cpu;
     b.deadline = ((ulong)task->sleep_until_.get() != 0) ? 1 : 0;
+    // Use the two records' own counter readings. A host scheduling
+    // pause between two clock reads otherwise becomes a spurious delay.
+    const u64 stamp = hal::read_cycle_counter();
+    const auto start = cpu < MAX_CPUS ? switch_stamps[cpu] : SwitchStamp{};
+    ulong ran_ns;
+    if (start.pid == b.pid && start.start_ns == switched_in_ns && start.cycles && stamp >= start.cycles)
+        ran_ns = cycle_counter_delta_to_ns(stamp - start.cycles);
+    else
+    {
+        const ulong now = get_boot_time().get_value();
+        ran_ns = now > switched_in_ns ? now - switched_in_ns : 0;
+    }
     b.ran_ns = (u32)stdlib::min(ran_ns, (ulong)~0U);
-    put(Id::SchedBlock, b);
+    put(Id::SchedBlock, b, stamp);
 }
 
 void emit_sched_migrate(Task* task, ulong from, ulong to)

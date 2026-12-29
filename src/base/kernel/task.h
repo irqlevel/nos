@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cpu_set.h"
+#include "simd.h"
 
 #include <lib/stdlib.h>
 #include <lib/list_entry.h>
@@ -139,6 +140,8 @@ public:
 
     /* near_cpu is a preference only, immutable after publication. */
     bool start(Func func, void* ctx, ulong near_cpu = MAX_CPUS);
+    simd::Start start_simd(Func func, void* ctx, hal::SimdProfile profile, CpuSet affinity);
+    simd::Context* simd_context() const { return simd_; }
     ulong preferred_cpu() const { return near_cpu_; }
 
     /* Waits for the task to exit, and says so when that takes long: once
@@ -423,6 +426,7 @@ private:
     Task(Task&& other) = delete;
     Task& operator=(const Task& other) = delete;
     Task& operator=(Task&& other) = delete;
+    simd::Context* simd_ = nullptr;
     ~Task();
 
     void release();

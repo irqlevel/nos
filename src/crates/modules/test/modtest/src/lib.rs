@@ -408,8 +408,54 @@ fn task_io() -> Result<()> {
     check(task.wait() == 19 && task.join() == 19, "repeated waits")
 }
 
+fn simd_worker(profile: kcore::simd::Profile) -> Result<()> {
+    use kcore::cpu::CpuSet;
+    use kcore::simd::Profile;
+    use kcore::task::{spawn_with_simd, SimdError};
+    let cpu = kcore::cpu::id();
+    if profile.area_size(cpu) == 0 {
+        if profile.uniform_size() == 0 {
+            let denied = spawn_with_simd("modtest/denied", profile, CpuSet::one(cpu as usize), (), |_, _| {});
+            check(matches!(denied, Err(SimdError::Unsupported | SimdError::NoCpu)), "unsupported SIMD profile")?;
+        }
+        return Ok(());
+    }
+    let empty = spawn_with_simd("modtest/empty", profile, CpuSet::EMPTY, (), |_, _| {});
+    check(matches!(empty, Err(SimdError::NoCpu)), "empty SIMD placement")?;
+    let task = spawn_with_simd("modtest/simd", profile, CpuSet::ALL, profile, |unit, wanted| {
+        if unit.profile() != wanted || kcore::simd::Section::begin().is_some() {
+            return;
+        }
+        let a = core::array::from_fn(|i| i as i16 - 8);
+        for col in 0..16 {
+            let b = core::array::from_fn(|i| (col + 2 * i) as i16);
+            let sum: i32 = a.iter().zip(b).map(|(&x, y)| i32::from(x) * i32::from(y)).sum();
+            if unit.dot(&a, &b) != sum { return; }
+        }
+        if wanted == Profile::Amx {
+            let left: [[i8; 64]; 16] = core::array::from_fn(|i| core::array::from_fn(|k| (i + k) as i8 - 30));
+            let right: [[i8; 64]; 16] = core::array::from_fn(|k| core::array::from_fn(|j| (2 * k + j) as i8 - 48));
+            let mut product = [[0; 16]; 16];
+            if !unit.matmul(&left, &right, &mut product) { return; }
+            for i in 0..16 {
+                for j in 0..16 {
+                    let want: i32 = (0..64).map(|k| i32::from(left[i][k])
+                        * i32::from(right[k / 4][4 * j + k % 4])).sum();
+                    if product[i][j] != want { return; }
+                }
+            }
+        }
+        kcore::task::set_exit_code(29);
+    }).map_err(|_| Error::NoMemory)?;
+    check(task.join() == 29, "preemptible SIMD matrix product")
+}
+
 fn init(params: &kmod::Params, out: &mut Output) -> Result<Box<dyn kmod::Module>> {
     let given = answer_given(params, out)?;
+    use kcore::simd::Profile;
+    for profile in [Profile::Avx2, Profile::Neon, Profile::Avx512, Profile::Amx] {
+        simd_worker(profile)?;
+    }
 
     let data: u32 = DATA.iter().map(|v| v.load(Ordering::Relaxed)).sum();
     check(data == 10, ".data")?;

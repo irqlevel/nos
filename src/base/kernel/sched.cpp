@@ -363,10 +363,13 @@ void TaskQueue::switch_to(Task* next, Task* curr, ScheduleReason why, bool prev_
                                                                : tp::SwitchState::Blocked);
         else
             state = (u8)tp::SwitchState::Runnable;
-        tp::emit_sched_switch(curr, next, CpuTable::get_instance().get_current_cpu_id(), state, (u8)why);
+        tp::emit_sched_switch(curr, next, index_, state, (u8)why, next->switched_in_at_);
     }
 
     next->prev_ = curr;
+    /* The old task is still locked and cannot migrate until switch_complete. */
+    if (unlikely(curr->simd_context() != nullptr || next->simd_context() != nullptr))
+        simd::switch_tasks(index_, curr->simd_context(), next->simd_context());
     switch_context(next->rsp_, &curr->rsp_, &TaskQueue::switch_complete, next);
 }
 
@@ -871,9 +874,7 @@ void TaskQueue::schedule(Task* curr, ScheduleReason why)
                    on at every one that left it the CPU. */
                 if (unlikely(tp::on(tp::Id::SchedBlock)))
                 {
-                    ulong in = curr->switched_in_at_;
-                    ulong ran = (now > in) ? now - in : 0;
-                    tp::emit_sched_block(curr, CpuTable::get_instance().get_current_cpu_id(), ran);
+                    tp::emit_sched_block(curr, index_, curr->switched_in_at_);
                 }
             }
             else
@@ -1247,6 +1248,9 @@ AffinityResult set_task_affinity(Task* task, CpuSet mask)
 {
     if (task->is_pinned() || task->is_idle())
         return AffinityResult::Pinned;
+
+    if (task->simd_context() != nullptr)
+        mask &= simd::eligible(task->simd_context());
 
     auto& cpus = CpuTable::get_instance();
     if (!(mask & cpus.get_running_cpus_no_lock()))

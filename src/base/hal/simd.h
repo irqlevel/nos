@@ -3,10 +3,10 @@
 #include <include/types.h>
 
 /* The vector unit -- x86-64's SSE and AVX registers, arm64's FP/SIMD ones --
-   for the kernel's SIMD sections (kernel/simd.h), and for nothing else: the
+   for the kernel's SIMD sections (kernel/simd.h), and opt-in workers: the
    C++ is built without it (-mno-sse -mno-80387, -mgeneral-regs-only) and the
-   Rust is soft-float, so outside a section no instruction of the kernel's
-   touches these registers, and no context switch saves them. Backends in
+   Rust is soft-float. Only reviewed assembly touches these registers.
+   Backends in
    arch/x86_64/simd_x86.cpp and arch/arm64/simd_arm64.cpp. */
 
 namespace hal
@@ -38,5 +38,33 @@ void simd_enter(u32 features);
 /* At a section's end: every vector register zeroed, so that nothing a
    section computed -- a key's words among it -- stays behind in them. */
 void simd_leave(u32 features);
+
+/* A task profile, also the spawn ABI. A feature bit describes instructions,
+   a profile describes a whole switched register file. */
+enum class SimdProfile : u32 { Avx2 = 1, Neon, Avx512, Amx, Count };
+struct SimdLayout
+{
+    u32 bytes;
+    u32 offsets[5]; // components 5, 6, 7, 17 and 18 in standard XSAVE
+    // Conservative equality for wide VM profiles on heterogeneous hosts.
+    u32 capabilities[16] = {};
+    bool operator==(const SimdLayout& other) const = default;
+};
+
+SimdLayout simd_layout(SimdProfile profile);
+void simd_init(void* area);
+void simd_save(SimdProfile profile, void* area);
+void simd_restore(SimdProfile profile, const void* area);
+void simd_reset(SimdProfile profile);
+u64 simd_acquire_tiles();
+void simd_release_tiles(u64 saved);
+// Pairwise multiply-add of two rows of sixteen i16 values, modulo 2^32.
+u32 simd_dot(const s16* left, const s16* right);
+#ifdef __x86_64__
+u32 simd_dot512(const s16* left, const s16* right);
+void simd_matmul(const s8* left, const s8* right, s32* result);
+#endif
+// Boot probe. A zero pattern checks clean first use.
+bool simd_pattern(SimdProfile profile, void* scratch, u8 pattern, bool load);
 
 }

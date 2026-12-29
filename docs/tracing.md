@@ -402,6 +402,7 @@ guest disk a track, a slice each request, its stretches in its arguments.
 
 | event | group | what it records |
 |---|---|---|
+| `simd_owner` | simd | Register ownership transitions on `cpu`. Both `from` and `to` encode 0 free, 1 cached guest, 2 SIMD worker, 3 short section. No register contents are recorded. Enable alongside `sched_switch` to see worker handoffs. |
 | `sched_switch` | sched | a CPU's next task and the one it left: `prev_pid`/`prev_comm`, `next_pid`/`next_comm`, `next_cpu`, what `prev_state` went to be (runnable, blocked, sleeping, exited) and the decision's `reason` (voluntary, yield, preempt) |
 | `sched_wakeup` | sched | a task handed back to its queue: `pid`, `comm`, the `cpu`, whether its `deadline` came or someone's `unblock()`, the task that woke it (`waker_pid` -- the one an interrupt landed on, from an interrupt's context -- 4294967295 where nobody did), and for a deadline's how late the sleep list was walked past it (`late_ns`): its wait is counted from the deadline |
 | `sched_block` | sched | a task that left its CPU because it cannot run: whether it is `deadline`-bound, and how long it `ran_ns` -- from the switch that gave it the CPU, across every decision that left it there |

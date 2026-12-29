@@ -11,6 +11,71 @@ struct Start<C> {
     entry: fn(C),
 }
 
+/// Proof of the register profile granted for this entry call. A worker
+/// can move with its task, but cannot lend this proof to another task.
+pub struct SimdWorker {
+    profile: crate::simd::Profile,
+    _local: core::marker::PhantomData<*mut ()>,
+}
+
+impl SimdWorker {
+    pub fn profile(&self) -> crate::simd::Profile { self.profile }
+
+    /// Signed INT8 16x64 by 64x16 using AMX. Pack B[k][j] at
+    /// right[k / 4][4 * j + k % 4]. Returns false outside the AMX profile.
+    pub fn matmul(&self, left: &[[i8; 64]; 16], right: &[[i8; 64]; 16], out: &mut [[i32; 16]; 16]) -> bool {
+        // SAFETY: disjoint 1024-byte output, two 1024-byte inputs. The
+        // kernel checks this task's immutable profile before touching tiles.
+        unsafe { ffi::simd::kernel_simd_matmul(left.as_ptr().cast(), right.as_ptr().cast(), out.as_mut_ptr().cast()) != 0 }
+    }
+
+    /// A signed dot product with wrapping 32-bit accumulation.
+    pub fn dot(&self, left: &[i16; 16], right: &[i16; 16]) -> i32 {
+        // SAFETY: this task owns the registers. Both inputs cover 32 bytes.
+        unsafe { ffi::simd::kernel_simd_dot(left.as_ptr(), right.as_ptr()) as i32 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimdError { Unsupported, NoCpu, NoMemory }
+
+/// Like spawn_on_with, with a preemptible vector context allocated before
+/// the first instruction. The effective mask can exclude incompatible CPUs.
+pub fn spawn_with_simd<C: Send + 'static>(
+    name: &str, profile: crate::simd::Profile, mask: crate::cpu::CpuSet,
+    ctx: C, entry: fn(&SimdWorker, C),
+) -> Result<TaskHandle, SimdError> {
+    struct Work<C> {
+        entry: fn(&SimdWorker, C),
+        profile: crate::simd::Profile,
+        ctx: C,
+    }
+    extern "C" fn trampoline<C>(raw: *mut u8) {
+        // SAFETY: the successful call transfers the single start allocation.
+        let work = unsafe { Box::from_raw(raw.cast::<Work<C>>()) };
+        let worker = SimdWorker { profile: work.profile, _local: core::marker::PhantomData };
+        let Work { ctx, entry, .. } = *work;
+        entry(&worker, ctx);
+    }
+    let layout = core::alloc::Layout::new::<Work<C>>();
+    // SAFETY: Work contains a function pointer, so layout has nonzero size.
+    let raw = unsafe { alloc::alloc::alloc(layout) }.cast::<Work<C>>();
+    if raw.is_null() { return Err(SimdError::NoMemory); }
+    let mut status = 0;
+    // SAFETY: initialize once. Name, mask and status are used only during
+    // this call. On success only trampoline may consume raw, even if it
+    // ran and freed it before the spawn call returned.
+    let handle = unsafe {
+        raw.write(Work { ctx, entry, profile });
+        task::kernel_task_spawn_simd(name.as_ptr(), name.len(), trampoline::<C>, raw.cast(),
+                                     mask.0.as_ptr(), profile as u32, &mut status)
+    };
+    if handle != 0 { return Ok(TaskHandle { handle }); }
+    // SAFETY: refused before publication. Box uses the same global allocator.
+    drop(unsafe { Box::from_raw(raw) });
+    Err(match status { 1 => SimdError::Unsupported, 2 => SimdError::NoCpu, _ => SimdError::NoMemory })
+}
+
 enum Placement {
     Any,
     On(crate::cpu::CpuSet),

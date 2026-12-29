@@ -214,11 +214,10 @@ still looks for the source files the manifest names.
 section.** The RustCrypto crates dispatch to SSE2/AVX2 at runtime and
 compile those paths unconditionally, which LLVM cannot legalize for a target
 with SSE off — it fails with `Do not know how to split the result of this
-operator`. The kernel keeps its compilers off SSE on purpose: it saves no
-vector state on a context switch, and lends the registers only to a SIMD
-section, in which ChaCha20-Poly1305 runs on CRYPTOGAMS' assembly ([The
-assembly](#the-assembly)); SSE anywhere else would work on registers that
-may hold a guest's. `src/crates/.cargo/config.toml` therefore sets the
+operator`. The kernel keeps its compilers off SSE because ordinary
+tasks share a CPU with guests and preemptible SIMD workers. The crypto
+crate uses CRYPTOGAMS inside short sections ([The assembly](#the-assembly)).
+`src/crates/.cargo/config.toml` therefore sets the
 crates' own switches to the portable backends:
 
 ```
@@ -274,20 +273,13 @@ and Mach-O (a Mac's fuzzers) -- in perlasm's kernel mode, AVX2 in and
 AVX-512 out; `make check` runs it with `--check`, so what is built is what
 the sources say.
 
-**The SIMD section.** The kernel saves no vector state on a context switch,
-and its code is built to touch none: its C++ with `-mno-sse -mno-80387` or
-`-mgeneral-regs-only`, its Rust soft-float. The unit is on all the same
-(`hal::simd_setup_cpu`, every CPU at its bring-up: x86-64's CR4.OSFXSR and
-OSXMMEXCPT, and OSXSAVE with XCR0 the x87, SSE and AVX where the CPU has
-AVX; arm64's CPACR_EL1.FPEN, and CPTR_EL2.TFP clear when booted at EL2),
-for one thing: a SIMD section (`kernel/simd.h`, `kcore::simd::Section`),
-in which the vector registers are the holder's -- preemption off while it
-is open, one at a time on a CPU, so an interrupt handler that asks for one
-then is refused and runs the integer code; every register zeroed as it
-closes; and a guest's registers on that CPU marked gone, so that hv puts
-them back at the guest's next entry rather than skip the load
-([The hypervisor](hypervisor.md)). The crypto crate opens one for each
-16 KiB of a message, so preemption is off for some microseconds at a time.
+**The SIMD section.** `hal::simd_setup_cpu` enables the vector unit
+during CPU bring-up. `kcore::simd::Section` disables preemption for the
+loan and invalidates the cached guest. A section clears the registers it
+uses before releasing them. The crypto crate asks once per 16 KiB. If
+another section or a [SIMD worker](scheduler.md#the-context-switch) holds
+the registers, the caller runs the integer implementation immediately.
+This includes interrupt handlers and calls made by the worker itself.
 
 **What keeps the rest of the kernel off the registers.** Nothing at run
 time any more -- `CR4.OSFXSR`, which once made an SSE instruction fault, is
@@ -295,7 +287,7 @@ set at boot -- so the build: the compilers are told to use none, the
 RustCrypto crates are forced onto their portable code (above), and
 `scripts/check-simd.py` holds every kernel and module as it is linked --
 the link fails on a vector, x87, MMX or mask register named outside
-CRYPTOGAMS' functions and `hal::simd_leave`.
+CRYPTOGAMS and the reviewed HAL switch and compute helpers.
 
 **The paths.** x86-64: AVX2's ChaCha20 for more than 128 bytes and
 Poly1305; SSSE3's ChaCha20 and AVX's Poly1305; SSSE3's alone; arm64:

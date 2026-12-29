@@ -4,21 +4,10 @@ vector registers are lent to.
 
 The kernel builds nothing to use the CPU's vector registers -- its C++ with
 -mno-sse -mno-80387 (x86-64) or -mgeneral-regs-only (arm64), its Rust
-soft-float -- and saves none of them on a context switch: it lends them to
-one SIMD section at a time (src/base/kernel/simd.h), in which the crypto
-crate's CRYPTOGAMS assembly runs. An instruction that uses them anywhere
-else works on whatever they hold -- a guest's registers between its exit
-and its next entry, which hv puts back only where a section said it took
-them -- and nothing at run time catches it: the CR4.OSFXSR that once made
-SSE fault is set at boot, for the sections. So each binary is held to it
-as it is linked: its .text disassembled, and every instruction that names
-a vector, x87, MMX or mask register -- or changes their state without
-naming one -- looked for outside the functions allowed them. The link
-fails on one.
-
-Allowed them: the functions of the crypto crate's assembly (every label
-src/crates/base/crypto/src/asm/ defines but its local ones) and
-hal::simd_leave, which zeroes the registers as a section closes. Allowed
+soft-float. Only opt-in workers, short sections and the hypervisor own
+the registers. Ordinary switches preserve a guest's cached registers.
+Check each linked binary against the CRYPTOGAMS labels and the exact HAL
+helpers for state switching and the worker kernels. Allowed
 everywhere: the instructions that move a CPU's whole register state to
 memory and back -- hvarch's fxsave and xsave, fxrstor and xrstor, which
 switch a guest's and name no register.
@@ -42,18 +31,26 @@ EM_X86_64 = 62
 EM_AARCH64 = 183
 
 # The C++ that zeroes the registers as a section closes, demangled.
-KERNEL_ALLOWED = {"hal::simd_leave(unsigned int)"}
+KERNEL_ALLOWED = {
+    "hal::simd_leave(unsigned int)",
+    "hal::simd_save(hal::SimdProfile, void*)",
+    "hal::simd_restore(hal::SimdProfile, void const*)",
+    "hal::simd_reset(hal::SimdProfile)",
+    "hal::simd_dot(short const*, short const*)",
+    "hal::simd_dot512(short const*, short const*)",
+    "hal::simd_matmul(signed char const*, signed char const*, int*)",
+}
 
 # x86-64: an operand that is an XMM, YMM or ZMM register, an MMX one, the
 # x87 stack or an AVX-512 mask.
-X86_REGISTER = re.compile(r"%(?:[xyz]mm[0-9]+|mm[0-7]|st(?:\([0-7]\))?|k[0-7])\b")
+X86_REGISTER = re.compile(r"%(?:[xyz]mm[0-9]+|mm[0-7]|tmm[0-7]|st(?:\([0-7]\))?|k[0-7])\b")
 # x86-64: x87's instructions -- every mnemonic that starts with an f, but
 # the state switches -- and those that change vector state naming no
 # register.
-X86_MNEMONIC = re.compile(r"^(?:f(?!xsave|xrstor)[a-z0-9]*|vzeroall|vzeroupper|emms|ldmxcsr|stmxcsr)$")
+X86_MNEMONIC = re.compile(r"^(?:f(?!xsave|xrstor)[a-z0-9]*|vzeroall|vzeroupper|emms|ldmxcsr|stmxcsr|ldtilecfg|sttilecfg|tilerelease)$")
 # arm64: an operand that is an Advanced SIMD or FP register at any width,
 # an SVE vector or predicate, SME's array, or FP's control and status.
-A64_REGISTER = re.compile(r"(?<![A-Za-z0-9_])(?:[vqdshbz][0-9]+|p[0-9]+|za|fpcr|fpsr)(?![A-Za-z0-9_])")
+A64_REGISTER = re.compile(r"(?<![A-Za-z0-9_])(?:[vqdshbz][0-9]+|p[0-9]+|za|(?i:fpcr|fpsr))(?![A-Za-z0-9_])")
 
 HEADER = re.compile(r"^[0-9a-f]+ <(.+)>:$")
 INSN = re.compile(r"^\s*[0-9a-f]+:\s+(\S+)\s*(.*)$")

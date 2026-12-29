@@ -831,6 +831,12 @@ void bp_startup(void* ctx)
             return;
         }
 
+        if (!test::test_simd_tasks())
+        {
+            PANIC("SIMD task test failed");
+            return;
+        }
+
         if (!test::test_affinity())
         {
             PANIC("Affinity test failed");

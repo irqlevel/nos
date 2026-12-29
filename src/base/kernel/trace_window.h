@@ -16,9 +16,9 @@ namespace tp
    tracewin`) runs it as the kernel does, and holds it to a model. */
 
 /* A set of events, a bit each. */
-using EventMask = u64;
-static_assert(COUNT <= 64, "an event mask holds every event");
-const EventMask ALL_EVENTS = ~(EventMask)0 >> (64 - COUNT);
+using EventMask = unsigned __int128;
+static_assert(COUNT <= sizeof(EventMask) * 8, "an event mask holds every event");
+const EventMask ALL_EVENTS = ~(EventMask)0 >> (sizeof(EventMask) * 8 - COUNT);
 
 inline EventMask event_bit(ulong id)
 {

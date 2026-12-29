@@ -19,6 +19,15 @@ unsafe extern "C" {
         ctx: *mut u8,
         affinity_mask: *const u64,
     ) -> usize;
+    pub fn kernel_task_spawn_simd(
+        name: *const u8,
+        name_len: usize,
+        func: extern "C" fn(*mut u8),
+        ctx: *mut u8,
+        mask: *const u64,
+        profile: u32,
+        status: *mut i32,
+    ) -> usize;
     pub fn kernel_task_wait(handle: usize) -> u32;
     pub safe fn kernel_task_set_exit_code(code: u32);
     pub fn kernel_task_set_stopping(handle: usize);

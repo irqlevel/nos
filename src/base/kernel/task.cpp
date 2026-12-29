@@ -65,6 +65,7 @@ Task::~Task()
     BUG_ON(task_queue_ != nullptr);
     BUG_ON(stack_ptr_ != nullptr);
     delete stdio_;
+    simd::destroy(simd_);
     BUG_ON(!sched_.entry.is_empty());
     BUG_ON(!sleep_entry_.is_empty());
     klog(TASK_LL, "task 0x%p %s dtor", this, name_);
@@ -642,6 +643,16 @@ bool Task::prepare_start(Func func, void* ctx)
     return true;
 }
 
+simd::Start Task::start_simd(Func func, void* ctx, hal::SimdProfile profile, CpuSet affinity)
+{
+    BUG_ON(simd_ != nullptr || task_queue_ != nullptr);
+    auto result = simd::create(profile, affinity, simd_);
+    if (result != simd::Start::Ok)
+        return result;
+    set_cpu_affinity(affinity);
+    return start(func, ctx) ? simd::Start::Ok : simd::Start::NoMemory;
+}
+
 bool Task::start(Func func, void* ctx, ulong near_cpu)
 {
     near_cpu_ = near_cpu;
@@ -813,6 +824,8 @@ void Task::update_runtime()
    after this, for a decision that is to see it */
 void Task::set_cpu_affinity(CpuSet affinity)
 {
+    if (simd_ != nullptr && BUG_ON(!affinity || (affinity & ~simd::eligible(simd_))))
+        return;
     ulong flags = affinity_lock_.lock_irq_save();
     cpu_affinity_ = affinity;
     affinity_lock_.unlock_irq_restore(flags);

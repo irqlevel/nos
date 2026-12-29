@@ -38,6 +38,7 @@ bool test_eevdf();
    and a sleeping one moved off the CPU they were on, and kept off it; an
    idle task, a task bound to its CPU and a mask of no CPU that runs
    refused. From the BSP, with every CPU up. */
+bool test_simd_tasks();
 bool test_affinity();
 
 /* The management bus's module side: modtest's provider called, a job of it

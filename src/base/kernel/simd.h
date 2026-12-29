@@ -1,11 +1,14 @@
 #pragma once
 
 #include <include/types.h>
+#include <hal/simd.h>
+#include "cpu_set.h"
+#include "atomic.h"
 
 /* The kernel's SIMD sections: where code that runs vector instructions --
    CRYPTOGAMS' ChaCha20 and Poly1305, through the crypto crate -- may use the
-   CPU's vector registers, which nothing else in the kernel touches and no
-   context switch saves (hal/simd.h).
+   CPU's vector registers, which nothing else in the kernel touches except explicitly registered
+   SIMD tasks. An interrupt over such a task uses the integer fallback.
 
    A section is this CPU's for as long as it is open: preemption off, so no
    other task's code can run on the CPU and none can come to find the
@@ -32,6 +35,26 @@ namespace simd
    can open one on it; what a section may use folded into what every CPU so
    far has. The boot CPU's says what it found. */
 void setup_cpu(bool boot_cpu);
+
+/* Written once on each CPU before publication in the running mask. */
+void publish(ulong cpu);
+struct Context;
+enum class Owner : u32 { Free, Guest, Worker, Section };
+struct Stats
+{
+    Atomic saves, restores, refusals, reloads;
+};
+const Stats& counters(ulong cpu);
+enum class Start : int { Ok, Unsupported, NoCpu, NoMemory };
+Start create(hal::SimdProfile profile, CpuSet& requested, Context*& out);
+void destroy(Context* ctx);
+CpuSet eligible(const Context* ctx);
+hal::SimdProfile profile(const Context* ctx);
+void switch_tasks(ulong cpu, Context* prev, Context* next);
+bool busy(ulong cpu);
+u32 uniform_size(hal::SimdProfile profile);
+u32 area_size(ulong cpu, hal::SimdProfile profile);
+
 
 /* What a section may use, on every CPU that is up: hal::SIMD_* bits, 0 for
    nothing. */

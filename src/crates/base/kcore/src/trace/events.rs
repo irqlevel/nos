@@ -1300,4 +1300,10 @@ events! {
         port: u8,
         _pad: [u8; 2],
     }
+    SimdOwner = 64, "simd_owner" {
+        cpu: u32,
+        from: u32,
+        to: u32,
+    }
+
 }

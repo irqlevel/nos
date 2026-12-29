@@ -163,6 +163,22 @@ time it ran, marks the incoming one `STATE_RUNNING`, records
 switch_context(next->rsp_, &curr->rsp_, &TaskQueue::switch_complete, next)
 ```
 
+Immediately before the stack switch the scheduler tests the two nullable
+SIMD context pointers. When both are null it leaves the register file and
+any cached guest alone. A decision to keep the current task skips this
+path entirely. Otherwise, with interrupts masked and the outgoing task
+still locked, it saves the old worker, resets components that are being
+released, invalidates a cached guest and restores the incoming worker.
+A first dispatch uses an initialized image. These operations cannot
+allocate or wait. The outgoing task can migrate only after the save.
+
+The allocation is private to the task from before publication through
+final destruction. It is aligned to 64 bytes and scrubbed before release.
+The effective affinity is intersected with CPUs sharing the selected
+layout, including on later affinity changes. NOS only adds CPUs to its
+running mask. Future CPU removal must reject a change that would leave a
+worker without an eligible CPU. See [SIMD ownership](../plans/simd.md).
+
 `switch_context` pushes the callee-saved state (x86: `PushAll` — all GPRs and
 the flags; arm64: x19–x30 and DAIF), stores the old stack pointer through
 `currSp`, loads the new one, and **calls the completion callback on the new

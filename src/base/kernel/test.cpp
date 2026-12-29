@@ -970,6 +970,9 @@ stdlib::Error test_simd_section()
 
     preempt_disable();
     ulong cpu = CpuTable::get_instance().get_current_cpu_id();
+    const ulong flags = hal::irq_save();
+    const auto& counts = simd::counters(cpu);
+    const long loads = counts.reloads.get_relaxed();
     simd::guest_registers_loaded(cpu, GUEST);
     bool marked = simd::guest_registers_are(cpu, GUEST);
     bool opened = simd::begin();
@@ -979,7 +982,10 @@ stdlib::Error test_simd_section()
     if (opened)
         simd::end();
     bool unmarked = !simd::guest_registers_are(cpu, GUEST);
+    simd::guest_registers_loaded(cpu, GUEST);
+    marked = marked && simd::guest_registers_are(cpu, GUEST) && counts.reloads.get_relaxed() == loads + 2;
     simd::guest_registers_lost(cpu);
+    hal::irq_restore(flags);
     preempt_enable();
 
     if (!marked || !opened || second || !unmarked)
@@ -5613,6 +5619,135 @@ static ulong affinity_wait_on(Task* task, AffinityProbe* p, ulong cpu, ulong fro
    a mask of no CPU that runs, nothing changed of any. Three CPUs or more --
    neither a nor b the BSP's, which runs this in its idle task -- else said
    and skipped. */
+namespace
+{
+struct SimdProbe
+{
+    hal::SimdProfile profile;
+    u8 pattern;
+    Atomic* ready;
+    ulong home;
+    ulong away;
+};
+
+void simd_probe(void* arg)
+{
+    auto& probe = *static_cast<SimdProbe*>(arg);
+    auto& table = CpuTable::get_instance();
+    auto* task = Task::get_current_task();
+    const ulong bytes = simd::area_size(probe.home, probe.profile);
+    auto* storage = new (mm::NO_THROW) u8[bytes + 63];
+    if (!storage)
+        return;
+    auto* area = reinterpret_cast<void*>(stdlib::round_up((ulong)storage, 64));
+    bool ok = hal::simd_pattern(probe.profile, area, 0, false);
+    hal::simd_pattern(probe.profile, area, probe.pattern, true);
+    if (simd::begin())
+    {
+        simd::end();
+        ok = false;
+    }
+
+    /* Both are pinned to this CPU. Neither yields before seeing the
+       other's mark and a real switch away from itself. */
+    const long before = task->context_switches_.get();
+    const auto deadline = get_boot_time() + stdlib::Time(2 * consts::NANO_SECS_IN_SEC);
+    probe.ready->inc();
+    while (probe.ready->get() < 2 || task->context_switches_.get() == before)
+    {
+        if (get_boot_time() >= deadline)
+        {
+            ok = false;
+            break;
+        }
+        cpu_relax();
+    }
+    ok = ok && hal::simd_pattern(probe.profile, area, probe.pattern, false);
+    sleep(consts::NANO_SECS_IN_MS);
+    ok = ok && hal::simd_pattern(probe.profile, area, probe.pattern, false);
+    if (probe.away != MAX_CPUS && simd::eligible(task->simd_context()).contains(probe.away))
+    {
+        const ulong path[] = {probe.away, probe.home};
+        for (ulong cpu : path)
+        {
+            if (set_task_affinity(task, CpuSet::one(cpu)) != AffinityResult::Set)
+                ok = false;
+            while (ok && table.get_current_cpu_id() != cpu && get_boot_time() < deadline)
+                yield_to_runnable();
+            ok = ok && table.get_current_cpu_id() == cpu &&
+                hal::simd_pattern(probe.profile, area, probe.pattern, false);
+        }
+    }
+    delete[] storage;
+    if (ok)
+        task->set_exit_code(1);
+}
+}
+
+bool test_simd_tasks()
+{
+    auto& table = CpuTable::get_instance();
+    const auto online = table.get_running_cpus();
+    // No earlier boot task requested a register file.
+    for (ulong i = 0; i < MAX_CPUS; i++)
+    {
+        const auto& counts = simd::counters(i);
+        if (counts.saves.get_relaxed() || counts.restores.get_relaxed())
+            return false;
+    }
+    for (u32 p = 1; p < (u32)hal::SimdProfile::Count; p++)
+    {
+        const auto profile = (hal::SimdProfile)p;
+        ulong home = MAX_CPUS, away = MAX_CPUS;
+        for (ulong i = 0; i < MAX_CPUS; i++)
+        {
+            if (!online.contains(i) || !simd::area_size(i, profile))
+                continue;
+            if (home == MAX_CPUS)
+                home = i;
+            else
+            {
+                away = i;
+                break;
+            }
+        }
+        if (home == MAX_CPUS)
+            continue;
+        Atomic ready;
+        SimdProbe probes[] = {{profile, 0x55, &ready, home, away}, {profile, 0xAA, &ready, home, away}};
+        Task* workers[2] = {};
+        bool ok = true;
+        for (ulong i = 0; i < stdlib::array_size(workers); i++)
+        {
+            auto* worker = mm::talloc<Task, TAG>("simd/test");
+            if (!worker || worker->start_simd(simd_probe, &probes[i], profile, CpuSet::one(home)) != simd::Start::Ok)
+            {
+                if (worker)
+                    worker->put();
+                ok = false;
+                break;
+            }
+            workers[i] = worker;
+        }
+        for (auto* worker : workers)
+        {
+            if (worker)
+            {
+                if (worker->wait() != 1)
+                    ok = false;
+                worker->put();
+            }
+        }
+        const auto& counts = simd::counters(home);
+        klog(0, "test_simd_tasks: profile %u saves %ld restores %ld refusals %ld %s",
+            p, counts.saves.get_relaxed(), counts.restores.get_relaxed(), counts.refusals.get_relaxed(),
+            ok ? "ok" : "failed");
+        if (!ok || !counts.saves.get_relaxed() || !counts.restores.get_relaxed() || !counts.refusals.get_relaxed())
+            return false;
+    }
+    return true;
+}
+
 bool test_affinity()
 {
     if (!test_preferred_cpu())

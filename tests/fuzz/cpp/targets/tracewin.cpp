@@ -522,7 +522,7 @@ void run_window(fuzz::Input& in)
     /* The window, as collect() reads it */
     static const tp::EventMask WAITS = tp::event_bit((ulong)tp::Id::SchedWakeup) |
                                        tp::event_bit((ulong)tp::Id::SchedSwitch);
-    tp::EventMask masks[] = {tp::ALL_EVENTS, WAITS,
+    tp::EventMask masks[] = {tp::ALL_EVENTS, WAITS | tp::event_bit((ulong)tp::Id::SimdOwner), WAITS,
                              WAITS | tp::event_bit((ulong)tp::Id::IdleEnter) |
                                  tp::event_bit((ulong)tp::Id::IdleExit),
                              tp::event_bit((ulong)tp::Id::SchedWakeup)};

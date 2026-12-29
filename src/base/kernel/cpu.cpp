@@ -1,4 +1,5 @@
 #include "cpu.h"
+#include "simd.h"
 #include "numa.h"
 #include "interrupt.h"
 #include "panic.h"
@@ -211,6 +212,7 @@ void Cpu::set_running()
 #ifdef __x86_64__
     sharing_ = rust_cpu_sharing();
 #endif
+    simd::publish(index_);
     state_ |= STATE_RUNNING;
     // A reader of STATE_RUNNING also sees this CPU in the atomic mask.
     CpuTable::get_instance().note_cpu_running(index_);

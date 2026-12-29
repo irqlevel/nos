@@ -166,6 +166,7 @@ enum class Id : u16
 
     /* A packet's way between a guest and another host (group "vnetio"). */
     VnetIo,
+    SimdOwner,
 
     Count
 };
@@ -419,6 +420,8 @@ struct Idle
     u32 cpu;
     u32 pid;
 };
+
+struct SimdOwner { u32 cpu, from, to; };
 
 struct SchedSlice
 {
@@ -1265,9 +1268,9 @@ struct VnetIo
    values it already has. Each is called only when its event is on, and the
    task.h it needs for the pid and the name is tracepoint.cpp's to include
    -- not this header's, which the scheduler's own includes read. */
-void emit_sched_switch(Task* prev, Task* next, ulong cpu, u8 state, u8 reason);
+void emit_sched_switch(Task* prev, Task* next, ulong cpu, u8 state, u8 reason, ulong switched_in_ns);
 void emit_sched_wakeup(Task* task, ulong cpu, bool deadline, Task* waker, ulong late_ns);
-void emit_sched_block(Task* task, ulong cpu, ulong ran_ns);
+void emit_sched_block(Task* task, ulong cpu, ulong switched_in_ns);
 void emit_sched_migrate(Task* task, ulong from, ulong to);
 void emit_sched_new(Task* task, ulong cpu);
 void emit_sched_exit(Task* task, ulong cpu);

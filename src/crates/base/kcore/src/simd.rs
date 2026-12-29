@@ -1,13 +1,30 @@
-//! The CPU's vector registers, for the code that runs vector instructions:
-//! the crypto crate's CRYPTOGAMS assembly. Nothing else in the kernel is
-//! built to use them -- its C++ without SSE, its Rust soft-float -- and no
-//! context switch saves them, so they are lent a [`Section`] at a time:
-//! preemption off while it is open, one open on a CPU at a time, every
-//! register zeroed when it closes, and a guest's registers on that CPU
-//! marked gone so that hv puts them back at the guest's next entry
-//! (kernel/simd.h).
+//! A short [`Section`] borrows registers with preemption disabled. Crypto
+//! uses its integer path when a CPU is busy. Long-running code opts in
+//! through [`crate::task::spawn_with_simd`] and gets a private context.
+//! Both borrowers invalidate the cached guest before touching registers.
 
 use core::marker::PhantomData;
+
+/// One complete task register file. A profile requires the named ISA.
+/// Optional instruction subsets such as FMA require their own checks.
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Profile { Avx2 = 1, Neon, Avx512, Amx }
+
+impl Profile {
+    /// Zero if any online CPU lacks the profile or its layout differs.
+    pub fn uniform_size(self) -> usize {
+        ffi::simd::kernel_simd_uniform_size(self as u32) as usize
+    }
+
+    pub fn area_size(self, cpu: u32) -> usize {
+        ffi::simd::kernel_simd_area_size(cpu, self as u32) as usize
+    }
+}
+
+/// True when a short section or preemptible SIMD worker owns this CPU.
+/// A guest entry tests this with interrupts off.
+pub fn busy() -> bool { ffi::simd::kernel_simd_busy() != 0 }
 
 /// What a section may use, as [`features`] answers -- hal/simd.h's bits:
 /// x86-64's SSE2, SSSE3, AVX and AVX2, arm64's Advanced SIMD.
@@ -63,11 +80,22 @@ impl Drop for Section {
 /// nobody's, as a section leaves them. hv skips putting a guest's registers
 /// back at an entry on a CPU that holds them still.
 pub mod guest {
-    /// Whether CPU `cpu` holds guest `id`'s registers. Asked at an entry,
-    /// with interrupts off on `cpu`, before the guest's are put there.
+    #[derive(PartialEq, Eq)]
+    pub enum Entry { Cached, Restore }
+
+    /// One ownership query, before touching any guest control or register.
+    /// A worker or section with live registers excludes guest entry.
     #[inline]
+    pub fn entry(cpu: u32, id: u64) -> Option<Entry> {
+        match ffi::simd::kernel_simd_guest_is(cpu, id) {
+            0 => Some(Entry::Restore),
+            1 => Some(Entry::Cached),
+            _ => None,
+        }
+    }
+
     pub fn registers_are(cpu: u32, id: u64) -> bool {
-        ffi::simd::kernel_simd_guest_is(cpu, id) != 0
+        entry(cpu, id) == Some(Entry::Cached)
     }
 
     /// Guest `id`'s registers have just been put into CPU `cpu`: they are
