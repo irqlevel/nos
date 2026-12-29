@@ -182,28 +182,28 @@ const PART_VM: u8 = 1;
 const PART_CPU: u8 = 2;
 const PART_PLATFORM: u8 = 3;
 const PART_HYPERV: u8 = 4;
-/// The most bytes a part has: the platform's, of every device's, is a few
-/// KiB, a CPU's under two; this is room, and a bound on what a length a
-/// state gives can make anything allocate.
+/// Limit a single part before allocating the output. The platform part
+/// includes every device. A CPU may carry up to 16 KiB of XSAVE data.
 const PART_MAX: usize = 1 << 20;
 
 impl VmState {
-    /// The state as bytes; None when there was no memory for them.
+    /// None if the image exceeds a wire bound or allocation fails.
     pub fn encode(&self) -> Option<Vec<u8>> {
-        let mut out = Out::new();
-        out.reserve(16 + 2048 * self.cpus.len() + 16 * 1024)?;
-        out.fixed(&MAGIC);
         let extended = self.cpus.iter().any(|c| c.regs.xsave.len() > 832 || c.regs.xfd != 0 || c.regs.xfd_err != 0);
-        out.u16(if extended { VERSION } else { LEGACY_VERSION });
-        out.part(PART_VM, |o| self.vm.put(o))?;
-        for cpu in &self.cpus {
-            out.part(PART_CPU, |o| cpu.put(o, extended))?;
-        }
-        out.part(PART_PLATFORM, |o| self.platform.put(o))?;
-        if let Some(hyperv) = &self.hyperv {
-            out.part(PART_HYPERV, |o| hyperv.put(o))?;
-        }
-        out.finish()
+        Out::encode(|out| {
+            out.fixed(&MAGIC);
+            out.u16(if extended { VERSION } else { LEGACY_VERSION });
+            out.part(PART_VM, |o| self.vm.put(o))?;
+            for cpu in &self.cpus {
+                if cpu.regs.xsave.len() > XSAVE_MAX { return None; }
+                out.part(PART_CPU, |o| cpu.put(o, extended))?;
+            }
+            out.part(PART_PLATFORM, |o| self.platform.put(o))?;
+            if let Some(hyperv) = &self.hyperv {
+                out.part(PART_HYPERV, |o| hyperv.put(o))?;
+            }
+            Some(())
+        })
     }
 
     /// The state `bytes` hold -- every field of it checked, the whole of it

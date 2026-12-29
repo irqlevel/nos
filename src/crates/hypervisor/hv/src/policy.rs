@@ -44,6 +44,7 @@
 //! log (Linux's "unchecked MSR access error"), and in the VM's report.
 
 use hvarch::x86::{self, cpu, fp, spec};
+use hvarch::x86::xstate::{XFD_FEATURE, XSAVES};
 use hvarch::x86::svm::vmcb::Save;
 use hvarch::x86::svm::{GuestRegs, MSR_VM_CR, VM_CR_LOCK, VM_CR_SVMDIS};
 
@@ -76,7 +77,6 @@ const LEAF_TMUL: u32 = 0x1E;
 const AVX512_EBX: u32 = (1 << 16) | (1 << 17) | (1 << 21) | (1 << 28) | (3 << 30); // F DQ IFMA CD BW VL
 const AVX512_ECX: u32 = (1 << 1) | (1 << 6) | (3 << 11) | (1 << 14); // VBMI VBMI2 VNNI BITALG VPOPCNTDQ
 const AMX_EDX: u32 = (1 << 22) | (3 << 24); // BF16 TILE INT8
-const XFD: u32 = 1 << 4;
 const LEAF_HYPERVISOR: u32 = 0x4000_0000;
 const LEAF_KVM_FEATURES: u32 = 0x4000_0001;
 const LEAF_HV_INTERFACE: u32 = 0x4000_0001;
@@ -310,8 +310,8 @@ const LEAF7_1_EDX_AVX: u32 = (1 << 4)   // AVX-VNNI-INT8
 
 /* Leaf 0xD, where anything of XSAVE's state is offered: subleaf 1's EAX,
  * the XSAVE line as the host has it -- XSAVEOPT, XSAVEC, XGETBV with ECX 1,
- * each on the components the guest's XCR0 names -- but not XSAVES, whose
- * supervisor state is not switched, with XFD restricted to AMX. The sizes the leaf gives are
+ * each on the components the guest's XCR0 names. Only the AMX profile
+ * adds XSAVES and XFD. IA32_XSS stays zero. The sizes the leaf gives are
  * those of the components offered: the legacy region and the header, 576
  * bytes, and AVX's 256 after them -- in either of XSAVE's formats, AVX's
  * component wanting no alignment of its own in the compacted one. */
@@ -893,8 +893,8 @@ fn xsave_leaf(sub: u32, host_eax: u32, xcr0: u64, profile: Simd, offered: u64) -
             edx: (offered >> 32) as u32,
         },
         1 => {
-            let eax = host_eax & (LEAF_D1_EAX_KEEP | if profile == Simd::Amx { XFD } else { 0 });
-            let ebx = if eax & LEAF_D1_EAX_XSAVEC != 0 { xsave_bytes(on, true) } else { 0 };
+            let eax = host_eax & (LEAF_D1_EAX_KEEP | if profile == Simd::Amx { XSAVES | XFD_FEATURE } else { 0 });
+            let ebx = if eax & (LEAF_D1_EAX_XSAVEC | XSAVES) != 0 { xsave_bytes(on, true) } else { 0 };
             Cpuid { eax, ebx, ecx: 0, edx: 0 }
         }
         SUBLEAF_AVX if offered & fp::XCR0_AVX != 0 => {

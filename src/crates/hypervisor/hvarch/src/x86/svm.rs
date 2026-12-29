@@ -174,7 +174,7 @@ pub unsafe fn enable(host_area_phys: u64) -> Result<()> {
      * what the CPU holds in TSC_AUX, for the entries to load over
      * (`super::msrs`); and what keeps a guest's speculation off the host's
      * (`super::spec`). */
-    unsafe { super::fp::on() };
+    unsafe { super::fp::on(true) };
     unsafe { super::msrs::on() };
     unsafe { super::spec::on(false) };
     Ok(())

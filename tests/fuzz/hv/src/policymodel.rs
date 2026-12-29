@@ -1009,7 +1009,19 @@ fn wide_profiles() {
         invariant!(model_digest(shape) != model_digest(base), "legacy receiver accepts wide model");
     }
     invariant!(ask(tiles, 0xD, 1, enabled).ebx == 10752, "bad compacted tile size");
-    invariant!(ask(tiles, 0xD, 1, enabled).eax & 16 != 0 && ask(wide, 0xD, 1, 7).eax & 16 == 0, "XFD exposure");
+    use crate::x86::xstate::{amx_available, xss_access};
+    let d1 = ask(tiles, 0xD, 1, enabled);
+    invariant!(d1.eax & 0x1C == 0x1C && d1.ecx == 0 && d1.edx == 0, "XFD requires XSAVES and XGETBV1");
+    invariant!(amx_available(d1.eax, true) && !amx_available(d1.eax, false), "VMX must allow XSAVES");
+    for feature in [4, 8, 16] {
+        invariant!(!amx_available(d1.eax & !feature, true), "incomplete AMX prerequisites");
+    }
+    for shape in [base, wide] {
+        invariant!(ask(shape, 0xD, 1, 7).eax & 0x18 == 0, "XSAVES or XFD outside AMX");
+        invariant!(!xss_access(shape.simd, None) && !xss_access(shape.simd, Some(0)), "XSS outside AMX");
+    }
+    invariant!(xss_access(Profile::Amx, None) && xss_access(Profile::Amx, Some(0))
+        && !xss_access(Profile::Amx, Some(1)), "only XSS=0 on AMX");
     invariant!(ask(tiles, 0x1D, 1, 1).ecx == 16 && ask(tiles, 0x1E, 0, 1).ebx == 0x4010, "AMX geometry");
     invariant!(ask(wide, 0xD, 18, 1).eax == 0 && ask(wide, 0x1D, 1, 1).eax == 0, "AMX exposed to AVX512");
     invariant!(model_digest(wide) != model_digest(tiles), "AMX fits a narrower receiver");

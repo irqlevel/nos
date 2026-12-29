@@ -31,6 +31,10 @@ fit every online CPU. The current scheduler has no CPU removal operation.
 Host workers can use a narrower affinity. The AVX-512 dot product needs
 AVX512F and AVX2. It uses no FMA, BW, VL, VNNI or BF16 instructions.
 AMX requires palette 1, INT8, BF16, TILE and XFD for tile data.
+For guests, the [Linux XFD dependencies](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kernel/cpu/cpuid-deps.c#L81-L86)
+also require XSAVES and XGETBV(1). VT-x must allow the XSAVES/XRSTORS
+secondary control on every eligible CPU. The guest has no supervisor
+components and IA32_XSS is fixed at zero.
 The ordinary kernel and module targets stay scalar in every build.
 
 Build the Linux probe in the NOS builder, then include it as executable
@@ -110,6 +114,14 @@ contains no fault-injection hook. An ordinary image refused both wider
 VM profiles and an unknown profile name. An incremental build switching
 from AMX to AVX-512 and back to the default rebuilt the CPU probe on
 both changes.
+
+The follow-up review exercised encoding with a host allocator that
+counts reallocations and can deny the output allocation. All 20
+combinations of 1, 2, 4, 16 or 64 vCPUs and 832, 2688, 11008 or 16384
+bytes per save area round-tripped without a reallocation. On denial
+each returned `None`. The two-vCPU 11008-byte case needed 24500 bytes,
+the 64-vCPU case 770360 bytes. The negative link test also checks the
+legacy and VEX encodings of loading and storing MXCSR.
 
 Open checks include live AVX-512 and AMX
 register isolation and throughput, guest XFD first-use faults and wide

@@ -19,9 +19,39 @@ use vmstate::*;
 
 use crate::targets::Input;
 
+const THROUGH_XSAVE_LEN: usize = 484;
+
+// Even two vCPUs' tiles exceed the old fixed estimate for the whole
+// image. Check all the way up to the wire bounds with variable lengths.
+fn large_states() {
+    let mut vm = state(&mut Input::new(&[0, 1]));
+    for n in [2, 16, CPUS_MAX] {
+        vm.vm.shape.cpus = n as u32;
+        vm.cpus.resize(n, vm.cpus[0].clone());
+        for len in [832, 2688, 11008, XSAVE_MAX] {
+            for (id, cpu) in vm.cpus.iter_mut().enumerate() {
+                cpu.lapic.id = id as u32;
+                cpu.regs.xsave.resize(len, 0);
+            }
+            let bytes = vm.encode().expect("bounded multi-CPU state");
+            invariant!(bytes.len() == bytes.capacity(), "unexpected capacity after encoding {} x {}", n, len);
+            invariant!(VmState::decode(&bytes).as_ref() == Ok(&vm), "multi-CPU state {} x {}", n, len);
+        }
+    }
+}
+
 fn wide_state(s: &VmState, r: &mut Input) {
     use crate::x86::xstate::{Layout, Profile, TILEDATA, TILES, ZMM};
     let layout = Layout { offsets: [1088, 1152, 1664, 2752, 2816] };
+    let mut legacy = [0u8; 832];
+    legacy[512] = 3;
+    let accepts = |mask, b: &[u8]| layout.valid(Profile::Legacy, mask, b, 0xFFFF, 0, 0);
+    invariant!(accepts(0, &legacy) && accepts(3, &legacy), "FXSAVE state rejected");
+    legacy[512] = 7;
+    invariant!(!accepts(0, &legacy) && !accepts(3, &legacy), "AVX imported on an SSE-only model");
+    invariant!(accepts(7, &legacy), "dormant AVX state rejected");
+    legacy[513] = 2;
+    invariant!(!accepts(7 | 512, &legacy), "PKRU imported inside the save area");
     let mut wide = s.clone();
     let mut area = vec![0; 11008];
     area[512..520].copy_from_slice(&(7 | TILES | ZMM).to_le_bytes());
@@ -29,10 +59,10 @@ fn wide_state(s: &VmState, r: &mut Input) {
     area[2768] = 64;
     area[2800] = 16;
     area[2816..3840].fill(r.u8());
-    let valid = |b: &[u8]| layout.valid(Profile::Amx, b, 0xFFFF, TILEDATA, 0);
+    let valid = |b: &[u8]| layout.valid(Profile::Amx, 7 | ZMM | TILES, b, 0xFFFF, TILEDATA, 0);
     invariant!(valid(&area) && !valid(&area[..11007]), "truncated tile area");
-    invariant!(!layout.valid(Profile::Avx512, &area, 0xFFFF, 0, 0), "tiles imported under a narrower profile");
-    invariant!(!layout.valid(Profile::Amx, &area, 0xFFFF, 1, 0), "unknown XFD bit");
+    invariant!(!layout.valid(Profile::Avx512, 7 | ZMM, &area, 0xFFFF, 0, 0), "tiles imported under a narrower profile");
+    invariant!(!layout.valid(Profile::Amx, 7 | ZMM | TILES, &area, 0xFFFF, 1, 0), "unknown XFD bit");
     for (at, bad) in [(27, 128), (513, 255), (520, 1), (575, 1), (2752, 2), (2754, 1), (2768, 65), (2800, 17)] {
         let was = area[at];
         area[at] = bad;
@@ -57,6 +87,8 @@ fn wide_state(s: &VmState, r: &mut Input) {
 }
 
 pub fn vmstate_target(r: &mut Input) {
+    static LARGE: std::sync::Once = std::sync::Once::new();
+    LARGE.call_once(large_states);
     match r.op(5) {
         Some(3) => cpu_round_trip(r),
         Some(0) => {
@@ -90,6 +122,18 @@ pub fn vmstate_target(r: &mut Input) {
             let mut s = state(r);
             let which = r.below(BOUNDS as u64) as usize;
             if !past_bound(&mut s, which, r) {
+                return;
+            }
+            if which == 5 {
+                invariant!(s.encode().is_none(), "oversized XSAVE image written");
+                // Still exercise the decoder with an out-of-range wire length.
+                for cpu in &mut s.cpus { cpu.regs.xsave.resize(XSAVE_MAX, 0); }
+                let mut bytes = s.encode().expect("a bounded state encodes");
+                let vm_len = u32::from_le_bytes(bytes[11..15].try_into().unwrap()) as usize;
+                let at = 15 + vm_len + 5 + THROUGH_XSAVE_LEN - 2;
+                invariant!(bytes[at..at + 2] == (XSAVE_MAX as u16).to_le_bytes(), "XSAVE length offset");
+                bytes[at..at + 2].copy_from_slice(&(XSAVE_MAX as u16 + 1).to_le_bytes());
+                invariant!(VmState::decode(&bytes).is_err(), "oversized XSAVE image read");
                 return;
             }
             let bytes = s.encode().expect("a state encodes");
@@ -170,7 +214,6 @@ fn as_version_1(s: &VmState, bytes: &[u8], csi6: bool) {
      * has no MTRRs: take their 28 u64s out of each CPU's registers, leaving
      * the CPU state that follows them in place. */
     const MTRRS_LEN: usize = 28 * 8;
-    const THROUGH_XSAVE_LEN: usize = 484;
     const AFTER_EVENT: usize = 10;
     let le32 = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
     let mut cpu_parts = Vec::new();

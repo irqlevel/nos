@@ -389,9 +389,11 @@ The differences that are not hidden by the shadow at all:
   core stalled for milliseconds -- as often as the guest cares to; and
   PAUSE, so that a guest spinning comes out to be handed what is due to it
   ([Time](#time)); CPUID,
-  INVD, VMCALL, XSETBV and a triple fault exit unconditionally, and XSAVES
-  is `#UD` in the guest because the secondary control that would enable it
-  is off. RDTSCP and RDPID, and INVPCID, run in the guest where its CPUID
+  INVD, VMCALL, XSETBV and a triple fault exit unconditionally.
+  Only the AMX profile requests the XSAVES/XRSTORS secondary control.
+  Admission checks that every online CPU allows it, and VMCS setup
+  requires it and clears the XSS exiting bitmap. RDTSCP and RDPID,
+  and INVPCID, run in the guest where its CPUID
   offers them -- `enable RDTSCP` and `enable INVPCID` on, where the CPU has
   them (`hvarch::x86::offers`) -- and are `#UD` there otherwise, as on a CPU
   without them; none of them exits. Each control field is written through
@@ -1178,10 +1180,11 @@ And while a guest runs:
   CPUID says OSPKE as the guest's own CR4.PKE has it. The `pkru` built-in
   guest is the check: two CPUs taking turns on one host CPU, one with PKRU
   in its XCR0 and one without, each finding its own at every turn. AMD-V does not stop
-  XSAVES and XRSTORS, which no guest's CPUID offers, and they move the
-  supervisor components IA32_XSS names: it is made 0 while the extension
-  is on, so that they move nothing of the host's (VT-x faults them, its
-  control for them off).
+  XSAVES and XRSTORS. Both backends keep the physical IA32_XSS at zero
+  while virtualization is enabled and restore it at shutdown. The AMX
+  profile enumerates no supervisor components. Reads of the guest's
+  IA32_XSS return zero and writes of zero succeed. Other writes fault
+  with `#GP`, as does any access by the legacy and AVX-512 profiles.
 
   CR4.OSFXSR, and OSXSAVE where the CPU has AVX, which the loads and saves
   need, are the kernel's from boot, for its SIMD sections; the extension
@@ -1565,8 +1568,10 @@ here:
   leaf 7's subleaf 1 the VEX-coded AVX-VNNI, AVX-IFMA, AVX-VNNI-INT8 and
   -INT16, AVX-NE-CONVERT, SHA512, SM3 and SM4; leaf 0xD made up for those
   three components, its sizes for the guest's own XCR0; XSAVEOPT, XSAVEC
-  and XGETBV's ECX 1 as the host has them, never XSAVES. Wider profiles
-  extend leaf 7 and leaf 0xD and raise the basic top to 0x1E for AMX.
+  and XGETBV's ECX 1 as the host has them. Wider profiles extend leaf 7
+  and leaf 0xD. The host checks leaf 7's subleaf count and the exposed
+  fields of subleaves 0, 1 and 2 across the online CPUs. AMX raises the
+  basic top to 0x1E and requires XFD, XGETBV(1) and XSAVES together.
   PKU where the CPU has it, the guest's
   PKRU switched with it, and OSPKE as its CR4.PKE has it; of
   paravirtualisation KVM's signature, NOP_IO_DELAY and PV EOI alone ([KVM's
@@ -4453,7 +4458,11 @@ is held to, alike on the 20 CPUs` -- or which two differ, and at which leaf.
 **The state** in `common/vm/vmstate` reads versions 1 through 6.
 The legacy profile writes version 5 with its original CPU model digest.
 Wider profiles write version 6 with the two XFD MSRs and a bounded
-standard-format XSAVE image (at most 16 KiB per vCPU). The model digest
+standard-format XSAVE image (at most 16 KiB per vCPU). The encoder
+measures the complete wire image before one fallible reservation.
+Import checks XSTATE_BV against the VM's offered components, so narrowing
+XCR0 preserves an inactive component while an unsupported one is refused.
+The model digest
 includes leaf 7 subleaf 2 and the advertised tile geometry even when
 XCR0 disables those components. The receiver checks the requested profile
 and model before handover. The complete encoded state, including devices,

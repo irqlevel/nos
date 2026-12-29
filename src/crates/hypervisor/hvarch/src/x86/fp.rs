@@ -62,14 +62,14 @@
 //! `on` found: a CPU the extension goes off for is as it booted.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloc::vec::Vec;
 use kcore::consts::MAX_CPUS;
 use kcore::simd::guest::Entry;
 
 use super::cpu;
-use super::xstate::{self, Profile, XFD, XFD_ERR, TILEDATA};
+use super::xstate::{self, Profile, XFD, XFD_ERR, XSS, TILEDATA};
 use crate::{Error, Result};
 
 /// The numbers guests' registers are known by, in the kernel's table of
@@ -116,10 +116,6 @@ const LEAF_STRUCTURED: u32 = 7;
 const ECX7_PKU: u32 = 1 << 3;
 /// CR4.PKE: protection keys on, RDPKRU and WRPKRU with them.
 const CR4_PKE: u64 = 1 << 22;
-/// Leaf 0xD, subleaf 1, EAX: XSAVES, and IA32_XSS with it.
-const EAX_XSAVES: u32 = 1 << 3;
-/// IA32_XSS: the supervisor components XSAVES and XRSTORS move.
-const MSR_XSS: u32 = 0xDA0;
 
 /* The area a guest's registers are kept in, in XSAVE's standard format: the
  * legacy region FXSAVE writes, 512 bytes; the header, 64; and AVX's
@@ -219,12 +215,33 @@ pub fn profile_size(profile: Profile) -> Option<usize> {
         Profile::Amx => kcore::simd::Profile::Amx,
     };
     let len = kind.uniform_size();
-    (supported() & XCR0_AVX != 0 && len > AREA_BYTES).then_some(len)
+    if len <= AREA_BYTES || supported() & XCR0_AVX == 0 { return None; }
+    if profile == Profile::Amx && !kcore::cpu::online_mask().iter().all(amx_ready) {
+        return None;
+    }
+    Some(len)
 }
 
-/// Whether the CPU this runs on has XSAVES, and so IA32_XSS.
-fn has_xsaves() -> bool {
-    cpu::cpuid_count(LEAF_XSAVE, 1).map_or(false, |c| c.eax & EAX_XSAVES != 0)
+// CPUID.D.1 alone does not guarantee that a nested VT-x host can let
+// XSAVES execute. Check each online CPU, including before hv on. Cache
+// positive probes for the life of this module and recheck on enable.
+static AMX_READY: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+fn xsave_features() -> u32 {
+    cpu::cpuid_count(LEAF_XSAVE, 1).map_or(0, |c| c.eax)
+}
+
+fn amx_ready(cpu: u32) -> bool {
+    let Some(ready) = AMX_READY.get(cpu as usize) else { return false };
+    if ready.load(Ordering::Relaxed) { return true; }
+    kcore::cpu::run_on_with(cpu, ready, |slot| {
+        let xsaves = match super::Caps::probe().detail {
+            super::Detail::Svm(_) => true, // no secondary enable control
+            super::Detail::Vmx(caps) => caps.has(super::vmx::SEC_ENABLE_XSAVES),
+            super::Detail::None => false,
+        };
+        slot.store(xstate::amx_available(xsave_features(), xsaves), Ordering::Relaxed);
+    }) && ready.load(Ordering::Relaxed)
 }
 
 /// What MXCSR may hold on this machine: its MXCSR_MASK, as FXSAVE writes
@@ -304,15 +321,14 @@ static SAVED_STATE: [Saved; MAX_CPUS] = [const {
 /// Set `CR4.OSFXSR`, and `CR4.OSXSAVE` where there is XSAVE, on the CPU this
 /// runs on, and `CR4.PKE` where it switches PKRU, for RDPKRU and WRPKRU;
 /// make its XCR0 what its guests' registers are put back under, and
-/// its IA32_XSS 0 -- a guest's XSAVES and XRSTORS, which AMD-V does not stop
-/// and no CPUID of a guest's offers, would move the supervisor components it
-/// names, the host's, and on Intel's processor trace load its MSRs -- all
-/// remembered for [`off`].
+/// keep IA32_XSS zero until [`off`]. This excludes host supervisor
+/// components from XSAVES and XRSTORS, including on AMD-V where neither
+/// instruction needs a separate enable control.
 ///
 /// # Safety
 /// On the CPU it is for, with interrupts off, as the extension is being
 /// turned on there; `off` runs on the same CPU before the extension is off.
-pub unsafe fn on() {
+pub unsafe fn on(backend_xsaves: bool) {
     let cpu = kcore::cpu::id() as usize;
     let (Some(saved), Some(slot)) = (SAVED_STATE.get(cpu), MASK.get(cpu)) else { return };
     let xsave = cpu::has_xsave();
@@ -338,14 +354,17 @@ pub unsafe fn on() {
     if !busy {
         unsafe { set_xcr0(if mask != 0 { mask & AREA_COMPONENTS } else { XCR0_X87 }) };
     }
-    if has_xsaves() {
-        let xss = unsafe { cpu::rdmsr(MSR_XSS) };
+    let d1 = xsave_features();
+    if d1 & xstate::XSAVES != 0 {
+        let xss = unsafe { cpu::rdmsr(XSS) };
         if xss != 0 {
-            unsafe { cpu::wrmsr(MSR_XSS, 0) };
+            unsafe { cpu::wrmsr(XSS, 0) };
             saved.xss.store(xss | SAVED, Ordering::Relaxed);
         }
     }
-    let extra = if kcore::simd::Profile::Amx.area_size(cpu as u32) != 0 {
+    let amx = xstate::amx_available(d1, backend_xsaves);
+    AMX_READY[cpu].store(amx, Ordering::Relaxed);
+    let extra = if amx && kcore::simd::Profile::Amx.area_size(cpu as u32) != 0 {
         Profile::Amx.extra()
     } else if kcore::simd::Profile::Avx512.area_size(cpu as u32) != 0 {
         Profile::Avx512.extra()
@@ -366,7 +385,7 @@ pub unsafe fn off() {
     }
     let xss = saved.xss.swap(0, Ordering::Relaxed);
     if xss & SAVED != 0 {
-        unsafe { cpu::wrmsr(MSR_XSS, xss & !SAVED) };
+        unsafe { cpu::wrmsr(XSS, xss & !SAVED) };
     }
     /* OSXSAVE is still set: `on` set it with the XCR0 it saved. */
     let xcr0 = saved.xcr0.swap(0, Ordering::Relaxed);
@@ -445,6 +464,8 @@ impl GuestFp {
         self.layout.scrub(self.profile, area);
     }
 
+    pub fn uses_xsaves(&self) -> bool { self.profile == Profile::Amx }
+
     pub fn xfd(&self) -> (u64, u64) { (self.xfd, self.xfd_err) }
 
     pub fn set_xfd(&mut self, msr: u32, value: u64) -> bool {
@@ -507,7 +528,7 @@ impl GuestFp {
     ///
     /// [`set_xcr0`]: GuestFp::set_xcr0
     pub fn import(&mut self, area: &[u8], xcr0: u64, pkru: u32, xfd: u64, err: u64) -> bool {
-        if !self.layout.valid(self.profile, area, mxcsr_mask(), xfd, err)
+        if !self.layout.valid(self.profile, self.offered, area, mxcsr_mask(), xfd, err)
             || !xstate::valid_xcr0(xcr0, self.offered) || (pkru != 0 && self.offered & XCR0_PKRU == 0) {
             return false;
         }
@@ -530,8 +551,8 @@ impl GuestFp {
     /// refused, and it has no WRPKRU.
     pub fn entry(&self, cpu: u32) -> Option<Entry> {
         let fits = match mask(cpu) {
-            0 => self.profile == Profile::Legacy && self.xcr0 == XCR0_X87,
-            m => (self.xcr0 | self.profile.extra()) & !m == 0,
+            0 => self.offered == 0 && self.xcr0 == XCR0_X87,
+            m => (self.xcr0 | self.offered) & !m == 0,
         };
         if !fits { return None; }
         kcore::simd::guest::entry(cpu, self.id)
@@ -568,8 +589,6 @@ impl GuestFp {
                  * CPU sets one, and it is none the guest can reach here. */
                 let area_mask = (mask & AREA_COMPONENTS) | self.profile.extra();
                 unsafe { set_xcr0(area_mask) };
-                let bv = self.area.xstate_bv();
-                self.area.set_xstate_bv(bv & area_mask);
                 let area = self.area.bytes().as_ptr();
                 unsafe {
                     asm!("xrstor64 [{}]", in(reg) area, in("eax") area_mask as u32,

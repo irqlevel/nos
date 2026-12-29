@@ -38,6 +38,7 @@ pub use vmcs::{EXIT_ACK_INTR_ON_EXIT, MSR_VMX_PROCBASED_CTLS, MSR_VMX_PROCBASED_
                PROC_SECONDARY_CTLS};
 pub use vmcs::PROC2_ENABLE_EPT as SEC_EPT;
 pub use vmcs::PROC2_ENABLE_INVPCID as SEC_ENABLE_INVPCID;
+pub use vmcs::PROC2_ENABLE_XSAVES as SEC_ENABLE_XSAVES;
 pub use vmcs::PROC2_ENABLE_RDTSCP as SEC_ENABLE_RDTSCP;
 pub use vmcs::PROC2_ENABLE_VPID as SEC_VPID;
 pub use vmcs::PROC2_UNRESTRICTED_GUEST as SEC_UNRESTRICTED_GUEST;
@@ -384,7 +385,7 @@ pub unsafe fn enable(vmxon_phys: u64) -> Result<()> {
      * once, and IA32_XSS 0 (`super::fp`); what the CPU holds in TSC_AUX,
      * for the entries to load over (`super::msrs`); and what keeps a
      * guest's speculation off the host's (`super::spec`). */
-    unsafe { super::fp::on() };
+    unsafe { super::fp::on(caps.has(SEC_ENABLE_XSAVES)) };
     unsafe { super::msrs::on() };
     unsafe { super::spec::on(true) };
     Ok(())
@@ -1737,6 +1738,9 @@ impl Guest {
         if offers.invpcid {
             want2 |= PROC2_ENABLE_INVPCID;
         }
+        if self.fp.uses_xsaves() {
+            want2 |= PROC2_ENABLE_XSAVES;
+        }
         self.proc2 = adjust(want2, MSR_VMX_PROCBASED_CTLS2);
         /* DR7 saved at the exit and loaded at the entry: the guest's own,
          * its breakpoints armed while it runs and none of them after. */
@@ -1761,7 +1765,8 @@ impl Guest {
          * CPU, the instructions its CPUID offers -- where the flags above
          * say it has them. */
         let promised2 =
-            want2 & (PROC2_UNRESTRICTED_GUEST | PROC2_ENABLE_VPID | PROC2_ENABLE_RDTSCP | PROC2_ENABLE_INVPCID);
+            want2 & (PROC2_UNRESTRICTED_GUEST | PROC2_ENABLE_VPID | PROC2_ENABLE_RDTSCP | PROC2_ENABLE_INVPCID
+                | PROC2_ENABLE_XSAVES);
         /* With a virtual APIC: the TPR shadow, and the two controls its
          * x2APIC mode turns on, which the CPU said it had (`Caps::apicv`) --
          * asked again here, of the CPU the guest runs on. */
@@ -1816,6 +1821,11 @@ impl Guest {
             vmwrite(PIN_BASED_CTLS, self.pin as u64);
             vmwrite(PROC_BASED_CTLS, self.proc1 as u64);
             vmwrite(PROC_BASED_CTLS2, self.proc2 as u64);
+            if self.proc2 & PROC2_ENABLE_XSAVES != 0 {
+                // No supervisor state in the guest. The MSR bitmap
+                // intercepts IA32_XSS and the physical MSR stays zero.
+                vmwrite(XSS_EXIT_BITMAP, 0);
+            }
             vmwrite(VMEXIT_CTLS, self.exit_ctls as u64);
             /* No event to inject until one is set, said rather than left to
              * the page's zero fill: a VMCS field nobody wrote holds whatever

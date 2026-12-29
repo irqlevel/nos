@@ -8,46 +8,72 @@ use codec::{Reader, Writer};
 
 use crate::{Error, Result, PART_MAX};
 
-/// Bytes written in order.
-pub struct Out {
-    w: Writer,
-    /// A part's length did not fit, or memory ran out: the whole is lost.
-    failed: bool,
+/// Measure the same encoding that will be written, including devices,
+/// per-CPU variable-length fields and any version-specific additions.
+pub enum Out {
+    Count(usize),
+    Write(Writer),
+    Failed,
 }
 
 impl Out {
-    pub fn new() -> Out {
-        Out { w: Writer::new(), failed: false }
+    pub fn encode(put: impl Fn(&mut Out) -> Option<()>) -> Option<Vec<u8>> {
+        let mut count = Self::Count(0);
+        put(&mut count)?;
+        let size = count.len()?;
+        let mut writer = Writer::new();
+        writer.buf.try_reserve_exact(size).ok()?;
+        let mut out = Self::Write(writer);
+        put(&mut out)?;
+        match out {
+            Self::Write(w) if w.buf.len() == size => Some(w.buf),
+            _ => None,
+        }
     }
 
-    /// Room for `n` bytes, taken now, so that a state of the size expected
-    /// is written without the vector growing -- None when there is none.
-    pub fn reserve(&mut self, n: usize) -> Option<()> {
-        self.w.buf.try_reserve(n).ok()
+    fn len(&self) -> Option<usize> {
+        match self {
+            Self::Count(n) => Some(*n),
+            Self::Write(w) => Some(w.buf.len()),
+            Self::Failed => None,
+        }
+    }
+
+    /// Keep codec's infallible operations inside the fallibly reserved
+    /// capacity even if the second pass were to produce a different size.
+    fn append(&mut self, n: usize, emit: impl FnOnce(&mut Writer)) {
+        match self {
+            Self::Count(total) => match total.checked_add(n) {
+                Some(size) => *total = size,
+                None => *self = Self::Failed,
+            },
+            Self::Write(w) if n <= w.buf.capacity() - w.buf.len() => emit(w),
+            _ => *self = Self::Failed,
+        }
     }
 
     pub fn u8(&mut self, v: u8) {
-        self.w.u8(v);
+        self.append(1, |w| w.u8(v));
     }
 
     pub fn bool(&mut self, v: bool) {
-        self.w.u8(u8::from(v));
+        self.u8(u8::from(v));
     }
 
     pub fn u16(&mut self, v: u16) {
-        self.w.u16(v);
+        self.append(2, |w| w.u16(v));
     }
 
     pub fn u32(&mut self, v: u32) {
-        self.w.u32(v);
+        self.append(4, |w| w.u32(v));
     }
 
     pub fn u64(&mut self, v: u64) {
-        self.w.u64(v);
+        self.append(8, |w| w.u64(v));
     }
 
     pub fn fixed(&mut self, b: &[u8]) {
-        self.w.fixed(b);
+        self.append(b.len(), |w| w.fixed(b));
     }
 
     /// An optional value: a byte saying whether, then the value.
@@ -65,20 +91,18 @@ impl Out {
     /// filled in after.
     pub fn part(&mut self, kind: u8, body: impl FnOnce(&mut Out)) -> Option<()> {
         self.u8(kind);
-        let at = self.w.buf.len();
+        let at = self.len()?;
         self.u32(0);
+        let start = self.len()?;
         body(self);
-        let len = self.w.buf.len() - at - 4;
+        let len = self.len()?.checked_sub(start)?;
         if len > PART_MAX {
-            self.failed = true;
             return None;
         }
-        self.w.buf[at..at + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        if let Self::Write(w) = self {
+            w.buf[at..start].copy_from_slice(&(len as u32).to_le_bytes());
+        }
         Some(())
-    }
-
-    pub fn finish(self) -> Option<Vec<u8>> {
-        (!self.failed).then_some(self.w.buf)
     }
 }
 

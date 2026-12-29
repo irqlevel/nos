@@ -4986,9 +4986,22 @@ impl LinuxGuest {
             gc.counts.msr_read += 1;
         }
 
-        // Both MSRs exit through the normal bitmap. With XFD in effect,
-        // #NM goes directly to the guest just as it does for CR0.TS.
-        use hvarch::x86::xstate::{XFD, XFD_ERR, Profile};
+        // All three MSRs exit through the normal bitmap. With XFD in
+        // effect, #NM goes directly to the guest as it does for CR0.TS.
+        use hvarch::x86::xstate::{XFD, XFD_ERR, XSS, Profile, xss_access};
+        if msr == XSS {
+            if !xss_access(self.shape.simd, write.then_some(value)) {
+                self.msr_fault(gc, msr, value, write);
+                return None;
+            }
+            let v = gc.cpu.backend_mut();
+            if !write {
+                let (save, regs) = v.save_and_regs_mut();
+                set_msr_read(save, regs, 0);
+            }
+            v.skip_msr();
+            return None;
+        }
         if self.shape.simd == Profile::Amx && matches!(msr, XFD | XFD_ERR) {
             let v = gc.cpu.backend_mut();
             if write {

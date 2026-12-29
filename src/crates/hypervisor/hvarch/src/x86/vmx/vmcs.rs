@@ -70,6 +70,7 @@ pub const EOI_EXIT_BITMAP0: u32 = 0x201C;
 pub const EOI_EXIT_BITMAP1: u32 = 0x201E;
 pub const EOI_EXIT_BITMAP2: u32 = 0x2020;
 pub const EOI_EXIT_BITMAP3: u32 = 0x2022;
+pub const XSS_EXIT_BITMAP: u32 = 0x202C;
 
 /* 64-bit read-only data. */
 pub const GUEST_PHYSICAL_ADDRESS: u32 = 0x2400;
@@ -272,6 +273,7 @@ pub const PROC2_PAUSE_LOOP_EXITING: u32 = 1 << 10;
 /// INVPCID runs in the guest -- a #UD without it -- on the translations
 /// its own VPID tags; it would exit only with INVLPG exiting, which is off.
 pub const PROC2_ENABLE_INVPCID: u32 = 1 << 12;
+pub const PROC2_ENABLE_XSAVES: u32 = 1 << 20;
 /// The CPU delivers the virtual APIC's interrupts itself -- the highest in
 /// VIRR, when the guest can take it and it is above VPPR -- and performs its
 /// EOIs, writes of its task priority and its self-IPIs, all without an exit.
