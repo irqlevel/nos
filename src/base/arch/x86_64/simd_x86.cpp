@@ -217,13 +217,6 @@ SimdLayout simd_layout(SimdProfile profile)
     SimdLayout layout{AVX_BYTES, {}};
     if (profile == SimdProfile::Avx2)
         return layout;
-#ifndef NOS_AVX512
-    return {};
-#endif
-#ifndef NOS_AMX
-    if (profile == SimdProfile::Amx)
-        return {};
-#endif
     if (!(flags.ebx & AVX512F))
         return {};
     if (profile == SimdProfile::Amx)

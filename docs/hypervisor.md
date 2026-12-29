@@ -1162,11 +1162,11 @@ And while a guest runs:
   loaded, so no XSETBV of the host's can fault on what a guest asked. The default `model=host` offers x87, SSE,
   AVX and optional PKRU. `avx512=on` adds components 5–7 together.
   `amx=on` adds components 17–18, leaves 0x1D and 0x1E and per-vCPU
-  IA32_XFD and IA32_XFD_ERR. Both wider profiles require an explicit
-  [qualification build](../plans/simd.md) and matching capabilities and
-  standard XSAVE layout on every online CPU. In `vm.toml`, use
-  `avx512 = true` or `amx = true`. Check the [CPU model](#guest-cpu-models)
-  with `hv models model=host avx512=on` before starting a VM.
+  IA32_XFD and IA32_XFD_ERR. Both wider profiles require matching
+  capabilities and standard XSAVE layout on every online CPU. In
+  `vm.toml`, use `avx512 = true` or `amx = true`. Check the
+  [CPU model](#guest-cpu-models) with `hv models model=host avx512=on`
+  before starting a VM.
 
   PKRU is not kept in the area but switched by RDPKRU after every
   exit and WRPKRU where the CPU held another guest's, beside the XRSTOR: a
@@ -1583,9 +1583,8 @@ effective CPUID and MSR digest, including the model and enabled features.
 A switch hides the instruction from CPUID. Ordinary instructions such
 as AES-NI can still execute if software ignores CPUID.
 
-In `vm.toml` the switches take booleans. For example, on a host built
-with `SIMD_WIDE=avx512`, a Sapphire Rapids guest can use AVX-512 without
-reserving AMX tiles.
+In `vm.toml` the switches take booleans. On a compatible host this
+Sapphire Rapids guest uses AVX-512 without reserving AMX tiles.
 
 ```toml
 kernel = "/bzImage"
@@ -1602,9 +1601,10 @@ amx = false
 - Disabling AVX2 drops AVX-512 and AMX defaults. Disabling AVX-512 drops
   the AMX default. Explicit conflicts such as `avx512=off amx=on` fail
   in either order. The `host` model accepts `amx=on` to enable both.
-- [Wide builds](../plans/simd.md) remain experimental. The ordinary build
-  accepts named models with AVX-512 and AMX disabled. Use `hv info` to
-  check the build and host capabilities. No automatic downgrade occurs.
+- Every x86-64 image includes [AVX-512 and AMX support](../plans/simd.md).
+  Both remain experimental pending hardware tests. Use `hv info` to
+  check host capabilities. The default `host` model keeps both off.
+  NOS refuses an unsupported request without downgrading the VM.
 - For configurations from the earlier SIMD branch, remove the old
   `simd` key. For its default, omit all CPU options. For AVX-512 set
   `avx512 = true`. For AMX set `amx = true`. Leave the model as `host`

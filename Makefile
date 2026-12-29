@@ -38,9 +38,7 @@ RUST_UB_CFG = $(if $(filter 1,$(RUSTUB)),--config profile.release.debug-assertio
 # of an instrumented build live apart (OUT), the Rust staticlib and the modules
 # do not, so a switch of either has to rebuild them (see $(RUST_LIB) and the
 # .ko rule) and relink the image.
-# Hardware qualification builds. Ordinary images admit AVX2 and NEON only.
-SIMD_WIDE ?=
-FLAVOR = $(if $(filter 1,$(UBSAN)),ubsan,plain)$(if $(filter 1,$(RUSTUB)),+rustub)$(if $(filter avx512 amx,$(SIMD_WIDE)),+$(SIMD_WIDE))
+FLAVOR = $(if $(filter 1,$(UBSAN)),ubsan,plain)$(if $(filter 1,$(RUSTUB)),+rustub)
 OUT = out/$(ARCH)$(if $(filter 1,$(UBSAN)),-ubsan)
 
 # Per-arch toolchain and flags. x86_64 flags are the historical ones (order
@@ -448,11 +446,6 @@ $(FLAVOR_STAMP).check:
 
 $(FLAVOR_STAMP): $(FLAVOR_STAMP).check
 	@test -f $@
-
-# Changing the admitted SIMD profiles has to rebuild the CPU probe even
-# when its source is older than the object from a previous build.
-$(OUT)/arch/x86_64/simd_x86.o: $(FLAVOR_STAMP)
-$(OUT)/arch/x86_64/simd_x86.o: CXXFLAGS += $(if $(filter avx512 amx,$(SIMD_WIDE)),-DNOS_AVX512) $(if $(filter amx,$(SIMD_WIDE)),-DNOS_AMX)
 
 # --offline: every dependency source is vendored in src/crates/vendor, so a
 # build that wants the network is a build with a dependency that was never

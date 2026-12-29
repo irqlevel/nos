@@ -308,7 +308,7 @@ pub fn words(args: &str, usage: &str) -> Result<Options, String> {
 fn admit(shape: Shape) -> Result<(), String> {
     let c = shape.cpu;
     if hv::profile_size(c.simd).is_none() {
-        return Err(alloc::format!("model={} requires {} support in the build, ISA and XSAVE layout on all online CPUs (hv info)",
+        return Err(alloc::format!("model={} requires {} support and compatible XSAVE layouts on all online CPUs (hv info)",
                                   c.model.name(), c.simd.name()));
     }
     if c.model == hv::model::Model::Host && c.avx2.is_none() && c.aes.is_none() && c.sha.is_none() {

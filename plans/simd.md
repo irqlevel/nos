@@ -7,25 +7,21 @@ no vector state. Ordinary VMs retain the existing guest CPU model.
 
 ## Implementation and qualification
 
-Ordinary builds admit AVX2 on x86-64 and NEON on arm64. The scheduler
-runs two pinned register probes at boot for every admitted profile.
+Every x86-64 image includes AVX2, AVX-512 and AMX support. At boot
+each CPU reports the profiles its instructions and XSAVE layout can
+support. Arm64 continues to use NEON. The scheduler runs two pinned
+register probes at boot for every admitted profile.
 The boot module checks the Rust worker capability, empty placement,
 profile refusal, blocking until exit, module unload and matrix results.
 `hv run avx` alternates two vCPUs on one CPU, seals data before entry
 and checks the same result via the scalar fallback inside an AVX2 worker.
 
-AVX-512 and AMX are experimental. The checked implementation items below
-describe the code paths. Hardware acceptance remains open. Use the same
-builder and module installation procedure as for an ordinary image.
-Change the build flavor and select a profile on the VM independently.
+AVX-512 and AMX are experimental pending physical hardware tests.
+Build and install the kernel and its modules as usual. A host task
+requests the register state it needs when it starts. The guest CPU
+model and its feature switches select the state for a VM.
 
-| Qualification build | Host workers on capable CPUs | Extra VM choices |
-|---|---|---|
-| `make nocheck` | AVX2 or NEON | None |
-| `make nocheck SIMD_WIDE=avx512` | AVX2 and AVX-512 | `avx512=on` |
-| `make nocheck SIMD_WIDE=amx` | AVX2, AVX-512 and AMX | `avx512=on` and `amx=on` |
-
-Use `hv info` to check the build and `hv models model=host amx=on` for
+Use `hv info` to check the host and `hv models model=host amx=on` for
 admission. The [guest CPU model](../docs/hypervisor.md#guest-cpu-models)
 defaults to `host` with the legacy register layout. Use `avx512 = true`
 or `amx = true` in `vm.toml`. The wider guest must
@@ -46,7 +42,7 @@ the selected CPU extensions. Use the matching kernel and initramfs paths.
 ```sh
 clang --target=x86_64-linux-gnu -nostdlib -static -fuse-ld=lld tests/simd-guest.S -o out/simd-guest
 python3 tests/hv-linux-test.py --save --cpus 2 --simd amx --bzimage bzImage --initrd initrd.cpio.gz --root-mib 512
-make nos-test.iso SIMD_WIDE=amx TEST_ISO_ARGS=udpshell=9100
+make nos-test.iso TEST_ISO_ARGS=udpshell=9100
 python3 tests/vm-migration-test.py --simd amx --bzimage bzImage --initrd initrd.cpio.gz
 ```
 
@@ -66,8 +62,8 @@ The development host was an Apple M4 Pro running QEMU 10.2.0. The x86
 tests used TCG with `-cpu max` and emulated AMD-V. The arm64 smokes and
 SSH used HVF. The arm64 trace test used TCG. The reference tree was
 `4fb1d37c`. Both kernel targets and their modules built. Ordinary and
-`UBSAN=1 RUSTUB=1` smokes passed, including an x86 qualification build
-with `SIMD_WIDE=amx` on a virtual CPU that refused the wider profiles.
+`UBSAN=1 RUSTUB=1` smokes passed, including x86 with AVX-512 and AMX
+support compiled in on a virtual CPU that refused both profiles.
 The ordinary x86 SSE2 boot also passed. Boot probes checked zero worker
 saves before opt-in and balanced saves and restores after the workers.
 
@@ -112,10 +108,8 @@ saves before opt-in and balanced saves and restores after the workers.
 A disposable x86 build forced the save-buffer and context allocations
 to fail separately. Both starts returned `NoMemory` before publication
 and left a null context. The next two workers passed. The normal image
-contains no fault-injection hook. An ordinary image refused both wider
-VM profiles and an unknown profile name. An incremental build switching
-from AMX to AVX-512 and back to the default rebuilt the CPU probe on
-both changes.
+contains no fault-injection hook. The emulated CPU refused both wider
+VM profiles. The command parser also refused an unknown profile name.
 
 The follow-up review exercised encoding with a host allocator that
 counts reallocations and can deny the output allocation. All 20
@@ -127,8 +121,8 @@ legacy and VEX encodings of loading and storing MXCSR.
 
 Open checks include live AVX-512 and AMX
 register isolation and throughput, guest XFD first-use faults and wide
-migration on real silicon, VT-x, and the KVM-only idle wait test. The
-software checks do not qualify either wide profile for a default build.
+migration on real silicon, VT-x, and the KVM-only idle wait test.
+Hardware qualification remains open for both wide profiles.
 Model loading, an inference engine, user processes and arm64 guest
 support remain separate work.
 
@@ -314,7 +308,7 @@ already handles. Never wait for the interrupted task to release registers.
   Include their subleaves in the CPU model. Virtualize IA32_XFD,
   IA32_XFD_ERR and the associated #NM delivery per vCPU. Restore host
   controls on every return path, including failed entry. Keep AMX hidden
-  until the control state, tile contents and migration all work.
+  unless the guest model requests it and all online CPUs support it.
 - [x] Raise the 4096-byte `XSAVE_MAX` with a checked upper bound. Tile
   data alone can take 8192 bytes. Check the total for all vCPUs and
   devices against [migwire](../src/crates/common/vm/migwire/src/lib.rs)
@@ -339,7 +333,6 @@ unverified. Start other hosts and old VMs with their existing profiles.
 | Guest registers | [hv-test.py](../tests/hv-test.py) avx and pkru plus new register tests, `hv-fuzz.py` policy and platform, Linux guests on VT-x and AMD-V as supported |
 | Snapshots and migration | `hv-fuzz.py` vmstate, migwire and handover, `hv-linux-test.py --save --cpus 2` and [live and cold migration](../tests/vm-migration-test.py) |
 
-Keep the milestones independently reviewable. Ship the opt-in task path
-after SIMD-3. Enable each wider profile separately only after its own
-register, isolation and performance checks. The host can run workers
-while guests retain the previous CPU model.
+Keep the register, isolation and performance results for each profile
+separate. Host workers can use AVX-512 or AMX while guests retain the
+default CPU model.

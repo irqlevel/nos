@@ -277,6 +277,8 @@ CPU_MODELS = [
     "hv create masked /hvboot model=host cpu=0 avx2=off avx512=off amx=off aes=off sha=off",
     "cat /vms/masked/vm.toml",
     "hv delete masked",
+    "hv models model=host avx512=on",
+    "hv models model=host amx=on",
 ]
 
 # One line a command, in the order /etc/rc runs them. The test indexes the
@@ -1511,6 +1513,14 @@ def x86_checks(ran, script, digest, grown, raw, local, expect=frozenset()):
              and all(key + " = false" in models[6] for key in ("avx2", "avx512", "amx", "aes", "sha")),
              models[5] + models[6])
     pt.check("the masked folder is removed", "deleted" in models[7], models[7])
+    for name, result in zip(("avx512", "amx"), models[8:10]):
+        reported = re.search(r"^\s*%s\s+(yes|no)\b" % name, info, re.M)
+        if reported and reported.group(1) == "yes":
+            ok = "model=host available" in result and "avx512=on" in result
+            ok = ok and ("amx=on" if name == "amx" else "amx=off") in result
+        else:
+            ok = reported is not None and "requires %s support" % name in result
+        pt.check("host %s admission agrees with hv info" % name, ok, result or info)
 
     after_uefi = 36 + len(UEFI) + len(CPU_MODELS)
     pt.check("and hv unloads after it", "hv unloaded" in out[after_uefi], out[after_uefi])
