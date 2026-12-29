@@ -148,7 +148,7 @@ impl Spec {
     /// node its memory is taken from first -- the one asked for, else its
     /// first CPU's where there are nodes to choose between.
     pub fn placed(&mut self, place: &hv::place::Placement) {
-        self.shape = place.shape.with_simd(self.shape.simd);
+        self.shape = place.shape.with_cpu(self.shape.cpu);
         self.node = match (self.numa, place.vcpus.first()) {
             (Some(node), _) => Some(node),
             (None, Some(&cpu)) if kcore::numa::node_count() > 1 => Some(kcore::numa::cpu_node(cpu)),
@@ -249,8 +249,8 @@ pub fn words(args: &str, usage: &str) -> Result<Options, String> {
             o.cpus = Some(v.parse().map_err(|_| String::from("cpus= wants a number of CPUs"))?);
         } else if let Some(v) = word.strip_prefix("cpu=") {
             o.cpu = Some(v.parse().map_err(|_| String::from("cpu= wants a CPU number"))?);
-        } else if let Some(v) = word.strip_prefix("simd=") {
-            o.simd = hv::place::Simd::parse(v).ok_or_else(|| String::from("simd= expects legacy, avx512 or amx"))?;
+        } else if o.processor.word(word).map_err(|e| alloc::format!("{} ({})", e, word))? {
+            continue;
         } else if let Some(v) = word.strip_prefix("node=") {
             o.node = Some(v.parse().map_err(|_| String::from("node= wants a NUMA node's number"))?);
         } else if let Some(v) = word.strip_prefix("input=") {
@@ -297,16 +297,74 @@ pub fn words(args: &str, usage: &str) -> Result<Options, String> {
     if o.kernel.is_empty() {
         return Err(String::from(usage));
     }
+    o.processor.resolve().map_err(String::from)?;
     Ok(o)
+}
+
+/// Named models and explicit feature requests must run on every online
+/// CPU. Use a task per CPU in turn, as in the migration report. Building
+/// the whole answer list in an interrupt would hold interrupts off for
+/// dozens of CPUIDs on a nested host.
+fn admit(shape: Shape) -> Result<(), String> {
+    let c = shape.cpu;
+    if hv::profile_size(c.simd).is_none() {
+        return Err(alloc::format!("model={} requires {} support in the build, ISA and XSAVE layout on all online CPUs (hv info)",
+                                  c.model.name(), c.simd.name()));
+    }
+    if c.model == hv::model::Model::Host && c.avx2.is_none() && c.aes.is_none() && c.sha.is_none() {
+        return Ok(());
+    }
+
+    let digest = hv::policy::model_digest(shape);
+    let status = Mutex::new(None).map(Arc::new).ok_or_else(|| String::from("no memory for CPU check"))?;
+    for cpu in kcore::cpu::online_mask().iter() {
+        let mask = kcore::cpu::CpuSet::one(cpu as usize);
+        let task = kcore::task::spawn_on_with("hv/model", mask, (shape, digest, status.clone()), |(shape, digest, status)| {
+            let result = hv::policy::check_model(shape).and_then(|()| {
+                if hv::policy::model_digest(shape) == digest { Ok(()) } else { Err("different guest CPUID or MSRs") }
+            });
+            *status.lock() = Some(result);
+        }).ok_or_else(|| alloc::format!("cannot check CPU {}", cpu))?;
+        drop(task); // join before reading this CPU's result
+        let result = status.lock().take().unwrap_or(Err("CPU check did not run"));
+        result.map_err(|e| alloc::format!("model={} unavailable on CPU {} ({})", c.model.name(), cpu, e))?;
+    }
+    Ok(())
+}
+
+pub fn models(args: &str, out: &mut dyn Write) -> Result<(), String> {
+    use hv::model::{Model, Request, Simd};
+    let on = |enabled| if enabled { "on" } else { "off" };
+    if args.trim().is_empty() {
+        for model in Model::ALL {
+            let level = model.default_simd();
+            let _ = writeln!(out, "  {:18} avx512={} amx={} by default", model.name(),
+                             on(level != Simd::Legacy), on(level == Simd::Amx));
+        }
+        let _ = writeln!(out, "Check with hv models model=<name> [avx2=on|off] [avx512=on|off] [amx=on|off] [aes=on|off] [sha=on|off]");
+        return Ok(());
+    }
+    let mut request = Request::default();
+    for word in args.split_ascii_whitespace() {
+        if !request.word(word).map_err(String::from)? {
+            return Err(alloc::format!("unknown CPU option {}", word));
+        }
+    }
+    let c = request.resolve().map_err(String::from)?;
+    let shape = Shape::cores(1).with_cpu(c);
+    admit(shape)?;
+    let _ = write!(out, "model={} available, signature {:#x}", c.model.name(), hv::policy::signature(shape).eax);
+    for (name, enabled) in hv::policy::switches(shape) {
+        let _ = write!(out, " {}={}", name, on(enabled));
+    }
+    let _ = writeln!(out);
+    Ok(())
 }
 
 /// The guest `o` describes: what it leaves out given its default, and the
 /// whole of it checked -- for words and for a vm.toml alike.
 pub fn spec(o: Options) -> Result<Spec, String> {
-    if hv::profile_size(o.simd).is_none() {
-        return Err(alloc::format!("simd={} unavailable: requires a wide SIMD build and matching ISA and XSAVE \
-                                  layout on all online CPUs (hv info)", o.simd.name()));
-    }
+    let processor = o.processor.resolve().map_err(String::from)?;
     if o.address.is_some() {
         return Err(String::from("address= is hv create's, on a network of the cluster's: its port keeps the address \
                                  it was made at"));
@@ -319,6 +377,8 @@ pub fn spec(o: Options) -> Result<Spec, String> {
     if cpus == 0 || cpus as usize > hv::MAX_VCPUS {
         return Err(alloc::format!("cpus= must be 1..{}", hv::MAX_VCPUS));
     }
+    let shape = Shape::cores(cpus).with_cpu(processor);
+    admit(shape)?;
     if o.ioapic && cpus < 2 && !o.firmware {
         return Err(String::from(
             "ioapic wants cpus=2 or more: a guest of one CPU has no local APIC for it to deliver to"));
@@ -430,7 +490,7 @@ pub fn spec(o: Options) -> Result<Spec, String> {
         firewall: o.firewall,
         public: o.public,
         nic: None,
-        shape: Shape::cores(cpus).with_simd(o.simd),
+        shape,
         uuid: o.uuid,
         name: String::new(),
     })
@@ -809,7 +869,7 @@ fn new_machine(machine: &Machine, spec: &Spec, doorbells: Arc<Doorbells>) -> Res
         guest.set_offloads(false);
     }
     guest.configure_shape(spec.shape, &mut cpus)
-        .map_err(|e| alloc::format!("simd={}: {}", spec.shape.simd.name(), e))?;
+        .map_err(|e| alloc::format!("model={}: {}", spec.shape.cpu.model.name(), e))?;
     Ok((guest, cpus))
 }
 

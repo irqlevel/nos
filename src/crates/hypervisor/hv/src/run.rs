@@ -1647,8 +1647,12 @@ impl LinuxGuest {
         if shape.cpus() != self.cpus() || cpus.len() != self.cpus() as usize {
             return Err(Error::BadAddress);
         }
+        let signature = crate::policy::signature(shape);
         for cpu in cpus {
-            cpu.backend_mut().configure_simd(shape.simd)?;
+            cpu.backend_mut().configure_simd(shape.cpu.simd)?;
+            if cpu.index != 0 {
+                cpu.backend_mut().regs_mut().rdx = u64::from(signature.eax);
+            }
         }
         self.set_shape(shape);
         Ok(())
@@ -2019,7 +2023,7 @@ impl LinuxGuest {
         let (n, msix) = self.pci_routes(&mut routes)?;
         let ioapic = self.has_ioapic();
         let firmware = self.write_firmware(&routes[..n], msix, ioapic)?;
-        linux::build(&self.memory, header, first, &layout, cmdline, self.cpus(), Some(firmware), &routes[..n], ioapic)?;
+        linux::build(&self.memory, header, first, &layout, cmdline, self.shape, Some(firmware), &routes[..n], ioapic)?;
         linux::set_entry(bsp.cpu.backend_mut(), &layout);
         self.loaded = true;
         Ok(())
@@ -2043,7 +2047,7 @@ impl LinuxGuest {
         let (n, msix) = self.pci_routes(&mut routes)?;
         let ioapic = self.has_ioapic();
         let firmware = self.write_firmware(&routes[..n], msix, ioapic)?;
-        pvh::build(&self.memory, &layout, cmdline, self.cpus(), Some(firmware), &routes[..n], ioapic)?;
+        pvh::build(&self.memory, &layout, cmdline, self.shape, Some(firmware), &routes[..n], ioapic)?;
         pvh::set_entry(bsp.cpu.backend_mut(), image);
         self.loaded = true;
         Ok(())
@@ -2689,14 +2693,15 @@ impl LinuxGuest {
         if u128::from(hz.abs_diff(s.vm.tsc_hz)) * 1_000_000 > u128::from(TSC_TOLERANCE_PPM) * u128::from(s.vm.tsc_hz) {
             return bad("a state of a guest whose TSC ran at another rate than this host's");
         }
-        if s.vm.model != crate::policy::model_digest(Shape::from_parts(s.vm.shape.cpus, s.vm.shape.smt, s.vm.shape.llc).with_simd(self.shape.simd)) {
+        let shape = Shape::from_parts(s.vm.shape.cpus, s.vm.shape.smt, s.vm.shape.llc).with_cpu(self.shape.cpu);
+        if s.vm.model != crate::policy::model_digest(shape) {
             return bad("a state of a guest whose CPU this host's is not: its CPUID would change under it");
         }
 
         self.apicv = s.vm.apicv;
         self.set_offloads(s.vm.offloads);
         self.set_rx_moderation(s.vm.rx_moderation_ns);
-        self.set_shape(Shape::from_parts(s.vm.shape.cpus, s.vm.shape.smt, s.vm.shape.llc).with_simd(self.shape.simd));
+        self.set_shape(shape);
         let now = time::boot_time_ns();
         let tsc_offset = s.vm.tsc.wrapping_sub(time::cycle_counter());
         self.tsc_offset.store(tsc_offset, Ordering::Relaxed);
@@ -3899,6 +3904,7 @@ impl LinuxGuest {
              * it: Linux sends two, and the second finds the CPU started. */
             if gc.activity == Activity::WaitForSipi {
                 gc.cpu.backend_mut().start_at_sipi(vector);
+                gc.cpu.backend_mut().regs_mut().rdx = u64::from(crate::policy::signature(self.shape).eax);
                 gc.counts.started += 1;
                 self.started.fetch_add(1, Ordering::Relaxed);
                 self.set_activity(gc, Activity::Running);
@@ -4990,7 +4996,7 @@ impl LinuxGuest {
         // effect, #NM goes directly to the guest as it does for CR0.TS.
         use hvarch::x86::xstate::{XFD, XFD_ERR, XSS, Profile, xss_access};
         if msr == XSS {
-            if !xss_access(self.shape.simd, write.then_some(value)) {
+            if !xss_access(self.shape.cpu.simd, write.then_some(value)) {
                 self.msr_fault(gc, msr, value, write);
                 return None;
             }
@@ -5002,7 +5008,7 @@ impl LinuxGuest {
             v.skip_msr();
             return None;
         }
-        if self.shape.simd == Profile::Amx && matches!(msr, XFD | XFD_ERR) {
+        if self.shape.cpu.simd == Profile::Amx && matches!(msr, XFD | XFD_ERR) {
             let v = gc.cpu.backend_mut();
             if write {
                 if !v.set_xfd(msr, value) {

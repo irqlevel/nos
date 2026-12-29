@@ -48,6 +48,7 @@ use hvarch::x86::xstate::{XFD_FEATURE, XSAVES};
 use hvarch::x86::svm::vmcb::Save;
 use hvarch::x86::svm::{GuestRegs, MSR_VM_CR, VM_CR_LOCK, VM_CR_SVMDIS};
 
+use crate::model::{Cpu, Model};
 use crate::place::{Shape, Simd};
 
 /* The CPUID leaves a guest is answered -- each named, each looked at --
@@ -591,7 +592,8 @@ pub fn cpuid(leaf: u32, sub: u32, asker: &Asker) -> Cpuid {
     /* Above a range's top the guest is told there is nothing, and is
      * answered so: a leaf of the host's past it would be the host's no
      * matter what this policy says of it. */
-    let profile = asker.shape.simd;
+    let cpu_model = asker.shape.cpu;
+    let profile = cpu_model.simd;
     let wide = profile != Simd::Legacy;
     let amx = profile == Simd::Amx;
     let basic_top = if amx { LEAF_TMUL } else { LEAF_BASIC_TOP };
@@ -614,7 +616,7 @@ pub fn cpuid(leaf: u32, sub: u32, asker: &Asker) -> Cpuid {
     let ids = 1u32 << shape.package_shift();
     let htt = if ids > 1 { LEAF1_EDX_HTT } else { 0 };
 
-    match leaf {
+    let mut answer = match leaf {
         LEAF_BASIC => Cpuid { eax: eax.min(basic_top), ebx, ecx, edx },
         LEAF_FEATURES => Cpuid {
             eax,
@@ -714,7 +716,159 @@ pub fn cpuid(leaf: u32, sub: u32, asker: &Asker) -> Cpuid {
             edx: 0,
         },
         _ => NONE,
+    };
+    if cpu_model != Cpu::HOST {
+        apply_model(cpu_model, leaf, sub, &mut answer);
     }
+    answer
+}
+
+const AES: u32 = 1 << 25;
+const SHA: u32 = 1 << 29;
+const AVX512F: u32 = 1 << 16;
+const AMX_TILE: u32 = 1 << 24;
+const VAES: u32 = 1 << 9;
+const SHA512: u32 = 1;
+const AVX_VNNI: u32 = 1 << 4;
+const BF16: u32 = 1 << 5;
+const FP16: u32 = 1 << 23;
+const GFNI: u32 = 1 << 8;
+const FSRM: u32 = 1 << 4;
+const SERIALIZE: u32 = 1 << 14;
+const IFMA: u32 = 1 << 21;
+
+/// Masks for instructions which differ across the named generations.
+/// Used both to cap a newer host and to refuse an older one. The OS
+/// controls, speculation mitigations, clocks and topology stay those
+/// of the regular policy. Their answers still enter the migration check.
+struct Isa {
+    ebx: u32,
+    ecx: u32,
+    edx: u32,
+    eax1: u32,
+}
+
+fn isa(c: Cpu) -> Isa {
+    let wide = c.simd != Simd::Legacy;
+    let skylake = c.model == Model::Skylake;
+    let spr = c.model == Model::Sapphire;
+    let modern = !matches!(c.model, Model::Skylake | Model::Milan);
+    let mut bits = Isa { ebx: 0, ecx: 0, edx: 0, eax1: 0 };
+    if !skylake { bits.edx |= FSRM; }
+    if spr { bits.edx |= SERIALIZE; }
+    if modern {
+        bits.ecx |= GFNI | LEAF7_ECX_AVX;
+        if c.aes == Some(false) { bits.ecx &= !VAES; }
+    }
+    if spr && c.avx2 == Some(true) { bits.eax1 |= AVX_VNNI; }
+    if wide {
+        bits.ebx |= AVX512_EBX;
+        if skylake { bits.ebx &= !IFMA; } else { bits.ecx |= AVX512_ECX; }
+        if spr || c.model == Model::Genoa { bits.eax1 |= BF16; }
+        if spr { bits.edx |= FP16; }
+    }
+    if c.simd == Simd::Amx { bits.edx |= AMX_EDX; }
+    bits
+}
+
+/// Layered on the hypervisor's allowlist. Only identity fields are
+/// synthesized. A model or a switch can only subtract instruction bits.
+fn apply_model(c: Cpu, leaf: u32, sub: u32, a: &mut Cpuid) {
+    if let Some((vendor, signature, brand)) = c.model.identity() {
+        match leaf {
+            LEAF_FEATURES => a.eax = signature,
+            LEAF_EXT_FEATURES if vendor == b"AuthenticAMD" => a.eax = signature,
+            LEAF_BRAND_FIRST..=LEAF_BRAND_LAST => {
+                let start = (leaf - LEAF_BRAND_FIRST) as usize * 16;
+                let word = |i| u32::from_le_bytes(core::array::from_fn(|j|
+                    brand.as_bytes().get(start + i + j).copied().unwrap_or(0)));
+                *a = Cpuid { eax: word(0), ebx: word(4), ecx: word(8), edx: word(12) };
+            }
+            LEAF_STRUCTURED if sub == 0 => {
+                let bits = isa(c);
+                a.ebx &= !AVX512_EBX | bits.ebx;
+                a.ecx &= !(AVX512_ECX | GFNI | LEAF7_ECX_AVX) | bits.ecx;
+                a.edx &= !(FP16 | FSRM | SERIALIZE | AMX_EDX) | bits.edx;
+                if c.model == Model::Skylake { a.ecx &= !LEAF7_ECX_RDPID; }
+            }
+            LEAF_STRUCTURED if sub == 1 => {
+                a.eax &= isa(c).eax1;
+                a.edx = 0;
+            }
+            _ => {}
+        }
+    }
+    match (leaf, sub) {
+        (LEAF_FEATURES, _) if c.aes == Some(false) => a.ecx &= !AES,
+        (LEAF_STRUCTURED, 0) => {
+            if c.avx2 == Some(false) { a.ebx &= !LEAF7_EBX_AVX; }
+            if c.aes == Some(false) { a.ecx &= !VAES; }
+            if c.sha == Some(false) { a.ebx &= !SHA; }
+        }
+        (LEAF_STRUCTURED, 1) => {
+            if c.sha == Some(false) { a.eax &= !SHA512; }
+            if c.avx2 == Some(false) {
+                a.eax &= !LEAF7_1_EAX_AVX;
+                a.edx &= !LEAF7_1_EDX_AVX;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// INIT, the MP table and CPUID must all agree on the signature.
+pub fn signature(shape: Shape) -> Cpuid {
+    cpuid(LEAF_FEATURES, 0, &Asker { shape, ..Asker::RESET })
+}
+
+/// Report exactly the feature bits a guest will read, including the
+/// host-derived defaults of an unnamed processor.
+pub fn switches(shape: Shape) -> [(&'static str, bool); 5] {
+    let seven = cpuid(LEAF_STRUCTURED, 0, &Asker { shape, ..Asker::RESET });
+    [
+        ("avx2", seven.ebx & LEAF7_EBX_AVX != 0),
+        ("avx512", seven.ebx & AVX512F != 0),
+        ("amx", seven.edx & AMX_TILE != 0),
+        ("aes", signature(shape).ecx & AES != 0),
+        ("sha", seven.ebx & SHA != 0),
+    ]
+}
+
+/// Checked on each processor that may run the guest, after the backend
+/// has admitted its XSAVE profile. Ask the same policy the guest uses.
+pub fn check_model(shape: Shape) -> Result<(), &'static str> {
+    let c = shape.cpu;
+    let ask = |leaf, sub| cpuid(leaf, sub, &Asker { shape, ..Asker::RESET });
+    let base = signature(shape);
+    let seven = ask(LEAF_STRUCTURED, 0);
+    if let Some((vendor, _, _)) = c.model.identity() {
+        if &cpu::vendor_id() != vendor { return Err("wrong CPU vendor"); }
+        if ask(LEAF_EXT, 0).eax < LEAF_EXT_ADDRESS { return Err("missing extended CPUID leaves"); }
+        // SSE3, PCLMUL, SSSE3, FMA, CX16, SSE4.1/2, MOVBE, POPCNT,
+        // XSAVE, AVX, F16C and RDRAND. All named generations also
+        // require BMI1/2, RDSEED, ADX, CLFLUSHOPT, CLWB, LAHF and LZCNT.
+        const BASE: u32 = 3 | (1 << 9) | LEAF1_ECX_FMA | (1 << 13) | (3 << 19) | (3 << 22)
+            | LEAF1_ECX_XSAVE | LEAF1_ECX_AVX | LEAF1_ECX_F16C | (1 << 30);
+        const COMMON: u32 = (1 << 3) | (1 << 8) | (3 << 18) | (3 << 23);
+        if base.ecx & BASE != BASE || seven.ebx & COMMON != COMMON
+            || ask(LEAF_EXT_FEATURES, 0).ecx & 0x21 != 0x21 {
+            return Err("missing base instructions for this CPU model");
+        }
+        let bits = isa(c);
+        if seven.ebx & bits.ebx != bits.ebx { return Err("missing AVX-512 instruction subsets"); }
+        if seven.ecx & bits.ecx != bits.ecx { return Err("missing vector extensions in CPUID.7.0:ECX"); }
+        if seven.edx & bits.edx != bits.edx { return Err("missing model features in CPUID.7.0:EDX"); }
+        if ask(LEAF_STRUCTURED, 1).eax & bits.eax1 != bits.eax1 {
+            return Err("missing AVX-VNNI or AVX512-BF16");
+        }
+    }
+    if c.avx2 == Some(true) && seven.ebx & LEAF7_EBX_AVX == 0 { return Err("missing AVX2"); }
+    if c.aes == Some(true) && base.ecx & AES == 0 { return Err("missing AES-NI"); }
+    if c.sha == Some(true) && seven.ebx & SHA == 0 { return Err("missing SHA"); }
+    if shape.xcr0_mask() & !c.simd.extra() != fp::supported() {
+        return Err("inconsistent XSAVE support");
+    }
+    Ok(())
 }
 
 /// The hypervisor's range, as KVM answers it: its signature and the top of
@@ -1036,9 +1190,9 @@ pub fn model_answers(shape: Shape, out: &mut dyn FnMut(Answer)) {
                 continue;
             }
             let subs = match leaf {
-                LEAF_STRUCTURED if shape.simd != Simd::Legacy => 3,
+                LEAF_STRUCTURED if shape.cpu.simd != Simd::Legacy || shape.cpu.model != Model::Host => 3,
                 LEAF_STRUCTURED => 2, // Preserve the v1-v5 model digest.
-                LEAF_TILE if shape.simd == Simd::Amx => 2,
+                LEAF_TILE if shape.cpu.simd == Simd::Amx => 2,
                 LEAF_TOPOLOGY => 4,
                 LEAF_XSAVE => 64,
                 _ => 1,

@@ -130,6 +130,7 @@ const _: () = assert!(HELP.len() <= kcore::cmd::HELP_MAX, "`help` would cut it s
 /// What `hv help` prints: every subcommand, a line each.
 const USAGE: &str = "\
 hv [info]                          what the CPU has, and which CPUs the extension is on for
+hv models [model=<name> ...]       list CPU models or check a guest CPU configuration
 hv on|off [cpu|all]                turn the extension on or off
 hv run <guest|all> [cpu]           run the built-in guests
 hv bench [cpu=N] [exits=N] [pages=N] [flush] [profile] [mmio]
@@ -150,7 +151,8 @@ hv start <kernel> [mem=MiB] [cpus=N] [cpu=N] [node=N] [xapic] [ioapic] [apicv|no
                                    switch, none without; firewall= the firewall its NIC is
                                    judged by, default without (hv fw); port= its own port of
                                    the switch, forward= nos's ports relayed to its own;
-                                   simd=legacy|avx512|amx (default legacy)
+                                   model=<name> (hv models, default host)
+                                   avx2=on|off avx512=on|off amx=on|off aes=on|off sha=on|off
                                    node= the NUMA node its CPUs and memory are on (numa)
 hv start <name|folder>             the vm in the vms' folder of that name, or in that
                                    folder, as its vm.toml says: its console to console.log
@@ -585,6 +587,13 @@ fn command(state: &State, args: &str, out: &mut Output) {
             status(machine, out);
             #[cfg(target_arch = "x86_64")]
             vms_status(state, out);
+        }
+        #[cfg(target_arch = "x86_64")]
+        "models" => {
+            if let Err(e) = guest::models(rest, out) {
+                out.set_status(2);
+                let _ = writeln!(out, "hv: {}", e);
+            }
         }
         "info" => {
             let _ = machine.caps().report(out);

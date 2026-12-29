@@ -1159,14 +1159,14 @@ And while a guest runs:
   above CPL 0, for any register but XCR0, and for a value XCR0 does not
   take -- the x87 left out, AVX without SSE, anything not offered.
   `GuestFp::set_xcr0` holds a value to the same rules before it is ever
-  loaded, so no XSETBV of the host's can fault on what a guest asked. The default `simd=legacy` offers x87, SSE,
-  AVX and optional PKRU. `simd=avx512` adds components 5–7 together.
-  `simd=amx` adds components 17–18, leaves 0x1D and 0x1E and per-vCPU
+  loaded, so no XSETBV of the host's can fault on what a guest asked. The default `model=host` offers x87, SSE,
+  AVX and optional PKRU. `avx512=on` adds components 5–7 together.
+  `amx=on` adds components 17–18, leaves 0x1D and 0x1E and per-vCPU
   IA32_XFD and IA32_XFD_ERR. Both wider profiles require an explicit
   [qualification build](../plans/simd.md) and matching capabilities and
-  standard XSAVE layout on every online CPU. The same names work in
-  `vm.toml`, for example `simd = "avx512"`. Check `hv info` before
-  starting a VM. A requested profile that cannot run is refused.
+  standard XSAVE layout on every online CPU. In `vm.toml`, use
+  `avx512 = true` or `amx = true`. Check the [CPU model](#guest-cpu-models)
+  with `hv models model=host avx512=on` before starting a VM.
 
   PKRU is not kept in the area but switched by RDPKRU after every
   exit and WRPKRU where the CPU held another guest's, beside the XRSTOR: a
@@ -1543,6 +1543,72 @@ The gate is `tests/hv-test.py` ([Tests and gates](testing.md)):
 tests/hv-test.py                  # x86-64: the extension on and off and off again, and every guest
 tests/hv-test.py --arch aarch64   # arm64: that it reports and refuses
 ```
+
+## Guest CPU models
+
+On x86-64, `hv models` lists the choices. Give it the CPU options for a
+specific VM to check admission and print its signature and effective
+features. This needs no guest image. The same options work with
+`hv boot`, `hv start` and `hv create`. The existing `cpu=N` still places
+the first vCPU on host CPU N.
+
+```sh
+hv models
+hv models model=IceLake-Server avx512=off
+hv models model=SapphireRapids amx=off
+hv start /bzImage cpus=4 model=SapphireRapids avx512=on amx=off
+```
+
+| Model | CPUID.1 EAX | Default vector instructions | Selected model features |
+|---|---|---|---|
+| `host` (default) | host | up to AVX2 | NOS filters the host CPU as before |
+| `Skylake-Server` | `0x50654` | AVX-512 | F, DQ, CD, BW and VL |
+| `IceLake-Server` | `0x606a6` | AVX-512 | also IFMA, VBMI, VBMI2, VNNI, BITALG and VPOPCNTDQ |
+| `SapphireRapids` | `0x806f4` | AVX-512 and AMX | AVX-VNNI, AVX-512 BF16 and FP16, AMX TILE, INT8 and BF16 |
+| `EPYC-Milan` | `0xa00f11` | AVX2 | SHA, BMI1/2, ADX |
+| `EPYC-Genoa` | `0xa10f10` | AVX-512 | VNNI and BF16 |
+
+These are NOS CPU definitions. The signatures use the server generations
+identified in [Intel's processor table](https://www.intel.com/content/dam/develop/public/us/en/include/software-security/affected-processors-2018tab-august2024.html)
+and the [x86 model tables in QEMU](https://github.com/qemu/qemu/blob/v10.2.0/target/i386/cpu.c).
+The named models set a guest brand and processor signature, including the
+AP start-up registers and the MP table's signature field. Each requires
+the matching vendor and a minimum instruction set on every online CPU.
+A newer CPU can host an older model when it meets those requirements.
+NOS filters out later instruction groups from CPUID. Hardware controls,
+mitigations, caches, timing, address widths and VM topology still follow
+the hypervisor's policy. The same model name alone cannot guarantee
+migration between different hosts. Restore and migration check the
+effective CPUID and MSR digest, including the model and enabled features.
+A switch hides the instruction from CPUID. Ordinary instructions such
+as AES-NI can still execute if software ignores CPUID.
+
+In `vm.toml` the switches take booleans. For example, on a host built
+with `SIMD_WIDE=avx512`, a Sapphire Rapids guest can use AVX-512 without
+reserving AMX tiles.
+
+```toml
+kernel = "/bzImage"
+cpus = 4
+model = "SapphireRapids"
+avx512 = true
+amx = false
+```
+
+- `avx2`, `avx512`, `amx`, `aes` and `sha` take `on` or `off` on the command
+  line. A request to turn a feature on must be supported by both the
+  model and the host. Turning AES off also hides VAES. Turning SHA off
+  also hides SHA512. Turning AVX2 off hides its VNNI extensions.
+- Disabling AVX2 drops AVX-512 and AMX defaults. Disabling AVX-512 drops
+  the AMX default. Explicit conflicts such as `avx512=off amx=on` fail
+  in either order. The `host` model accepts `amx=on` to enable both.
+- [Wide builds](../plans/simd.md) remain experimental. The ordinary build
+  accepts named models with AVX-512 and AMX disabled. Use `hv info` to
+  check the build and host capabilities. No automatic downgrade occurs.
+- For configurations from the earlier SIMD branch, remove the old
+  `simd` key. For its default, omit all CPU options. For AVX-512 set
+  `avx512 = true`. For AMX set `amx = true`. Leave the model as `host`
+  to retain the original CPU identity and snapshot compatibility.
 
 ## A Linux guest
 
@@ -4456,7 +4522,9 @@ threads and eight E-cores alike: `cpu model c99c33c85afad94a -- what a guest mov
 is held to, alike on the 20 CPUs` -- or which two differ, and at which leaf.
 
 **The state** in `common/vm/vmstate` reads versions 1 through 6.
-The legacy profile writes version 5 with its original CPU model digest.
+The narrow register layout writes version 5. The default host model
+keeps the original digest. Named models and feature masks participate in
+the digest even when using that same layout.
 Wider profiles write version 6 with the two XFD MSRs and a bounded
 standard-format XSAVE image (at most 16 KiB per vCPU). The encoder
 measures the complete wire image before one fallible reservation.

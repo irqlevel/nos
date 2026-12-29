@@ -2597,7 +2597,7 @@ fn linux(r: &mut Input) {
                                                  end: crate::acpi::AREA_END });
     let routes = [crate::acpi::Route { slot: 1, irq: 11 }, crate::acpi::Route { slot: 2, irq: 10 }];
     let cpus = 1 + r.below(16) as u32;
-    if build(&memory, &h, &first, &l, &cmdline, cpus, firmware, &routes[..r.below(3) as usize], r.bool()).is_ok() {
+    if build(&memory, &h, &first, &l, &cmdline, crate::place::Shape::cores(cpus), firmware, &routes[..r.below(3) as usize], r.bool()).is_ok() {
         /* The zero page's memory map: RAM the guest has, every byte of it. */
         let mut n = [0u8; 1];
         memory.read(0x7000 + 0x1e8, &mut n).expect("the e820 count");
@@ -2881,7 +2881,7 @@ fn pvh(r: &mut Input) {
                                                                end: crate::acpi::AREA_END });
     let routes = [crate::acpi::Route { slot: 1, irq: 11 }, crate::acpi::Route { slot: 2, irq: 10 }];
     let cpus = 1 + r.below(16) as u32;
-    if build(&memory, &l, &cmdline, cpus, firmware, &routes[..r.below(3) as usize], r.bool()).is_ok() {
+    if build(&memory, &l, &cmdline, crate::place::Shape::cores(cpus), firmware, &routes[..r.below(3) as usize], r.bool()).is_ok() {
         PVH_BUILT.fetch_add(1, Relaxed);
         /* What the image is told: the start info's magic and its memory
          * map -- RAM up to the guest's last byte, below the 640 KiB hole and

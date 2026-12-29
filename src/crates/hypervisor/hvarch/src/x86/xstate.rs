@@ -33,15 +33,6 @@ pub enum Profile {
 }
 
 impl Profile {
-    pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "legacy" => Self::Legacy,
-            "avx512" => Self::Avx512,
-            "amx" => Self::Amx,
-            _ => return None,
-        })
-    }
-
     pub fn name(self) -> &'static str {
         match self { Self::Legacy => "legacy", Self::Avx512 => "avx512", Self::Amx => "amx" }
     }

@@ -158,6 +158,8 @@ def listed(sh, name):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--model", choices=("host", "Skylake-Server", "IceLake-Server", "SapphireRapids", "EPYC-Milan", "EPYC-Genoa"),
+                    help="guest CPU model to exercise")
     ap.add_argument("--simd", choices=("legacy", "avx512", "amx"),
                     help="run /simd-guest from the initramfs across each move")
     ap.add_argument("--bzimage", required=True)
@@ -240,8 +242,10 @@ def main():
         need("a probe on c on lan", "%s (vnet:lan)" % PROBE_AT in out, out)
 
         def create(s, name, disk, more=""):
-            if name == "mig" and args.simd:
-                more += " simd=" + args.simd
+            if name == "mig":
+                if args.model:
+                    more += " model=" + args.model
+                more += {"legacy": " avx512=off", "avx512": " avx512=on amx=off", "amx": " amx=on"}.get(args.simd, "")
             return s.run("hv create %s /bzImage mem=%d initrd=/initrd disk=%s%s cmdline=%s" % (
                 name, GUEST_MIB, disk, more, CMDLINE))
 
@@ -370,6 +374,9 @@ def main():
                 now = number_in(d.run(progress), r"(?m)^\s*(\d+)\s*$")
                 check("%s: SIMD registers intact across the move" % label,
                       marks is not None and now is not None and 0 < marks < now, (marks, now))
+            if args.model and args.model != "host":
+                model = d.run(x("mig", "grep '^model name' /proc/cpuinfo"))
+                check("%s: guest CPU model preserved" % label, args.model in model, model)
             lost = sum(1 for _, ok in pings if not ok)
             print("vm-migration-test: %s: %d of %d pings from the probe answered across the move" %
                   (label, len(pings) - lost, len(pings)), flush=True)

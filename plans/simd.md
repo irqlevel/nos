@@ -22,11 +22,13 @@ Change the build flavor and select a profile on the VM independently.
 | Qualification build | Host workers on capable CPUs | Extra VM choices |
 |---|---|---|
 | `make nocheck` | AVX2 or NEON | None |
-| `make nocheck SIMD_WIDE=avx512` | AVX2 and AVX-512 | `simd=avx512` |
-| `make nocheck SIMD_WIDE=amx` | AVX2, AVX-512 and AMX | `simd=avx512` and `simd=amx` |
+| `make nocheck SIMD_WIDE=avx512` | AVX2 and AVX-512 | `avx512=on` |
+| `make nocheck SIMD_WIDE=amx` | AVX2, AVX-512 and AMX | `avx512=on` and `amx=on` |
 
-Use `hv info` to check admission. The VM defaults to `legacy` and accepts
-`simd = "avx512"` or `simd = "amx"` in `vm.toml`. The wider guest must
+Use `hv info` to check the build and `hv models model=host amx=on` for
+admission. The [guest CPU model](../docs/hypervisor.md#guest-cpu-models)
+defaults to `host` with the legacy register layout. Use `avx512 = true`
+or `amx = true` in `vm.toml`. The wider guest must
 fit every online CPU. The current scheduler has no CPU removal operation.
 Host workers can use a narrower affinity. The AVX-512 dot product needs
 AVX512F and AVX2. It uses no FMA, BW, VL, VNNI or BF16 instructions.

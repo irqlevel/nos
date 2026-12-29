@@ -315,7 +315,7 @@ pub mod x86 {
 
         /// The tops of this input's host's two ranges.
         pub fn host_tops() -> (u32, u32) {
-            if host() == TILE_HOST { return (0x20, 0x8000_0008); }
+            if host() | 1 == TILE_HOST { return (0x20, 0x8000_0008); }
             let h = host();
             (BASIC_TOPS[(h >> 4) as usize % BASIC_TOPS.len()], EXT_TOPS[(h >> 8) as usize % EXT_TOPS.len()])
         }
@@ -383,10 +383,12 @@ pub mod x86 {
                     _ => {}
                 }
             }
-            if host() == TILE_HOST {
+            if host() | 1 == TILE_HOST {
                 match (leaf, sub) {
                     (0, _) => r.eax = 0x20,
-                    (7, 0) => { r.eax = 2; r.ebx |= 1 << 16; r.edx |= 7 << 23 | 1 << 22; }
+                    (1, _) | (0x8000_0001, _) => r.ecx = u32::MAX,
+                    (7, 0) => r = CpuidResult { eax: 2, ebx: !0, ecx: !0, edx: !0 },
+                    (7, 1) => r = CpuidResult { eax: !0, ebx: !0, ecx: !0, edx: !0 },
                     (0xD, 1) => r.eax = 0x1f,
                     (0xD, 5 | 6 | 7 | 17 | 18) => {
                         let (eax, ebx) = match sub {

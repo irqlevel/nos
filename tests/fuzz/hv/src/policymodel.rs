@@ -985,12 +985,72 @@ fn check_model(shape: Shape, r: &mut Input) {
     invariant!(named, "the difference named is not where the answer changed: at {} said {:?}", at, (there, here));
 }
 
+fn server_models() {
+    use crate::model::{Model, Request};
+    use crate::place::Simd;
+    use crate::x86::xstate::{TILES, ZMM};
+    let shape = |req: Request| Shape::cores(2).with_cpu(req.resolve().unwrap());
+    let ask = |shape, leaf, sub| policy::cpuid(leaf, sub, &Asker { shape, ..Asker::RESET });
+    for (model, signature, simd) in [
+        (Model::Skylake, 0x50654, Simd::Avx512), (Model::IceLake, 0x606a6, Simd::Avx512),
+        (Model::Sapphire, 0x806f4, Simd::Amx), (Model::Milan, 0xa00f11, Simd::Legacy),
+        (Model::Genoa, 0xa10f10, Simd::Avx512),
+    ] {
+        let amd = matches!(model, Model::Milan | Model::Genoa);
+        let host = cpu::TILE_HOST ^ u64::from(amd);
+        cpu::set_host(host);
+        let req = Request { model: Some(model), ..Default::default() };
+        let full = shape(req);
+        invariant!(policy::check_model(full).is_ok(), "qualified host refused {:?}", model);
+        invariant!(full.cpu.simd == simd && policy::signature(full).eax == signature, "wrong CPU {:?}", model);
+        let mut brand = Vec::new();
+        for leaf in 0x8000_0002..=0x8000_0004 {
+            let a = ask(full, leaf, 0);
+            for w in [a.eax, a.ebx, a.ecx, a.edx] { brand.extend(w.to_le_bytes()); }
+        }
+        invariant!(std::str::from_utf8(&brand).unwrap().contains(model.name()), "wrong brand {:?}", model);
+        let leaf = ask(full, 7, 0);
+        let extra = ask(full, 7, 1);
+        let spr = model == Model::Sapphire;
+        invariant!((leaf.edx & (1 << 24) != 0) == spr && (leaf.edx & (1 << 23) != 0) == spr,
+                   "AMX or FP16 leak {:?}", model);
+        invariant!((extra.eax & 32 != 0) == (spr || model == Model::Genoa) && (extra.eax & 16 != 0) == spr,
+                   "BF16 or AVX-VNNI leak {:?}", model);
+        invariant!((leaf.ecx & (1 << 11) != 0) == !matches!(model, Model::Milan | Model::Skylake),
+                   "wrong VNNI {:?}", model);
+        let narrow = shape(Request { avx512: Some(false), ..req });
+        invariant!(policy::check_model(narrow).is_ok() && narrow.cpu.simd == Simd::Legacy, "narrow {:?}", model);
+        invariant!(ask(narrow, 0xd, 0).eax as u64 & (TILES | ZMM) == 0 && ask(narrow, 0x1d, 1).eax == 0
+            && ask(narrow, 7, 0).ebx & (1 << 16) == 0 && ask(narrow, 7, 1).eax & 32 == 0, "wide leak {:?}", model);
+        invariant!((model_digest(full) == model_digest(narrow)) == (simd == Simd::Legacy), "wrong digest {:?}", model);
+        let off = shape(Request { avx2: Some(false), aes: Some(false), sha: Some(false), ..req });
+        let leaf = ask(off, 7, 0);
+        invariant!(leaf.ebx & ((1 << 5) | (1 << 29)) == 0 && leaf.ecx & (1 << 9) == 0
+            && ask(off, 1, 0).ecx & (1 << 25) == 0 && ask(off, 7, 1).eax == 0, "ignored off {:?}", model);
+        invariant!(model_digest(off) != model_digest(narrow), "switch missing from digest {:?}", model);
+        let placed = Shape::from_parts(2, false, true).with_cpu(full.cpu);
+        invariant!(model_digest(full) == model_digest(placed), "placement changed model");
+        cpu::set_host(host ^ 1);
+        invariant!(policy::check_model(full).is_err(), "cross-vendor model admitted");
+    }
+    cpu::set_host(cpu::TILE_HOST);
+    let narrow = |model| shape(Request { model: Some(model), avx512: Some(false), ..Default::default() });
+    invariant!(model_digest(narrow(Model::IceLake)) != model_digest(narrow(Model::Sapphire)),
+               "different narrow server models compare equal");
+    let no_tiles = shape(Request { model: Some(Model::Sapphire), amx: Some(false), ..Default::default() });
+    invariant!(no_tiles.cpu.simd == Simd::Avx512 && ask(no_tiles, 7, 0).edx & (7 << 22 | 1 << 25) == 1 << 23
+        && ask(no_tiles, 0xd, 0).eax as u64 & TILES == 0, "tile bits after amx=off");
+    cpu::set_host(1);
+    invariant!(policy::check_model(narrow(Model::IceLake)).is_err(), "missing ISA admitted");
+}
+
 fn wide_profiles() {
+    server_models();
     use crate::x86::xstate::{Profile, ZMM, TILES, TILEDATA, TILECFG, valid_xcr0};
     cpu::set_host(cpu::TILE_HOST);
     let base = Shape::cores(2);
-    let wide = base.with_simd(Profile::Avx512);
-    let tiles = base.with_simd(Profile::Amx);
+    let wide = base.with_cpu(crate::model::Cpu { simd: Profile::Avx512, ..crate::model::Cpu::HOST });
+    let tiles = base.with_cpu(crate::model::Cpu { simd: Profile::Amx, ..crate::model::Cpu::HOST });
     let ask = |shape, leaf, sub, xcr0| policy::cpuid(leaf, sub, &Asker { shape, xcr0, ..Asker::RESET });
     let enabled = 7 | ZMM | TILES | fp::XCR0_PKRU;
     for (shape, mask, size) in [(wide, 7 | ZMM | fp::XCR0_PKRU, 2696), (tiles, enabled, 11008)] {
@@ -1018,7 +1078,7 @@ fn wide_profiles() {
     }
     for shape in [base, wide] {
         invariant!(ask(shape, 0xD, 1, 7).eax & 0x18 == 0, "XSAVES or XFD outside AMX");
-        invariant!(!xss_access(shape.simd, None) && !xss_access(shape.simd, Some(0)), "XSS outside AMX");
+        invariant!(!xss_access(shape.cpu.simd, None) && !xss_access(shape.cpu.simd, Some(0)), "XSS outside AMX");
     }
     invariant!(xss_access(Profile::Amx, None) && xss_access(Profile::Amx, Some(0))
         && !xss_access(Profile::Amx, Some(1)), "only XSS=0 on AMX");

@@ -1312,13 +1312,19 @@ def save_restore(args):
     with open(toml, "w") as f:
         f.write('kernel = "/bzImage"\ninitrd = "/initrd"\nmemory = %d\n' % args.mem
                 + ("cpus = %d\n" % args.cpus if args.cpus > 1 else "")
-                + ('simd = "%s"\n' % args.simd if args.simd else "")
+                + ('model = "%s"\n' % args.model if args.model else "")
+                + ({"legacy": "avx512 = false\n", "avx512": "avx512 = true\namx = false\n",
+                    "amx": "amx = true\n"}.get(args.simd, ""))
                 + 'cmdline = "%s"\n' % args.cmdline)
     x = lambda line, secs=60: "hv exec sv secs=%d %s" % (secs, line)
     rc = ["insmod /hv.ko", "hv on", "hv start sv",
           x("id", args.vm_secs),
           x(COUNTER),
           x("cat /proc/uptime /tmp/count ; dmesg -c > /dev/null")]
+    named = args.model and args.model != "host"
+    cpu_name = x("grep '^model name' /proc/cpuinfo")
+    if named:
+        rc.append(cpu_name)
     probes = range(min(2, args.cpus)) if args.simd else ()
     progress = x("wc -c < /tmp/simd0" + ("; wc -c < /tmp/simd1" if args.cpus > 1 else ""))
     for cpu in probes:
@@ -1330,9 +1336,17 @@ def save_restore(args):
         rounds.append((save, restore))
         if probes:
             rc.append(progress)
-        rc += [x("cat /proc/uptime /tmp/count"), save, "hv list", restore, "ls /", x("cat /proc/uptime /tmp/count")]
+        rc += [x("cat /proc/uptime /tmp/count"), save, "hv list"]
+        if named and i == 0:
+            # One CPU switch changed with the same model and register
+            # layout. A refusal must leave the image usable for retry.
+            rc += ["cp /vms/sv/vm.toml /good.toml", "append /vms/sv/vm.toml aes = false", restore,
+                   "mv /vms/sv/vm.toml /masked.toml", "mv /good.toml /vms/sv/vm.toml"]
+        rc += [restore, "ls /", x("cat /proc/uptime /tmp/count")]
         if probes:
             rc.append(progress)
+    if named:
+        rc.append(cpu_name)
     rc += [x("dmesg | grep -ciE '%s'" % BAD_DMESG),
            x("dmesg"),
            x("id"),
@@ -1348,6 +1362,12 @@ def save_restore(args):
         secs = sections(open(log, errors="replace").read())
         out = lambda line, n=0: output_of(secs, line, n) or ""
         pt.check("the guest reached its shell", "uid=0 gid=0" in out(rc[3]), out(rc[3])[-500:])
+
+        if named:
+            for n in (0, 1):
+                names = re.findall(r"(?m)^model name\s*:\s*(.+)", out(cpu_name, n))
+                pt.check("the named CPU on every vCPU " + ("after restore" if n else "at boot"),
+                         len(names) == args.cpus and all(args.model in s for s in names), names)
 
         def reading(text):
             """The uptime and the count a `cat /proc/uptime /tmp/count` said."""
@@ -1366,7 +1386,10 @@ def save_restore(args):
                 pt.check("round %d: vector registers intact on every probed vCPU" % i,
                          len(old) == len(new) == len(probes) and all(0 < a < b for a, b in zip(old, new)),
                          "before %r after %r" % (old, new))
-            saved, restored = out(save), out(restore)
+            if named and i == 0:
+                pt.check("restore refuses a different AES setting on the same model",
+                         "CPUID would change" in out(restore), out(restore)[-800:])
+            saved, restored = out(save), out(restore, 1 if named and i == 0 else 0)
             after = reading(out(read_line, 2 * i + 1))
             pt.check("round %d: the VM saved into its file, paused and off the list" % i,
                      re.search(r"hv: vm sv saved into /sv%d\.state -- \d+ MiB of its memory written, paused \d+ ms"
@@ -2054,6 +2077,8 @@ def main():
     ap.add_argument("--pvpanic", action="store_true",
                     help="the guest kernel has ACPI and PVPANIC_MMIO: check that a panic stops it, saying so, "
                          "and that a guest with restart is booted again after one")
+    ap.add_argument("--model", choices=("host", "Skylake-Server", "IceLake-Server", "SapphireRapids", "EPYC-Milan", "EPYC-Genoa"),
+                    help="guest CPU model to exercise")
     ap.add_argument("--simd", choices=("legacy", "avx512", "amx"),
                     help="with --save, run /simd-guest from the initramfs on each of the first two vCPUs")
     ap.add_argument("--save", action="store_true",
@@ -2126,6 +2151,8 @@ def main():
         sys.exit("no such bzImage: " + args.bzimage)
     if args.cmdline is None:
         args.cmdline = DEFAULT_CMDLINE_SMP if args.cpus > 1 else DEFAULT_CMDLINE
+    if args.model and not args.save:
+        sys.exit("--model needs --save")
     if args.simd and not args.save:
         sys.exit("--simd needs --save and /simd-guest in the initramfs")
     if args.ioapic and args.cpus < 2:

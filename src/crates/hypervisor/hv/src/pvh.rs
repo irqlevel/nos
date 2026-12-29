@@ -389,7 +389,7 @@ pub fn build(
     memory: &GuestMemory,
     layout: &Layout,
     cmdline: &[u8],
-    cpus: u32,
+    shape: crate::place::Shape,
     firmware: Option<Firmware>,
     pci: &[Route],
     ioapic: bool,
@@ -439,8 +439,8 @@ pub fn build(
     memory.write(START_INFO, &si)?;
 
     /* A guest of one CPU has no APIC, and so no table of its CPUs. */
-    if cpus > 1 {
-        linux::write_mp_table(memory, cpus, pci, ioapic)?;
+    if shape.cpus() > 1 {
+        linux::write_mp_table(memory, shape, pci, ioapic)?;
     }
     Ok(())
 }

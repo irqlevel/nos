@@ -49,10 +49,22 @@ fn function(r: &mut Input) -> (u16, u16, u16) {
 
 fn made_up(r: &mut Input) -> Config {
     let mut o = Options {
-        simd: r.pick(&[crate::place::Simd::Legacy, crate::place::Simd::Avx512, crate::place::Simd::Amx]),
+        processor: crate::model::Request {
+            model: Some(r.pick(&crate::model::Model::ALL)),
+            avx2: r.pick(&[None, Some(false), Some(true)]),
+            aes: r.pick(&[None, Some(false), Some(true)]),
+            ..Default::default()
+        },
         kernel: path(r),
         ..Options::default()
     };
+    let candidate = crate::model::Request {
+        avx512: r.pick(&[None, Some(false), Some(true)]),
+        amx: r.pick(&[None, Some(false), Some(true)]),
+        sha: r.pick(&[None, Some(false), Some(true)]),
+        ..o.processor
+    };
+    if candidate.resolve().is_ok() { o.processor = candidate; }
     if r.bool() {
         o.initrd = Some(path(r));
     }
@@ -223,7 +235,28 @@ fn words_of(line: &str) -> (Vec<&str>, Option<&str>) {
     (words, None)
 }
 
+fn cpu_words() {
+    use crate::model::Request;
+    let mut cli = Request::default();
+    for word in ["avx512=on", "sha=off", "aes=off", "model=sapphirerapids", "amx=off", "avx2=on"] {
+        invariant!(cli.word(word) == Ok(true), "bad CLI word {}", word);
+    }
+    let file = parse("kernel = \"k\"\nmodel = \"SapphireRapids\"\navx2 = true\navx512 = true\namx = false\naes = false\nsha = false\n").unwrap();
+    invariant!(file.options.processor == cli, "CLI and vm.toml differ");
+    round_trip(&file);
+    invariant!(cli.word("amx=on").is_err() && cli.word("simd=amx") == Ok(false), "duplicate or obsolete word");
+    for bad in ["model=missing", "amx=1", "avx512=yes", "avx2=", "aes=OFF", "sha=offf"] {
+        invariant!(Request::default().word(bad).is_err(), "bad option accepted {}", bad);
+    }
+    for bad in ["model = \"bogus\"", "amx = \"on\"", "amx = true\navx512 = false", "avx2 = false\navx512 = true",
+                "model = \"IceLake-Server\"\namx = true", "model = \"EPYC-Milan\"\navx512 = true", "simd = \"legacy\""] {
+        invariant!(parse(&format!("kernel = \"k\"\n{}\n", bad)).is_err(), "bad configuration accepted {}", bad);
+    }
+}
+
 pub fn config_target(r: &mut Input) {
+    static CPU: std::sync::Once = std::sync::Once::new();
+    CPU.call_once(cpu_words);
     let firmware = parse("firmware = true\n").expect("a firmware-only vm.toml");
     invariant!(firmware.options.firmware && firmware.options.kernel == crate::vmconfig::CLOUDHV,
                "firmware did not select CloudHv: {:?}", firmware);

@@ -144,6 +144,8 @@ pub mod mmio;
 pub mod nat;
 #[path = "../../../../src/crates/hypervisor/hv/src/place.rs"]
 pub mod place;
+#[path = "../../../../src/crates/hypervisor/hv/src/model.rs"]
+pub mod model;
 #[path = "../../../../src/crates/hypervisor/hv/src/policy.rs"]
 pub mod policy;
 #[path = "../../../../src/crates/hypervisor/hv/src/hyperv.rs"]

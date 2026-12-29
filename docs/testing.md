@@ -5827,6 +5827,12 @@ and its view of the sets (`Session::view`) at each step of a span. `NBS_META_STA
 
 ### `vm-migration-test.py` -- a VM moved between hosts, live
 
+Use `--model EPYC-Milan` to exercise a named CPU under TCG. The guest
+reads its model name from Linux after each move. Add `--simd legacy`
+to check YMM register contents as well, with the
+[probe in the initramfs](../plans/simd.md). The test translates the
+probe level into the VM's `avx512` and `amx` switches.
+
 Three x86-64 nos on `tests/hub.py`'s network, each with ipcnet, cluster,
 nbs-mds, nbs-cs, vnet and hv, a registry and an NBS cluster of the three with
 a partition each, as `hv-nbs-test.py` has them, and vnet of the three with a
@@ -5868,6 +5874,14 @@ Mac under TCG a run is a few minutes, each move a few seconds of pause for a
 guest of 256 MiB -- the hub's Python carries every page.
 
 ### `hv-linux-test.py` -- a real Linux bzImage, for a while and for good
+
+With `--save --cpus 2 --model EPYC-Milan`, check the
+[CPU identity](hypervisor.md#guest-cpu-models) on both vCPUs before and
+after restore. The first restore attempt masks AES in the VM folder.
+It must fail the CPUID comparison and leave the saved image intact.
+The check then puts back the original configuration and uses that
+image for the normal restore rounds. The other server models use the
+same check on compatible hosts.
 
 The third and fourth of the hypervisor demos ([the hypervisor
 page](hypervisor.md#what-comes-next)): `hv boot` loads an unmodified 64-bit

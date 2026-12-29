@@ -313,7 +313,7 @@ pub fn build(
     first: &[u8],
     layout: &Layout,
     cmdline: &[u8],
-    cpus: u32,
+    shape: crate::place::Shape,
     firmware: Option<Firmware>,
     pci: &[Route],
     ioapic: bool,
@@ -360,8 +360,8 @@ pub fn build(
     write_page_tables(memory)?;
     write_gdt(memory)?;
     /* A guest of one CPU has no APIC, and so no table of its CPUs. */
-    if cpus > 1 {
-        write_mp_table(memory, cpus, pci, ioapic)?;
+    if shape.cpus() > 1 {
+        write_mp_table(memory, shape, pci, ioapic)?;
     }
     Ok(())
 }
@@ -393,13 +393,13 @@ fn checksum(bytes: &[u8]) -> u8 {
 /// not use, described with the wiring a PC's would have, it takes as it is
 /// -- and registers nothing, the machine having none (`noapic` says so
 /// again).
-pub(crate) fn write_mp_table(m: &GuestMemory, cpus: u32, pci: &[Route], ioapic: bool) -> Result<()> {
-    let cpus = usize::try_from(cpus).map_err(|_| Error::BadAddress)?;
+pub(crate) fn write_mp_table(m: &GuestMemory, shape: crate::place::Shape, pci: &[Route], ioapic: bool) -> Result<()> {
+    let cpus = usize::try_from(shape.cpus()).map_err(|_| Error::BadAddress)?;
     if cpus == 0 || cpus > crate::smp::MAX_VCPUS || pci.len() > MP_MAX_PCI {
         return Err(Error::BadAddress);
     }
     let ioapic_id = cpus as u8;
-    let signature = crate::policy::cpuid(1, 0, &crate::policy::Asker::RESET);
+    let signature = crate::policy::signature(shape);
 
     /* Built in a buffer on the stack -- every entry the most CPUs need
      * fits in far less than the KiB the table has -- then copied in. */

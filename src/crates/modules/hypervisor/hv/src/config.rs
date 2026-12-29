@@ -55,7 +55,7 @@ pub struct Options {
     /// The host CPU its first CPU runs on.
     pub cpu: Option<u32>,
     pub cpus: Option<u32>,
-    pub simd: hv::place::Simd,
+    pub processor: hv::model::Request,
     /// The NUMA node its CPUs are placed on and its memory taken from
     /// (`kcore::numa`); where its first CPU falls, its memory with it, when
     /// not said.
@@ -127,7 +127,12 @@ enum Key {
     Cmdline,
     Memory,
     Cpus,
-    Simd,
+    Model,
+    Avx2,
+    Avx512,
+    Amx,
+    Aes,
+    Sha,
     Cpu,
     Node,
     Disks,
@@ -153,7 +158,7 @@ enum Key {
 }
 
 /// The keys there are, in the order `render` writes them.
-const KEYS: [(&str, Key); 30] = [
+const KEYS: [(&str, Key); 35] = [
     ("kernel", Key::Kernel),
     ("firmware", Key::Firmware),
     ("hyperv", Key::Hyperv),
@@ -162,7 +167,12 @@ const KEYS: [(&str, Key); 30] = [
     ("memory", Key::Memory),
     ("cpus", Key::Cpus),
     ("cpu", Key::Cpu),
-    ("simd", Key::Simd),
+    ("model", Key::Model),
+    ("avx2", Key::Avx2),
+    ("avx512", Key::Avx512),
+    ("amx", Key::Amx),
+    ("aes", Key::Aes),
+    ("sha", Key::Sha),
     ("node", Key::Node),
     ("disks", Key::Disks),
     ("pci", Key::Pci),
@@ -248,6 +258,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
     if c.options.kernel.is_empty() {
         return Err(String::from("no kernel: a vm.toml says kernel = \"<its bzImage>\", or firmware = true"));
     }
+    c.options.processor.resolve().map_err(String::from)?;
     Ok(c)
 }
 
@@ -283,9 +294,14 @@ fn assign(c: &mut Config, key: Key, name: &str, value: Value, line: usize) -> Re
             o.uuid = Some(uuid(&s).ok_or_else(|| error(line, &alloc::format!("\"{}\" is not a UUID -- \
                                                                               8-4-4-4-12 hex digits", s)))?);
         }
-        (Key::Simd, Value::Str(s)) => {
-            o.simd = hv::place::Simd::parse(&s).ok_or_else(|| error(line, "simd expects legacy, avx512 or amx"))?;
+        (Key::Model, Value::Str(s)) => {
+            o.processor.model = Some(hv::model::Model::parse(&s).ok_or_else(|| error(line, "unknown CPU model (hv models)"))?);
         }
+        (Key::Avx2, Value::Bool(b)) => o.processor.avx2 = Some(b),
+        (Key::Avx512, Value::Bool(b)) => o.processor.avx512 = Some(b),
+        (Key::Amx, Value::Bool(b)) => o.processor.amx = Some(b),
+        (Key::Aes, Value::Bool(b)) => o.processor.aes = Some(b),
+        (Key::Sha, Value::Bool(b)) => o.processor.sha = Some(b),
         (Key::Input, Value::Str(s)) => o.input = s,
         (Key::Memory, Value::Int(n)) => o.mem_mib = Some(n),
         (Key::Rxmod, Value::Int(n)) => o.rxmod_us = Some(n),
@@ -337,7 +353,7 @@ fn assign(c: &mut Config, key: Key, name: &str, value: Value, line: usize) -> Re
                 o.forwards.push(pair);
             }
         }
-        (Key::Kernel | Key::Initrd | Key::Cmdline | Key::Input | Key::Simd | Key::Uuid | Key::Network | Key::Firewall
+        (Key::Kernel | Key::Initrd | Key::Cmdline | Key::Input | Key::Model | Key::Uuid | Key::Network | Key::Firewall
          | Key::Public, v) => {
             return Err(wrong("a string", &v));
         }
@@ -539,9 +555,20 @@ fn line(c: &Config, key: Key, name: &str) -> Result<Option<String>, String> {
             Some(v) => said(&mut s, &v),
             None => return Ok(None),
         },
-        Key::Simd => {
-            if o.simd == hv::place::Simd::Legacy { return Ok(None); }
-            put(&mut s, name, o.simd.name());
+        Key::Model => match o.processor.model {
+            Some(m) => put(&mut s, name, m.name()),
+            None => return Ok(None),
+        },
+        Key::Avx2 | Key::Avx512 | Key::Amx | Key::Aes | Key::Sha => {
+            let switch = match key {
+                Key::Avx2 => o.processor.avx2,
+                Key::Avx512 => o.processor.avx512,
+                Key::Amx => o.processor.amx,
+                Key::Aes => o.processor.aes,
+                _ => o.processor.sha,
+            };
+            let Some(b) = switch else { return Ok(None) };
+            said(&mut s, &b);
         }
         Key::Node => match o.node {
             Some(v) => said(&mut s, &v),
