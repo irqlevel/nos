@@ -14,18 +14,16 @@
 //!
 //! Registers are put back only when the CPU does not hold the guest's still
 //! (`kcore::simd::guest`, the kernel's table of whose registers each CPU
-//! holds): the host touches them nowhere but in the kernel's SIMD sections
-//! -- its C++ is built without SSE and its Rust is soft-float -- and a
-//! section marks its CPU's nobody's before it uses them (kernel/simd.h).
+//! holds). Both short SIMD sections and preemptible workers invalidate
+//! this cache before taking ownership (kernel/simd.h).
 //! And then all of what the CPU switches is put
 //! back, whatever the guest's XCR0 says ([`MASK`]): the upper halves of the
 //! YMM registers, which a guest whose XCR0 leaves out AVX cannot reach now
 //! but can as soon as it sets it, are never another guest's. They are saved
 //! as the guest's XCR0 has them: what XCR0 leaves out the guest cannot have
 //! changed -- an AVX instruction faults without it, an SSE one leaves the
-//! upper halves alone -- and the area still holds it. Of what is above AVX, PKRU
-//! alone is switched (below); AVX-512, AMX and CET are neither switched nor
-//! offered, so none of that state is ever in a guest's reach.
+//! upper halves alone -- and the area still holds it. Wide profiles extend
+//! this invariant to ZMM, opmasks and tiles. PKRU remains separate.
 //!
 //! What is not switched on one kind of host: an AMD CPU before Zen 2, which
 //! has no XSAVEERPTR (CPUID 0x80000008 EBX bit 2), saves and restores the x87
@@ -68,17 +66,19 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::vec::Vec;
 use kcore::consts::MAX_CPUS;
+use kcore::simd::guest::Entry;
 
 use super::cpu;
+use super::xstate::{self, Profile, XFD, XFD_ERR, TILEDATA};
 use crate::{Error, Result};
 
 /// The numbers guests' registers are known by, in the kernel's table of
 /// whose registers each CPU holds (`kcore::simd::guest`): the guest whose
 /// load was the last on a CPU, or 0 -- nobody's, as a SIMD section leaves
 /// them. What lets an entry skip the load: the host touches those registers
-/// only in a section, which marks the CPU's nobody's, so between a guest's
+/// only in a section or worker, which invalidates the cache. Between a guest's
 /// exit on a CPU and its next entry there they still hold what its save at
-/// the exit saved, unless another guest's entry or a section came in
+/// the exit saved, unless another guest's entry, a worker or a section came in
 /// between, which the table then says. A number is never given twice, so a
 /// guest dropped and another made in its memory cannot be taken for it; and
 /// it is on one CPU at most, the last its guest loaded on: a guest's task
@@ -125,7 +125,7 @@ const MSR_XSS: u32 = 0xDA0;
  * legacy region FXSAVE writes, 512 bytes; the header, 64; and AVX's
  * component, 256, at the offset every CPU with AVX gives it -- which
  * `supported` checks, since XSAVE writes a component wherever CPUID says it
- * goes, and nothing past AVX's is ever asked of it. */
+ * goes. Wide profiles add the checked standard offsets from leaf D. */
 const LEGACY_BYTES: usize = 512;
 const HEADER_BYTES: usize = 64;
 const AVX_OFFSET: usize = LEGACY_BYTES + HEADER_BYTES;
@@ -141,35 +141,41 @@ const XSTATE_BV_AT: usize = LEGACY_BYTES;
 const FCW_RESET: u16 = 0x0040;
 const MXCSR_RESET: u32 = 0x1F80;
 
-/// A guest's registers as the CPU saves them: 64-byte aligned, as XSAVE
-/// wants its area, and FXSAVE (16) with it. Written by nothing but those
-/// saves, `reset` and the two header fixes in [`GuestFp`] -- so XRSTOR, which
-/// faults on an area whose header or MXCSR is not one a save could have
-/// left, never does.
-#[repr(C, align(64))]
-struct Area([u8; AREA_BYTES]);
+/// The allocation never moves or grows after construction. slice::align_to
+/// is unnecessary here: the offset is at most 63 and the backing bytes are
+/// all initialized, including gaps left by components which we skip.
+struct Area {
+    storage: Vec<u8>,
+    start: usize,
+    len: usize,
+}
 
 impl Area {
-    /// The registers as a CPU comes out of reset: everything zero but the
-    /// control word and MXCSR; the x87 and SSE marked held, so that XRSTOR
-    /// takes them from here -- the x87's initial state is FNINIT's, whose
-    /// control word is not reset's -- and AVX's not, its upper halves zero.
-    fn reset() -> Self {
-        let mut a = [0u8; AREA_BYTES];
-        a[FCW_AT..FCW_AT + 2].copy_from_slice(&FCW_RESET.to_le_bytes());
-        a[MXCSR_AT..MXCSR_AT + 4].copy_from_slice(&MXCSR_RESET.to_le_bytes());
-        a[XSTATE_BV_AT..XSTATE_BV_AT + 8].copy_from_slice(&(XCR0_X87 | XCR0_SSE).to_le_bytes());
-        Self(a)
+    fn reset(len: usize) -> Result<Self> {
+        if !(AREA_BYTES..=16384).contains(&len) { return Err(Error::HostState); }
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(len + 63).map_err(|_| Error::NoMemory)?;
+        storage.resize(len + 63, 0u8);
+        let start = storage.as_ptr().align_offset(64);
+        if start > 63 { return Err(Error::HostState); }
+        let mut a = Self { storage, start, len };
+        a.bytes_mut()[FCW_AT..FCW_AT + 2].copy_from_slice(&FCW_RESET.to_le_bytes());
+        a.bytes_mut()[MXCSR_AT..MXCSR_AT + 4].copy_from_slice(&MXCSR_RESET.to_le_bytes());
+        a.set_xstate_bv(XCR0_X87 | XCR0_SSE);
+        Ok(a)
     }
 
+    fn bytes(&self) -> &[u8] { &self.storage[self.start..self.start + self.len] }
+    fn bytes_mut(&mut self) -> &mut [u8] { &mut self.storage[self.start..self.start + self.len] }
+
     fn xstate_bv(&self) -> u64 {
-        let mut b = [0u8; 8];
-        b.copy_from_slice(&self.0[XSTATE_BV_AT..XSTATE_BV_AT + 8]);
+        let mut b = [0; 8];
+        b.copy_from_slice(&self.bytes()[XSTATE_BV_AT..XSTATE_BV_AT + 8]);
         u64::from_le_bytes(b)
     }
 
     fn set_xstate_bv(&mut self, value: u64) {
-        self.0[XSTATE_BV_AT..XSTATE_BV_AT + 8].copy_from_slice(&value.to_le_bytes());
+        self.bytes_mut()[XSTATE_BV_AT..XSTATE_BV_AT + 8].copy_from_slice(&value.to_le_bytes());
     }
 }
 
@@ -179,7 +185,7 @@ impl Area {
 /// room for it; and PKRU where it has PKU and XCR0 takes it, switched apart
 /// from the area. 0 where it has no XSAVE: its guests have FXSAVE's
 /// registers alone.
-fn supported() -> u64 {
+pub fn supported() -> u64 {
     const LEAF_FEATURES: u32 = 1;
     let Some(features) = cpu::cpuid(LEAF_FEATURES) else { return 0 };
     if features.ecx & cpu::ECX_XSAVE == 0 {
@@ -204,6 +210,18 @@ fn supported() -> u64 {
     XCR0_X87 | XCR0_SSE | if avx { XCR0_AVX } else { 0 } | if pkru { XCR0_PKRU } else { 0 }
 }
 
+/// Wide guests may be moved by the scheduler. Require identical validated
+/// layout and feature sets on all online CPUs, including dormant components.
+pub fn profile_size(profile: Profile) -> Option<usize> {
+    let kind = match profile {
+        Profile::Legacy => return Some(AREA_BYTES),
+        Profile::Avx512 => kcore::simd::Profile::Avx512,
+        Profile::Amx => kcore::simd::Profile::Amx,
+    };
+    let len = kind.uniform_size();
+    (supported() & XCR0_AVX != 0 && len > AREA_BYTES).then_some(len)
+}
+
 /// Whether the CPU this runs on has XSAVES, and so IA32_XSS.
 fn has_xsaves() -> bool {
     cpu::cpuid_count(LEAF_XSAVE, 1).map_or(false, |c| c.eax & EAX_XSAVES != 0)
@@ -219,11 +237,11 @@ fn mxcsr_mask() -> u32 {
     if known != 0 {
         return known as u32;
     }
-    let mut scratch = Area([0u8; AREA_BYTES]);
-    let at: *mut Area = &mut scratch;
-    /* FXSAVE writes 512 bytes at a 16-byte aligned address the area is, and
-     * reads nothing; the kernel set CR4.OSFXSR at boot. */
-    unsafe { asm!("fxsave64 [{}]", in(reg) at, options(nostack, preserves_flags)) };
+    #[repr(C, align(64))]
+    struct Scratch([u8; LEGACY_BYTES]);
+    let mut scratch = Scratch([0; LEGACY_BYTES]);
+    // SAFETY: FXSAVE writes the aligned legacy region, CR4.OSFXSR is set.
+    unsafe { asm!("fxsave64 [{}]", in(reg) scratch.0.as_mut_ptr(), options(nostack, preserves_flags)) };
     let b = &scratch.0[MASK_AT..MASK_AT + 4];
     let mask = match u32::from_le_bytes([b[0], b[1], b[2], b[3]]) {
         0 => DEFAULT,
@@ -244,7 +262,7 @@ const UNASKED: u64 = u64::MAX;
 /// its XSETBVs may turn on: what the CPU first asked can keep, and that from
 /// then on, as a guest's CPUID has to stay. A CPU unlike that one -- none
 /// this kernel runs on -- is refused an entry whose XCR0 it cannot take
-/// ([`GuestFp::fits`]) rather than fault in XSETBV.
+/// ([`GuestFp::entry`]) rather than fault in XSETBV.
 pub fn offered() -> u64 {
     let known = OFFERED.load(Ordering::Relaxed);
     if known != UNASKED {
@@ -312,8 +330,14 @@ pub unsafe fn on() {
      * guests keep to FXSAVE's registers, and XCR0 to the x87 alone. The
      * XCR0 of the area's components, PKRU not among them. */
     let xcr0 = unsafe { cpu::xgetbv0() };
-    saved.xcr0.store(xcr0 | SAVED, Ordering::Relaxed);
-    unsafe { set_xcr0(if mask != 0 { mask & AREA_COMPONENTS } else { XCR0_X87 }) };
+    // An IPI may have interrupted a worker. Its transient XCR0 must
+    // neither be changed here nor become the baseline restored by off().
+    let busy = kcore::simd::busy();
+    let baseline = if busy && mask & XCR0_AVX != 0 { AREA_COMPONENTS } else { xcr0 };
+    saved.xcr0.store(baseline | SAVED, Ordering::Relaxed);
+    if !busy {
+        unsafe { set_xcr0(if mask != 0 { mask & AREA_COMPONENTS } else { XCR0_X87 }) };
+    }
     if has_xsaves() {
         let xss = unsafe { cpu::rdmsr(MSR_XSS) };
         if xss != 0 {
@@ -321,7 +345,12 @@ pub unsafe fn on() {
             saved.xss.store(xss | SAVED, Ordering::Relaxed);
         }
     }
-    slot.store(mask, Ordering::Relaxed);
+    let extra = if kcore::simd::Profile::Amx.area_size(cpu as u32) != 0 {
+        Profile::Amx.extra()
+    } else if kcore::simd::Profile::Avx512.area_size(cpu as u32) != 0 {
+        Profile::Avx512.extra()
+    } else { 0 };
+    slot.store(mask | extra, Ordering::Relaxed);
 }
 
 /// Put back what [`on`] changed on the CPU this runs on.
@@ -341,7 +370,7 @@ pub unsafe fn off() {
     }
     /* OSXSAVE is still set: `on` set it with the XCR0 it saved. */
     let xcr0 = saved.xcr0.swap(0, Ordering::Relaxed);
-    if xcr0 & SAVED != 0 {
+    if xcr0 & SAVED != 0 && !kcore::simd::busy() {
         unsafe { set_xcr0(xcr0 & !SAVED) };
     }
     let added = saved.cr4_added.swap(0, Ordering::Relaxed);
@@ -365,8 +394,14 @@ unsafe fn set_xcr0(value: u64) {
 /// entry puts into the CPU ([`GuestFp::load`]) and its exit takes back out
 /// ([`GuestFp::save`]).
 pub struct GuestFp {
-    /// One element, on the heap: a `Vec` because it can be made fallibly.
-    area: Vec<Area>,
+    area: Area,
+    profile: Profile,
+    offered: u64,
+    layout: xstate::Layout,
+    xfd: u64,
+    xfd_err: u64,
+    host_xfd: u64,
+    host_err: u64,
     /// Its PKRU, 0 out of reset -- INIT leaves it -- where the CPU switches
     /// it.
     pkru: u32,
@@ -382,10 +417,44 @@ pub struct GuestFp {
 
 impl GuestFp {
     pub fn new() -> Result<Self> {
-        let mut area = Vec::new();
-        area.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
-        area.push(Area::reset());
-        Ok(Self { area, pkru: 0, xcr0: XCR0_X87, id: owner_id(), loads: 0 })
+        Ok(Self { area: Area::reset(AREA_BYTES)?, profile: Profile::Legacy, offered: offered(), layout: xstate::Layout::default(), xfd: 0, xfd_err: 0,
+                  host_xfd: 0, host_err: 0, pkru: 0, xcr0: XCR0_X87, id: owner_id(), loads: 0 })
+    }
+
+    /// Set once before first entry. The HAL validated component sizes
+    /// and standard offsets on every eligible CPU before publication.
+    pub fn configure(&mut self, profile: Profile) -> Result<()> {
+        if self.loads != 0 || self.profile != Profile::Legacy { return Err(Error::HostState); }
+        if profile == Profile::Legacy { return Ok(()); }
+        let len = profile_size(profile).ok_or(Error::HostState)?;
+        let mut layout = xstate::Layout::default();
+        for (i, id) in xstate::IDS.iter().enumerate() {
+            if profile.extra() & (1 << id) != 0 {
+                layout.offsets[i] = cpu::cpuid_count(LEAF_XSAVE, *id).ok_or(Error::HostState)?.ebx as usize;
+            }
+        }
+        if layout.size(profile) != Some(len) { return Err(Error::HostState); }
+        self.area = Area::reset(len)?;
+        self.layout = layout;
+        self.offered = supported() | profile.extra();
+        self.profile = profile;
+        Ok(())
+    }
+
+    pub fn scrub_export(&self, area: &mut [u8]) {
+        self.layout.scrub(self.profile, area);
+    }
+
+    pub fn xfd(&self) -> (u64, u64) { (self.xfd, self.xfd_err) }
+
+    pub fn set_xfd(&mut self, msr: u32, value: u64) -> bool {
+        if self.profile != Profile::Amx || value & !TILEDATA != 0 { return false; }
+        match msr {
+            XFD => self.xfd = value,
+            XFD_ERR => self.xfd_err = value,
+            _ => return false,
+        }
+        true
     }
 
     pub fn xcr0(&self) -> u64 {
@@ -399,10 +468,13 @@ impl GuestFp {
     /// makes XCR0 is never anything this did not take, so no XSETBV of the
     /// host's faults.
     pub fn set_xcr0(&mut self, value: u64) -> bool {
-        let valid = value & XCR0_X87 != 0
-            && value & !offered() == 0
-            && (value & XCR0_AVX == 0 || value & XCR0_SSE != 0);
+        let valid = xstate::valid_xcr0(value, self.offered);
         if valid {
+            // Reload the full saved image after widening a wide-profile
+            // XCR0, including lanes disabled during earlier entries.
+            if self.profile != Profile::Legacy && value & !self.xcr0 != 0 {
+                self.id = owner_id();
+            }
             self.xcr0 = value;
         }
         valid
@@ -418,7 +490,7 @@ impl GuestFp {
     /// standard form, its legacy region, header and AVX's component -- and
     /// its PKRU: for a VM's state.
     pub fn area(&self) -> (&[u8], u32) {
-        (&self.area[0].0, self.pkru)
+        (self.area.bytes(), self.pkru)
     }
 
     /// Make `area`, `xcr0` and `pkru` the guest's -- a VM's state restored --
@@ -434,26 +506,14 @@ impl GuestFp {
     /// by, so that no CPU that held its old ones is taken to hold these.
     ///
     /// [`set_xcr0`]: GuestFp::set_xcr0
-    pub fn import(&mut self, area: &[u8], xcr0: u64, pkru: u32) -> bool {
-        if area.len() != AREA_BYTES {
+    pub fn import(&mut self, area: &[u8], xcr0: u64, pkru: u32, xfd: u64, err: u64) -> bool {
+        if !self.layout.valid(self.profile, area, mxcsr_mask(), xfd, err)
+            || !xstate::valid_xcr0(xcr0, self.offered) || (pkru != 0 && self.offered & XCR0_PKRU == 0) {
             return false;
         }
-        let word = |at: usize| u32::from_le_bytes([area[at], area[at + 1], area[at + 2], area[at + 3]]);
-        let mut bv = [0u8; 8];
-        bv.copy_from_slice(&area[XSTATE_BV_AT..XSTATE_BV_AT + 8]);
-        let xstate_bv = u64::from_le_bytes(bv);
-        let header_rest = &area[XSTATE_BV_AT + 8..LEGACY_BYTES + HEADER_BYTES];
-        if word(MXCSR_AT) & !mxcsr_mask() != 0 || xstate_bv & !AREA_COMPONENTS != 0
-            || header_rest.iter().any(|&b| b != 0)
-        {
-            return false;
-        }
-        let valid_xcr0 = xcr0 & XCR0_X87 != 0 && xcr0 & !offered() == 0
-            && (xcr0 & XCR0_AVX == 0 || xcr0 & XCR0_SSE != 0);
-        if !valid_xcr0 || (pkru != 0 && offered() & XCR0_PKRU == 0) {
-            return false;
-        }
-        self.area[0].0.copy_from_slice(area);
+        self.area.bytes_mut().copy_from_slice(area);
+        self.xfd = xfd;
+        self.xfd_err = err;
         self.xcr0 = xcr0;
         self.pkru = pkru;
         self.id = owner_id();
@@ -468,24 +528,37 @@ impl GuestFp {
     /// A guest on a CPU that switches PKRU has its own whatever its XCR0
     /// says; on one that does not, its CPUID offers no PKU, its CR4.PKE is
     /// refused, and it has no WRPKRU.
-    pub fn fits(&self, cpu: u32) -> bool {
-        match mask(cpu) {
-            0 => self.xcr0 == XCR0_X87,
-            m => self.xcr0 & !m == 0,
-        }
+    pub fn entry(&self, cpu: u32) -> Option<Entry> {
+        let fits = match mask(cpu) {
+            0 => self.profile == Profile::Legacy && self.xcr0 == XCR0_X87,
+            m => (self.xcr0 | self.profile.extra()) & !m == 0,
+        };
+        if !fits { return None; }
+        kcore::simd::guest::entry(cpu, self.id)
     }
 
     /// Put the guest's registers into CPU `cpu`, unless they are there from
     /// its last exit there already, and its XCR0 into XCR0.
     ///
     /// # Safety
-    /// On `cpu`, the extension on for it, interrupts off from here to the
-    /// [`GuestFp::save`] after the exit, and [`GuestFp::fits`] true of it.
-    pub unsafe fn load(&mut self, cpu: u32) {
+    /// On `cpu`, the extension on, interrupts off continuously from
+    /// [`GuestFp::entry`] through [`GuestFp::save`]. Pass that entry's
+    /// decision with no intervening host use of the vector registers.
+    pub unsafe fn load(&mut self, cpu: u32, entry: Entry) {
         let mask = mask(cpu);
-        if !kcore::simd::guest::registers_are(cpu, self.id) {
+        if self.profile == Profile::Amx {
+            // SAFETY: this profile requires XFD and tile data on every CPU.
+            // XFD must permit XRSTOR even when the guest has disabled tiles.
+            unsafe {
+                self.host_xfd = cpu::rdmsr(XFD);
+                self.host_err = cpu::rdmsr(XFD_ERR);
+                cpu::wrmsr(XFD, 0);
+                cpu::wrmsr(XFD_ERR, self.xfd_err);
+            }
+        }
+        if entry == Entry::Restore {
             if mask == 0 {
-                let area: *const Area = &self.area[0];
+                let area = self.area.bytes().as_ptr();
                 unsafe { asm!("fxrstor64 [{}]", in(reg) area, options(nostack, preserves_flags)) };
             } else {
                 /* Under XCR0 the whole of what this CPU switches through the
@@ -493,11 +566,11 @@ impl GuestFp {
                  * register of it. A component the area says it holds that
                  * this CPU does not switch would be a #GP: no save on this
                  * CPU sets one, and it is none the guest can reach here. */
-                let area_mask = mask & AREA_COMPONENTS;
+                let area_mask = (mask & AREA_COMPONENTS) | self.profile.extra();
                 unsafe { set_xcr0(area_mask) };
-                let bv = self.area[0].xstate_bv();
-                self.area[0].set_xstate_bv(bv & area_mask);
-                let area: *const Area = &self.area[0];
+                let bv = self.area.xstate_bv();
+                self.area.set_xstate_bv(bv & area_mask);
+                let area = self.area.bytes().as_ptr();
                 unsafe {
                     asm!("xrstor64 [{}]", in(reg) area, in("eax") area_mask as u32,
                          in("edx") (area_mask >> 32) as u32, options(nostack, preserves_flags));
@@ -517,6 +590,10 @@ impl GuestFp {
         if mask != 0 {
             unsafe { set_xcr0(self.xcr0) };
         }
+        if self.profile == Profile::Amx {
+            // SAFETY: the only writable XFD bit is XTILEDATA.
+            unsafe { cpu::wrmsr(XFD, self.xfd) };
+        }
     }
 
     /// Take the guest's registers back out of CPU `cpu` after its exit: what
@@ -532,21 +609,33 @@ impl GuestFp {
     pub unsafe fn save(&mut self, cpu: u32) {
         let mask = mask(cpu);
         let xsave = mask != 0;
-        let area: *mut Area = &mut self.area[0];
-        if xsave && self.xcr0 & XCR0_SSE != 0 {
+        if self.profile == Profile::Amx {
+            // A hardware #NM is delivered directly to the guest. Keep the
+            // error until its handler clears it, even over intervening exits.
+            unsafe {
+                self.xfd_err = cpu::rdmsr(XFD_ERR) & TILEDATA;
+                cpu::wrmsr(XFD, 0);
+                cpu::wrmsr(XFD_ERR, self.host_err);
+            }
+        }
+        let area = self.area.bytes_mut().as_mut_ptr();
+        if xsave && self.xcr0 & (XCR0_SSE | xstate::TILES) != 0 {
             /* What its XCR0 names of the area's: not PKRU, which XSAVE would
              * write past the area, at its own offset. */
-            let rfbm = self.xcr0 & AREA_COMPONENTS;
+            let rfbm = self.xcr0 & (AREA_COMPONENTS | self.profile.extra());
             unsafe {
                 asm!("xsave64 [{}]", in(reg) area, in("eax") rfbm as u32, in("edx") (rfbm >> 32) as u32,
                      options(nostack, preserves_flags));
             }
-        } else {
+        }
+        // SSE instructions still work without XCR0.SSE. A guest may
+        // enable the tile pair independently, in which case do both.
+        if !xsave || self.xcr0 & XCR0_SSE == 0 {
             unsafe { asm!("fxsave64 [{}]", in(reg) area, options(nostack, preserves_flags)) };
             if xsave {
                 /* What FXSAVE wrote is what XRSTOR is to take for these two. */
-                let bv = self.area[0].xstate_bv();
-                self.area[0].set_xstate_bv(bv | XCR0_X87 | XCR0_SSE);
+                let bv = self.area.xstate_bv();
+                self.area.set_xstate_bv(bv | XCR0_X87 | XCR0_SSE);
             }
         }
         if mask & XCR0_PKRU != 0 {
@@ -555,6 +644,9 @@ impl GuestFp {
             let pkru: u32;
             unsafe { asm!("rdpkru", out("eax") pkru, in("ecx") 0, out("edx") _, options(nostack, nomem)) };
             self.pkru = pkru;
+        }
+        if self.profile == Profile::Amx {
+            unsafe { cpu::wrmsr(XFD, self.host_xfd) };
         }
     }
 }

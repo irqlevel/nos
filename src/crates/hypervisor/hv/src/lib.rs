@@ -119,6 +119,8 @@ pub use hvarch::x86::svm::Kick;
 /// what of it this machine has.
 #[cfg(target_arch = "x86_64")]
 pub use hvarch::x86::spec;
+#[cfg(target_arch = "x86_64")]
+pub use hvarch::x86::fp::profile_size;
 /// What wakes each CPU of a guest: its task out of a wait, its guest out of
 /// the CPU (`Kick`).
 #[cfg(target_arch = "x86_64")]

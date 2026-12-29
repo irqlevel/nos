@@ -396,7 +396,7 @@ fn plan(state: &State, taken: &StateHold<'_>, me: &str) -> Result<Plan, String> 
     let (vendor, model, tsc_hz, (n, smt, llc)) = guest.facts();
     let mut cpuid = Vec::new();
     cpuid.try_reserve_exact(migwire::LEAVES_MAX).map_err(|_| oom())?;
-    hv::policy::model_answers(hv::place::Shape::from_parts(n, smt, llc), &mut |a| {
+    hv::policy::model_answers(hv::place::Shape::from_parts(n, smt, llc).with_simd(spec.shape.simd), &mut |a| {
         if cpuid.len() < migwire::LEAVES_MAX {
             cpuid.push(migwire::Leaf { leaf: a.leaf, sub: a.sub, regs: a.regs });
         }
@@ -1697,7 +1697,10 @@ impl<'a> Incoming<'a> {
         if offer.vendor != LinuxGuest::vendor_of(&state.machine).code() {
             return Err(String::from("its CPU's extension is not this host's: between AMD-V and VT-x no VM moves"));
         }
-        let shape = hv::place::Shape::from_parts(offer.cpus, offer.smt, offer.llc);
+        let folder = Folder { name: offer.name.clone(), path };
+        let config = crate::config::parse(&offer.config).map_err(|e| alloc::format!("its vm.toml: {}", e))?;
+        let spec = crate::guest::spec(store::options(&folder, &config)?)?;
+        let shape = hv::place::Shape::from_parts(offer.cpus, offer.smt, offer.llc).with_simd(spec.shape.simd);
         if hv::policy::model_digest(shape) != offer.model {
             return Err(alloc::format!("its CPU is not this host's: the CPUID it has read would change under it -- {}",
                                       model_difference(shape, &offer.cpuid, "there", "here")));
@@ -1710,9 +1713,6 @@ impl<'a> Incoming<'a> {
             return Err(alloc::format!("its TSC ran at {} Hz, this host's at {}: more than {} ppm apart", offer.tsc_hz,
                                       hz, hv::run::TSC_TOLERANCE_PPM));
         }
-        let folder = Folder { name: offer.name.clone(), path };
-        let config = crate::config::parse(&offer.config).map_err(|e| alloc::format!("its vm.toml: {}", e))?;
-        let spec = crate::guest::spec(store::options(&folder, &config)?)?;
         if spec.mem_bytes != offer.mem_bytes || spec.cpus != offer.cpus {
             return Err(String::from("its vm.toml says other memory or CPUs than it has"));
         }

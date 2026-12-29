@@ -19,6 +19,43 @@ use vmstate::*;
 
 use crate::targets::Input;
 
+fn wide_state(s: &VmState, r: &mut Input) {
+    use crate::x86::xstate::{Layout, Profile, TILEDATA, TILES, ZMM};
+    let layout = Layout { offsets: [1088, 1152, 1664, 2752, 2816] };
+    let mut wide = s.clone();
+    let mut area = vec![0; 11008];
+    area[512..520].copy_from_slice(&(7 | TILES | ZMM).to_le_bytes());
+    area[2752] = 1;
+    area[2768] = 64;
+    area[2800] = 16;
+    area[2816..3840].fill(r.u8());
+    let valid = |b: &[u8]| layout.valid(Profile::Amx, b, 0xFFFF, TILEDATA, 0);
+    invariant!(valid(&area) && !valid(&area[..11007]), "truncated tile area");
+    invariant!(!layout.valid(Profile::Avx512, &area, 0xFFFF, 0, 0), "tiles imported under a narrower profile");
+    invariant!(!layout.valid(Profile::Amx, &area, 0xFFFF, 1, 0), "unknown XFD bit");
+    for (at, bad) in [(27, 128), (513, 255), (520, 1), (575, 1), (2752, 2), (2754, 1), (2768, 65), (2800, 17)] {
+        let was = area[at];
+        area[at] = bad;
+        invariant!(!valid(&area), "invalid image at {} accepted", at);
+        area[at] = was;
+    }
+    area[832..1088].fill(42);
+    layout.scrub(Profile::Amx, &mut area);
+    invariant!(area[832..1088].iter().all(|&b| b == 0), "XSAVE gap exported");
+    for c in &mut wide.cpus {
+        c.regs.xsave = area.clone();
+        c.regs.xfd = if r.bool() { TILEDATA } else { 0 };
+        c.regs.xfd_err = if r.bool() { TILEDATA } else { 0 };
+        c.regs.xcr0 = 1; // disabled does not discard the saved payload
+    }
+    let bytes = wide.encode().expect("version 6 state");
+    invariant!(bytes[8] == 6 && VmState::decode(&bytes).as_ref() == Ok(&wide), "wide state round trip");
+    invariant!(VmState::decode(&bytes[..bytes.len() - 1]).is_err(), "truncated wide state accepted");
+    let mut hostile = Layout::default();
+    hostile.offsets[0] = usize::MAX - 63;
+    invariant!(hostile.size(Profile::Avx512).is_none(), "wrapped XSAVE layout");
+}
+
 pub fn vmstate_target(r: &mut Input) {
     match r.op(5) {
         Some(3) => cpu_round_trip(r),
@@ -33,6 +70,8 @@ pub fn vmstate_target(r: &mut Input) {
             invariant!(back.as_ref() == Ok(&s), "a state read back is not the one written: {:?}", back.err());
             as_version_1(&s, &bytes, r.bool());
             as_version_4(&s, &bytes);
+            invariant!(bytes[8] == 5, "legacy state wire version changed");
+            if r.below(16) == 0 { wide_state(&s, r); }
             /* Its bytes changed, a byte at a time, cut short, grown. */
             while let Some(op) = r.op(3) {
                 let mut b = bytes.clone();
@@ -159,6 +198,21 @@ fn as_version_1(s: &VmState, bytes: &[u8], csi6: bool) {
         }
         at = body + len;
     }
+    let mut v2 = bytes[..10].to_vec();
+    v2[8] = 2;
+    v2.extend_from_slice(&cpu_parts);
+    v2.extend_from_slice(&bytes[at..]);
+    let mut v2_want = s.clone();
+    for c in &mut v2_want.cpus { c.regs.mtrrs = Mtrrs::default(); }
+    invariant!(VmState::decode(&v2).as_ref() == Ok(&v2_want), "version 2 state refused");
+
+    // v3 has the MTRRs, and lacks only the host bridge byte of the VM part.
+    let mut v3 = bytes.to_vec();
+    v3[8] = 3;
+    let vm_len = le32(&v3[11..15]);
+    v3.remove(15 + vm_len - 1);
+    v3[11..15].copy_from_slice(&((vm_len - 1) as u32).to_le_bytes());
+    invariant!(VmState::decode(&v3).as_ref() == Ok(s), "version 3 state refused");
     let len = le32(&bytes[at + 1..]);
     let uart_v1 = 6 + 8 + 1 + usize::from(u.loopback.is_some()) + 1 + usize::from(u.rx.is_some()) + 1 + 2 + 1
         + REPLY_MAX + 1 + 3;
@@ -311,7 +365,7 @@ fn cpu(r: &mut Input, index: u32) -> Cpu {
     regs.mtrrs = valid_mtrrs(r);
     regs.xcr0 = r.u64();
     regs.pkru = r.u32();
-    regs.xsave = (0..r.below(64) * 13).map(|_| r.u8()).collect();
+    regs.xsave = if r.bool() { vec![0; 832] } else { (0..r.below(64) * 13).map(|_| r.u8()).collect() };
     regs.event = r.bool().then(|| event(r));
     regs.shadow = r.bool();
     regs.nmi_blocked = r.bool();

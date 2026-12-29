@@ -3,6 +3,7 @@
 pub mod cpu;
 pub mod fast;
 pub mod fp;
+pub mod xstate;
 pub mod kick;
 pub mod msrs;
 pub mod spec;
@@ -305,6 +306,9 @@ impl Caps {
         /* What of the x87, SSE and AVX state a guest is given (`fp`): all
          * three where XSAVE switches AVX's, and what it has otherwise. */
         let offered = fp::offered();
+        for profile in [xstate::Profile::Avx512, xstate::Profile::Amx] {
+            feature(out, profile.name(), fp::profile_size(profile).is_some(), "opt-in guest SIMD profile")?;
+        }
         let (avx, note) = match (offered & fp::XCR0_AVX != 0, offered != 0) {
             (true, _) => (true, "its YMM registers and XCR0 switched with its x87 and SSE"),
             (false, true) => (false, "XSAVE with no AVX: the x87 and SSE alone"),

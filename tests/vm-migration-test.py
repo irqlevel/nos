@@ -158,6 +158,8 @@ def listed(sh, name):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--simd", choices=("legacy", "avx512", "amx"),
+                    help="run /simd-guest from the initramfs across each move")
     ap.add_argument("--bzimage", required=True)
     ap.add_argument("--initrd", required=True)
     ap.add_argument("--keep", action="store_true")
@@ -238,6 +240,8 @@ def main():
         need("a probe on c on lan", "%s (vnet:lan)" % PROBE_AT in out, out)
 
         def create(s, name, disk, more=""):
+            if name == "mig" and args.simd:
+                more += " simd=" + args.simd
             return s.run("hv create %s /bzImage mem=%d initrd=/initrd disk=%s%s cmdline=%s" % (
                 name, GUEST_MIB, disk, more, CMDLINE))
 
@@ -304,6 +308,8 @@ def main():
         out = a.run("hv start mig")
         need("and started", "started" in out, out)
         need("its shell up", shell_up(a, "mig"))
+        if args.simd:
+            a.run(x("mig", "/simd-guest %s 0 > /tmp/simd0 &" % args.simd))
         # Its address, as hv's DHCP would give it -- a kernel that asked at
         # boot has it already
         out = a.run(x("mig", "ip link set eth0 up && ip addr replace %s/24 dev eth0 && ip link set eth0 mtu 1400 && "
@@ -339,6 +345,9 @@ def main():
             the move, its counter and uptime then, and its writer's files."""
             s, d = hosts[src], hosts[dst]
             up_before, before = reading(s, "mig")
+            progress = x("mig", "wc -c < /tmp/simd0")
+            if args.simd:
+                marks = number_in(s.run(progress), r"(?m)^\s*(\d+)\s*$")
             # Its connections: its pings of the probe's open flows on its port
             s.run(x("mig", "ping -c 2 -W 3 %s" % PROBE_AT, 60))
             # The probe on c pinging it all the while, a ping each 0.3 s:
@@ -357,6 +366,10 @@ def main():
             time.sleep(3)
             stop.set()
             t.join()
+            if args.simd:
+                now = number_in(d.run(progress), r"(?m)^\s*(\d+)\s*$")
+                check("%s: SIMD registers intact across the move" % label,
+                      marks is not None and now is not None and 0 < marks < now, (marks, now))
             lost = sum(1 for _, ok in pings if not ok)
             print("vm-migration-test: %s: %d of %d pings from the probe answered across the move" %
                   (label, len(pings) - lost, len(pings)), flush=True)

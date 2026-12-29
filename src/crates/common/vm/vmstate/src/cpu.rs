@@ -10,7 +10,8 @@ use crate::{Error, Result};
 
 /// The most bytes of XSAVE's area a state carries: its legacy region, its
 /// header and the components up to AVX's are 832; the room is for more.
-pub const XSAVE_MAX: usize = 4096;
+pub const XSAVE_MAX: usize = 16 * 1024;
+const OLD_XSAVE_MAX: usize = 4096;
 
 /// A segment register, hidden part and all.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,6 +115,8 @@ pub struct Regs {
     pub xcr0: u64,
     pub pkru: u32,
     pub xsave: Vec<u8>,
+    pub xfd: u64,
+    pub xfd_err: u64,
     /// An event to give it at its next entry.
     pub event: Option<Event>,
     /// In an interrupt shadow: the instruction after STI or MOV SS.
@@ -258,12 +261,12 @@ impl Regs {
             gprs: [0; 16], rip: 0, rflags: 0, cr0: 0, cr2: 0, cr3: 0, cr4: 0, cr8: 0, efer: 0, pat: 0, cpl: 0,
             segs: [Segment::default(); 8], gdtr: Table::default(), idtr: Table::default(), star: 0, lstar: 0, cstar: 0,
             sfmask: 0, kernel_gs_base: 0, sysenter_cs: 0, sysenter_esp: 0, sysenter_eip: 0, dr: [0; 4], dr6: 0, dr7: 0,
-            tsc_aux: 0, spec_ctrl: 0, mtrrs: crate::Mtrrs::default(), xcr0: 0, pkru: 0, xsave: Vec::new(), event: None,
+            tsc_aux: 0, spec_ctrl: 0, mtrrs: crate::Mtrrs::default(), xcr0: 0, pkru: 0, xsave: Vec::new(), xfd: 0, xfd_err: 0, event: None,
             shadow: false, nmi_blocked: false, pending_debug: 0,
         }
     }
 
-    fn put(&self, o: &mut Out) {
+    fn put(&self, o: &mut Out, extended: bool) {
         for g in self.gprs {
             o.u64(g);
         }
@@ -297,6 +300,10 @@ impl Regs {
         o.u32(self.pkru);
         o.u16(self.xsave.len() as u16);
         o.fixed(&self.xsave);
+        if extended {
+            o.u64(self.xfd);
+            o.u64(self.xfd_err);
+        }
         o.opt(self.event.as_ref(), |o, e| e.put(o));
         o.bool(self.shadow);
         o.bool(self.nmi_blocked);
@@ -350,12 +357,15 @@ impl Regs {
         let xcr0 = r.u64("XCR0")?;
         let pkru = r.u32("PKRU")?;
         let n = usize::from(r.u16("the XSAVE area's length")?);
-        if n > XSAVE_MAX {
+        if n > if r.version >= 6 { XSAVE_MAX } else { OLD_XSAVE_MAX } {
             return Err(Error("an XSAVE area longer than a state carries"));
         }
         let mut xsave = Vec::new();
         xsave.try_reserve_exact(n).map_err(|_| Error("no memory for the XSAVE area"))?;
         xsave.extend_from_slice(r.bytes(n, "the XSAVE area")?);
+        let (xfd, xfd_err) = if r.version >= 6 {
+            (r.u64("IA32_XFD")?, r.u64("IA32_XFD_ERR")?)
+        } else { (0, 0) };
         let event = r.opt("an event", Event::get)?;
         let shadow = r.bool("the interrupt shadow")?;
         let nmi_blocked = r.bool("NMIs blocked")?;
@@ -364,14 +374,14 @@ impl Regs {
         Ok(Regs {
             gprs, rip, rflags, cr0, cr2, cr3, cr4, cr8, efer, pat, cpl, segs, gdtr, idtr, star, lstar, cstar, sfmask,
             kernel_gs_base, sysenter_cs, sysenter_esp, sysenter_eip, dr, dr6, dr7, tsc_aux, spec_ctrl, mtrrs, xcr0,
-            pkru, xsave, event, shadow, nmi_blocked, pending_debug,
+            pkru, xsave, xfd, xfd_err, event, shadow, nmi_blocked, pending_debug,
         })
     }
 }
 
 impl Cpu {
-    pub(crate) fn put(&self, o: &mut Out) {
-        self.regs.put(o);
+    pub(crate) fn put(&self, o: &mut Out, extended: bool) {
+        self.regs.put(o, extended);
         o.bool(self.nmi_pending);
         o.opt(self.exception, |o, (v, e)| {
             o.u8(v);

@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 
 use kcore::consts::MAX_CPUS;
 use kcore::cpu::CpuSet;
+pub use hvarch::x86::xstate::Profile as Simd;
 
 /// Logical CPUs grouped by physical core and last-level cache. Topology
 /// comes from APIC IDs and CPUID. Hybrid parts also distinguish core kinds.
@@ -135,18 +136,31 @@ pub struct Placement {
 /// host's last level.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Shape {
+    pub simd: Simd,
+    xcr0_mask: u64,
     cpus: u32,
     smt: bool,
     llc: bool,
 }
 
 impl Shape {
+    pub fn with_simd(mut self, profile: Simd) -> Self {
+        self.simd = profile;
+        self.xcr0_mask = if profile == Simd::Legacy { 0 }
+            else { hvarch::x86::fp::supported() | profile.extra() };
+        self
+    }
+
+    pub fn xcr0_mask(self) -> u64 {
+        if self.simd == Simd::Legacy { hvarch::x86::fp::offered() } else { self.xcr0_mask }
+    }
+
     /// A guest of `cpus` CPUs, each a core of its own, sharing the cache:
     /// what one is told whose CPUs' places are nobody's to say -- a guest of
     /// one CPU, or one the module did not place.
     pub const fn cores(cpus: u32) -> Shape {
         let cpus = if cpus > MAX_CPUS as u32 { MAX_CPUS as u32 } else { cpus };
-        Shape { cpus, smt: false, llc: true }
+        Shape { simd: Simd::Legacy, xcr0_mask: 0, cpus, smt: false, llc: true }
     }
 
     /// What a guest whose CPUs run on the host's CPUs `vcpus`, in order, is
@@ -159,7 +173,7 @@ impl Shape {
         let core = |i: usize| topo.core(vcpus[i]);
         let smt = n > 1 && (0..n).all(|i| (0..n).all(|j| i == j || (core(i) == core(j)) == (i / 2 == j / 2)));
         let llc = vcpus.first().is_none_or(|&first| vcpus.iter().all(|&cpu| topo.llc(cpu) == topo.llc(first)));
-        Shape { cpus: n as u32, smt, llc }
+        Shape { simd: Simd::Legacy, xcr0_mask: 0, cpus: n as u32, smt, llc }
     }
 
     /// Its CPUs.
@@ -176,7 +190,7 @@ impl Shape {
 
     /// The shape a VM's state says: as many CPUs as a guest has at most.
     pub fn from_parts(cpus: u32, smt: bool, llc: bool) -> Shape {
-        Shape { cpus: cpus.min(MAX_CPUS as u32), smt, llc }
+        Shape { simd: Simd::Legacy, xcr0_mask: 0, cpus: cpus.min(MAX_CPUS as u32), smt, llc }
     }
 
     /// An APIC ID's bits below its core's: 1 where a core is two threads.

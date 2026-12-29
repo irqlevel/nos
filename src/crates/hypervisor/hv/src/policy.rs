@@ -8,9 +8,8 @@
 //! name is a #GP, read or written -- nothing of the host's reaches a guest
 //! that has not been looked at here, and nothing a guest writes goes
 //! nowhere while it believes it went in. So a guest sees a CPU cut down to
-//! what is emulated here: XSAVE's state no further than AVX's (what the
-//! switch around `vmrun` and `vmlaunch` moves, `hvarch::x86::fp`), so no
-//! AVX-512, AMX or PKU; of paravirtualisation, KVM's interface as far as it
+//! what the backends switch. The VM's immutable profile controls XSAVE,
+//! AVX-512 and AMX. Guests see KVM's interface as far as it
 //! is backed here (`hypervisor_leaf`); no virtualization extension of its
 //! own, no speculation control it would write into nothing -- and a
 //! local APIC only in a guest of more than one CPU, where it is an x2APIC
@@ -48,7 +47,7 @@ use hvarch::x86::{self, cpu, fp, spec};
 use hvarch::x86::svm::vmcb::Save;
 use hvarch::x86::svm::{GuestRegs, MSR_VM_CR, VM_CR_LOCK, VM_CR_SVMDIS};
 
-use crate::place::Shape;
+use crate::place::{Shape, Simd};
 
 /* The CPUID leaves a guest is answered -- each named, each looked at --
  * and the top of each range, which leaf 0 and leaf 0x8000_0000 report: the
@@ -72,6 +71,12 @@ const LEAF_XSAVE: u32 = 0xD;
 const LEAF_TSC: u32 = 0x15;
 const LEAF_FREQUENCY: u32 = 0x16;
 const LEAF_BASIC_TOP: u32 = LEAF_FREQUENCY;
+const LEAF_TILE: u32 = 0x1D;
+const LEAF_TMUL: u32 = 0x1E;
+const AVX512_EBX: u32 = (1 << 16) | (1 << 17) | (1 << 21) | (1 << 28) | (3 << 30); // F DQ IFMA CD BW VL
+const AVX512_ECX: u32 = (1 << 1) | (1 << 6) | (3 << 11) | (1 << 14); // VBMI VBMI2 VNNI BITALG VPOPCNTDQ
+const AMX_EDX: u32 = (1 << 22) | (3 << 24); // BF16 TILE INT8
+const XFD: u32 = 1 << 4;
 const LEAF_HYPERVISOR: u32 = 0x4000_0000;
 const LEAF_KVM_FEATURES: u32 = 0x4000_0001;
 const LEAF_HV_INTERFACE: u32 = 0x4000_0001;
@@ -241,7 +246,7 @@ const LEAF1_EDX_KEEP: u32 = (1 << 0)   // FPU
  * PKU and OSPKE (`LEAF7_ECX_PKU`); and the speculation controls, whose MSRs
  * are the guest's own (`LEAF7_EDX_SPEC`). Its EAX is the last subleaf
  * answered, the host's or 2 (`LEAF7_LAST_SUBLEAF`). Among what is cleared:
- * AVX-512 and AMX (state past AVX's, which nothing switches), HLE and RTM,
+ * AVX-512 and AMX (added separately for wide profiles), HLE and RTM,
  * MPX, PT, SGX, CET, WAITPKG, TSC_ADJUST, LA57, the hybrid flag, and
  * L1D_FLUSH, whose flush would have to run on the CPU the guest's data was
  * in, before its task could move. */
@@ -287,7 +292,7 @@ const SUBLEAF_7_2: u32 = 2;
  * switched, the instructions VEX codes on the YMM registers: SHA512, SM3 and
  * SM4, AVX-VNNI and AVX-IFMA; in EDX the same of AVX-VNNI-INT8,
  * AVX-NE-CONVERT and AVX-VNNI-INT16 -- each where the host has it. Among
- * what is cleared: AVX512_BF16 and AMX-FP16 (state past AVX's), LASS and
+ * what is cleared: AVX512_BF16 (added for wide profiles) and AMX-FP16, LASS and
  * LAM (CR4's and CR3's), FRED and LKGS, WRMSRNS and MSRLIST, HRESET,
  * CMPCCXADD and RAO-INT, PPIN, the performance monitor's extensions, and
  * every bit of EBX and ECX. */
@@ -306,7 +311,7 @@ const LEAF7_1_EDX_AVX: u32 = (1 << 4)   // AVX-VNNI-INT8
 /* Leaf 0xD, where anything of XSAVE's state is offered: subleaf 1's EAX,
  * the XSAVE line as the host has it -- XSAVEOPT, XSAVEC, XGETBV with ECX 1,
  * each on the components the guest's XCR0 names -- but not XSAVES, whose
- * supervisor state is not switched, nor XFD. The sizes the leaf gives are
+ * supervisor state is not switched, with XFD restricted to AMX. The sizes the leaf gives are
  * those of the components offered: the legacy region and the header, 576
  * bytes, and AVX's 256 after them -- in either of XSAVE's formats, AVX's
  * component wanting no alignment of its own in the compacted one. */
@@ -586,7 +591,11 @@ pub fn cpuid(leaf: u32, sub: u32, asker: &Asker) -> Cpuid {
     /* Above a range's top the guest is told there is nothing, and is
      * answered so: a leaf of the host's past it would be the host's no
      * matter what this policy says of it. */
-    let top = if leaf >= LEAF_EXT { LEAF_EXT_TOP } else { LEAF_BASIC_TOP };
+    let profile = asker.shape.simd;
+    let wide = profile != Simd::Legacy;
+    let amx = profile == Simd::Amx;
+    let basic_top = if amx { LEAF_TMUL } else { LEAF_BASIC_TOP };
+    let top = if leaf >= LEAF_EXT { LEAF_EXT_TOP } else { basic_top };
     if leaf > top {
         return NONE;
     }
@@ -595,7 +604,8 @@ pub fn cpuid(leaf: u32, sub: u32, asker: &Asker) -> Cpuid {
     let apic_ecx = if asker.apic { LEAF1_ECX_X2APIC } else { 0 };
     let apic_edx = if asker.apic && asker.apic_on { LEAF1_EDX_APIC } else { 0 };
     let apic = asker.apic;
-    let avx = fp::offered() & fp::XCR0_AVX != 0;
+    let offered = asker.shape.xcr0_mask();
+    let avx = offered & fp::XCR0_AVX != 0;
     let runs = x86::offers();
     let shape = &asker.shape;
     let deadline = if apic && tsc_deadline() { LEAF1_ECX_TSC_DEADLINE } else { 0 };
@@ -605,12 +615,12 @@ pub fn cpuid(leaf: u32, sub: u32, asker: &Asker) -> Cpuid {
     let htt = if ids > 1 { LEAF1_EDX_HTT } else { 0 };
 
     match leaf {
-        LEAF_BASIC => Cpuid { eax: eax.min(LEAF_BASIC_TOP), ebx, ecx, edx },
+        LEAF_BASIC => Cpuid { eax: eax.min(basic_top), ebx, ecx, edx },
         LEAF_FEATURES => Cpuid {
             eax,
             ebx: (ebx & LEAF1_EBX_KEEP) | ((ids & 0xFF) << LEAF1_EBX_IDS_SHIFT)
                 | ((asker.apic_id & 0xFF) << LEAF1_EBX_APIC_ID_SHIFT),
-            ecx: (ecx & LEAF1_ECX_KEEP) | leaf1_xsave(ecx, asker.cr4) | apic_ecx | deadline | LEAF1_ECX_HYPERVISOR,
+            ecx: (ecx & LEAF1_ECX_KEEP) | leaf1_xsave(ecx, asker.cr4, offered) | apic_ecx | deadline | LEAF1_ECX_HYPERVISOR,
             edx: (edx & LEAF1_EDX_KEEP) | apic_edx | htt,
         },
         /* What the caches, TLBs and the brand are, and how fast the CPU is
@@ -628,25 +638,30 @@ pub fn cpuid(leaf: u32, sub: u32, asker: &Asker) -> Cpuid {
             let (avx_ebx, avx_ecx) = if avx { (LEAF7_EBX_AVX, LEAF7_ECX_AVX) } else { (0, 0) };
             let invpcid = if runs.invpcid { LEAF7_EBX_INVPCID } else { 0 };
             let rdpid = if runs.rdpid { LEAF7_ECX_RDPID } else { 0 };
-            let pku = if fp::offered() & fp::XCR0_PKRU != 0 { LEAF7_ECX_PKU } else { 0 };
+            let pku = if offered & fp::XCR0_PKRU != 0 { LEAF7_ECX_PKU } else { 0 };
             let ospke = if pku != 0 && asker.cr4 & CR4_PKE != 0 { LEAF7_ECX_OSPKE } else { 0 };
             Cpuid {
                 eax: eax.min(LEAF7_LAST_SUBLEAF),
-                ebx: ebx & (LEAF7_EBX_KEEP | avx_ebx | invpcid),
-                ecx: (ecx & (LEAF7_ECX_KEEP | avx_ecx | rdpid | pku)) | ospke,
-                edx: edx & (LEAF7_EDX_KEEP | speculation(LEAF7_EDX_SPEC)),
+                ebx: ebx & (LEAF7_EBX_KEEP | avx_ebx | invpcid | if wide { AVX512_EBX } else { 0 }),
+                ecx: (ecx & (LEAF7_ECX_KEEP | avx_ecx | rdpid | pku | if wide { AVX512_ECX } else { 0 })) | ospke,
+                edx: edx & (LEAF7_EDX_KEEP | speculation(LEAF7_EDX_SPEC)
+                    | if wide { 1 << 23 } else { 0 } // AVX512_FP16
+                    | if amx { AMX_EDX } else { 0 }),
             }
         }
         /* Where the host has the subleaf: past its last, its answer is no
          * CPU's. */
         LEAF_STRUCTURED if sub == SUBLEAF_7_1 && structured_last() >= SUBLEAF_7_1 => {
             let (avx_eax, avx_edx) = if avx { (LEAF7_1_EAX_AVX, LEAF7_1_EDX_AVX) } else { (0, 0) };
-            Cpuid { eax: eax & (LEAF7_1_EAX_KEEP | avx_eax), ebx: 0, ecx: 0, edx: edx & avx_edx }
+            Cpuid { eax: eax & (LEAF7_1_EAX_KEEP | avx_eax | if wide { 1 << 5 } else { 0 }), ebx: 0, ecx: 0, edx: edx & avx_edx }
         }
         LEAF_STRUCTURED if sub == SUBLEAF_7_2 && structured_last() >= SUBLEAF_7_2 => {
             Cpuid { eax: 0, ebx: 0, ecx: 0, edx: edx & (LEAF7_2_EDX_KEEP | speculation(LEAF7_2_EDX_SPEC)) }
         }
-        LEAF_XSAVE => xsave_leaf(sub, eax, asker.xcr0),
+        LEAF_XSAVE => xsave_leaf(sub, eax, asker.xcr0, profile, offered),
+        LEAF_TILE if amx && sub == 0 => Cpuid { eax: 1, ..NONE },
+        LEAF_TILE if amx && sub == 1 => Cpuid { eax, ebx, ecx: ecx & 0xFFFF, edx: 0 },
+        LEAF_TMUL if amx && sub == 0 => Cpuid { ebx: ebx & 0xFF_FFFF, ..NONE },
         LEAF_TSC if apic => {
             /* The host's TSC, from the host's own leaf: crystal times
              * ratio. Blank when the host does not say -- the guest then
@@ -835,8 +850,7 @@ fn structured_last() -> u32 {
 /// `host_ecx`: XSAVE where anything of its state is switched for a guest
 /// (`fp::offered`), with OSXSAVE as the guest's CR4 has it; and where AVX's
 /// is, AVX, and FMA and F16C as the host has them.
-fn leaf1_xsave(host_ecx: u32, cr4: u64) -> u32 {
-    let offered = fp::offered();
+fn leaf1_xsave(host_ecx: u32, cr4: u64, offered: u64) -> u32 {
     if offered == 0 {
         return 0;
     }
@@ -849,81 +863,48 @@ fn leaf1_xsave(host_ecx: u32, cr4: u64) -> u32 {
     LEAF1_ECX_XSAVE | osxsave | avx
 }
 
-/// PKRU's component as the host's CPUID gives it, where it is offered: its
-/// size, its offset in the standard format -- past AVX's, as `fp` holds it
-/// to -- and whether the compacted format puts it at a multiple of 64.
-fn pkru_component() -> Option<(u32, u32, bool)> {
-    if fp::offered() & fp::XCR0_PKRU == 0 {
-        return None;
-    }
-    let c = cpu::cpuid_count(LEAF_XSAVE, SUBLEAF_PKRU)?;
-    Some((c.eax, c.ebx, c.ecx & LEAF_D_ECX_ALIGNED != 0))
-}
-
-/// The size of XSAVE's standard area for `components`, of those offered:
-/// the end of the last of them -- the legacy region and the header, AVX's
-/// after them, PKRU's at its own offset.
-fn xsave_bytes(components: u64) -> u32 {
+/// The host layout was checked at profile admission. Standard XSAVE
+/// leaves gaps. XSAVEC packs the same components in bit order.
+fn xsave_bytes(components: u64, compacted: bool) -> u32 {
     let mut end = XSAVE_LEGACY_BYTES + if components & fp::XCR0_AVX != 0 { XSAVE_AVX_BYTES } else { 0 };
-    if components & fp::XCR0_PKRU != 0 {
-        if let Some((size, offset, _)) = pkru_component() {
-            end = end.max(offset.saturating_add(size));
-        }
-    }
-    end
-}
-
-/// The size of XSAVE's compacted area for `components`: each after the
-/// last, in order -- AVX's wanting no alignment, PKRU's where CPUID says.
-fn xsave_compacted_bytes(components: u64) -> u32 {
-    let mut end = XSAVE_LEGACY_BYTES + if components & fp::XCR0_AVX != 0 { XSAVE_AVX_BYTES } else { 0 };
-    if components & fp::XCR0_PKRU != 0 {
-        if let Some((size, _, aligned)) = pkru_component() {
-            if aligned {
-                end = end.next_multiple_of(XSAVE_ALIGNMENT);
+    for sub in [5, 6, 7, SUBLEAF_PKRU, 17, 18] {
+        if components & (1 << sub) == 0 { continue; }
+        let Some(c) = cpu::cpuid_count(LEAF_XSAVE, sub) else { continue };
+        if compacted {
+            if c.ecx & LEAF_D_ECX_ALIGNED != 0 {
+                end = end.saturating_add(XSAVE_ALIGNMENT - 1) & !(XSAVE_ALIGNMENT - 1);
             }
-            end = end.saturating_add(size);
+            end = end.saturating_add(c.eax);
+        } else {
+            end = end.max(c.ebx.saturating_add(c.eax));
         }
     }
     end
 }
 
-/// Leaf 0xD, subleaf `sub`, for a guest whose XCR0 is `xcr0`, the host's
-/// subleaf EAX being `host_eax`: nothing where nothing is offered. Subleaf
-/// 0: the components it may turn on, and the area's size for those its
-/// XCR0 has on and for all of them. Subleaf 1: the XSAVE line kept of the
-/// host's, and -- with XSAVEC -- the compacted area's size for its XCR0, as
-/// a CPU gives it (with no supervisor components, IA32_XSS being none of
-/// the guest's). Subleaf 2: AVX's component, its size and its offset;
-/// subleaf 9 PKRU's, as the host's CPUID has it. Every other subleaf is
-/// blank: no other component is offered.
-fn xsave_leaf(sub: u32, host_eax: u32, xcr0: u64) -> Cpuid {
-    let offered = fp::offered();
-    if offered == 0 {
-        return NONE;
-    }
+fn xsave_leaf(sub: u32, host_eax: u32, xcr0: u64, profile: Simd, offered: u64) -> Cpuid {
+    if offered == 0 { return NONE; }
     let on = xcr0 & offered;
     match sub {
         0 => Cpuid {
             eax: offered as u32,
-            ebx: xsave_bytes(on),
-            ecx: xsave_bytes(offered),
+            ebx: xsave_bytes(on, false),
+            ecx: xsave_bytes(offered, false),
             edx: (offered >> 32) as u32,
         },
         1 => {
-            let eax = host_eax & LEAF_D1_EAX_KEEP;
-            let ebx = if eax & LEAF_D1_EAX_XSAVEC != 0 { xsave_compacted_bytes(on) } else { 0 };
+            let eax = host_eax & (LEAF_D1_EAX_KEEP | if profile == Simd::Amx { XFD } else { 0 });
+            let ebx = if eax & LEAF_D1_EAX_XSAVEC != 0 { xsave_bytes(on, true) } else { 0 };
             Cpuid { eax, ebx, ecx: 0, edx: 0 }
         }
         SUBLEAF_AVX if offered & fp::XCR0_AVX != 0 => {
             Cpuid { eax: XSAVE_AVX_BYTES, ebx: XSAVE_LEGACY_BYTES, ecx: 0, edx: 0 }
         }
-        SUBLEAF_PKRU => match pkru_component() {
-            Some((size, offset, aligned)) => {
-                Cpuid { eax: size, ebx: offset, ecx: if aligned { LEAF_D_ECX_ALIGNED } else { 0 }, edx: 0 }
-            }
-            None => NONE,
-        },
+        5..=7 | SUBLEAF_PKRU | 17 | 18 if offered & (1 << sub) != 0 => {
+            let Some(c) = cpu::cpuid_count(LEAF_XSAVE, sub) else { return NONE };
+            let flags = LEAF_D_ECX_ALIGNED | if sub == 18 { 4 } else { 0 };
+            Cpuid { eax: c.eax, ebx: c.ebx, ecx: c.ecx & flags, edx: 0 }
+        }
         _ => NONE,
     }
 }
@@ -1055,7 +1036,9 @@ pub fn model_answers(shape: Shape, out: &mut dyn FnMut(Answer)) {
                 continue;
             }
             let subs = match leaf {
-                LEAF_STRUCTURED => 2,
+                LEAF_STRUCTURED if shape.simd != Simd::Legacy => 3,
+                LEAF_STRUCTURED => 2, // Preserve the v1-v5 model digest.
+                LEAF_TILE if shape.simd == Simd::Amx => 2,
                 LEAF_TOPOLOGY => 4,
                 LEAF_XSAVE => 64,
                 _ => 1,
@@ -1066,7 +1049,7 @@ pub fn model_answers(shape: Shape, out: &mut dyn FnMut(Answer)) {
             }
         }
     };
-    range(out, LEAF_BASIC, cpuid(LEAF_BASIC, 0, &asker).eax.min(LEAF_BASIC_TOP));
+    range(out, LEAF_BASIC, cpuid(LEAF_BASIC, 0, &asker).eax);
     range(out, LEAF_HYPERVISOR, cpuid(LEAF_HYPERVISOR, 0, &asker).eax.clamp(LEAF_HYPERVISOR, LEAF_HYPERVISOR + 0xFF));
     range(out, LEAF_EXT, cpuid(LEAF_EXT, 0, &asker).eax.clamp(LEAF_EXT, LEAF_EXT_TOP));
     let arch = match constant(MSR_ARCH_CAPABILITIES) {

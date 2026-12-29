@@ -148,7 +148,7 @@ impl Spec {
     /// node its memory is taken from first -- the one asked for, else its
     /// first CPU's where there are nodes to choose between.
     pub fn placed(&mut self, place: &hv::place::Placement) {
-        self.shape = place.shape;
+        self.shape = place.shape.with_simd(self.shape.simd);
         self.node = match (self.numa, place.vcpus.first()) {
             (Some(node), _) => Some(node),
             (None, Some(&cpu)) if kcore::numa::node_count() > 1 => Some(kcore::numa::cpu_node(cpu)),
@@ -249,6 +249,8 @@ pub fn words(args: &str, usage: &str) -> Result<Options, String> {
             o.cpus = Some(v.parse().map_err(|_| String::from("cpus= wants a number of CPUs"))?);
         } else if let Some(v) = word.strip_prefix("cpu=") {
             o.cpu = Some(v.parse().map_err(|_| String::from("cpu= wants a CPU number"))?);
+        } else if let Some(v) = word.strip_prefix("simd=") {
+            o.simd = hv::place::Simd::parse(v).ok_or_else(|| String::from("simd= expects legacy, avx512 or amx"))?;
         } else if let Some(v) = word.strip_prefix("node=") {
             o.node = Some(v.parse().map_err(|_| String::from("node= wants a NUMA node's number"))?);
         } else if let Some(v) = word.strip_prefix("input=") {
@@ -301,6 +303,10 @@ pub fn words(args: &str, usage: &str) -> Result<Options, String> {
 /// The guest `o` describes: what it leaves out given its default, and the
 /// whole of it checked -- for words and for a vm.toml alike.
 pub fn spec(o: Options) -> Result<Spec, String> {
+    if hv::profile_size(o.simd).is_none() {
+        return Err(alloc::format!("simd={} unavailable: requires a wide SIMD build and matching ISA and XSAVE \
+                                  layout on all online CPUs (hv info)", o.simd.name()));
+    }
     if o.address.is_some() {
         return Err(String::from("address= is hv create's, on a network of the cluster's: its port keeps the address \
                                  it was made at"));
@@ -424,7 +430,7 @@ pub fn spec(o: Options) -> Result<Spec, String> {
         firewall: o.firewall,
         public: o.public,
         nic: None,
-        shape: Shape::cores(cpus),
+        shape: Shape::cores(cpus).with_simd(o.simd),
         uuid: o.uuid,
         name: String::new(),
     })
@@ -786,7 +792,7 @@ fn new_machine(machine: &Machine, spec: &Spec, doorbells: Arc<Doorbells>) -> Res
     } else {
         LinuxGuest::new_holed_on(machine, spec.mem_bytes, huge, spec.cpus, doorbells, !spec.xapic, spec.ioapic, spec.node)
     };
-    let (mut guest, cpus) = made.map_err(|e| match e {
+    let (mut guest, mut cpus) = made.map_err(|e| match e {
         /* Another guest took the blocks between the look and the taking:
          * said as the look would have said it. */
         hv::Error::NoHugePages => pool_has(spec.mem_bytes).err().unwrap_or_else(|| alloc::format!("no guest: {}", e)),
@@ -802,7 +808,8 @@ fn new_machine(machine: &Machine, spec: &Spec, doorbells: Arc<Doorbells>) -> Res
     if spec.nooffload {
         guest.set_offloads(false);
     }
-    guest.set_shape(spec.shape);
+    guest.configure_shape(spec.shape, &mut cpus)
+        .map_err(|e| alloc::format!("simd={}: {}", spec.shape.simd.name(), e))?;
     Ok((guest, cpus))
 }
 

@@ -57,6 +57,18 @@ pub enum Backend {
  * ten into one, but at the cost of the risk the convention names -- a reader
  * could not see what each does -- so they are written out. */
 impl Backend {
+    fn fp_mut(&mut self) -> &mut hvarch::x86::fp::GuestFp {
+        match self { Backend::Svm(v) => v.fp_mut(), Backend::Vmx(v) => v.fp_mut() }
+    }
+
+    pub fn configure_simd(&mut self, profile: crate::place::Simd) -> Result<()> {
+        self.fp_mut().configure(profile)
+    }
+
+    pub fn xfd(&mut self) -> (u64, u64) { self.fp_mut().xfd() }
+
+    pub fn set_xfd(&mut self, msr: u32, value: u64) -> bool { self.fp_mut().set_xfd(msr, value) }
+
     fn enter(&mut self, memory: &GuestMemory, host_areas: &[AtomicU64], kick: Option<&Kick>,
              fast: Option<&mut dyn FastExit>)
         -> core::result::Result<(Exit, u32), Refusal>

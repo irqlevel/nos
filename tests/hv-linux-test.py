@@ -1312,18 +1312,27 @@ def save_restore(args):
     with open(toml, "w") as f:
         f.write('kernel = "/bzImage"\ninitrd = "/initrd"\nmemory = %d\n' % args.mem
                 + ("cpus = %d\n" % args.cpus if args.cpus > 1 else "")
+                + ('simd = "%s"\n' % args.simd if args.simd else "")
                 + 'cmdline = "%s"\n' % args.cmdline)
     x = lambda line, secs=60: "hv exec sv secs=%d %s" % (secs, line)
     rc = ["insmod /hv.ko", "hv on", "hv start sv",
           x("id", args.vm_secs),
           x(COUNTER),
           x("cat /proc/uptime /tmp/count ; dmesg -c > /dev/null")]
+    probes = range(min(2, args.cpus)) if args.simd else ()
+    progress = x("wc -c < /tmp/simd0" + ("; wc -c < /tmp/simd1" if args.cpus > 1 else ""))
+    for cpu in probes:
+        rc.append(x("/simd-guest %s %d > /tmp/simd%d &" % (args.simd, cpu, cpu)))
     rounds = []
     for i in range(SAVE_ROUNDS):
         save = "hv save sv /sv%d.state" % i
         restore = "hv restore /sv%d.state" % i
         rounds.append((save, restore))
+        if probes:
+            rc.append(progress)
         rc += [x("cat /proc/uptime /tmp/count"), save, "hv list", restore, "ls /", x("cat /proc/uptime /tmp/count")]
+        if probes:
+            rc.append(progress)
     rc += [x("dmesg | grep -ciE '%s'" % BAD_DMESG),
            x("dmesg"),
            x("id"),
@@ -1350,6 +1359,13 @@ def save_restore(args):
         pt.check("the guest counts", reading(out(first)) is not None, out(first)[-500:])
         for i, (save, restore) in enumerate(rounds):
             before = reading(out(read_line, 2 * i))
+            if probes:
+                def marks(n):
+                    return [int(v) for v in re.findall(r"(?m)^\s*(\d+)\s*$", out(progress, n))]
+                old, new = marks(2 * i), marks(2 * i + 1)
+                pt.check("round %d: vector registers intact on every probed vCPU" % i,
+                         len(old) == len(new) == len(probes) and all(0 < a < b for a, b in zip(old, new)),
+                         "before %r after %r" % (old, new))
             saved, restored = out(save), out(restore)
             after = reading(out(read_line, 2 * i + 1))
             pt.check("round %d: the VM saved into its file, paused and off the list" % i,
@@ -2038,6 +2054,8 @@ def main():
     ap.add_argument("--pvpanic", action="store_true",
                     help="the guest kernel has ACPI and PVPANIC_MMIO: check that a panic stops it, saying so, "
                          "and that a guest with restart is booted again after one")
+    ap.add_argument("--simd", choices=("legacy", "avx512", "amx"),
+                    help="with --save, run /simd-guest from the initramfs on each of the first two vCPUs")
     ap.add_argument("--save", action="store_true",
                     help="a guest saved and restored over and over, busy counting (hv save, hv restore)")
     ap.add_argument("--smbios", action="store_true",
@@ -2108,6 +2126,8 @@ def main():
         sys.exit("no such bzImage: " + args.bzimage)
     if args.cmdline is None:
         args.cmdline = DEFAULT_CMDLINE_SMP if args.cpus > 1 else DEFAULT_CMDLINE
+    if args.simd and not args.save:
+        sys.exit("--simd needs --save and /simd-guest in the initramfs")
     if args.ioapic and args.cpus < 2:
         sys.exit("--ioapic needs --cpus 2 or more: its interrupts go to local APICs")
     if args.cpus > 1 and "-enable-kvm" not in accel_args(args):

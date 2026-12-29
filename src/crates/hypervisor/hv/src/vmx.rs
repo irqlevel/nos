@@ -94,6 +94,8 @@ pub struct Vcpu {
 const TPR_MASK: u64 = 0xF;
 
 impl Vcpu {
+    pub fn fp_mut(&mut self) -> &mut hvarch::x86::fp::GuestFp { self.guest.fp_mut() }
+
     /// A CPU that stops at the instructions a guest of this hypervisor may
     /// not run unseen, and at `exceptions` -- one bit per vector.
     pub fn new(caps: &Caps, exceptions: u32) -> Result<Self> {
@@ -615,9 +617,11 @@ impl Vcpu {
         r.tsc_aux = m.tsc_aux();
         r.spec_ctrl = m.spec_ctrl();
         r.xcr0 = self.guest.xcr0();
+        (r.xfd, r.xfd_err) = self.guest.fp().xfd();
         let (area, pkru) = self.guest.fp_area();
         r.xsave.try_reserve_exact(area.len()).map_err(|_| vmstate::Error("no memory for a CPU's registers"))?;
         r.xsave.extend_from_slice(area);
+        self.guest.fp().scrub_export(&mut r.xsave);
         r.pkru = pkru;
         let (info, error) = self.guest.injection();
         r.event = crate::state::event_of(info, error);
@@ -636,8 +640,8 @@ impl Vcpu {
     /// state they refuse stops the guest there, saying so.
     pub fn restore_regs(&mut self, r: &vmstate::Regs) -> vmstate::Result<()> {
         crate::state::check(r)?;
-        if !self.guest.import_fp(&r.xsave, r.xcr0, r.pkru) {
-            return Err(vmstate::Error("x87, SSE and AVX registers this CPU's XRSTOR would refuse"));
+        if !self.guest.import_fp(&r.xsave, r.xcr0, r.pkru, r.xfd, r.xfd_err) {
+            return Err(vmstate::Error("invalid or incompatible extended register state"));
         }
         if !self.guest.msrs_mut().set(r.tsc_aux, r.spec_ctrl, false) {
             return Err(vmstate::Error("a TSC_AUX or SPEC_CTRL this CPU's MSRs would refuse"));

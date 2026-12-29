@@ -1510,9 +1510,12 @@ impl Guest {
     }
 
     /// `GuestFp::import`: a restored guest's registers, checked.
-    pub fn import_fp(&mut self, area: &[u8], xcr0: u64, pkru: u32) -> bool {
-        self.fp.import(area, xcr0, pkru)
+    pub fn import_fp(&mut self, area: &[u8], xcr0: u64, pkru: u32, xfd: u64, err: u64) -> bool {
+        self.fp.import(area, xcr0, pkru, xfd, err)
     }
+
+    pub fn fp(&self) -> &GuestFp { &self.fp }
+    pub fn fp_mut(&mut self) -> &mut GuestFp { &mut self.fp }
     pub fn set_interruptibility(&mut self, bits: u32) {
         self.interruptibility = bits;
     }
@@ -2634,9 +2637,9 @@ impl Guest {
         if cpu::read_cr4() & CR4_LA57 != 0 {
             return Err(NotRun::FiveLevelPaging { cpu });
         }
-        if !self.fp.fits(cpu) {
+        let Some(fp_entry) = self.fp.entry(cpu) else {
             return Err(NotRun::Xstate { cpu, xcr0: self.fp.xcr0() });
-        }
+        };
         if let Some(k) = kick {
             if !k.entering(cpu) {
                 return Err(NotRun::Kicked { cpu });
@@ -2838,10 +2841,10 @@ impl Guest {
          * were set for the CPU when VMX was turned on for it
          * (`super::fp`) -- the CR4 the exit loads back (`HostRegs`) -- and
          * the registers are loaded only when the CPU's are not this
-         * guest's already from its last exit here. `fits` held above,
+         * guest's already from its last exit here. `entry` held above,
          * with interrupts off since. CR2 is the guest's likewise -- VMX
          * keeps no guest CR2 -- so save the host's and restore it after. */
-        unsafe { self.fp.load(cpu) };
+        unsafe { self.fp.load(cpu, fp_entry) };
         /* TSC_AUX the guest's likewise, for its RDTSCP and RDPID
          * (`super::msrs`). */
         unsafe { self.msrs.load(cpu) };

@@ -775,9 +775,12 @@ impl Guest {
     }
 
     /// `GuestFp::import`: a restored guest's registers, checked.
-    pub fn import_fp(&mut self, area: &[u8], xcr0: u64, pkru: u32) -> bool {
-        self.fp.import(area, xcr0, pkru)
+    pub fn import_fp(&mut self, area: &[u8], xcr0: u64, pkru: u32, xfd: u64, err: u64) -> bool {
+        self.fp.import(area, xcr0, pkru, xfd, err)
     }
+
+    pub fn fp(&self) -> &GuestFp { &self.fp }
+    pub fn fp_mut(&mut self) -> &mut GuestFp { &mut self.fp }
 
     /// The guest's MSRs the extension does not switch (`super::msrs`): its
     /// TSC_AUX and IA32_SPEC_CTRL, and the IBPBs it asked for.
@@ -919,9 +922,9 @@ impl Guest {
             if cr4 & CR4_LA57 != 0 {
                 return Err(NotRun::FiveLevelPaging { cpu });
             }
-            if !fp.fits(cpu) {
+            let Some(fp_entry) = fp.entry(cpu) else {
                 return Err(NotRun::Xstate { cpu, xcr0: fp.xcr0() });
-            }
+            };
             /* With interrupts off: a kick from here on is an interrupt held
              * pending on this CPU, which ends the guest's turn as soon as it
              * begins; one before this is refused here. */
@@ -957,10 +960,10 @@ impl Guest {
              * CR4.OSFXSR and OSXSAVE, which the loads and saves need, were
              * set for this CPU when SVM was turned on for it (`super::fp`),
              * and stay until it is turned off: setting them around each
-             * entry cost two serializing writes of CR4 an exit. `fits`
+             * entry cost two serializing writes of CR4 an exit. `entry`
              * held above, with interrupts off since. */
             let t1 = stamp(timed);
-            unsafe { fp.load(cpu) };
+            unsafe { fp.load(cpu, fp_entry) };
             /* TSC_AUX the guest's likewise, for its RDTSCP and RDPID: put
              * there where the CPU holds another's, and left after the exit,
              * which no read of the host's needs. */

@@ -36,7 +36,8 @@
 //! state, naming what it was: a state comes from another host -- which is
 //! authenticated -- and from another build, which is not the same code. The
 //! version says which; one this does not know is refused, never guessed.
-//! This writes version 5 and reads 1 through 4. Version 2 added the UART's
+//! Extended profiles write v6 with XFD and XFD_ERR. Legacy CPUs still
+//! write v5 and the reader accepts v1 onward. Version 2 added the UART's
 //! escape sequence and saved cursor, version 3 the MTRRs, version 4 the
 //! host bridge and optional Hyper-V shared/per-VP state, and version 5 the
 //! per-VP assist MSR. Older states restore as Q35 with no Hyper-V and the added
@@ -74,7 +75,8 @@ pub const MAGIC: [u8; 8] = *b"nosvmst1";
 /// The format's version: the one this writes. It reads `OLDEST` on: a
 /// cluster updated a host at a time moves each one's VMs off before its
 /// turn, from hosts that write the version before.
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
+const LEGACY_VERSION: u16 = 5;
 pub const OLDEST: u16 = 1;
 /// The most CPUs a state holds.
 pub const CPUS_MAX: usize = 64;
@@ -191,10 +193,11 @@ impl VmState {
         let mut out = Out::new();
         out.reserve(16 + 2048 * self.cpus.len() + 16 * 1024)?;
         out.fixed(&MAGIC);
-        out.u16(VERSION);
+        let extended = self.cpus.iter().any(|c| c.regs.xsave.len() > 832 || c.regs.xfd != 0 || c.regs.xfd_err != 0);
+        out.u16(if extended { VERSION } else { LEGACY_VERSION });
         out.part(PART_VM, |o| self.vm.put(o))?;
         for cpu in &self.cpus {
-            out.part(PART_CPU, |o| cpu.put(o))?;
+            out.part(PART_CPU, |o| cpu.put(o, extended))?;
         }
         out.part(PART_PLATFORM, |o| self.platform.put(o))?;
         if let Some(hyperv) = &self.hyperv {

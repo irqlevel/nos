@@ -49,6 +49,7 @@ fn function(r: &mut Input) -> (u16, u16, u16) {
 
 fn made_up(r: &mut Input) -> Config {
     let mut o = Options {
+        simd: r.pick(&[crate::place::Simd::Legacy, crate::place::Simd::Avx512, crate::place::Simd::Amx]),
         kernel: path(r),
         ..Options::default()
     };

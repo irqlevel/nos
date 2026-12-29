@@ -3332,8 +3332,24 @@ impl Host for Sections {
     }
     fn stop_requested(&self) -> bool {
         let mut data = [0u8; AVX_SECTION_BYTES];
-        let _ = self.key.seal_in_place(&[0; crypto::NONCE_LEN], &[], &mut data);
-        self.sealed.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let tag = self.key.seal_in_place(&[0; crypto::NONCE_LEN], &[], &mut data);
+        let turn = self.sealed.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        // Once both CPUs carry live patterns, put a preemptible worker
+        // between a section and the next guest entry on this very CPU.
+        let profile = kcore::simd::Profile::Avx2;
+        if turn == 64 && profile.area_size(kcore::cpu::id()) != 0 {
+            let here = CpuSet::one(kcore::cpu::id() as usize);
+            let worker = kcore::task::spawn_with_simd("hv/avx/worker", profile, here, tag, |unit, want| {
+                let key = crypto::ChaCha20Poly1305::new(&[0x5A; crypto::KEY_LEN]);
+                let mut bytes = [0; AVX_SECTION_BYTES];
+                if kcore::simd::Section::begin().is_none()
+                    && key.seal_in_place(&[0; crypto::NONCE_LEN], &[], &mut bytes) == want
+                    && unit.dot(&[2; 16], &[-3; 16]) == -96 {
+                    kcore::task::set_exit_code(1);
+                }
+            });
+            return worker.map(|task| task.join()) != Ok(1);
+        }
         false
     }
 }

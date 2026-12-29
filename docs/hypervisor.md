@@ -1134,18 +1134,15 @@ And while a guest runs:
   at the exit and, when it has to be, at the entry.** Neither `vmrun` nor
   `vmlaunch` switches them (`hvarch::x86::fp`). After every exit, an XSAVE of
   what the guest's XCR0 names into an area each guest owns -- XSAVE's
-  standard format, 832 bytes: the legacy region, the header, and AVX's
+  standard format, 832 bytes for the default profile, comprising the legacy region, the header, and AVX's
   upper halves of the YMM registers -- or an FXSAVE where its XCR0 is the
   x87 alone, the SSE registers being the guest's to use whatever XCR0 says.
   Before an entry, an XRSTOR only when the CPU's registers are not this
   guest's already -- the kernel keeps, for each CPU, whose load was the last
   on it (`kcore::simd::guest`, by a number no two guests ever share), and
-  the host uses the registers nowhere but in a SIMD section (its C++ is
-  built without SSE and x87, its Rust is soft-float; `kernel/simd.h`),
-  which marks its CPU's nobody's before it uses them -- so between a
-  guest's exit on a CPU and its next entry there they hold what its save
-  saved unless another guest's entry or a section came between, and the
-  entry after a section puts the guest's back.
+  a host SIMD section or preemptible worker invalidates that cache before
+  using the registers. A worker cannot enter a guest. An ordinary task
+  switching to another ordinary task leaves the cache intact.
   That load is of all the CPU switches, under an XCR0 of all of it,
   whatever the guest's says: the upper halves of the YMM registers, which a
   guest whose XCR0 leaves out AVX cannot reach now but can the moment it
@@ -1160,12 +1157,16 @@ And while a guest runs:
   above CPL 0, for any register but XCR0, and for a value XCR0 does not
   take -- the x87 left out, AVX without SSE, anything not offered.
   `GuestFp::set_xcr0` holds a value to the same rules before it is ever
-  loaded, so no XSETBV of the host's can fault on what a guest asked. What
-  is switched, and so all that is offered (`fp::offered`), is the x87, SSE
-  and AVX as the CPU has them, AVX's component where every CPU with it puts
-  it, at 576 -- the area's bounds -- and PKRU where the CPU has PKU, its 8
-  bytes past AVX's: AVX-512's, AMX's and CET's state are never in a guest's
-  reach. PKRU is not kept in the area but switched by RDPKRU after every
+  loaded, so no XSETBV of the host's can fault on what a guest asked. The default `simd=legacy` offers x87, SSE,
+  AVX and optional PKRU. `simd=avx512` adds components 5–7 together.
+  `simd=amx` adds components 17–18, leaves 0x1D and 0x1E and per-vCPU
+  IA32_XFD and IA32_XFD_ERR. Both wider profiles require an explicit
+  [qualification build](../plans/simd.md) and matching capabilities and
+  standard XSAVE layout on every online CPU. The same names work in
+  `vm.toml`, for example `simd = "avx512"`. Check `hv info` before
+  starting a VM. A requested profile that cannot run is refused.
+
+  PKRU is not kept in the area but switched by RDPKRU after every
   exit and WRPKRU where the CPU held another guest's, beside the XRSTOR: a
   guest changes it by WRPKRU whatever its XCR0 says, and an XSAVE under an
   XCR0 without it would leave it out. Both instructions need CR4.PKE, which
@@ -1188,7 +1189,7 @@ And while a guest runs:
   PKE -- and clears that when it is turned off, not around each entry as
   OSFXSR once was: that was two serializing writes of CR4 and an XGETBV an
   exit, and under a nested hypervisor an exit to it for each. That the
-  kernel's code outside a section uses none of these registers is held by
+  kernel's code outside sections and worker helpers uses none of these registers is held by
   its build (`scripts/check-simd.py` at every link), no fault being left to
   stop it. Between a guest's exit and the next entry XCR0 is whatever that
   guest had -- a section that finds it without AVX makes it the kernel's
@@ -1564,8 +1565,9 @@ here:
   leaf 7's subleaf 1 the VEX-coded AVX-VNNI, AVX-IFMA, AVX-VNNI-INT8 and
   -INT16, AVX-NE-CONVERT, SHA512, SM3 and SM4; leaf 0xD made up for those
   three components, its sizes for the guest's own XCR0; XSAVEOPT, XSAVEC
-  and XGETBV's ECX 1 as the host has them, never XSAVES -- and no AVX-512,
-  AMX, whose state nothing switches; PKU where the CPU has it, the guest's
+  and XGETBV's ECX 1 as the host has them, never XSAVES. Wider profiles
+  extend leaf 7 and leaf 0xD and raise the basic top to 0x1E for AMX.
+  PKU where the CPU has it, the guest's
   PKRU switched with it, and OSPKE as its CR4.PKE has it; of
   paravirtualisation KVM's signature, NOP_IO_DELAY and PV EOI alone ([KVM's
   paravirtual interface](#kvms-paravirtual-interface-as-far-as-it-is-backed)); the
@@ -4448,10 +4450,15 @@ as each of this host's CPUs makes it -- the EX44's, its six P-cores' twelve
 threads and eight E-cores alike: `cpu model c99c33c85afad94a -- what a guest moving here
 is held to, alike on the 20 CPUs` -- or which two differ, and at which leaf.
 
-**The state** (`common/vm/vmstate`, version 5, which reads versions 1 through
-4 too: a host updated before the others takes their Q35 VMs, whose CPUs then
-start with MTRRs at reset and without Hyper-V) is every CPU's registers in the
-shape both backends share -- the general and control registers, the segments,
+**The state** in `common/vm/vmstate` reads versions 1 through 6.
+The legacy profile writes version 5 with its original CPU model digest.
+Wider profiles write version 6 with the two XFD MSRs and a bounded
+standard-format XSAVE image (at most 16 KiB per vCPU). The model digest
+includes leaf 7 subleaf 2 and the advertised tile geometry even when
+XCR0 disables those components. The receiver checks the requested profile
+and model before handover. The complete encoded state, including devices,
+must fit the 4 MiB migration limit. Both backends share one format for
+the general and control registers, the segments,
 the system MSRs, each vCPU's MTRRs, the debug registers, the XSAVE area checked
 as it is read back in, a pending event, the interrupt shadow -- each local
 APIC, the mailboxes, every device's. The VM part names Q35 or CloudHv. A

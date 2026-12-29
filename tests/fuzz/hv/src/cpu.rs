@@ -221,7 +221,11 @@ fn in_guest(me: usize, now: bool) {
     }
 }
 
+#[path = "../../../../src/crates/hypervisor/hvarch/src/x86/xstate.rs"]
+pub mod xstate;
+
 pub mod x86 {
+    pub use crate::cpu::xstate;
     pub use crate::cpu::fast;
 
     pub mod cpu {
@@ -311,9 +315,14 @@ pub mod x86 {
 
         /// The tops of this input's host's two ranges.
         pub fn host_tops() -> (u32, u32) {
+            if host() == TILE_HOST { return (0x20, 0x8000_0008); }
             let h = host();
             (BASIC_TOPS[(h >> 4) as usize % BASIC_TOPS.len()], EXT_TOPS[(h >> 8) as usize % EXT_TOPS.len()])
         }
+
+        // An explicit model for wide-profile tests, with gaps for MPX
+        // and PKRU in the standard XSAVE layout.
+        pub const TILE_HOST: u64 = 1 | (2 << 40) | (1 << 44) | (4 << 4);
 
         pub fn cpuid_count(leaf: u32, sub: u32) -> Option<CpuidResult> {
             let (basic_top, ext_top) = host_tops();
@@ -371,6 +380,23 @@ pub mod x86 {
                         r.ecx &= 0b10;
                         r.edx = 0;
                     }
+                    _ => {}
+                }
+            }
+            if host() == TILE_HOST {
+                match (leaf, sub) {
+                    (0, _) => r.eax = 0x20,
+                    (7, 0) => { r.eax = 2; r.ebx |= 1 << 16; r.edx |= 7 << 23 | 1 << 22; }
+                    (0xD, 1) => r.eax = 0x1f,
+                    (0xD, 5 | 6 | 7 | 17 | 18) => {
+                        let (eax, ebx) = match sub {
+                            5 => (64, 1088), 6 => (512, 1152), 7 => (1024, 1664),
+                            17 => (64, 2752), _ => (8192, 2816),
+                        };
+                        r = CpuidResult { eax, ebx, ecx: if sub == 18 { 6 } else { 2 }, edx: 0 };
+                    }
+                    (0x1D, 1) => r = CpuidResult { eax: 0x4002000, ebx: 0x80040, ecx: 16, edx: 0 },
+                    (0x1E, 0) => r.ebx = 0x4010,
                     _ => {}
                 }
             }
@@ -477,6 +503,8 @@ pub mod x86 {
         pub const XCR0_SSE: u64 = 1 << 1;
         pub const XCR0_AVX: u64 = 1 << 2;
         pub const XCR0_PKRU: u64 = 1 << 9;
+
+        pub fn supported() -> u64 { offered() }
 
         pub fn offered() -> u64 {
             const ECX_XSAVE: u32 = 1 << 26;
@@ -789,6 +817,12 @@ pub mod vm {
     }
 
     impl Backend {
+        pub fn configure_simd(&mut self, profile: crate::place::Simd) -> crate::Result<()> {
+            if profile == crate::place::Simd::Legacy { Ok(()) } else { Err(crate::Error::HostState) }
+        }
+        pub fn xfd(&mut self) -> (u64, u64) { (0, 0) }
+        pub fn set_xfd(&mut self, _: u32, _: u64) -> bool { false }
+
         fn new() -> Backend {
             let vmcb: Vmcb = crate::pod::zeroed();
             Backend {

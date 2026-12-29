@@ -985,7 +985,39 @@ fn check_model(shape: Shape, r: &mut Input) {
     invariant!(named, "the difference named is not where the answer changed: at {} said {:?}", at, (there, here));
 }
 
+fn wide_profiles() {
+    use crate::x86::xstate::{Profile, ZMM, TILES, TILEDATA, TILECFG, valid_xcr0};
+    cpu::set_host(cpu::TILE_HOST);
+    let base = Shape::cores(2);
+    let wide = base.with_simd(Profile::Avx512);
+    let tiles = base.with_simd(Profile::Amx);
+    let ask = |shape, leaf, sub, xcr0| policy::cpuid(leaf, sub, &Asker { shape, xcr0, ..Asker::RESET });
+    let enabled = 7 | ZMM | TILES | fp::XCR0_PKRU;
+    for (shape, mask, size) in [(wide, 7 | ZMM | fp::XCR0_PKRU, 2696), (tiles, enabled, 11008)] {
+        let c = ask(shape, 0xD, 0, 1);
+        invariant!(c.eax as u64 == mask && c.ecx == size && c.ebx == 576, "bad wide XSAVE leaf {:?}", (c.eax, c.ebx, c.ecx));
+        invariant!(ask(shape, 0xD, 0, mask).ebx == size, "bad enabled size");
+        invariant!(ask(shape, 7, 0, 1).ebx & (1 << 16) != 0, "missing AVX512F");
+        invariant!(valid_xcr0(mask, mask) && valid_xcr0(1, mask), "valid XCR0 refused");
+        for bad in [0, 5, 3 | ZMM, 7 | 32, 7 | 96, 7 | TILEDATA, 7 | TILECFG, 7 | (1 << 60)] {
+            invariant!(!valid_xcr0(bad, mask), "bad XCR0 accepted {:#x}", bad);
+        }
+        let mut leaves = Vec::new();
+        model_answers(shape, &mut |a| leaves.push((a.leaf, a.sub)));
+        invariant!(leaves.contains(&(7, 2)), "missing speculation subleaf");
+        invariant!(leaves.contains(&(0x1D, 1)) == (shape == tiles), "wrong palette in model");
+        invariant!(model_digest(shape) != model_digest(base), "legacy receiver accepts wide model");
+    }
+    invariant!(ask(tiles, 0xD, 1, enabled).ebx == 10752, "bad compacted tile size");
+    invariant!(ask(tiles, 0xD, 1, enabled).eax & 16 != 0 && ask(wide, 0xD, 1, 7).eax & 16 == 0, "XFD exposure");
+    invariant!(ask(tiles, 0x1D, 1, 1).ecx == 16 && ask(tiles, 0x1E, 0, 1).ebx == 0x4010, "AMX geometry");
+    invariant!(ask(wide, 0xD, 18, 1).eax == 0 && ask(wide, 0x1D, 1, 1).eax == 0, "AMX exposed to AVX512");
+    invariant!(model_digest(wide) != model_digest(tiles), "AMX fits a narrower receiver");
+}
+
 pub fn policy_target(r: &mut Input) {
+    static WIDE: std::sync::Once = std::sync::Once::new();
+    WIDE.call_once(wide_profiles);
     cpu::set_host(r.u64());
     /* The asking CPU's CR4 -- OSXSAVE on or off, among anything -- and its
      * XCR0: one an XSETBV could have made it, of the components offered,

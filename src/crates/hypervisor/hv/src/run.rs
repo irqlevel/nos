@@ -1641,12 +1641,25 @@ impl LinuxGuest {
         self.identity = identity;
     }
 
+    /// Configure all vCPUs together while building the machine. A failed
+    /// start drops the private, still unpublished guest.
+    pub fn configure_shape(&mut self, shape: Shape, cpus: &mut [GuestCpu]) -> Result<()> {
+        if shape.cpus() != self.cpus() || cpus.len() != self.cpus() as usize {
+            return Err(Error::BadAddress);
+        }
+        for cpu in cpus {
+            cpu.backend_mut().configure_simd(shape.simd)?;
+        }
+        self.set_shape(shape);
+        Ok(())
+    }
+
     /// What its CPUs' CPUID tells them of where they sit -- what their
     /// placement made of them (`place::Placement::shape`) -- set before it
     /// boots; each a core of its own, sharing the cache, unless told. A
     /// shape of another number of CPUs is not this guest's, and changes
     /// nothing.
-    pub fn set_shape(&mut self, shape: Shape) {
+    fn set_shape(&mut self, shape: Shape) {
         if shape.cpus() == self.cpus() {
             self.shape = shape;
         }
@@ -2676,14 +2689,14 @@ impl LinuxGuest {
         if u128::from(hz.abs_diff(s.vm.tsc_hz)) * 1_000_000 > u128::from(TSC_TOLERANCE_PPM) * u128::from(s.vm.tsc_hz) {
             return bad("a state of a guest whose TSC ran at another rate than this host's");
         }
-        if s.vm.model != crate::policy::model_digest(Shape::from_parts(s.vm.shape.cpus, s.vm.shape.smt, s.vm.shape.llc)) {
+        if s.vm.model != crate::policy::model_digest(Shape::from_parts(s.vm.shape.cpus, s.vm.shape.smt, s.vm.shape.llc).with_simd(self.shape.simd)) {
             return bad("a state of a guest whose CPU this host's is not: its CPUID would change under it");
         }
 
         self.apicv = s.vm.apicv;
         self.set_offloads(s.vm.offloads);
         self.set_rx_moderation(s.vm.rx_moderation_ns);
-        self.set_shape(Shape::from_parts(s.vm.shape.cpus, s.vm.shape.smt, s.vm.shape.llc));
+        self.set_shape(Shape::from_parts(s.vm.shape.cpus, s.vm.shape.smt, s.vm.shape.llc).with_simd(self.shape.simd));
         let now = time::boot_time_ns();
         let tsc_offset = s.vm.tsc.wrapping_sub(time::cycle_counter());
         self.tsc_offset.store(tsc_offset, Ordering::Relaxed);
@@ -4973,6 +4986,24 @@ impl LinuxGuest {
             gc.counts.msr_read += 1;
         }
 
+        // Both MSRs exit through the normal bitmap. With XFD in effect,
+        // #NM goes directly to the guest just as it does for CR0.TS.
+        use hvarch::x86::xstate::{XFD, XFD_ERR, Profile};
+        if self.shape.simd == Profile::Amx && matches!(msr, XFD | XFD_ERR) {
+            let v = gc.cpu.backend_mut();
+            if write {
+                if !v.set_xfd(msr, value) {
+                    self.msr_fault(gc, msr, value, true);
+                    return None;
+                }
+            } else {
+                let (xfd, err) = v.xfd();
+                let (save, regs) = v.save_and_regs_mut();
+                set_msr_read(save, regs, if msr == XFD { xfd } else { err });
+            }
+            v.skip_msr();
+            return None;
+        }
         /* Hv#1's partition-wide MSRs, and this CPU's synthetic timers. */
         if let Some(hyperv) = &self.hyperv {
             if write {

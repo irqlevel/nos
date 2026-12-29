@@ -228,6 +228,8 @@ pub struct LongMode {
 }
 
 impl Vcpu {
+    pub fn fp_mut(&mut self) -> &mut hvarch::x86::fp::GuestFp { self.guest.fp_mut() }
+
     /// A CPU that stops at the instructions a guest of this hypervisor is
     /// never allowed to run unseen, and at `exceptions` -- one bit per
     /// vector, for a guest whose every fault is the host's business.
@@ -477,9 +479,11 @@ impl Vcpu {
         r.tsc_aux = m.tsc_aux();
         r.spec_ctrl = m.spec_ctrl();
         r.xcr0 = self.guest.xcr0();
+        (r.xfd, r.xfd_err) = self.guest.fp().xfd();
         let (area, pkru) = self.guest.fp_area();
         r.xsave.try_reserve_exact(area.len()).map_err(|_| vmstate::Error("no memory for a CPU's registers"))?;
         r.xsave.extend_from_slice(area);
+        self.guest.fp().scrub_export(&mut r.xsave);
         r.pkru = pkru;
         let c = self.control();
         r.event = crate::state::event_of(c.event_inj as u32, (c.event_inj >> 32) as u32);
@@ -499,8 +503,8 @@ impl Vcpu {
             return Err(vmstate::Error("debug exceptions pending, which AMD-V never leaves a CPU with"));
         }
         crate::state::check(r)?;
-        if !self.guest.import_fp(&r.xsave, r.xcr0, r.pkru) {
-            return Err(vmstate::Error("x87, SSE and AVX registers this CPU's XRSTOR would refuse"));
+        if !self.guest.import_fp(&r.xsave, r.xcr0, r.pkru, r.xfd, r.xfd_err) {
+            return Err(vmstate::Error("invalid or incompatible extended register state"));
         }
         if !self.guest.msrs_mut().set(r.tsc_aux, r.spec_ctrl, false) {
             return Err(vmstate::Error("a TSC_AUX or SPEC_CTRL this CPU's MSRs would refuse"));

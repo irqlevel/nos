@@ -150,6 +150,7 @@ hv start <kernel> [mem=MiB] [cpus=N] [cpu=N] [node=N] [xapic] [ioapic] [apicv|no
                                    switch, none without; firewall= the firewall its NIC is
                                    judged by, default without (hv fw); port= its own port of
                                    the switch, forward= nos's ports relayed to its own;
+                                   simd=legacy|avx512|amx (default legacy)
                                    node= the NUMA node its CPUs and memory are on (numa)
 hv start <name|folder>             the vm in the vms' folder of that name, or in that
                                    folder, as its vm.toml says: its console to console.log
