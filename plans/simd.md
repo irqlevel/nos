@@ -1,34 +1,130 @@
 # SIMD state for host tasks and guests
 
-**Proposed.** The first milestone (SIMD-1 through SIMD-3) lets a worker
+**Implemented with hardware gates.** The first milestone (SIMD-1 through SIMD-3) lets a worker
 run a long vector calculation across timer preemption, sleep and migration.
 When both tasks are ordinary, the switch checks two pointers and moves
-no vector state. Keep the existing guest CPU model through this milestone.
+no vector state. Ordinary VMs retain the existing guest CPU model.
 
-Start with AVX2 on x86-64 and NEON on arm64. The two
-[Y4N hosts](../docs/real-hardware.md#yandex-y4n-with-two-epyc-7713-processors)
-can exercise the AVX2 path today. AVX-512 and AMX each get a separate host
-and guest milestone on hardware that supports them. A small matrix kernel
-is enough to demonstrate preemptible inference work. Model loading, an
-inference engine, user processes and arm64 guest support are separate work.
+## Implementation and qualification
 
-| Deliverable | Steps | Rough effort for one developer |
+Ordinary builds admit AVX2 on x86-64 and NEON on arm64. The scheduler
+runs two pinned register probes at boot for every admitted profile.
+The boot module checks the Rust worker capability, empty placement,
+profile refusal, blocking until exit, module unload and matrix results.
+`hv run avx` alternates two vCPUs on one CPU, seals data before entry
+and checks the same result via the scalar fallback inside an AVX2 worker.
+
+AVX-512 and AMX are experimental. The checked implementation items below
+describe the code paths. Hardware acceptance remains open. Use the same
+builder and module installation procedure as for an ordinary image.
+Change the build flavor and select a profile on the VM independently.
+
+| Qualification build | Host workers on capable CPUs | Extra VM choices |
 |---|---|---|
-| Preemptible host workers and isolation tests | SIMD-1 → SIMD-2 → SIMD-3 | 9–15 working days |
-| AVX-512 workers and guests | SIMD-4 → SIMD-5 | 8–15 working days |
-| AMX workers and guests | SIMD-6 → SIMD-7 | 13–27 working days |
+| `make nocheck` | AVX2 or NEON | None |
+| `make nocheck SIMD_WIDE=avx512` | AVX2 and AVX-512 | `simd=avx512` |
+| `make nocheck SIMD_WIDE=amx` | AVX2, AVX-512 and AMX | `simd=avx512` and `simd=amx` |
 
-These are planning estimates assuming access to the test hardware.
-SIMD-6 can start once SIMD-4 provides the common layout. SIMD-7 also
-needs the guest profile and snapshot changes in SIMD-5.
+Use `hv info` to check admission. The VM defaults to `legacy` and accepts
+`simd = "avx512"` or `simd = "amx"` in `vm.toml`. The wider guest must
+fit every online CPU. The current scheduler has no CPU removal operation.
+Host workers can use a narrower affinity. The AVX-512 dot product needs
+AVX512F and AVX2. It uses no FMA, BW, VL, VNNI or BF16 instructions.
+AMX requires palette 1, INT8, BF16, TILE and XFD for tile data.
+The ordinary kernel and module targets stay scalar in every build.
+
+Build the Linux probe in the NOS builder, then include it as executable
+`/simd-guest` in the test initramfs. Run the following in a setup with
+the selected CPU extensions. Use the matching kernel and initramfs paths.
+
+```sh
+clang --target=x86_64-linux-gnu -nostdlib -static -fuse-ld=lld tests/simd-guest.S -o out/simd-guest
+python3 tests/hv-linux-test.py --save --cpus 2 --simd amx --bzimage bzImage --initrd initrd.cpio.gz --root-mib 512
+make nos-test.iso SIMD_WIDE=amx TEST_ISO_ARGS=udpshell=9100
+python3 tests/vm-migration-test.py --simd amx --bzimage bzImage --initrd initrd.cpio.gz
+```
+
+The probe checks a per-vCPU YMM or ZMM pattern across CPUID exits.
+Wide runs check K7 and both low and high ZMM registers. On CPU 0 the
+AMX run requests Linux tile permission, loads two signed INT8 tiles,
+executes TDPBSSD and checks all 256 output words every iteration.
+CPU 1 retains a different vector pattern without tile permission.
+The harness checks progress on both sides of each save or move.
+A missing probe, illegal instruction, mismatched pattern or stalled
+process fails the test. For a live move on physical machines, use the
+same guest on two compatible hosts and repeat with a narrower receiver.
+
+## Local results
+
+The development host was an Apple M4 Pro running QEMU 10.2.0. The x86
+tests used TCG with `-cpu max` and emulated AMD-V. The arm64 smokes and
+SSH used HVF. The arm64 trace test used TCG. The reference tree was
+`4fb1d37c`. Both kernel targets and their modules built. Ordinary and
+`UBSAN=1 RUSTUB=1` smokes passed, including an x86 qualification build
+with `SIMD_WIDE=amx` on a virtual CPU that refused the wider profiles.
+The ordinary x86 SSE2 boot also passed. Boot probes checked zero worker
+saves before opt-in and balanced saves and restores after the workers.
+
+- Host fuzz gates passed for `eevdf`, `tracewin`, AEAD, TLS, SSH,
+  tunnel, vnetwire, policy, platform, config, vmstate, migwire, handover
+  and dirtylog. The policy model checks synthetic wide leaves and XCR0.
+  State tests cover versions 1–6, invalid and truncated images, corrupt
+  tile metadata, reserved bits and a wrapped component offset.
+- `hv-test.py` passed AVX and PKRU. Linux 6.18.71-0-virt with two vCPUs
+  retained its YMM patterns and counter through four save/restore cycles.
+  A separate three-node run with VirtIO, NBS and vnet passed two live
+  moves and one cold move with the probe on its one vCPU.
+- Three interleaved pairs of two-vCPU TCG boots ran `tlsbench.py`
+  with 16 MiB of ChaCha20-Poly1305. For 16 KiB records, seal throughput
+  ranged from 128.3 to 128.6 MB/s before and 128.2 to 128.9 after.
+  Open ranged from 127.9 to 129.2 before and 126.5 to 127.9 after.
+  These are emulator observations with three samples per build.
+- Three interleaved pairs of two-vCPU TCG boots ran `sched probe` with
+  one spinner on CPU 1 for two seconds. All 1,282 signals before and
+  1,286 after were answered. Each p50 was under 64 µs and each p99
+  under 512 µs. Temporary builds timed only the interval from the
+  SIMD branch site to the start of `switch_complete` for the first
+  1,024 switches on that CPU in each probe. Both sets of 3,072 ordinary
+  switches had a median below the clock resolution and p99 of 1 µs.
+  These numbers cannot resolve the cost of the two pointer checks.
+- The same boots ran `hv bench cpu=1 exits=20000 profile`. Time per
+  CPUID exit ranged from 27.96 to 29.94 µs before (median 28.08) and
+  28.79 to 29.89 µs after (median 29.39). Admission and the cache lookup
+  now share one call. Together with register entry, those checks took
+  1.53–1.56 µs after and 1.03–1.10 µs before. The AVX test reported
+  215–219 reloads per vCPU before and 215–221 after. Repeat on hardware
+  before drawing throughput conclusions. TCG included concurrent tests.
+- Two consecutive arm64 trace runs checked 53 switch/block pairs each.
+  Using each event's actual counter stamp removed host scheduling gaps
+  between clock samples. The test tolerance stayed at 50 µs.
+- The C++ review covered bit shifts, bounded component sizes, aligned
+  storage, publication through the running CPU mask, ownership at the
+  switch, teardown after exit and the lifetime of the two test workers.
+  A negative link test caught uppercase ARM control register names and
+  now exercises both architectures.
+
+A disposable x86 build forced the save-buffer and context allocations
+to fail separately. Both starts returned `NoMemory` before publication
+and left a null context. The next two workers passed. The normal image
+contains no fault-injection hook. An ordinary image refused both wider
+VM profiles and an unknown profile name. An incremental build switching
+from AMX to AVX-512 and back to the default rebuilt the CPU probe on
+both changes.
+
+Open checks include live AVX-512 and AMX
+register isolation and throughput, guest XFD first-use faults and wide
+migration on real silicon, VT-x, and the KVM-only idle wait test. The
+software checks do not qualify either wide profile for a default build.
+Model loading, an inference engine, user processes and arm64 guest
+support remain separate work.
 
 ## Who owns the registers
 
-Today [short sections](../docs/tls.md) lend a CPU's registers to crypto
+[Short sections](../docs/tls.md) lend a CPU's registers to crypto
 with preemption disabled. [GuestFp](../src/crates/hypervisor/hvarch/src/x86/fp.rs)
 saves on return from guest execution. It can skip a restore when the same
 CPU still holds that vCPU's registers. The [scheduler](../docs/scheduler.md)
-switches integer context only.
+also switches vector state for explicitly registered workers.
 
 Keep the two existing uses and add one explicit choice at task creation.
 An ordinary task has a null context pointer. A SIMD task owns a private
@@ -48,37 +144,37 @@ an ownership transition. A host SIMD worker cannot itself enter a guest.
 
 ## SIMD-1. Make ownership explicit
 
-- [ ] In [kernel/simd.cpp](../src/base/kernel/simd.cpp), track the CPU's
+- [x] In [kernel/simd.cpp](../src/base/kernel/simd.cpp), track the CPU's
   state and preserve the unique guest ID used to skip a reload. Only the
   guest cache needs cross-CPU invalidation. A guest moving A → B → A must
   reload on A. A remote invalidation can clear only the matching guest ID.
-- [ ] Centralize the transitions used by sections, task switches and
+- [x] Centralize the transitions used by sections, task switches and
   `hv on` / `hv off`. Keep local updates under interrupt exclusion and
   prevent migration during the transition. Bound that exclusion to the
   transition itself. Keep NMI paths scalar. Reject conflicting use before
   changing the live registers, control state or guest cache.
-- [ ] Extend `test_simd_section` to cover refusal, nesting and guest cache
+- [x] Extend `test_simd_section` to cover refusal, nesting and guest cache
   invalidation. Record the baseline switch cost, guest reload count and
   crypto throughput before adding task contexts.
 
 ## SIMD-2. Let a task opt in
 
-- [ ] Add a nullable context to [Task](../src/base/kernel/task.h). Add
+- [x] Add a nullable context to [Task](../src/base/kernel/task.h). Add
   `spawn_with_simd` alongside [kcore's existing spawn calls](../src/crates/base/kcore/src/task.rs)
   through the task FFI and `rust_ffi.cpp`. Leave existing callers unchanged.
   Return a distinct error for an unsupported profile, unusable CPU set or
   allocation failure. Never silently run vector code with a weaker profile.
-- [ ] Select an immutable profile before publishing the task. Intersect
+- [x] Select an immutable profile before publishing the task. Intersect
   the requested affinity with CPUs supporting every required instruction
   and the same state layout. Enforce eligibility on first placement,
   balancing, explicit affinity changes and CPU removal. Reject a change
   that would strand a task. Keep the common feature mask for short sections.
-- [ ] Allocate the aligned buffer outside scheduler locks, initialize it
+- [x] Allocate the aligned buffer outside scheduler locks, initialize it
   to clean architectural state and unwind every failed start. Scrub and
   release it on final task destruction after the last switch out. A handle
   can detach while the worker is still running. No allocation, waiting or
   fallible setup in the switch.
-- [ ] In [TaskQueue::switch_to](../src/base/kernel/sched.cpp), before
+- [x] In [TaskQueue::switch_to](../src/base/kernel/sched.cpp), before
   `switch_context` and while interrupts are masked, branch only if either
   task has a context. Finish the outgoing save before the old task can
   become runnable elsewhere. Cover a new task's first dispatch too.
@@ -98,7 +194,7 @@ already handles. Never wait for the interrupted task to release registers.
 
 ### Architecture and build boundaries
 
-- [ ] On [x86-64](../src/base/arch/x86_64/simd_x86.cpp) use standard
+- [x] On [x86-64](../src/base/arch/x86_64/simd_x86.cpp) use standard
   XSAVE/XRSTOR with a 64-byte aligned area. Validate CPUID leaf 0xD
   offsets and lengths with checked arithmetic before enabling a profile.
   Start with x87, SSE including MXCSR, and AVX including YMM upper halves.
@@ -106,9 +202,9 @@ already handles. Never wait for the interrupted task to release registers.
   different XCR0 on the CPU. Set the required host mask before restoring
   a task and keep PKRU on the hypervisor's existing separate path. Retain
   the legacy FXSAVE/FXRSTOR path on machines without XSAVE.
-- [ ] On [arm64](../src/base/arch/arm64/simd_arm64.cpp) save and restore
+- [x] On [arm64](../src/base/arch/arm64/simd_arm64.cpp) save and restore
   Q0–Q31, FPCR and FPSR. Keep SVE and SME outside the first profile.
-- [ ] Keep ordinary kernel and module code scalar. Pass a task-bound
+- [x] Keep ordinary kernel and module code scalar. Pass a task-bound
   capability to the worker and require it in safe wrappers around
   reviewed assembly. Bind the capability to the entry call and make it
   neither `Send` nor `Sync`. Pass buffers and integer arguments across the ABI.
@@ -120,7 +216,7 @@ already handles. Never wait for the interrupted task to release registers.
 
 ## SIMD-3. Prove the first milestone
 
-- [ ] Run two workers with distinct register patterns on one CPU. Force a
+- [x] Run two workers with distinct register patterns on one CPU. Force a
   timer switch inside a vector loop, then sleep, wake and move A → B → A.
   Check every register and FP control flag in assembly across preemption.
   Respect the call ABI across voluntary waits. Compare the matrix result
@@ -131,7 +227,7 @@ already handles. Never wait for the interrupted task to release registers.
   sections work again. Alternate two guests with distinct YMM patterns,
   a host worker and a section on the same CPU. Verify a return through
   ordinary scalar code skips the guest reload and host SIMD use forces it.
-- [ ] Count task saves, restores, section refusals and guest reloads per
+- [x] Count task saves, restores, section refusals and guest reloads per
   CPU. Trace changes of ownership alongside [scheduler events](../docs/tracing.md)
   without logging register contents. An ordinary-only run must record
   zero task saves and restores.
@@ -142,13 +238,13 @@ already handles. Never wait for the interrupted task to release registers.
 
 ## SIMD-4. AVX-512 on the host
 
-- [ ] Generalize the x86 layout used in SIMD-2. Keep the CPU's supported
+- [x] Generalize the x86 layout used in SIMD-2. Keep the CPU's supported
   components, the task's requested profile and the VM's advertised model
   separate. Share the checked layout and dependency rules across host and
   hypervisor. Use the XSAVE rules in the [Intel architecture manuals](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html).
   Check the actual instruction subsets each routine uses,
   including BW, VL, VNNI or BF16 where needed.
-- [ ] Enable XCR0 bits 5, 6 and 7 together with SSE and AVX. Preserve
+- [x] Enable XCR0 bits 5, 6 and 7 together with SSE and AVX. Preserve
   K0–K7, the upper parts of ZMM0–15 and all of ZMM16–31. Restore a clean
   initial image for components the incoming owner lacks before narrowing
   XCR0. `vzeroall` alone leaves ZMM16–31 and mask registers untouched.
@@ -159,19 +255,19 @@ already handles. Never wait for the interrupted task to release registers.
 
 ## SIMD-5. AVX-512 in x86-64 VMs
 
-- [ ] Freeze a VM's profile across all its eligible host CPUs at creation.
+- [x] Freeze a VM's profile across all its eligible host CPUs at creation.
   Keep the existing guest model as the default. Replace the first CPU's
   global `fp::offered()` answer for profile selection. Use the same profile
   for [CPUID](../src/crates/hypervisor/hv/src/policy.rs), [XSETBV](../src/crates/hypervisor/hv/src/cr.rs),
   state import and both VT-x and AMD-V entry paths. Report the profile
   and incompatible features in `hv info` and placement errors.
-- [ ] Replace GuestFp's fixed 832-byte area with a bounded, aligned
+- [x] Replace GuestFp's fixed 832-byte area with a bounded, aligned
   allocation. Derive leaf 0xD's enabled, maximum and compacted sizes for
   the formats offered. Match leaf 7 to the switched state. Reject illegal
   guest XCR0 combinations architecturally. Preserve disabled components
   across a guest narrowing and later widening XCR0, including an intervening
   host worker or a different vCPU. Keep PKRU separate.
-- [ ] Update [vmstate](../src/crates/common/vm/vmstate/src/cpu.rs) and
+- [x] Update [vmstate](../src/crates/common/vm/vmstate/src/cpu.rs) and
   [migration](vm-migration.md) before exposing the profile. Retain the
   legacy profile and model comparison for old images. Test reading versions
   1–5 with their original 832-byte register images where present. Version
@@ -187,7 +283,7 @@ already handles. Never wait for the interrupted task to release registers.
 
 ## SIMD-6. AMX on the host
 
-- [ ] Add an explicit AMX worker profile. Reserve tile configuration
+- [x] Add an explicit AMX worker profile. Reserve tile configuration
   and data at spawn only for workers that request them. Validate XCR0
   bits 17 and 18 together, tile palette and instruction support. Account
   for the CPU's extended feature disable (XFD) mask when switching in and
@@ -199,13 +295,13 @@ already handles. Never wait for the interrupted task to release registers.
 
 ## SIMD-7. AMX in x86-64 VMs
 
-- [ ] Extend the basic CPUID range (currently through 0x16) for the AMX
+- [x] Extend the basic CPUID range (currently through 0x16) for the AMX
   profile. Describe tile palettes and TMUL in leaves 0x1D and 0x1E.
   Include their subleaves in the CPU model. Virtualize IA32_XFD,
   IA32_XFD_ERR and the associated #NM delivery per vCPU. Restore host
   controls on every return path, including failed entry. Keep AMX hidden
   until the control state, tile contents and migration all work.
-- [ ] Raise the 4096-byte `XSAVE_MAX` with a checked upper bound. Tile
+- [x] Raise the 4096-byte `XSAVE_MAX` with a checked upper bound. Tile
   data alone can take 8192 bytes. Check the total for all vCPUs and
   devices against [migwire](../src/crates/common/vm/migwire/src/lib.rs)
   limits. Version the additional MSR state, check imported tile configuration
