@@ -545,6 +545,13 @@ nosctl vm migrate web01 --from b --to a --cold --dry-run
 
 ## Resource reconciliation
 
+The [implementation plan](reconciliation.md) breaks this down by provider,
+state machine, wire version, installation evidence, retry and failure test.
+Use [R0–R4](reconciliation.md#first-slice-on-vnet) for the first VNet,
+[the next resources](reconciliation.md#expanding-the-resource-set) for
+N3–N7 and [continuous VM management](reconciliation.md#continuous-vm-management)
+for the optional controller.
+
 **Decision.** For declarative management, start with observation,
 `diff` and one-shot `apply`.
 Keep continuous reconciliation inside the service responsible for the
@@ -599,7 +606,7 @@ read spec and current state
         │
         ├── unavailable or ambiguous ─► Unknown, keep the current owner
         ├── conflicting generation ───► Conflict, refresh and replan
-        ├── equal ────────────────────► Ready, zero writes
+        ├── equal ────────────────────► zero writes, check installed state
         └── change needed ────────────► validate and commit one guarded step
                                               │
                                         read back and verify
@@ -634,6 +641,8 @@ encrypt = true
 nosctl diff -f app.toml
 nosctl apply -f app.toml --dry-run
 nosctl apply -f app.toml --wait
+nosctl status vnet app -o wide
+nosctl wait vnet app --for ready --timeout 90s
 nosctl diff -f app.toml
 ```
 
@@ -705,6 +714,80 @@ N0–N2. Expose later verbs as their server-side checks arrive.
 | N6 | Drain and retirement with admission holds, group receipts and guarded removal | Four nodes with capacity for three replicas after removal. Inject a failure between every pair of steps. Prove last-voter and unsafe evacuation refusals |
 | N7 | Extend diff/apply to resource manifests, propagation and drift reporting | Reapplying makes zero writes, concurrent edit conflicts, missing input preserves resources, partition gives pending status |
 | N8 | Optional endpoint publication, managed VM placement and HA as separate proposals | Upgrade and snapshot compatibility for registry changes. VM controller requires a demonstrated need and a single-owner proof under partitions |
+
+### Implementation checklist
+
+Deliver each item as a reviewable change. Keep host tooling independent
+of kernel builds. A feature that needs new server behavior ships only
+once a new CLI can identify a server that supports it.
+
+**N0. Client and release pipeline**
+
+- [ ] Capture the existing single-host requests and outputs as fixtures.
+  Separate the Python test client from the executable entry point.
+  Keep a parity matrix for flags, environment, commands, console and
+  failure exits.
+- [ ] Create the host workspace. Implement local version, key generation,
+  fingerprinting, config validation, then the pinned HTTP client. Test
+  bad pins with a server that counts application requests.
+- [ ] Add provider lookup, typed errors, job following, WebSocket streams
+  and terminal cleanup. Test against the panel mock and real api.ko.
+- [ ] Add the two musl targets and the two macOS slices. Exercise
+  [final release assembly](#build-and-publish) with the actual staged
+  files and a deliberately incomplete matrix. Check that the installer
+  still selects its own image by name.
+
+**N1–N2. Inventory and the first operating release**
+
+- [ ] Make management access reproducible on a newly installed node.
+  Add explicit context creation, host pin enrollment and seed failover.
+  Document how to migrate from the single-host environment variables.
+- [ ] In the [API handler](../src/crates/modules/mgmt/api/src/http.rs)
+  expose a boot identity stable across API module reloads. Add confirmed
+  registry identity and member reads. Include a stable VM UUID in
+  [inventory replies](../src/crates/modules/hypervisor/hv/src/provider.rs)
+  where known. Distinguish an unknown UUID from an absent VM.
+- [ ] Implement bounded parallel reads, deterministic sorting and JSON
+  output, partial-result exit status and scope-aware name resolution.
+  Black-box test three hosts, including duplicate VM names, two seeds,
+  a detached VM console and a node with no hypervisor.
+- [ ] Add version and identity guards to owner-side writes. Port VM
+  lifecycle, image source selection and storage options. Verify a
+  duplicate create cannot modify a pre-existing folder. Recheck the
+  chosen node and VM identity before start, stop and delete.
+- [ ] Rehearse a tag with an existing three-node cluster. Install each
+  downloaded CLI and run inventory, create on a selected node, start,
+  inspect, stop and explicit cleanup. Record the supported API versions.
+
+**N3–N6. Membership and operations**
+
+- [ ] Add invitation IDs and conditional revoke. Implement
+  [node join](#join-an-already-installed-node), including restart after
+  a lost answer. Add the first typed node setting with a read-only diff.
+- [ ] Implement host and group selectors separately. Add read commands
+  for both firewall scopes, forwards, ports, gateways, chunk servers,
+  volumes and devices before enabling their mutations. Check group
+  identity and member incarnation when registering a device.
+- [ ] Reuse the [migration planner](../src/crates/modules/hypervisor/hv/src/migrate.rs)
+  for preflight, then expose source submission, wait, cancellation and
+  resolution after handover. Test cold and live moves using a guest
+  whose counter, disk writes and network traffic can be verified.
+- [ ] Introduce persistent drain holds and group evacuation evidence
+  before enabling [node removal](#maintenance-drain-and-removal).
+  Test interruption between each step, including loss of the client
+  and leader transfer. Ensure a second operator can safely resume.
+
+**N7–N8. Declarative management and optional automation**
+
+- [ ] Start the [VNet comparison](reconciliation.md#first-slice-on-vnet)
+  once N4 reads exist. Release resource writes only with guarded commits,
+  installation evidence and idempotent retry tests. Add a resource kind
+  at a time. Reuse the earlier node configuration and drain checks.
+- [ ] Treat publishing management endpoints and enforcing desired VM
+  power as independent decisions. Keep manual contexts usable without
+  registry endpoint publication and all CLI flows usable without vmctl.
+  Require the [fencing gate](reconciliation.md#r9-gate-automatic-failover-on-fencing)
+  before allowing automatic cross-host restarts.
 
 ### Test plan
 

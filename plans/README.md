@@ -59,7 +59,9 @@ networks across the hosts of a cluster: private addresses wherever a VM
 runs, NAT to the internet, a public address for a VM that wants one.
 [nosctl.md](nosctl.md) plans the Linux and macOS CLI for managing the
 cluster through each host's HTTPS API, including membership, VM moves,
-networking, storage and [resource reconciliation](nosctl.md#resource-reconciliation).
+networking and storage. [reconciliation.md](reconciliation.md) details
+how to compare requested, committed and installed state, starting with
+one VNet and extending to managed VMs.
 [vmctl.md](vmctl.md) sketches what comes after them: the cluster's VMs,
 placed by a scheduler on hosts with room and restarted where their host died.
 [vm-migration.md](vm-migration.md) is a running VM moved to another host,
