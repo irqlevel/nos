@@ -57,6 +57,9 @@ user, and [nbs.md](nbs.md) the replicated block storage for VM disks, images
 and snapshots that is built on all of them. [vnet.md](vnet.md) is the VMs'
 networks across the hosts of a cluster: private addresses wherever a VM
 runs, NAT to the internet, a public address for a VM that wants one.
+[nosctl.md](nosctl.md) plans the Linux and macOS CLI for managing the
+cluster through each host's HTTPS API, including membership, VM moves,
+networking, storage and [resource reconciliation](nosctl.md#resource-reconciliation).
 [vmctl.md](vmctl.md) sketches what comes after them: the cluster's VMs,
 placed by a scheduler on hosts with room and restarted where their host died.
 [vm-migration.md](vm-migration.md) is a running VM moved to another host,
