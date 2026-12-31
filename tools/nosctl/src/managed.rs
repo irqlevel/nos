@@ -181,6 +181,24 @@ fn binding(ctx: &Context, spec: &V) -> V {
     obj!("name"=>spec.at("name").clone(),"uuid"=>spec.at("uuid").clone(),"group_id"=>string(&ctx.control))
 }
 
+fn route(ctx: &Context, api: &mut Api, view: &V) -> Result<()> {
+    let row = api.call(
+        "vmctl",
+        "control",
+        &obj!("group_id"=>string(&ctx.control)),
+        "read",
+    )?;
+    if row.field("group_id")? != ctx.control
+        || row.field("cluster_id")? != ctx.cluster
+        || uint(&row, "node")? != uint(member(view, &api.name)?, "node")?
+        || uint(&row, "member")? == 0
+    {
+        return Err("unconfirmed control route".into());
+    }
+    member(view, row.field("via")?)?;
+    Ok(())
+}
+
 fn adopt(
     ctx: &Context,
     o: &Options,
@@ -209,7 +227,7 @@ fn adopt(
         .map(|h| target(ctx, h, &view, end))
         .transpose()?;
     for api in std::iter::once(&mut src).chain(dst.iter_mut()) {
-        database::status(api, "control", Some(&ctx.control))?;
+        route(ctx, api, &view)?;
         commands::ready(api, "vmctl", "bind", "action")?;
         commands::ready(api, "vmctl", "power", "job")?;
         if member(&view, &api.name)?.at("maintenance") != &V::Bool(false) {
@@ -558,7 +576,7 @@ pub fn reconcile(
             }
             let peer = endpoint(&view, &spec, true)?.field("name")?;
             let mut other = target(ctx, peer, &view, end)?;
-            database::status(&mut other, "control", Some(&ctx.control))?;
+            route(ctx, &mut other, &view)?;
             stopped(&definition(&mut other, name)?, spec.field("uuid")?)?;
             return failover(ctx, db, &spec, &d, epoch, agent);
         }

@@ -62,7 +62,7 @@ def main(tmp):
         shutil.copy(str(ident) + ".pub", root / "etc/ssh/authorized_keys")
         (root / "etc/setup").mkdir()
         shutil.copytree(ROOT / "build/image/setup", root / "lib/setup")
-        for m in ["sshd", "nosh", "deploy", "ipcnet", "cluster", "rdb", "vnet", "hv", "nbs-mds", "nbs-cs"]:
+        for m in ["sshd", "nosh", "deploy", "ipcnet", "cluster", "rdb", "control", "vnet", "hv", "nbs-mds", "nbs-cs"]:
             ko = m + ".ko"
             shutil.copy(ROOT / "out/x86_64/modules" / ko, root / "lib/modules" / ko)
         (root / "etc/rc").write_text(("insmod /lib/modules/nosh.ko\ninsmod /lib/modules/deploy.ko\n" if not i else "") +
@@ -535,6 +535,7 @@ run missingcommand
             ssh(0, "setup apply", "done")
             for i in range(2):
                 ssh(i, "mgmt call rdb list", "control")
+                ssh(i, "mgmt call control status", "enabled")
                 ip = "10.9.0.%d/24" % (i + 1)
                 ssh(i, "net", ip)
                 saved = ssh(i, "cat /etc/net.toml", 'dhcp_eth1 = "private"' if i else ip)

@@ -104,6 +104,8 @@ struct Root {
     map: String,
     routes: Vec<V>,
     revision: u64,
+    epoch: u64,
+    pruning: bool,
     seq: u64,
     phase: String,
     id: String,
@@ -115,16 +117,30 @@ impl Root {
         format!("{MAPS}{}", self.map)
     }
     fn receipt(&self) -> String {
-        format!("shards/results/{}/{}", self.map, self.id)
+        if self.epoch == 0 {
+            format!("shards/results/{}/{}", self.map, self.id)
+        } else {
+            format!("shards/results/{}/{}/{}", self.map, self.epoch, self.id)
+        }
     }
     fn prefix(&self, ctx: &Context) -> String {
         format!("shards/data/{}/{}/", ctx.control, self.map)
     }
     fn encode(&self, phase: &str) -> String {
         let idle = phase == "I";
-        obj!("version"=>V::Int(1),"routes"=>V::List(self.routes.clone()),"sequence"=>V::Int(self.seq.into()),
+        let mut row = obj!("version"=>V::Int(if self.epoch==0 {1} else {2}),
+             "routes"=>V::List(self.routes.clone()),"sequence"=>V::Int(self.seq.into()),
              "phase"=>string(phase),"id"=>string(if idle {""} else {&self.id}),
-             "ops"=>V::List(if idle {vec![]} else {self.ops.clone()})).json()
+             "ops"=>V::List(if idle {vec![]} else {self.ops.clone()}));
+        // Preserve the exact old encoding and its size until the operator
+        // fences v1 clients by rotating the request epoch.
+        if self.epoch != 0 {
+            if let V::Object(fields) = &mut row {
+                fields.push(("epoch".into(), V::Int(self.epoch.into())));
+                fields.push(("pruning".into(), V::Bool(self.pruning)));
+            }
+        }
+        row.json()
     }
     fn decode(row: &V) -> Result<Self> {
         let map = label(
@@ -135,7 +151,12 @@ impl Root {
         let v = parse(row.field("value")?.as_bytes(), &Limits::PARAMS)?;
         let routes = v.list("routes")?.to_vec();
         let phase = v.field("phase")?;
-        if uint(&v, "version")? != 1
+        let epoch = match uint(&v, "version")? {
+            1 => 0,
+            2 => uint(&v, "epoch")?,
+            _ => return Err("unsupported shard format".into()),
+        };
+        if (uint(&v, "version")? == 2 && epoch == 0)
             || !(2..=8).contains(&routes.len())
             || !matches!(phase, "I" | "P" | "A" | "C")
         {
@@ -145,6 +166,8 @@ impl Root {
             map: map.into(),
             routes,
             revision: uint(row, "modified")?,
+            epoch,
+            pruning: epoch != 0 && v.at("pruning") == &V::Bool(true),
             seq: uint(&v, "sequence")?,
             phase: phase.into(),
             id: v.text("id").into(),
@@ -397,6 +420,38 @@ fn drive(ctx: &Context, db: &mut Api, root: &mut Root) -> Result<bool> {
     Ok(committed)
 }
 
+// Never forget a receipt while its ID can still be submitted. Rotating
+// the epoch and refusing old clients is the linearization point. Reclaim
+// only previous epochs, conditionally, in bounded batches.
+fn prune(ctx: &Context, db: &mut Api, root: &mut Root) -> Result<usize> {
+    let prefix = format!("shards/results/{}/", root.map);
+    let mut changes = vec![];
+    for e in database::scan(db, &params(ctx), &prefix)? {
+        let key = e.field("key")?;
+        let suffix = key.strip_prefix(&prefix).ok_or("invalid receipt")?;
+        let epoch = match suffix.split_once('/') {
+            Some((v, _)) => number(v)?,
+            None => 0,
+        };
+        if epoch < root.epoch {
+            changes.push(write(key, uint(&e, "modified")?, None));
+            if changes.len() == 32 {
+                break;
+            }
+        }
+    }
+    let count = changes.len();
+    if count < 32 {
+        root.pruning = false;
+        changes.push(write(&root.key(), root.revision, Some(&root.encode("I"))));
+    }
+    let rev = batch(db, &params(ctx), changes)?;
+    if !root.pruning {
+        root.revision = rev;
+    }
+    Ok(count)
+}
+
 pub fn recover(ctx: &Context, db: &mut Api) -> Result<(usize, usize)> {
     let (mut done, mut errors) = (0, 0);
     for row in database::scan(db, &params(ctx), MAPS)? {
@@ -408,7 +463,13 @@ pub fn recover(ctx: &Context, db: &mut Api) -> Result<(usize, usize)> {
                 continue;
             }
         };
-        if root.phase != "I" {
+        if root.phase == "I" && root.pruning {
+            db.io.get_mut().sock.until = Instant::now() + ctx.timeout;
+            if let Err(e) = prune(ctx, db, &mut root) {
+                errors += 1;
+                eprintln!("{} receipt cleanup deferred ({})", root.map, e.1);
+            }
+        } else if root.phase != "I" {
             db.io.get_mut().sock.until = Instant::now() + ctx.timeout;
             if let Err(e) = drive(ctx, db, &mut root) {
                 eprintln!(
@@ -455,6 +516,8 @@ fn create(ctx: &Context, o: &Options, db: &mut Api, map: String, shards: String)
         map,
         routes,
         revision: 0,
+        epoch: 0,
+        pruning: false,
         seq: 0,
         phase: "I".into(),
         id: String::new(),
@@ -560,7 +623,42 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
             a.done()?;
             return commands::show(
                 obj!("map"=>string(map),"routes"=>V::List(root.routes),"phase"=>string(root.phase),
+                                        "epoch"=>V::Int(root.epoch.into()),"pruning"=>V::Bool(root.pruning),
                                         "sequence"=>V::Int(root.seq.into()),"pending"=>string(root.id)),
+            );
+        }
+        "compact" => {
+            let epoch = number(&a.need("--epoch")?)?;
+            if !o.dry && a.need("--confirm")? != map {
+                return Err("confirm map name".into());
+            }
+            a.done()?;
+            if root.phase != "I" {
+                return Err("recover the pending transaction first".into());
+            }
+            let next = epoch.checked_add(1).ok_or("epoch exhausted")?;
+            if epoch != root.epoch && next != root.epoch {
+                return Err("stale receipt epoch".into());
+            }
+            let mut removed = 0;
+            if !o.dry {
+                if epoch == root.epoch {
+                    root.epoch = next;
+                    root.pruning = true;
+                    root.revision = batch(
+                        &mut db,
+                        &params(ctx),
+                        vec![write(&root.key(), root.revision, Some(&root.encode("I")))],
+                    )?;
+                }
+                // A failed cleanup resumes using the same previous epoch.
+                if root.pruning {
+                    removed = prune(ctx, &mut db, &mut root)?;
+                }
+            }
+            return commands::show(
+                obj!("epoch"=>V::Int(next.into()),"removed"=>V::Int(removed as i128),
+                "pruning"=>V::Bool(root.pruning)),
             );
         }
         "recover" => {
@@ -581,7 +679,19 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
             return read(ctx, &mut db, &root, a.0);
         }
         "txn" => {}
-        _ => return Err("expected create, status, txn, recover, scan or get".into()),
+        _ => return Err("expected create, status, txn, compact, recover, scan or get".into()),
+    }
+    let epoch = a
+        .opt("--epoch")?
+        .map(|s| number(&s))
+        .transpose()?
+        .unwrap_or(0);
+    if epoch != root.epoch {
+        return Err(format!(
+            "request epoch expired, current epoch is {}. Do not retry an old ID in a new epoch",
+            root.epoch
+        )
+        .into());
     }
     let id = a.need("--id")?;
     if label(&id)?.len() > 64 {

@@ -161,12 +161,12 @@ def rootfs(tmp, arch, k, rc, panel=None):
     registry = ""
     if arch == "x86_64" and os.environ.get("NOSCTL_BIN"):
         # A real one-member registry for the native placement path.
-        for m in ("ipcnet", "cluster", "vnet", "nbs-mds", "rdb"):
+        for m in ("ipcnet", "cluster", "vnet", "nbs-mds", "rdb", "control"):
             shutil.copy(pt.module_path(arch, m), rootdir)
         os.makedirs(os.path.join(rootdir, "etc", "ipc"))
         with open(os.path.join(rootdir, "etc", "ipc", "hosts.toml"), "w") as f:
             f.write('name = "compute"\ncluster = "%s"\npeers = []\n' % os.urandom(16).hex())
-        registry = "insmod /ipcnet.ko\nipcnet start\ninsmod /cluster.ko\ninsmod /vnet.ko\ninsmod /nbs-mds.ko\ninsmod /rdb.ko db=control db=extra\n"
+        registry = "insmod /ipcnet.ko\nipcnet start\ninsmod /cluster.ko\ninsmod /vnet.ko\ninsmod /nbs-mds.ko\ninsmod /rdb.ko db=control db=extra db=restored\ninsmod /control.ko\n"
     if arch == "x86_64":
         shutil.copy(pt.module_path(arch, "hv"), rootdir)
         os.makedirs(os.path.join(rootdir, "lib"))
@@ -1253,6 +1253,30 @@ def placement_checks(tmp, k, pin):
         row = json.loads(run("db", "get", "control", "user/slots"))
         pt.check("counter accepts a signed decimal delta %d" % delta, int(row["as_u64"]) == expected, row)
 
+    initial = json.loads(run("controller", "status", "--node", "compute"))
+    fit = json.loads(run("controller", "schedule", "--cpus", "1", "--memory", "64MiB", "--node", "compute"))
+    pt.check("native scheduler available before enabling power reconciliation",
+             not initial["enabled"] and fit["candidates"][0]["host"] == "compute", (initial, fit))
+
+    # More than one restore batch, including a binary counter and empty strings.
+    with open(program, "w") as f:
+        json.dump(dict(compare=[], success=[dict(op="put", key="user/empty%02d" % i, value="")
+                                            for i in range(63)], failure=[]), f)
+    run("db", "txn", "control", "-f", program)
+    snapshot = os.path.join(tmp, "user.snapshot")
+    summary = json.loads(run("db", "snapshot", "control", "--out", snapshot))
+    dest = json.loads(run("db", "create", "restored", "--nodes", "compute"))
+    again = json.loads(run("db", "create", "restored", "--nodes", "compute"))
+    aliases = json.loads(run("db", "catalog"))["databases"]
+    pt.check("catalog pins the new instance before repeated provisioning", len(aliases) == 1 and
+             aliases[0]["group_id"] == dest["group_id"] == again["group_id"] != c["group_id"], aliases)
+    action = ["db", "restore", "restored", "-f", snapshot, "--confirm", "restored"]
+    verified = [json.loads(run(*action)) for _ in range(2)]
+    restored = json.loads(run("db", "get", "restored", "user/slots"))
+    pt.check("snapshot transfers only application records with a fresh UUID", int(restored["as_u64"]) == 4
+             and summary["rows"] == 66 and all(v["verified"] for v in verified)
+             and not os.stat(snapshot).st_mode & 0o077, (verified, restored))
+
     lease = json.loads(run("db", "lease", "grant", "extra", "worker", "--owner", "test", "--ttl", "30"))
     renewed = json.loads(run("db", "lease", "renew", "extra", "worker", "--owner", "test",
                              "--expected", str(lease["revision"]), "--ttl", "3"))
@@ -1596,6 +1620,9 @@ def x86(args, tmp, k):
                                                            "reservations/"], timeout=70, text=True))
                 pt.check("the create receipt survives job history loss and releases both claims",
                          result["status"] == "ok" and not held["entries"], (result, held))
+                copy = json.loads(subprocess.check_output([*command_prefix, "db", "get", "restored",
+                                                         "user/slots"], timeout=70, text=True))
+                pt.check("catalog and restored data survive a second boot", int(copy["as_u64"]) == 4, copy)
                 for name in ("control", "extra"):
                     entry = subprocess.check_output([binary, "--config", os.path.join(tmp, "nosctl.toml"),
                         "--timeout", "60", "db", "get", name, "user/test"], timeout=70, text=True)
@@ -1629,7 +1656,7 @@ def x86(args, tmp, k):
             a = client(k, "admin", pin)
             status, _, listing = a.request("POST", "/v1/call/rdb/list", {})
             rows = listing.get("databases", [])
-            pt.check("both slots stay stopped with explicit snapshot limits", status == 200 and len(rows) == 2 and
+            pt.check("all slots stay stopped with explicit snapshot limits", status == 200 and len(rows) == 3 and
                      all(row["stopped"] and int(row["snapshot_limit"]) < int(row["snapshot_required"])
                          for row in rows), listing)
             status, _, _ = a.request("POST", "/v1/call/rdb/init", {"name": "control"})
@@ -1650,7 +1677,7 @@ def main():
     if args.arch == "x86_64":
         modules.append("hv")
         if os.environ.get("NOSCTL_BIN"):
-            modules.extend(["ipcnet", "cluster", "rdb", "vnet", "nbs-mds"])
+            modules.extend(["ipcnet", "cluster", "rdb", "control", "vnet", "nbs-mds"])
     for m in modules:
         if not os.path.exists(pt.module_path(args.arch, m)):
             sys.exit("no %s -- make modules%s first" % (pt.module_path(args.arch, m),

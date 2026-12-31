@@ -1,14 +1,16 @@
 //! Execution of an explicitly adopted VM. A durable binding closes the
 //! ordinary start path. The power job consumes a single conditional permit
-//! on the local control member while holding the VM name. No timer can
+//! on a confirmed control member while holding the VM name. No timer can
 //! authorize a standby. An external power fence must precede transfer.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use kcore::mgmt::{Call, Kind, Method, Provider, Status, Writer};
+use rdbclient::Database;
 use mgmtwire::{Limits, Params, Value};
 use crate::{config, guest::Spec, provider, store::{self, Folder}, State};
 
-const METHODS: [Method; 6] = [
+const METHODS: [Method; 7] = [
+    Method { name: "control", kind: Kind::Read },
     Method { name: "submit", kind: Kind::Action },
     Method { name: "receipt", kind: Kind::Action },
     Method { name: "bind", kind: Kind::Action },
@@ -48,22 +50,11 @@ fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str, String> {
     v.get(k).and_then(Value::as_str).ok_or_else(|| format!("missing {}", k))
 }
 
-fn record(group: &str, prefix: &str, name: &str) -> Result<Option<Value>, String> {
-    let key = format!("{}/{}", prefix, name);
-    let response = request("rdb", "get", |w| {
-        w.field_str("name", "control");
-        w.field_str("group_id", group);
-        w.field_str("key", &key);
-    })?;
-    match response.get("entries").and_then(Value::as_list) {
-        Some([]) => Ok(None),
-        Some([row]) if text(row, "key")? == key => {
-            let v = mgmtwire::json::parse(text(row, "value")?.as_bytes(), &Limits::PARAMS)
-                .map_err(|_| String::from("invalid placement"))?;
-            Ok(Some(v))
-        }
-        _ => Err(String::from("invalid control reply")),
-    }
+fn record(db: &Database, prefix: &str, name: &str) -> Result<Option<Value>, String> {
+    let Some(row) = db.get(&format!("{}/{}", prefix, name))? else { return Ok(None) };
+    let v = mgmtwire::json::parse(text(&row, "value")?.as_bytes(), &Limits::PARAMS)
+        .map_err(|_| String::from("invalid placement"))?;
+    Ok(Some(v))
 }
 
 fn inventory(provider: &str, id: &str) -> Result<Value, String> {
@@ -84,7 +75,8 @@ pub struct Permit<'a> {
 
 impl Permit<'_> {
     pub fn authorize(&self, folder: &Folder, raw: &str, spec: &mut Spec, start: bool) -> Result<(), String> {
-        let doc = record(self.group, "resources/vm", &folder.name)?.ok_or("placement gone")?;
+        let db = Database::open("control", self.group)?;
+        let doc = record(&db, "resources/vm", &folder.name)?.ok_or("placement gone")?;
         let me = nbsdrive::this_host()?;
         let uuid = config::uuid_text(&self.uuid);
         let marker = format!("{}{}\n", store::MANAGED, self.group);
@@ -109,7 +101,7 @@ impl Permit<'_> {
         // identities before spending a permit. No ownership changes yet.
         let mut proof = Vec::new();
         let moving = if start && text(&doc, "restart")? == "anywhere" {
-            let prior = record(self.group, "writers", &folder.name)?;
+            let prior = record(&db, "writers", &folder.name)?;
             let info = request("system", "info", |_| {})?;
             let boot = text(&info, "boot_id")?;
             let mut session = Sessions { owner: &me, boot, prior: prior.as_ref(), proofs: Vec::new() };
@@ -131,12 +123,10 @@ impl Permit<'_> {
             if !w.ok() { return Err(String::from("invalid writer receipt")); }
             moving
         } else { None };
-        let v = request("rdb", "placement", |w| {
+        let v = db.request("placement", |w| {
             if let Ok(s) = core::str::from_utf8(&proof) {
                 if !s.is_empty() { w.field_str("writers", s); }
             }
-            w.field_str("name", "control");
-            w.field_str("group_id", self.group);
             w.field_str("vm", &folder.name);
             w.field_str("action", "permit");
             w.field_uint("controller_epoch", self.epoch);
@@ -259,6 +249,27 @@ fn portable(doc: &Value, spec: &mut Spec, uuid: &str, node: u64, spare: bool, se
 
 pub fn register(state: Arc<State>) -> Result<Provider, Status> {
     Provider::register("vmctl", &METHODS, include_str!("vmctl.descriptor.json"), move |m, data, call| {
+        if m == "control" {
+            let route = || -> Result<(String, Database), String> {
+                let v = mgmtwire::json::parse(data, &Limits::PARAMS).map_err(|_| "invalid request")?;
+                let mut p = Params::new(&v).map_err(|e| e.why)?;
+                let id = p.str("group_id", 32).map_err(|e| e.why)?;
+                p.finish().map_err(|e| e.why)?;
+                Ok((String::from(id), Database::open("control", id)?))
+            };
+            return match route() {
+                Ok((id, db)) => provider::answer(call, |w| {
+                    w.begin_object();
+                    w.field_str("group_id", &id);
+                    w.field_str("cluster_id", &codec::hex(&db.registry.id));
+                    w.field_uint("node", db.registry.node);
+                    w.field_str("via", &db.host);
+                    w.field_uint("member", db.member);
+                    w.end_object();
+                }),
+                Err(why) => provider::refuse(call, Status::Conflict, &why, None),
+            };
+        }
         if matches!(m, "submit" | "receipt") {
             return crate::receipt::action(&state, m, data, call);
         }
@@ -287,7 +298,8 @@ fn handle(state: &State, method: &str, data: &[u8], call: &mut Call) -> Result<u
         p.finish().map_err(invalid)?;
         let _hold = state.vms.reserve(name, if method == "bind" { "bound" } else { "released" })?;
         let seal = method != "unbind";
-        let spec = record(group, "resources/vm", name)?;
+        let db = Database::open("control", group)?;
+        let spec = record(&db, "resources/vm", name)?;
         if seal {
             let v = spec.as_ref().ok_or("missing placement")?;
             let me = nbsdrive::this_host()?;
@@ -297,7 +309,7 @@ fn handle(state: &State, method: &str, data: &[u8], call: &mut Call) -> Result<u
             }
         } else {
             if spec.is_some() { return Err(String::from("placement still active")); }
-            let release = record(group, "released", name)?.ok_or("missing release receipt")?;
+            let release = record(&db, "released", name)?.ok_or("missing release receipt")?;
             let local = request("cluster", "status", |_| {})?;
             if text(&release, "uuid")? != config::uuid_text(&uuid) ||
                 text(&release, "host")? != nbsdrive::this_host()? ||
@@ -316,9 +328,7 @@ fn handle(state: &State, method: &str, data: &[u8], call: &mut Call) -> Result<u
         {
             let rev = revision.unwrap_or(0);
             let me = nbsdrive::this_host()?;
-            request("rdb", "placement", |w| {
-                w.field_str("name", "control");
-                w.field_str("group_id", group);
+            db.request("placement", |w| {
                 w.field_str("action", if !seal { "unbound" } else if method == "quiesce" { "quiesce" } else { "bound" });
                 w.field_str("vm", name);
                 w.field_str("uuid", &config::uuid_text(&uuid));

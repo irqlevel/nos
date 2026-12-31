@@ -92,7 +92,9 @@ pub fn scan_at(api: &mut Api, base: &V, prefix: &str) -> Result<(Vec<V>, u64)> {
             if !k.starts_with(prefix) || k <= after.as_str() {
                 return Err("invalid RDB page".into());
             }
-            bytes += entry.json().len();
+            // Account for decoded data. Escaped text can use six JSON
+            // bytes per byte and binary values are returned in hex.
+            bytes += k.len() + 128 + entry.text("value").len() + entry.text("hex").len() / 2;
             if bytes > 32 * 1024 * 1024 || out.len() >= 65536 {
                 return Err("RDB listing too large, narrow the prefix".into());
             }
@@ -124,6 +126,85 @@ pub fn checkpoint(ctx: &Context, id: u64) -> Result<(V, u64)> {
         .ok_or("operation not found")?;
     let value = parse(entry.field("value")?.as_bytes(), &Limits::PARAMS)?;
     Ok((value, groups::uint(&entry, "modified")?))
+}
+
+// The control group reserves an alias before anyone initializes its
+// first slot. Never overwrite an existing UUID after a lost response.
+struct Alias {
+    host: String,
+    node: u64,
+    uuid: Option<String>,
+    revision: u64,
+}
+
+fn alias(ctx: &Context, name: &str) -> Result<Option<Alias>> {
+    if name == "control" || ctx.control.is_empty() {
+        return Ok(None);
+    }
+    let Some(row) = current(&mut control(ctx)?, &params(ctx), &format!("catalog/{name}"))? else {
+        return Ok(None);
+    };
+    let fields = row.field("value")?.split(':').collect::<Vec<_>>();
+    let [host, node, id] = fields.as_slice() else {
+        return Err("invalid database alias".into());
+    };
+    let uuid = if id.is_empty() {
+        None
+    } else {
+        config::check_hex(id, 32)?;
+        Some((*id).to_owned())
+    };
+    Ok(Some(Alias {
+        host: label(host)?.into(),
+        node: number(node)?,
+        uuid,
+        revision: groups::uint(&row, "modified")?,
+    }))
+}
+
+fn register(
+    ctx: &Context,
+    name: &str,
+    host: &str,
+    node: u64,
+    expected: u64,
+    id: Option<&str>,
+) -> Result<u64> {
+    let mut db = control(ctx)?;
+    let mut p = params(ctx);
+    p.put("database", string(name))?;
+    p.put("host", string(host))?;
+    p.put("node", V::Int(node.into()))?;
+    p.put("cluster_id", string(&ctx.cluster))?;
+    p.put("expected", V::Int(expected.into()))?;
+    if let Some(uuid) = id {
+        p.put("database_id", string(uuid))?;
+    }
+    let v = db.call("rdb", "catalog", &p, "action")?;
+    if v.at("matched") != &V::Bool(true) || groups::uint(&v, "changed")? != 1 {
+        return Err("catalog reservation changed".into());
+    }
+    groups::uint(&v, "revision")
+}
+
+fn discover(ctx: &Context, view: &V, name: &str, pin: &Alias, end: Instant) -> Result<(Api, V)> {
+    let id = pin
+        .uuid
+        .as_deref()
+        .ok_or("provisioning pending, retry db create with the original first host")?;
+    for host in std::iter::once(&pin.host).chain(ctx.hosts.keys().filter(|h| *h != &pin.host)) {
+        let until = end.min(Instant::now() + Duration::from_secs(3));
+        if let Ok(mut api) = target(ctx, host, view, until) {
+            if let Ok(v) = status(&mut api, name, Some(id)) {
+                api.io.get_mut().sock.until = end;
+                return Ok((api, v));
+            }
+        }
+        if Instant::now() >= end {
+            break;
+        }
+    }
+    Err("no confirmed replica for the catalog UUID".into())
 }
 
 fn provision(ctx: &Context, o: &Options, name: &str, nodes: &str, end: Instant) -> Result<()> {
@@ -187,6 +268,23 @@ fn provision(ctx: &Context, o: &Options, name: &str, nodes: &str, end: Instant) 
             None => return Err("unknown RDB membership".into()),
         }
     }
+    let node = groups::uint(inventory::member(&view, first)?, "node")?;
+    let pending = if name != "control" && !ctx.control.is_empty() {
+        match alias(ctx, name)? {
+            Some(pin) if pin.uuid.is_some() => {
+                if pin.uuid != existing {
+                    return Err("catalog UUID differs from bootstrap slot".into());
+                }
+                None
+            }
+            Some(pin) if pin.host == first && pin.node == node => Some(pin.revision),
+            Some(_) => return Err("another bootstrap host owns this alias".into()),
+            None if o.dry => None,
+            None => Some(register(ctx, name, first, node, 0, None)?),
+        }
+    } else {
+        None
+    };
     if name == "control"
         && !ctx.control.is_empty()
         && existing.as_deref() != Some(ctx.control.as_str())
@@ -208,6 +306,10 @@ fn provision(ctx: &Context, o: &Options, name: &str, nodes: &str, end: Instant) 
                 .to_owned()
         }
     };
+    if let Some(rev) = pending {
+        status(&mut owner, name, Some(&id))?;
+        register(ctx, name, first, node, rev, Some(&id))?;
+    }
     eprintln!("database {name} {id} on {first}");
     for &host in &hosts[1..] {
         let mut sent = false;
@@ -279,6 +381,28 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     }
     let end = o.deadline();
     let verb = a.pop()?;
+    if verb == "catalog" {
+        a.done()?;
+        if o.via.is_some() || ctx.control.is_empty() {
+            return Err("choose a bound control database".into());
+        }
+        let mut rows = vec![];
+        for row in scan(&mut control(ctx)?, &params(ctx), "catalog/")? {
+            let name = row
+                .field("key")?
+                .strip_prefix("catalog/")
+                .ok_or("invalid catalog")?;
+            let fields = row.field("value")?.split(':').collect::<Vec<_>>();
+            let [host, node, id] = fields.as_slice() else {
+                return Err("invalid catalog".into());
+            };
+            rows.push(
+                obj!("name"=>string(name),"host"=>string(host),"node"=>string(node),
+                "group_id"=>string(id),"pending"=>V::Bool(id.is_empty())),
+            );
+        }
+        return commands::show(obj!("databases"=>V::List(rows)));
+    }
     if verb == "shard" {
         return shard::command(ctx, o, a);
     }
@@ -312,6 +436,9 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         if name == "control" && !ctx.control.is_empty() {
             return Err("context already bound to control".into());
         }
+        if !ctx.control.is_empty() {
+            return provision(ctx, o, &name, &api.name, end);
+        }
         commands::ready(&mut api, "rdb", "init", "action")?;
         if o.dry {
             return commands::show(p);
@@ -319,9 +446,20 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         let result = api.call("rdb", "init", &p, "action")?;
         return commands::show(result);
     }
-    let expected = (name == "control" && !ctx.control.is_empty()).then_some(ctx.control.as_str());
+    let catalog = alias(ctx, &name)?;
+    let expected = if name == "control" && !ctx.control.is_empty() {
+        Some(ctx.control.as_str())
+    } else if let Some(pin) = &catalog {
+        Some(pin.uuid.as_deref().ok_or("database bootstrap pending")?)
+    } else {
+        None
+    };
     let bound = expected.is_some() && o.via.is_none();
-    let state = if bound {
+    let state = if let Some(pin) = catalog.as_ref().filter(|_| bound) {
+        let (member, state) = discover(ctx, &view, &name, pin, end)?;
+        api = member;
+        state
+    } else if bound {
         // A registry seed need not serve control. Prefer the pinned seed
         // and fail over only to another member of the same database.
         drop(api);
@@ -332,6 +470,9 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         status(&mut api, &name, expected)?
     };
     p.put("group_id", state.at("group_id").clone())?;
+    if matches!(verb.as_str(), "snapshot" | "restore") {
+        return backup::command(&mut api, &p, &state, &verb, a, o);
+    }
     if verb == "status" {
         a.done()?;
         return commands::show(state);
@@ -364,7 +505,10 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
                     // Retry a disconnected reader once at the last delivered
                     // cursor, keeping the original group ID in every request.
                     drop(api);
-                    api = if bound {
+                    api = if let Some(pin) = catalog.as_ref().filter(|_| bound) {
+                        let view = registry(ctx, None, o.deadline())?.1;
+                        discover(ctx, &view, &name, pin, o.deadline())?.0
+                    } else if bound {
                         control(ctx)?
                     } else {
                         registry(ctx, o.via.as_deref(), o.deadline())?.0

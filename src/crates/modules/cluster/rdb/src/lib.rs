@@ -151,6 +151,7 @@ impl Group for Server {
 }
 
 struct Module {
+    service: Option<rdbclient::Service>,
     provider: Option<Provider>,
     slots: Vec<Arc<Database>>,
 }
@@ -159,6 +160,7 @@ impl kmod::Module for Module {}
 
 impl Drop for Module {
     fn drop(&mut self) {
+        drop(self.service.take());
         drop(self.provider.take());
         for db in &self.slots { db.group.shut(); }
     }
@@ -174,7 +176,7 @@ fn init(params: &kmod::Params, out: &mut Output) -> kcore::error::Result<Box<dyn
         names.push(name);
     }
     if names.is_empty() { names.push("control"); }
-    let mut module = Module { provider: None, slots: Vec::new() };
+    let mut module = Module { service: None, provider: None, slots: Vec::new() };
     for name in names {
         let dir = alloc::format!("{}/{}", ROOT, name);
         let group = Offered::at(&dir, Some(String::from(name))).ok_or(Error::NoMemory)?;
@@ -194,6 +196,7 @@ fn init(params: &kmod::Params, out: &mut Output) -> kcore::error::Result<Box<dyn
         let _ = writeln!(out, "rdb: {}", why.name());
         Error::InvalidValue
     })?);
+    module.service = Some(rdbclient::serve()?);
     Ok(Box::new(module))
 }
 

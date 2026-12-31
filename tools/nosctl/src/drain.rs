@@ -234,6 +234,18 @@ fn inspect(ctx: &Context, o: &Options, name: &str, kind: &str, to: Option<&str>)
             .field("name")?
             .into()
     };
+    if !ctx.control.is_empty() {
+        let mut db = database::control(ctx)?;
+        let base = database::params(ctx);
+        for prefix in ["capacity/", "reservations/node/"] {
+            if database::current(&mut db, &base, &format!("{prefix}{name}"))?.is_some() {
+                return Err("release managed placements and finish pending creates first".into());
+            }
+        }
+        if !database::scan(&mut db, &base, &format!("unbinding/{name}/"))?.is_empty() {
+            return Err("complete the pending managed release first".into());
+        }
+    }
     let owner = identity(&view, name)?;
     let mut api = target(ctx, name, &view, end)?;
     commands::ready(&mut api, "vm", "drain", "action")?;

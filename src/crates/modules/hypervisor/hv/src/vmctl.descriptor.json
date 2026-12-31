@@ -291,6 +291,23 @@
           }
         }
       }
+    },
+    "control": {
+      "kind": "read",
+      "title": {
+        "en": "Check control route",
+        "ru": "Проверить маршрут к control"
+      },
+      "params": {
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Control UUID",
+            "ru": "UUID базы control"
+          }
+        }
+      }
     }
   }
 }

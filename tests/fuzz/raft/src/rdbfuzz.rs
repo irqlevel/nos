@@ -545,6 +545,17 @@ fn instance_snapshot() -> Result<(), String> {
     assert_eq!(apply(&mut race, 12, &retire), Answer::Member(2));
     assert_eq!(apply(&mut race, 13, &reserve), Answer::Refused);
     assert!(race.database().unwrap().get(b"capacity/b").is_none());
+    // A restore holds off even a transaction already queued when the
+    // first import chunk commits. Recovery through a snapshot keeps it.
+    let mut importing = m.clone();
+    let begin = Command::Restore(transaction(vec![put(rdb::replica::RESTORING, 1)]).encode().unwrap());
+    assert!(matches!(apply(&mut importing, 7, &begin), Answer::Txn(_)));
+    let mut reboot = Replica::default();
+    reboot.restore(&mut SnapshotReader::new(&snapshot(importing.freeze(), 83))).unwrap();
+    assert_eq!(apply(&mut reboot, 8, &cmd), Answer::Refused);
+    let finish = Command::Restore(transaction(vec![Mutation::Delete(rdb::replica::RESTORING.to_vec())]).encode().unwrap());
+    assert!(matches!(apply(&mut reboot, 9, &finish), Answer::Txn(_)));
+    assert!(matches!(apply(&mut reboot, 10, &cmd), Answer::Txn(_)));
     let freeze = m.freeze();
     assert_eq!(apply(&mut m, 7, &remove(2)), Answer::Member(2));
     let mut copy = Replica::default();

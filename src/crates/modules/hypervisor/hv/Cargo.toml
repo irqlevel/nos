@@ -8,6 +8,7 @@ name = "mod_hv"
 crate-type = ["staticlib"]
 
 [dependencies]
+rdbclient = { path = "../../cluster/rdbclient" }
 kmod = { path = "../../../base/kmod" }
 kcore = { path = "../../../base/kcore" }
 # The hypervisor itself, and through it the CPU's extension. Neither crate is

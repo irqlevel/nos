@@ -855,6 +855,7 @@ def expected_version(text):
 # The management panel's lines nos-install --panel gives /etc/rc, in order
 PANEL_RC = ["insmod /lib/modules/hv.ko", "hv on", "insmod /lib/modules/api.ko", "api start", "api panel create"]
 NBS_RC = ["insmod /lib/modules/ipcnet.ko", "ipcnet start", "insmod /lib/modules/cluster.ko",
+          "insmod /lib/modules/rdb.ko", "insmod /lib/modules/control.ko",
           "insmod /lib/modules/nbs-mds.ko", "insmod /lib/modules/nbs-cs.ko"]
 
 

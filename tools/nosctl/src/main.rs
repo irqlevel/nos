@@ -11,6 +11,7 @@ macro_rules! obj {
 }
 
 mod api;
+mod backup;
 mod commands;
 mod config;
 mod controller;

@@ -8,6 +8,7 @@ name = "mod_rdb"
 crate-type = ["staticlib"]
 
 [dependencies]
+rdbclient = { path = "../rdbclient" }
 kmod = { path = "../../../base/kmod" }
 kcore = { path = "../../../base/kcore" }
 raft = { path = "../../../common/cluster/raft" }

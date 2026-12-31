@@ -654,6 +654,153 @@
           }
         }
       }
+    },
+    "catalog": {
+      "kind": "action",
+      "title": {
+        "en": "Register database alias",
+        "ru": "Регистрация базы"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "database": {
+          "type": "string",
+          "title": {
+            "en": "Application database",
+            "ru": "База приложения"
+          },
+          "required": true
+        },
+        "host": {
+          "type": "string",
+          "title": {
+            "en": "Bootstrap host",
+            "ru": "Первый узел"
+          },
+          "required": true
+        },
+        "node": {
+          "type": "int",
+          "title": {
+            "en": "Node ID",
+            "ru": "ID узла"
+          },
+          "required": true
+        },
+        "cluster_id": {
+          "type": "string",
+          "title": {
+            "en": "Cluster UUID",
+            "ru": "UUID кластера"
+          },
+          "required": true
+        },
+        "expected": {
+          "type": "int",
+          "title": {
+            "en": "Alias revision",
+            "ru": "Ревизия записи"
+          },
+          "required": true
+        },
+        "database_id": {
+          "type": "string",
+          "title": {
+            "en": "Application UUID",
+            "ru": "UUID базы"
+          }
+        }
+      }
+    },
+    "restore": {
+      "kind": "action",
+      "title": {
+        "en": "Restore application rows",
+        "ru": "Восстановление записей"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "source": {
+          "type": "string",
+          "title": {
+            "en": "Original UUID",
+            "ru": "Исходный UUID"
+          },
+          "required": true
+        },
+        "digest": {
+          "type": "string",
+          "title": {
+            "en": "Snapshot checksum",
+            "ru": "Контрольная сумма"
+          },
+          "required": true
+        },
+        "count": {
+          "type": "int",
+          "title": {
+            "en": "Row count",
+            "ru": "Число записей"
+          },
+          "required": true
+        },
+        "offset": {
+          "type": "int",
+          "title": {
+            "en": "Row offset",
+            "ru": "Смещение"
+          },
+          "required": true
+        },
+        "keys": {
+          "type": "list",
+          "title": {
+            "en": "Keys",
+            "ru": "Ключи"
+          },
+          "required": true,
+          "of": "string"
+        },
+        "hex_rows": {
+          "type": "list",
+          "title": {
+            "en": "Hex values",
+            "ru": "Значения в hex"
+          },
+          "required": true,
+          "of": "string"
+        }
+      }
     }
   }
 }

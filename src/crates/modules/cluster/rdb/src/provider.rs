@@ -2,6 +2,7 @@
 //! Raft read barrier. Every change to an existing database pins its UUID.
 
 mod managed;
+mod admin;
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 use kcore::mgmt::{Call, Kind, Method, Provider, Status, Writer};
@@ -12,7 +13,7 @@ use rdb::replica::{Answer, Command};
 
 use crate::{Database, NAME_MAX, NONE};
 
-const METHODS: [Method; 15] = [
+const METHODS: [Method; 17] = [
     Method { name: "list", kind: Kind::Read },
     Method { name: "status", kind: Kind::Read },
     Method { name: "init", kind: Kind::Action },
@@ -27,6 +28,8 @@ const METHODS: [Method; 15] = [
     Method { name: "txn", kind: Kind::Action },
     Method { name: "shard_txn", kind: Kind::Action },
     Method { name: "placement", kind: Kind::Action },
+    Method { name: "restore", kind: Kind::Action },
+    Method { name: "catalog", kind: Kind::Action },
     Method { name: "checkpoint", kind: Kind::Action },
 ];
 
@@ -326,6 +329,9 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
             w.field_uint("snapshots_given_up", view.snapshots_given_up);
             w.field_uint("revision", state.revision());
             w.field_uint("watch_floor", state.watch_floor());
+            if let Some(marker) = state.get(rdb::replica::RESTORING) {
+                w.field_str("restoring", &String::from_utf8_lossy(&marker.value));
+            }
             if name == "control" { w.field_uint("history_keep", crate::maintenance::KEEP as u64); }
             raftmember::offered::inventory(w, &view, &[], |_| false);
         });
@@ -347,6 +353,9 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
             slot.group.ask(&Command::Retire { host: String::from(host), member }, NONE)?
         };
         return reply(call, |w| { w.field_str("host", host); w.field_uint("member", id); });
+    }
+    if method != "restore" && state.get(rdb::replica::RESTORING).is_some() {
+        return Err(conflict("database restore in progress"));
     }
     if method == "watch" {
         let prefix = p.opt_str("prefix", rdb::KEY_MAX)?.unwrap_or("");
@@ -406,6 +415,12 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
         let tx = rdb::lease::change(state, lease, owner, expected, ttl).map_err(conflict)?;
         epoch = Some(rdb::lease::key(lease).and_then(|k| state.get(&k)).map_or(0, |e| e.created));
         tx
+    } else if method == "restore" {
+        if name == "control" { return Err(bad("use an empty application database")); }
+        admin::restore(state, &mut p)?
+    } else if method == "catalog" {
+        if name != "control" { return Err(bad("catalog belongs to control")); }
+        admin::catalog(state, &mut p)?
     } else if method == "txn" {
         program(db, p.text("program", 16 * 1024)?)?
     } else if method == "shard_txn" {
@@ -441,13 +456,16 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
             if let Mutation::Put(k, _) = op {
                 if let Some(name) = k.strip_prefix(b"capacity/") {
                     let host = core::str::from_utf8(name).map_err(|_| bad("invalid host"))?;
-                    let m = roll.member(host).ok_or_else(|| conflict("host must serve control"))?;
-                    pins.push((String::from(host), m.id));
+                    // Local replicas keep their retirement interlock. A compute-only
+                    // owner uses the authenticated RDB route and registry incarnation.
+                    if let Some(m) = roll.member(host) { pins.push((String::from(host), m.id)); }
                 }
             }
         }
     }
-    let cmd = if pins.is_empty() { Command::Txn(bytes) } else { Command::Reserve { members: pins, txn: bytes } };
+    let cmd = if method == "restore" { Command::Restore(bytes) }
+        else if pins.is_empty() { Command::Txn(bytes) }
+        else { Command::Reserve { members: pins, txn: bytes } };
     let response = raftmember::ask(&slot.group.runner.shared, &cmd, NONE)?;
     let Answer::Txn(bytes) = response else { return Err(conflict("RDB refused transaction")) };
     let c = rdb::decode_commit(&bytes).ok_or_else(|| conflict("invalid transaction result"))?

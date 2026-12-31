@@ -1,0 +1,15 @@
+[package]
+name = "mod-control"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mod_control"
+crate-type = ["staticlib"]
+
+[dependencies]
+kcore = { path = "../../../base/kcore" }
+kmod = { path = "../../../base/kmod" }
+mgmtwire = { path = "../../../common/ipc/mgmtwire" }
+codec = { path = "../../../common/codec" }
+rdbclient = { path = "../rdbclient" }

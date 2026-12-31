@@ -290,9 +290,56 @@ fn lead(
     }
 }
 
+fn native(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
+    let verb = a.pop()?;
+    let name = o
+        .node
+        .as_deref()
+        .ok_or("choose --node for the local controller")?;
+    if o.via.is_some() || o.wait.is_some() {
+        return Err("select one controller host".into());
+    }
+    let end = o.deadline();
+    let (_, view) = inventory::registry(ctx, None, end)?;
+    let mut api = inventory::target(ctx, name, &view, end)?;
+    let mut p = obj!();
+    if verb != "status" {
+        p.put("group_id", string(&ctx.control))?;
+    }
+    let kind = match verb.as_str() {
+        "status" => "read",
+        "schedule" => {
+            p.put("cpus", V::Int(number(&a.need("--cpus")?)?.into()))?;
+            p.put(
+                "memory_mib",
+                V::Int(request::size(&a.need("--memory")?, true)?.into()),
+            )?;
+            if let Some(policy) = a.opt("--placement")? {
+                p.put("policy", string(policy))?;
+            }
+            "read"
+        }
+        "enable" | "disable" => "action",
+        _ => return Err("expected run, status, schedule, enable or disable".into()),
+    };
+    a.done()?;
+    commands::ready(&mut api, "control", &verb, kind)?;
+    if o.dry && kind == "action" {
+        return commands::show(obj!("host"=>string(name),"action"=>string(verb),"params"=>p));
+    }
+    let result = api.call("control", &verb, &p, kind)?;
+    if result.get("group_id").is_some() && result.text("group_id") != ctx.control {
+        return Err("host is configured for a different control group".into());
+    }
+    commands::show(result)
+}
+
 pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     if ctx.direct || ctx.control.is_empty() || ctx.cluster.is_empty() {
         return Err("controller needs a bound cluster and control database".into());
+    }
+    if a.0.first().is_some_and(|s| s != "run") {
+        return native(ctx, o, a);
     }
     if a.pop()? != "run" || o.dry || o.wait.is_some() || o.node.is_some() || o.via.is_some() {
         return Err("expected controller run [--once]".into());

@@ -18,6 +18,10 @@ pub const SNAPSHOT_REQUIRED: u64 = (4 + 4 + 16 + 1 + NAME_MAX + 2 + 2
     + crate::SNAP_HEADER + crate::DATA_MAX + 8
     + raft::rsm::MAX_SESSIONS * (28 + raft::rsm::MAX_ANSWER)) as u64;
 
+/// Only an import into a fresh user database writes this marker. Normal
+/// proposals, including ones queued before the import, cannot pass it.
+pub const RESTORING: &[u8] = b"system/restoring";
+
 #[derive(Clone, Debug)]
 pub enum Command {
     Init { db: Id, name: String, host: String, member: u64 },
@@ -26,6 +30,7 @@ pub enum Command {
     // Separate tags keep pre-upgrade log replay deterministic.
     Retire { host: String, member: u64 },
     Reserve { members: Vec<(String, u64)>, txn: Vec<u8> },
+    Restore(Vec<u8>),
     Txn(Vec<u8>),
 }
 
@@ -57,6 +62,10 @@ impl Command {
                 for (host, id) in members { w.str(host); w.u64(*id); }
                 w.fixed(txn);
             }
+            Self::Restore(bytes) => {
+                w.u8(7);
+                w.fixed(bytes);
+            }
             Self::Txn(bytes) => {
                 w.u8(4);
                 w.fixed(bytes);
@@ -84,6 +93,11 @@ impl Command {
                 let b = r.bytes(r.remaining())?;
                 Transaction::decode(b)?;
                 Self::Reserve { members, txn: b.to_vec() }
+            }
+            7 => {
+                let b = r.bytes(r.remaining())?;
+                Transaction::decode(b)?;
+                Self::Restore(b.to_vec())
             }
             4 => {
                 let b = r.bytes(r.remaining())?;
@@ -153,6 +167,10 @@ impl Replica {
     }
 
     fn execute(&mut self, index: u64, cmd: Command) -> Answer {
+        if matches!(cmd, Command::Txn(_) | Command::Reserve { .. })
+            && self.database().is_some_and(|s| s.get(RESTORING).is_some()) {
+            return Answer::Refused;
+        }
         let result = match cmd {
             Command::Init { db, name, host, member } => {
                 let Some(state) = State::new(db) else { return Answer::Refused };
@@ -178,7 +196,7 @@ impl Replica {
                 if self.roll.member(&host).is_none_or(|m| m.id != member) { return Answer::Refused; }
                 self.roll.remove(index, &host)
             }
-            Command::Txn(bytes) => {
+            Command::Txn(bytes) | Command::Restore(bytes) => {
                 let Some(state) = &mut self.state else { return Answer::Refused };
                 return Answer::Txn(state.apply(index, &bytes));
             }

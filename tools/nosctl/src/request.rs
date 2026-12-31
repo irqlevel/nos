@@ -27,7 +27,7 @@ fn descriptor(provider: &str) -> Result<V> {
     };
     parse(data, &api::REPLY)
 }
-fn size(s: &str, mib: bool) -> Result<u64> {
+pub fn size(s: &str, mib: bool) -> Result<u64> {
     let i = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let mul = match &s[i..] {
         "" if mib => 1 << 20,

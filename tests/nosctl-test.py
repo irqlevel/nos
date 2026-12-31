@@ -198,6 +198,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     return self.send(dict(state="missing", id=0))
             return self.send(dict(id=n.accepted, state="ok" if n.accepted else "absent"))
+        elif (p, m) == ("vmctl", "control"):
+            assert body["group_id"] == CONTROL
+            self.send(dict(group_id=CONTROL, cluster_id=CLUSTER, node=n.index, via="b", member=2))
         elif (p, m) == ("vmctl", "power"):
             assert n.name == "b" and body["controller_epoch"] == LEASE["epoch"] and body["start"]
             assert body["expected"] == JOURNAL["desired/ha"]["modified"]
@@ -651,6 +654,19 @@ def shard_checks(d, second):
         rows = json.loads(cli(*shard, "scan", "bank"))["entries"]
         assert {e["key"]: int(e["value"]) for e in rows} == dict(zip(keys, balances))
     NODES["a"].moved = NODES["b"].moved = False
+    before = len(SHARD_STEPS)
+    cli(*shard, "compact", "bank", "--epoch", "0", "--dry-run")
+    assert len(SHARD_STEPS) == before
+    for _ in range(2):
+        cleanup = json.loads(cli(*shard, "compact", "bank", "--epoch", "0", "--confirm", "bank"))
+        assert cleanup["epoch"] == 1 and not cleanup["pruning"]
+    assert not any(key.startswith("shards/results/bank/") for key in JOURNAL)
+    txn("wide7", code=2)
+    assert json.loads(cli(*shard, "scan", "bank"))["entries"] == rows
+    file.write_text(json.dumps([dict(op="add", key=keys[0], delta=1, min=0, max=2**64-1)]))
+    for replay in (False, True):
+        reply = json.loads(cli(*shard, "txn", "bank", "-f", file, "--id", "fresh", "--epoch", "1"))
+        assert reply["committed"] and reply["replayed"] == replay
     print("wide deltas, replacement member and independent recovery", flush=True)
 
 

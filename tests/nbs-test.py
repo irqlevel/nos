@@ -203,7 +203,7 @@ def rootfs(tmp, arch, name, cluster, retire=False, ha=False):
     host alone, in a cluster of its own until it joins one."""
     rootdir = os.path.join(tmp, "root-" + name)
     os.makedirs(os.path.join(rootdir, "etc", "ipc"))
-    for m in MODULES + (("vnet", "hv", "rdb") if retire else ()):
+    for m in MODULES + (("vnet", "hv", "rdb", "control") if retire else ()):
         ko = pt.module_path(arch, m)
         if not os.path.exists(ko):
             sys.exit("no %s -- build the tree first" % ko)
@@ -215,12 +215,12 @@ def rootfs(tmp, arch, name, cluster, retire=False, ha=False):
                 "insmod /nbs-mds.ko compact=%d scrub=%d out_after=%d\ninsmod /nbs-cs.ko\n"
                 % (COMPACT, SCRUB_S, OUT_S))
         if retire:
-            f.write("insmod /vnet.ko\ninsmod /hv.ko\nhv on\ninsmod /rdb.ko\n")
+            f.write("insmod /vnet.ko\ninsmod /hv.ko\nhv on\ninsmod /rdb.ko\ninsmod /control.ko\n")
     if retire:
         with open(os.path.join(rootdir, "source.raw"), "wb") as f:
             f.write(bytes([0x61]) * 510 + bytes([0x55, 0xaa]))
             f.truncate(4 << 20)
-    if ha and name in ("a", "b"):
+    if ha and name in ("a", "b", "d"):
         # A tiny long-mode guest with a heartbeat on COM1. Its execution
         # can be checked independently on both sides of the power cut.
         class Zero:
@@ -235,10 +235,13 @@ def rootfs(tmp, arch, name, cluster, retire=False, ha=False):
         guest[entry:entry+len(loop)] = loop
         with open(os.path.join(rootdir, "pulse"), "wb") as f:
             f.write(guest)
-        folder = os.path.join(rootdir, "vms", "ha")
+        folder = os.path.join(rootdir, "vms", "compute" if name == "d" else "ha")
         os.makedirs(folder)
         with open(os.path.join(folder, "vm.toml"), "w") as f:
-            f.write('kernel = "/pulse"\nmemory = 128\ncpus = 1\ndisks = ["nbs:disk1"]\n'
+            if name == "d":
+                f.write('kernel = "/pulse"\nmemory = 128\ncpus = 1\nnet = false\nuuid = "' + COMPUTE_UUID + '"\n')
+            else:
+                f.write('kernel = "/pulse"\nmemory = 128\ncpus = 1\ndisks = ["nbs:disk1"]\n'
                     'net = true\nnetwork = "vnet:service"\nuuid = "' + HA_UUID + '"\n')
     image = os.path.join(tmp, "root-%s.img" % name)
     subprocess.run([os.path.join(ROOT, "scripts", "mkrootfs.sh"), image, "64", rootdir, "1024"], cwd=ROOT, check=True,
@@ -605,6 +608,58 @@ def plain_phase(a, b, c, sh, hub, ids):
 HA_UUID = "14000000-0000-4000-8000-0123456789ab"
 
 
+COMPUTE_UUID = "15000000-0000-4000-8000-0123456789ab"
+
+
+def compute_phase(a, b, d, call, inventory, route):
+    """Use a pinned control group without a replica on the execution host."""
+    reg = inventory("cluster")
+    node = next(h["node"] for h in reg["hosts"] if h["name"] == "d")
+    need("compute has no local database", not call(d, "rdb", "list")["databases"][0]["member"])
+    d.run("rmmod rdb")
+    q = dict(group_id=route["group_id"])
+    need("foreign group refused", "error" in call(d, "vmctl", "control", dict(group_id="a1"*16), include_error=True))
+    via = call(d, "vmctl", "control", q)
+    need("compute reaches a confirmed remote member", via and via["node"] == node and
+         via["via"] in ("a", "b", "c") and via["group_id"] == q["group_id"], via)
+    name = "compute"
+    row = call(d, "vm", "get", dict(name=name))
+    doc = dict(name=name, host="d", node=node, cluster=reg["cluster_id"], uuid=COMPUTE_UUID, restart="here",
+               config_sha256=row["config_sha256"], limit=dict(cpus=2, memory_mib=512), cpus=1, memory_mib=128)
+    req = dict(route, vm=name)
+    placed = call(a, "rdb", "placement", dict(req, action="adopt", power="running", expected=0,
+                  value=json.dumps(doc, separators=(",", ":"))))
+    need("compute-only owner reserved", placed and placed["matched"], placed)
+    identity = dict(q, name=name, uuid=COMPUTE_UUID)
+    need("remote binding acknowledged", call(d, "vmctl", "bind", dict(identity, expected=placed["revision"])))
+    sizing = call(a, "control", "schedule", dict(q, cpus=1, memory_mib=64))
+    need("scheduler includes compute peer without RDB", sizing and any(
+        c["host"] == "d" and c["reserved_mib"] == 128 for c in sizing["candidates"]), sizing)
+    need("controller starts disabled", call(d, "control", "status")["enabled"] is False)
+    for host in (a, d):
+        need("enable native worker", call(host, "control", "enable", q)["enabled"])
+    def state():
+        return (call(d, "vm", "get", dict(name=name)) or {}).get("vm", {}).get("state")
+    need("running without local RDB", ipct.wait_for(lambda: state() == "running", 30, 0.3))
+    stopped = call(a, "rdb", "placement", dict(req, action="power", expected=placed["revision"], power="stopped"))
+    rev = stopped["revision"]
+    need("remote stop", ipct.wait_for(lambda: state() == "off", 60, 0.5))
+    observed = call(d, "control", "status")
+    need("compute executes both jobs over a pinned route", observed["controller_epoch"] and
+         observed["submitted"] == 2 and observed["via"] in ("a", "b", "c"), observed)
+    need("second controller standby", call(b, "control", "enable", q)["enabled"])
+    need("first controller steps down", not call(a, "control", "disable", q)["enabled"])
+    need("new controller epoch observed by agent", ipct.wait_for(lambda:
+         (call(d, "control", "status") or {}).get("controller_epoch", 0) > observed["controller_epoch"], 60, 1))
+    for host in (d, b):
+        need("disable native worker", not call(host, "control", "disable", q)["enabled"])
+    need("controller lease released", ipct.wait_for(lambda:
+         (call(a, "rdb", "get", dict(route, key="leases/nosctl-controller")) or {}).get("entries") == [], 30, 0.5))
+    need("remote quiescence", call(d, "vmctl", "quiesce", dict(identity, expected=rev)))
+    need("remote budget released", call(a, "rdb", "placement", dict(req, action="release", expected=rev)))
+    need("remote release acknowledged", call(d, "vmctl", "unbind", identity))
+
+
 def managed_phase(a, b, c, call, inventory, route, fence):
     """Cold restart with an independent, persistent power interlock."""
     enc = lambda v: json.dumps(v, separators=(",", ":"))
@@ -788,6 +843,7 @@ def retire_phase(shells, ids, fence=None):
     need("three active RDB voters", ipct.wait_for(lambda: all(
         len(rdb_status(h).get("hosts", [])) == 3 and rdb_status(h).get("stable") for h in shells[:3]), 60, 1))
     if fence:
+        compute_phase(a, b, d, call, inventory, route)
         return managed_phase(a, b, c, call, inventory, route, fence)
     write = dict(route, key="user/owner", value="b", expected=0)
     wrote = call(c, "rdb", "put", write)

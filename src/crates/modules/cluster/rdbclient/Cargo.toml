@@ -1,0 +1,10 @@
+[package]
+name = "rdbclient"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+kcore = { path = "../../../base/kcore" }
+mgmtwire = { path = "../../../common/ipc/mgmtwire" }
+codec = { path = "../../../common/codec" }
+members = { path = "../../../common/cluster/members" }

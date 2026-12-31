@@ -12,6 +12,18 @@ implemented interface. The architecture below includes longer-term targets.
 [Managed placement and sharded transactions](#managed-placement-and-sharded-transactions)
 describe the current protocol across instances.
 
+## Runtime integration update
+
+The [module client](../src/crates/modules/cluster/rdbclient/src/lib.rs) uses
+pinned local or remote replicas. [control.ko](../src/crates/modules/cluster/control/src/lib.rs)
+provides the native lease candidate, local execution agent and capacity
+scheduler. The external worker still handles cross-host fencing and
+multi-step workflows. Bound provisioning reserves aliases in control.
+[Portable application snapshots](../docs/nosctl.md#application-snapshots)
+restore to a fresh group. Shard receipt cleanup requires an explicit epoch
+change. The design below also includes future work, particularly coordinated
+whole-service recovery, larger directories and online repartitioning.
+
 ## Boundaries and ownership
 
 ```text
@@ -355,8 +367,7 @@ and a [management API](../src/crates/modules/cluster/rdb/src/provider.rs).
 See the [operator guide](../docs/nosctl.md#rdb-deployment) for commands.
 R0 is implemented. R1–R4 are partially implemented. Runtime mailboxes use
 a configured slot name for offers, then validate the group UUID in Raft
-traffic. Each host configures its slots before module load. There is no
-registry alias allocator yet. User transactions write the `user/` namespace.
+traffic. Each host configures its slots before module load. The alias catalog is in the pinned control group. User transactions write the `user/` namespace.
 Typed checkpoints use `operations/`, `resources/vnet/` and `reservations/`.
 The scheduler serializes in-flight managed creates per host and name.
 Adopted VMs also reserve CPU and memory on each authorized machine.

@@ -1,0 +1,92 @@
+{
+  "schema": 1,
+  "provider": "control",
+  "title": {
+    "en": "Cluster control",
+    "ru": "Управление кластером"
+  },
+  "methods": {
+    "status": {
+      "kind": "read",
+      "title": {
+        "en": "Controller status",
+        "ru": "Состояние контроллера"
+      },
+      "params": {}
+    },
+    "enable": {
+      "kind": "action",
+      "title": {
+        "en": "Enable local VM reconciliation",
+        "ru": "Включить управление ВМ узла"
+      },
+      "params": {
+        "group_id": {
+          "type": "string",
+          "title": {
+            "en": "Control UUID",
+            "ru": "UUID базы control"
+          },
+          "required": true
+        }
+      }
+    },
+    "disable": {
+      "kind": "action",
+      "title": {
+        "en": "Disable local VM reconciliation",
+        "ru": "Отключить управление ВМ узла"
+      },
+      "params": {
+        "group_id": {
+          "type": "string",
+          "title": {
+            "en": "Control UUID",
+            "ru": "UUID базы control"
+          },
+          "required": true
+        }
+      }
+    },
+    "schedule": {
+      "kind": "read",
+      "title": {
+        "en": "Rank compute hosts",
+        "ru": "Подобрать вычислительный узел"
+      },
+      "params": {
+        "group_id": {
+          "type": "string",
+          "title": {
+            "en": "Control UUID",
+            "ru": "UUID базы control"
+          },
+          "required": true
+        },
+        "cpus": {
+          "type": "int",
+          "title": {
+            "en": "vCPUs",
+            "ru": "Виртуальные CPU"
+          },
+          "required": true
+        },
+        "memory_mib": {
+          "type": "int",
+          "title": {
+            "en": "RAM (MiB)",
+            "ru": "Память (МиБ)"
+          },
+          "required": true
+        },
+        "policy": {
+          "type": "string",
+          "title": {
+            "en": "Placement policy",
+            "ru": "Политика размещения"
+          }
+        }
+      }
+    }
+  }
+}

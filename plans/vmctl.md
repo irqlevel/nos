@@ -14,7 +14,7 @@ move. A controller needs to preserve its handover decision.
 ## Implemented ownership protocol
 
 The current implementation uses the RDB `control` group, the
-[controller](../tools/nosctl/src/managed.rs) and the [vmctl provider in
+[external controller](../tools/nosctl/src/managed.rs) or [native service](../src/crates/modules/cluster/control/src/lib.rs) and the [vmctl provider in
 hv.ko](../src/crates/modules/hypervisor/hv/src/managed.rs). The separate
 module described below is an earlier proposal. See the [operator
 guide](../docs/nosctl.md#managed-vms) for commands and deployment limits.

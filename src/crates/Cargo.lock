@@ -754,6 +754,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mod-control"
+version = "0.1.0"
+dependencies = [
+ "codec",
+ "kcore",
+ "kmod",
+ "mgmtwire",
+ "rdbclient",
+]
+
+[[package]]
 name = "mod-deploy"
 version = "0.1.0"
 dependencies = [
@@ -806,6 +817,7 @@ dependencies = [
  "nbsdrive",
  "nbsmeta",
  "netwire",
+ "rdbclient",
  "sha2",
  "vmstate",
  "vnetmeta",
@@ -925,6 +937,7 @@ dependencies = [
  "raft",
  "raftmember",
  "rdb",
+ "rdbclient",
 ]
 
 [[package]]
@@ -1342,6 +1355,16 @@ dependencies = [
  "codec",
  "members",
  "raft",
+]
+
+[[package]]
+name = "rdbclient"
+version = "0.1.0"
+dependencies = [
+ "codec",
+ "kcore",
+ "members",
+ "mgmtwire",
 ]
 
 [[package]]

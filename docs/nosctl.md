@@ -340,8 +340,16 @@ inspect `db status` and rerun with the original first member and order.
 A joining slot reports the UUID from the durable offer while it catches
 up. Keep an initialized member first and check the joining UUID against
 it. A different UUID blocks the retry.
-Do not start a second group with the same alias. There is no global alias
-directory. `db init NAME --via NODE` initializes a single member.
+In a bound context, `db create` reserves the application alias in
+the control catalog before initialization. The first host incarnation
+owns the reservation until it publishes the UUID. A retry on a different
+host cannot bootstrap a second database. Use `db catalog` to list
+reservations. The named host is a discovery hint after publication.
+Reads can reach another enrolled replica with the pinned UUID. Explicit
+`--via` also checks that UUID. Before binding, names are local to
+their slots. To register a pre-existing group, repeat `db create` with
+the actual member list after binding. Direct administrative provider
+calls bypass CLI provisioning, so use one bound context for creation. `db init NAME --via NODE` initializes a single member.
 The client and the panel pin the control UUID. A cluster with a matching
 name and another UUID cannot take over an operation journal.
 
@@ -429,6 +437,26 @@ expiry indefinitely. Owner labels identify writers. Authentication
 still uses the host API credentials. An RDB epoch guards RDB writes only. Never
 restart a VM on another host based on lease expiration alone.
 
+## Application snapshots
+
+`db snapshot` exports only `user/` from one confirmed revision. It
+preserves byte values including counters. It excludes leases, ownership,
+membership, operations and prepared shard data. Never use an independent
+application export for disaster recovery of a control or shard group.
+
+    nosctl db snapshot billing --out billing.rdb
+    nosctl db create billing-copy --nodes a,b,c
+    nosctl db restore billing-copy -f billing.rdb --dry-run
+    nosctl db restore billing-copy -f billing.rdb --confirm billing-copy
+
+Use a fresh destination UUID. Files are created privately without
+overwriting an existing path. The file checksum detects corruption.
+Store it in trusted storage. Restore verifies the file before writing and
+compares the result byte for byte. Destination revisions are new. After
+an interruption repeat the command with the same file. A replicated cursor
+blocks normal reads and writes until the last batch commits. The target
+must have room for the rows and the temporary cursor.
+
 ## Shared operations and recovery
 
 `config bind-db NODE` enables shared operations for this context. Run
@@ -491,6 +519,36 @@ retaining the newest 512 by completion revision. Pending records,
 reservations and accepted network specs survive this cleanup. Export
 completed receipts to a separate store if you need a longer audit history.
 
+### On-node power service and capacity discovery
+
+`control.ko` loads with cluster setup. Reconciliation is disabled until
+explicitly enabled. Configure the service on the control replicas and each
+compute host to manage. The following commands configure one host at a time.
+
+    nosctl controller schedule --node a --cpus 2 --memory 2GiB
+    nosctl controller enable --node a
+    nosctl controller status --node a
+    nosctl controller disable --node a
+
+The scheduler sends only sizing fields and group identity over IPC.
+It excludes maintenance hosts and pending creates, ranks CPU and RAM
+headroom after commitments, and reports missing responses. A host must
+still check storage, network and final capacity before creation.
+The service persists the control UUID in `/etc/control.group`. A
+replica renews the controller lease in its own task. Each agent pulls
+a bounded page of placement decisions and asks its local hypervisor
+to execute eligible transitions. Every permit compares the decision,
+attempt and lease again. A compute host can run managed guests without
+a local RDB replica. `vmctl.control` checks its route against registry,
+group and member identities. Only discovery fans out. Lost write
+responses require inspection.
+
+The on-node worker handles local power. Use the external worker below
+for the full operation journal, shard recovery and external fencing.
+Both contend for the same lease. Disable native candidates before
+starting the external worker. Disabling reconciliation leaves guests
+and reservations intact.
+
 ### Background observation
 
 ```sh
@@ -526,8 +584,8 @@ operation changes on its Jobs page. Standalone hosts require no worker.
 ## Managed VMs
 
 Upgrade all members first, including `rdb.ko`, `vnet.ko` and `hv.ko`.
-Run a voting or learning member of the same `control` database on each
-execution host. Enroll at least two surviving control seeds. Use an
+Ensure each execution host can contact the same `control` database
+over authenticated IPC. Enroll at least two surviving control seeds. Use an
 administrator context with `config bind-db`. Start with a powered-off,
 unprotected VM with a persisted UUID. Adoption is explicit.
 
@@ -706,8 +764,15 @@ Transactions allow 1–16 distinct keys of up to 96 bytes, string values
 up to 2048 bytes and 4000 bytes of encoded operations. Counters are
 unsigned decimal strings with signed deltas and inclusive bounds.
 The coordinator retains request fingerprints for replay protection.
-Monitor its key and byte budgets. Receipts currently have no automatic
-pruning. Online resharding and migration of existing user keys are
+Monitor its key and byte budgets. To expire a whole set of request IDs, read the current epoch with
+`db shard status MAP`, then run
+`db shard compact MAP --epoch 0 --confirm MAP` with that epoch.
+Only an idle map can advance. This fences all previous request IDs
+before deleting their receipts. Pass the new `--epoch` on every new
+transaction. A retry must always use its original epoch. An old binary
+cannot open a rotated map. The command reclaims up to 32 receipts and
+the external controller continues cleanup. Repeat the command with
+the same old epoch to resume it manually. Online resharding and migration of existing user keys are
 outside this interface.
 
 ## Images
