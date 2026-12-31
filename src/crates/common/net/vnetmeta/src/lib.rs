@@ -428,6 +428,7 @@ impl State {
             Command::Add { host, .. } | Command::Remove { host }
                 if self.hold(host).is_some() => return Answer::Refused(Refusal::MemberInUse),
             Command::PortCreate { node, .. } | Command::PortMove { to: node, .. }
+            | Command::PortTake { to: node, .. }
             | Command::PublicAdd { gateway: node, .. } | Command::PublicSet { gateway: node, .. }
                 if self.drains.iter().any(|d| d.node == *node) => return Answer::Refused(Refusal::MemberInUse),
             _ => {}

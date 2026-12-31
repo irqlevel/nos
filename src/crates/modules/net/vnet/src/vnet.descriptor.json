@@ -222,96 +222,10 @@
     }
    }
   },
-  "port_move": {
-   "kind": "action",
-   "title": {
-    "en": "Move",
-    "ru": "Перенести"
-   },
-   "help": {
-    "en": "The port bound to another host from now on, its generation new: the old host revokes it once it has caught up.",
-    "ru": "Порт отныне за другим хостом, с новым поколением: старый хост отзывает его, догнав журнал."
-   },
-   "params": {
-    "port": {
-     "type": "int",
-     "title": {
-      "en": "Port",
-      "ru": "Порт"
-     },
-     "min": 1,
-     "required": true
-    },
-    "host": {
-     "type": "string",
-     "title": {
-      "en": "Host",
-      "ru": "Хост"
-     },
-     "required": true,
-     "choices": {
-      "provider": "cluster",
-      "method": "hosts",
-      "items": "hosts",
-      "key": "name"
-     }
-    }
-   }
-  },
-  "port_delete": {
-   "kind": "action",
-   "title": {
-    "en": "Delete",
-    "ru": "Удалить"
-   },
-   "confirm": {
-    "en": "Delete this port? Its public address, if any, is let go of.",
-    "ru": "Удалить порт? Его публичный адрес, если есть, освобождается."
-   },
-   "params": {
-    "port": {
-     "type": "int",
-     "title": {
-      "en": "Port",
-      "ru": "Порт"
-     },
-     "min": 1,
-     "required": true
-    }
-   }
-  },
-  "port_firewall": {
-   "kind": "action",
-   "title": {
-    "en": "Change its firewall",
-    "ru": "Сменить фаервол"
-   },
-   "params": {
-    "port": {
-     "type": "int",
-     "title": {
-      "en": "Port",
-      "ru": "Порт"
-     },
-     "min": 1,
-     "required": true
-    },
-    "firewall": {
-     "type": "string",
-     "title": {
-      "en": "Firewall",
-      "ru": "Фаервол"
-     },
-     "required": true,
-     "choices": {
-      "provider": "vnet",
-      "method": "firewalls",
-      "items": "firewalls",
-      "key": "name"
-     }
-    }
-   }
-  },
+  "port_take": {"kind":"action","title":{"en":"Take fenced port","ru":"Принять порт"},"params":{"group_id":{"type":"string","required":true,"title":{"en":"Group UUID","ru":"UUID группы"}},"port":{"type":"int","required":true,"title":{"en":"Port","ru":"Порт"}},"generation":{"type":"int","required":true,"title":{"en":"Generation","ru":"Поколение"}},"node":{"type":"int","required":true,"title":{"en":"Node","ru":"Узел"}}}},
+  "port_move": {"kind":"action","title":{"en":"Move","ru":"Перенести"},"help":{"en":"The port bound to another host from now on, its generation new: the old host revokes it once it has caught up.","ru":"Порт отныне за другим хостом, с новым поколением: старый хост отзывает его, догнав журнал."},"params":{"port":{"type":"int","title":{"en":"Port","ru":"Порт"},"min":1,"required":true},"host":{"type":"string","title":{"en":"Host","ru":"Хост"},"required":true,"choices":{"provider":"cluster","method":"hosts","items":"hosts","key":"name"}}}},
+  "port_delete": {"kind":"action","title":{"en":"Delete","ru":"Удалить"},"confirm":{"en":"Delete this port? Its public address, if any, is let go of.","ru":"Удалить порт? Его публичный адрес, если есть, освобождается."},"params":{"port":{"type":"int","title":{"en":"Port","ru":"Порт"},"min":1,"required":true}}},
+  "port_firewall": {"kind":"action","title":{"en":"Change its firewall","ru":"Сменить фаервол"},"params":{"port":{"type":"int","title":{"en":"Port","ru":"Порт"},"min":1,"required":true},"firewall":{"type":"string","title":{"en":"Firewall","ru":"Фаервол"},"required":true,"choices":{"provider":"vnet","method":"firewalls","items":"firewalls","key":"name"}}}},
   "public_add": {
    "kind": "action",
    "title": {

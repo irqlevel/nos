@@ -42,7 +42,7 @@ use crate::{ModState, NO_MEMBER};
 
 const DESCRIPTOR: &str = include_str!("vnet.descriptor.json");
 
-const METHODS: [Method; 35] = [
+const METHODS: [Method; 36] = [
     Method { name: "inventory", kind: Kind::Read },
     Method { name: "drain", kind: Kind::Action },
     Method { name: "reconcile", kind: Kind::Action },
@@ -62,6 +62,7 @@ const METHODS: [Method; 35] = [
     Method { name: "network_create", kind: Kind::Action },
     Method { name: "network_delete", kind: Kind::Action },
     Method { name: "network_encrypt", kind: Kind::Action },
+    Method { name: "port_take", kind: Kind::Action },
     Method { name: "port_move", kind: Kind::Action },
     Method { name: "port_delete", kind: Kind::Action },
     Method { name: "port_firewall", kind: Kind::Action },
@@ -162,6 +163,7 @@ fn provide(state: &Arc<ModState>, method: &str, params: &[u8], call: &mut Call) 
         "network_create" => network_create(state, p, call),
         "network_delete" => network_delete(state, p, call),
         "network_encrypt" => network_encrypt(state, p, call),
+        "port_take" => port_take(state, p, call),
         "port_move" => port_move(state, p, call),
         "port_delete" => port_delete(state, p, call),
         "port_firewall" => port_firewall(state, p, call),
@@ -661,6 +663,26 @@ fn network_delete(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Resul
         w.begin_object();
         w.field_str("name", name);
         w.field_bool("deleted", vni != 0);
+        w.end_object();
+    }))
+}
+
+fn port_take(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Result<Status, Refused> {
+    let group = codec::unhex(text(&mut p, "group_id", 32)?)
+        .ok_or_else(|| Refused::invalid(String::from("invalid group id"), "group_id"))?;
+    let port = number(&mut p, "port", 1, u64::MAX)?;
+    let generation = number(&mut p, "generation", 1, u64::MAX)?;
+    let to = number(&mut p, "node", 1, u64::MAX)?;
+    finish(p)?;
+    let hosts = registry::hosts()?;
+    let me = raftmember::ipcnet::identity()?.name;
+    if registry::node_of(&hosts, &me)? != to {
+        return Err(Refused::Conflict(String::from("node identity changed")));
+    }
+    let g = ops::done(ops::ask(state, &vnetmeta::Command::PortTake { group, port, generation, to })?, "port")?;
+    Ok(answer(call, |w| {
+        w.begin_object();
+        w.field_uint("generation", g);
         w.end_object();
     }))
 }

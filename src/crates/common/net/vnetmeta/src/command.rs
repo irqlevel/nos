@@ -40,6 +40,9 @@ pub enum Command {
     PortCreate { uuid: [u8; 16], nic: u8, network: String, node: u64, address: u32, firewall: String },
     /// A port moved to node `to`, where it is on `expect` still.
     PortMove { port: u64, expect: u64, to: u64 },
+    /// A fenced cold handover pins the original incarnation, even if the
+    /// port moved away and returned to the original node in the meantime.
+    PortTake { group: [u8; 16], port: u64, generation: u64, to: u64 },
     PortDelete { port: u64 },
     PortFirewall { port: u64, firewall: String },
     /// A public address, routed by its provider to node `gateway`.
@@ -226,6 +229,7 @@ const PORT_CREATE: u8 = 20;
 const PORT_MOVE: u8 = 21;
 const PORT_DELETE: u8 = 22;
 const PORT_FIREWALL: u8 = 23;
+const PORT_TAKE: u8 = 24;
 const PUBLIC_ADD: u8 = 30;
 const PUBLIC_REMOVE: u8 = 31;
 const PUBLIC_SET: u8 = 32;
@@ -368,6 +372,13 @@ impl Command {
                 w.u32(*address);
                 w.str(firewall);
             }
+            Command::PortTake { group, port, generation, to } => {
+                w.u8(PORT_TAKE);
+                w.fixed(group);
+                w.u64(*port);
+                w.u64(*generation);
+                w.u64(*to);
+            }
             Command::PortMove { port, expect, to } => {
                 w.u8(PORT_MOVE);
                 w.u64(*port);
@@ -469,6 +480,7 @@ impl Command {
             PORT_CREATE => Command::PortCreate { uuid: r.fixed()?, nic: r.u8()?, network: name(&mut r, NETWORK_NAME_MAX)?,
                                                  node: r.u64()?, address: r.u32()?,
                                                  firewall: name(&mut r, firewall::NAME_MAX)? },
+            PORT_TAKE => Command::PortTake { group: r.fixed()?, port: r.u64()?, generation: r.u64()?, to: r.u64()? },
             PORT_MOVE => Command::PortMove { port: r.u64()?, expect: r.u64()?, to: r.u64()? },
             PORT_DELETE => Command::PortDelete { port: r.u64()? },
             PORT_FIREWALL => Command::PortFirewall { port: r.u64()?, firewall: name(&mut r, firewall::NAME_MAX)? },

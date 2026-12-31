@@ -247,7 +247,7 @@ impl Model {
             return Err(Refusal::NotInitialized);
         }
         match cmd {
-            Command::Drain { .. } | Command::Reconcile { .. } => unreachable!("covered by lifecycle test"),
+            Command::PortTake { .. } | Command::Drain { .. } | Command::Reconcile { .. } => unreachable!("covered by lifecycle test"),
             Command::NetworkCreate { name, net, prefix, mtu, out } => {
                 if !m_net_name(name) {
                     return Err(Refusal::BadName);
@@ -939,6 +939,13 @@ fn vnetmeta_move_cas() -> Result<(), String> {
     }
     expect("a move where it is", mv(&mut s, 6, 2, 2), Answer::Done(g))?;
     expect("the old node's move again", mv(&mut s, 7, 1, 3), Answer::Elsewhere(2))?;
+    let take = |generation| Command::PortTake { group: [9; 16], port: p.id, generation, to: 3 };
+    assert_eq!(Command::decode(&take(g).encode()), Some(take(g)));
+    assert!(matches!(mv(&mut s, 8, 2, 1), Answer::Done(_)));
+    expect("return to same node cannot reuse generation", s.apply_command(9, &take(p.generation)),
+           Answer::Refused(Refusal::Stale))?;
+    let current = s.port(p.id).unwrap().generation;
+    assert!(matches!(s.apply_command(10, &take(current)), Answer::Done(new) if new > current));
     Ok(())
 }
 

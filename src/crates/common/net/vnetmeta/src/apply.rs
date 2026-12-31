@@ -59,6 +59,13 @@ impl State {
             Command::PortCreate { uuid, nic, network, node, address, firewall } => {
                 self.port_create(uuid, *nic, network, *node, *address, firewall)
             }
+            Command::PortTake { group, port, generation, to } => {
+                let p = self.ports.get(port).ok_or(Refusal::NoSuchPort)?;
+                if self.group().is_none_or(|g| g.id != *group) || p.generation != *generation {
+                    return Err(Refusal::Stale);
+                }
+                self.port_move(*port, p.node, *to)
+            }
             Command::PortMove { port, expect, to } => self.port_move(*port, *expect, *to),
             Command::PortDelete { port } => self.port_delete(*port),
             Command::PortFirewall { port, firewall } => self.port_firewall(*port, firewall),
