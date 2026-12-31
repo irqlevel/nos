@@ -316,7 +316,12 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         a.pop()?;
         return list(ctx, o, cmd == "vm", a);
     }
-    if cmd == "vm" && matches!(verb, Some("manage" | "managed" | "desired" | "unmanage")) {
+    if cmd == "vm"
+        && matches!(
+            verb,
+            Some("manage" | "managed" | "desired" | "unmanage" | "relocate")
+        )
+    {
         return managed::command(ctx, o, a);
     }
     if cmd == "node" {

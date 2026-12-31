@@ -165,6 +165,12 @@ class Handler(BaseHTTPRequestHandler):
         elif (p, m) == ("rdb", "placement"):
             decision = JOURNAL["desired/ha"]
             assert body["expected"] == decision["modified"]
+            if body["action"] == "relocate":
+                assert body["host"] == "b" and decision["value"] == "stopped"
+                decision.update(modified=decision["modified"] + 1, value="standby-" + body["power"])
+                JOURNAL["relocations/ha"] = dict(key="relocations/ha", modified=decision["modified"], value=body["uuid"])
+                WRITES.append((n.name, p, m, body))
+                return self.send(dict(revision=decision["modified"], matched=True, changed=1))
             assert body["controller_epoch"] == LEASE["epoch"]
             if body["action"] == "freeze":
                 assert decision["value"] == "running"
@@ -198,6 +204,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     return self.send(dict(state="missing", id=0))
             return self.send(dict(id=n.accepted, state="ok" if n.accepted else "absent"))
+        elif (p, m) == ("vmctl", "quiesce"):
+            assert body["expected"] == JOURNAL["desired/ha"]["modified"]
+            WRITES.append((n.name, p, m, body))
+            self.send(dict(ok=True))
         elif (p, m) == ("vmctl", "control"):
             assert body["group_id"] == CONTROL
             self.send(dict(group_id=CONTROL, cluster_id=CLUSTER, node=n.index, via="b", member=2))
@@ -294,6 +304,8 @@ class Handler(BaseHTTPRequestHandler):
             n.seal = body["ticket"]
             self.send(body)
         elif (p, m) == ("vm", "migrate_check"):
+            if body["name"] == "second":
+                return self.send(dict(network=False, volumes=["extra"]))
             self.send(dict(network=True, volumes=["root"]))
         elif (p, m) == ("vm", "migrate"):
             WRITES.append((n.name, p, m, body))
@@ -354,6 +366,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send(dict(forwards=[]))
         elif (p, m) == ("system", "memory"):
             self.send(dict(total_bytes=1 << 30))
+        elif (p, m) == ("control", "schedule"):
+            assert set(body) == {"group_id", "cpus", "memory_mib", "policy"} and body["group_id"] == CONTROL
+            eligible = [x for x in NODES.values() if x.member and not x.maintenance]
+            rows = []
+            for x in eligible:
+                held = JOURNAL.get("capacity/" + x.name, {})
+                data = dict(node=x.index, cpus=8, available_cpus=x.room, assigned_vcpus=8-x.room,
+                            required_cpus=body["cpus"], required_bytes=body["memory_mib"] << 20,
+                            free_bytes=x.ram << 20, memory_bytes=8192 << 20, vms_listed=1, vms_max=32,
+                            resident_mib=getattr(x, "resident", 0), resident_cpus=0)
+                rows.append(dict(host=x.name, capacity=data, capacity_revision=held.get("modified", 0)))
+            self.send(dict(cluster_id=n.cluster, group_id=CONTROL, probed=len(eligible),
+                           unanswered=int(getattr(n, "incomplete", False)), candidates=rows))
         elif (p, m) == ("vm", "capacity"):
             PROBES.append((n.name, body))
             if not n.compute:
@@ -378,6 +403,9 @@ class Handler(BaseHTTPRequestHandler):
         elif (p, m) == ("vm", "list"):
             self.send(dict(vms=n.vms))
         elif (p, m) == ("vm", "get"):
+            if body["name"] == "ha":
+                return self.send(dict(vm=next(v for v in n.vms if v["name"] == "ha"), config_sha256="ab" * 32,
+                                      control_group=CONTROL, config=dict(has_pci=False), disks=[dict(path="nbs:root", read_only=False)]))
             self.send(dict(vm=next(v for v in n.vms if v["name"] == body["name"])))
         elif (p, m) == ("cluster", "invite"):
             WRITES.append((n.name, p, m, body))
@@ -563,6 +591,23 @@ print(json.dumps(dict(challenge=q, powered_off=True, held=True, receipt='indepen
     assert [(h, p, m) for h, p, m, _ in WRITES] == [("b", "vmctl", "power")]
     c.api_down = False
     b.vms.pop()
+    WRITES.clear()
+    spec.update(nbs="nbs", volumes=[dict(name="root", volume=1)], config_sha256="ab"*32)
+    JOURNAL["resources/vm/ha"]["value"] = json.dumps(spec)
+    JOURNAL["desired/ha"].update(modified=32, value="stopped")
+    for x in (b, c):
+        x.vms.append(dict(name="ha", uuid=vmid, state="off", folder=True, protected=False, cpus=1, memory_mib=128))
+    move = ["vm", "relocate", "ha", "--to", "b", "--start"]
+    cli(*move, "--dry-run", code=2)  # outstanding NBS writer
+    VOLUMES[0]["writer"] = None
+    assert json.loads(cli(*move, "--dry-run"))["expected"] == 32 and not WRITES
+    assert json.loads(cli(*move, "--confirm", "ha"))["owner"] == "b"
+    assert json.loads(cli(*move, "--confirm", "ha"))["replay"]
+    assert [w[2] for w in WRITES] == ["quiesce", "quiesce", "placement"]
+    VOLUMES[0]["writer"] = "c"
+    for x in (b, c):
+        x.vms.pop()
+    del JOURNAL["relocations/ha"]
     del JOURNAL["resources/vm/ha"], JOURNAL["desired/ha"]
     WRITES.clear()
 
@@ -737,6 +782,13 @@ def operations(d, a, b, c):
     assert json.loads(cli(*budget, code=1))["node"] is None
     b.resident = 4096
     assert json.loads(cli(*budget))["node"] == "b"
+    PROBES.clear()
+    result = json.loads(cli(*budget, "--cpus", "2"))
+    assert result["node"] == "b" and result["computeTransport"] == "ipc"
+    assert len(PROBES) == 1 and PROBES[0][1]["name"] == "budget"
+    b.incomplete = True
+    assert json.loads(cli(*budget, "--cpus", "2"))["computeTransport"] == "direct"
+    b.incomplete = False
     del JOURNAL["capacity/b"]
     b.ram, b.resident = room, 0
     a.maintenance = c.maintenance = False
@@ -788,8 +840,24 @@ def operations(d, a, b, c):
     power_checks(d, b, c, second)
     c.vms[0].update(folder=True, protected=False, state="running")
     cli("node", "drain", "c", "--to", "a", "--dry-run")
+    cli("node", "drain", "c", "--auto", "--to", "a", "--dry-run", code=2)
+    a.ram = b.ram = 128
+    blocked = json.loads(cli("node", "drain", "c", "--auto", "--dry-run", code=1))
+    assert "no eligible destination" in blocked["blockers"][0]
+    a.ram = b.ram = 512
+    c.vms.append(dict(c.vms[0], name="second", uuid="uuid-second"))
+    VOLUMES.append(dict(VOLUMES[0], name="extra", volume=9))
+    pair = json.loads(cli("node", "drain", "c", "--auto", "--dry-run"))
+    assert sorted(m["destination"]["name"] for m in pair["moves"]) == ["a", "b"]
+    c.vms.pop()
+    VOLUMES.pop()
+    b.ram = 128
+    a.ram = 8192
+    preview = json.loads(cli("node", "drain", "c", "--auto", "--dry-run"))
+    assert preview["automatic"] and preview["moves"][0]["destination"]["name"] == "a"
     assert not WRITES
-    cli("node", "drain", "c", "--to", "a", "--wait")
+    cli("node", "drain", "c", "--auto", "--wait")
+    b.ram = 8192
     assert [(p, m) for _, p, m, _ in WRITES] == [
         ("cluster", "drain"), ("vm", "drain"), ("vm", "migrate"), ("vnet", "drain"), ("nbs", "drain")]
     WRITES.clear()

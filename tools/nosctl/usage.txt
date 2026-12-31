@@ -16,7 +16,7 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl cluster init CLUSTER --node NAME | cluster status | cluster hosts
   nosctl node join NAME --via MEMBER | node maintenance NAME on|off
   nosctl node config get NAME | node config diff|apply NAME -f settings.toml
-  nosctl node drain NAME [--to DESTINATION] [--dry-run] [--wait]
+  nosctl node drain NAME [--auto | --to DESTINATION] [--dry-run] [--wait]
   nosctl node remove NAME (--dry-run | --confirm NAME)
   nosctl config bind-db MEMBER
   nosctl db list | db status NAME | db init NAME --via MEMBER
@@ -44,6 +44,7 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl db shard compact MAP --epoch N --confirm MAP
   nosctl vm manage NAME --node HOST [--power running|stopped] [--restart never|here|anywhere] [--standby HOST]
   nosctl vm managed | vm desired NAME [running|stopped]
+  nosctl vm relocate NAME --to STANDBY [--start] [--dry-run | --confirm NAME]
   nosctl vm unmanage NAME --confirm NAME
   nosctl diff -f app.toml [--exit-code] | apply -f app.toml [--adopt] [--dry-run] [--wait]
   nosctl status vnet NAME | wait vnet NAME --for ready

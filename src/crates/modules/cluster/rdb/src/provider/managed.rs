@@ -96,6 +96,7 @@ pub(super) fn program(state: &rdb::State, p: &mut Params) -> ResultOf<Transactio
     let decision = alloc::format!("desired/{}", name).into_bytes();
     let attempts = alloc::format!("attempts/{}", name).into_bytes();
     let released = alloc::format!("released/{}", name).into_bytes();
+    let moved = alloc::format!("relocations/{}", name).into_bytes();
     if action == "adopt" {
         let value = p.text("value", 4096)?;
         let doc = spec(value.as_bytes())?;
@@ -150,7 +151,7 @@ pub(super) fn program(state: &rdb::State, p: &mut Params) -> ResultOf<Transactio
     }
     let binding = |host: &str| alloc::format!("bindings/{}/{}", name, host).into_bytes();
     let quiet = |host: &str| alloc::format!("quiesced/{}/{}", name, host).into_bytes();
-    if matches!(action, "permit" | "transfer" | "freeze") {
+    if matches!(action, "permit" | "transfer" | "freeze" | "relocate") {
         for k in ["host", "standby"] {
             if k == "standby" && field(&doc, "restart")? != "anywhere" { break; }
             tx.compare.push(Compare::Value(binding(field(&doc, k)?), row.created.to_le_bytes().to_vec()));
@@ -178,6 +179,7 @@ pub(super) fn program(state: &rdb::State, p: &mut Params) -> ResultOf<Transactio
         }
         "release" if old.ends_with("stopped") => {
             tx = placement::change(state, name, field(&doc, "uuid")?, row.modified, None);
+            if state.get(&moved).is_some() { tx.success.push(Mutation::Delete(moved)); }
             tx.success.push(Mutation::Delete(alloc::format!("writers/{}", name).into_bytes()));
             account(state, &mut tx, &doc, false)?;
             for k in ["host", "standby"] {
@@ -202,6 +204,27 @@ pub(super) fn program(state: &rdb::State, p: &mut Params) -> ResultOf<Transactio
                                           row.created.to_le_bytes().to_vec()));
             tx.success.push(Mutation::Put(released, receipt.into_bytes()));
             tx.success.push(Mutation::Delete(decision.clone()));
+        }
+        "relocate" if old == "stopped" && field(&doc, "restart")? == "anywhere" => {
+            let uuid = field(&doc, "uuid")?;
+            if p.str("host", 63)? != member(&doc, true)? || p.str("uuid", 36)? != uuid {
+                return Err(conflict("wrong relocation target"));
+            }
+            // Both start reservations were held while observing an empty
+            // VM slot at this decision. Any intervening start invalidates
+            // the two attestations through the decision revision below.
+            for k in ["host", "standby"] {
+                let key = quiet(field(&doc, k)?);
+                tx.compare.push(Compare::Value(key.clone(), expected.to_le_bytes().to_vec()));
+                tx.success.push(Mutation::Delete(key));
+            }
+            tx.compare.push(Compare::Modified(moved.clone(), 0));
+            tx.success.push(Mutation::Put(moved, uuid.as_bytes().to_vec()));
+            // The destination may open idle disks only. Discard all
+            // previous session proofs, including those for the source.
+            tx.success.push(Mutation::Delete(alloc::format!("writers/{}", name).into_bytes()));
+            tx.success.push(Mutation::Delete(attempts));
+            tx.success.push(Mutation::Put(decision.clone(), power(p, true)?.as_bytes().to_vec()));
         }
         "freeze" if old == "running" && field(&doc, "restart")? == "anywhere" => {
             member(&doc, true)?;

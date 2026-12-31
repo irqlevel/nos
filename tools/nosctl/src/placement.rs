@@ -85,8 +85,19 @@ fn remaining(free: u64, wanted: u64, total: u64, what: &str) -> Result<u64> {
 }
 
 fn score(v: &V, detailed: bool, held: Option<&V>) -> Result<Score> {
+    projected(v, detailed, held, Load::default())
+}
+
+#[derive(Default, Clone, Copy)]
+struct Load {
+    cpus: u64,
+    bytes: u64,
+    slots: u64,
+}
+
+fn projected(v: &V, detailed: bool, held: Option<&V>, planned: Load) -> Result<Score> {
     let cpus = count(v, "cpus")?;
-    let assigned = count(v, "assigned_vcpus")?;
+    let assigned = count(v, "assigned_vcpus")?.saturating_add(planned.cpus);
     let wanted = count(v, "required_cpus")?;
     let held_cpu = held.map_or(Ok(0), |e| count(e, "reserved_cpus"))?;
     let held_ram = held
@@ -100,20 +111,22 @@ fn score(v: &V, detailed: bool, held: Option<&V>) -> Result<Score> {
         .saturating_mul(1024 * 1024);
     let available = count(v, "available_cpus")?
         .saturating_sub(held_cpu.saturating_sub(resident_cpu))
-        .min(cpus.saturating_sub(held_cpu));
+        .min(cpus.saturating_sub(held_cpu))
+        .saturating_sub(planned.cpus);
     let cpu = remaining(available, wanted, cpus, "vCPUs")?;
     let idle = cpus.saturating_sub(assigned).saturating_sub(wanted);
     let cpu = cpu.min(((u128::from(idle) * 1_000_000) / u128::from(cpus)) as u64);
     let ram = remaining(
         count(v, "free_bytes")?
             .saturating_sub(held_ram.saturating_sub(resident_ram))
-            .min(count(v, "memory_bytes")?.saturating_sub(held_ram)),
+            .min(count(v, "memory_bytes")?.saturating_sub(held_ram))
+            .saturating_sub(planned.bytes),
         count(v, "required_bytes")?,
         count(v, "memory_bytes")?,
         "RAM",
     )?;
     let max = count(v, "vms_max")?;
-    let used = count(v, "vms_listed")?;
+    let used = count(v, "vms_listed")?.saturating_add(planned.slots);
     if used >= max {
         return Err("no free VM slot".into());
     }
@@ -201,8 +214,154 @@ fn detail(
     Ok((api, score, v))
 }
 
+/// Project earlier moves onto the same inventory. Only the migration
+/// protocol can accept a destination and transfer ownership.
+#[derive(Default)]
+pub struct Evacuation {
+    assigned: std::collections::BTreeMap<String, Load>,
+}
+
+impl Evacuation {
+    pub fn choose(
+        &mut self,
+        ctx: &Context,
+        view: &V,
+        from: &str,
+        vm: &V,
+        only: Option<&str>,
+        end: Instant,
+    ) -> Result<V> {
+        let name = vm.field("name")?;
+        let cpus = count(vm, "cpus")?;
+        let mib = count(vm, "memory_mib")?;
+        let bytes = mib.checked_mul(1 << 20).ok_or("VM memory too large")?;
+        let mut probe = obj!("cpus"=>V::Int(cpus.into()),"memory_mib"=>V::Int(mib.into()));
+        let mut held = Vec::new();
+        let mut busy = Vec::new();
+        if !ctx.control.is_empty() {
+            let mut db = database::control(ctx)?;
+            let base = database::params(ctx);
+            if database::current(&mut db, &base, &format!("resources/vm/{name}"))?.is_some() {
+                return Err("release managed placement first".into());
+            }
+            held = database::scan(&mut db, &base, "capacity/")?;
+            busy = database::scan(&mut db, &base, "reservations/node/")?;
+            probe.put("budget_group", string(&ctx.control))?;
+        }
+        let hosts: Vec<_> = view
+            .list("hosts")?
+            .iter()
+            .filter_map(|row| {
+                let h = row.field("name").ok()?;
+                (h != from
+                    && only.is_none_or(|to| to == h)
+                    && eligible(row).is_ok()
+                    && !busy
+                        .iter()
+                        .any(|r| r.text("key").strip_prefix("reservations/node/") == Some(h)))
+                .then_some(h)
+            })
+            .collect();
+        let until = Instant::now() + end.saturating_duration_since(Instant::now()) / 2;
+        let results = parallel(&hosts, |h| {
+            let mut api = target(ctx, h, view, until)?;
+            let data = api.call("vm", "capacity", &probe, "read")?;
+            if count(&data, "required_cpus")? != cpus || count(&data, "required_bytes")? != bytes {
+                return Err("sizing differs on destination".into());
+            }
+            let budget = held
+                .iter()
+                .find(|r| r.text("key").strip_prefix("capacity/") == Some(*h));
+            projected(
+                &data,
+                false,
+                budget,
+                self.assigned.get(*h).copied().unwrap_or_default(),
+            )
+        });
+        let mut candidates = Vec::new();
+        let mut failures = Vec::new();
+        for (h, result) in hosts.into_iter().zip(results) {
+            match result {
+                Ok(s) => candidates.push((Reverse(s), tie(name, h), h)),
+                Err(e) => failures.push(format!("{h}: {}", e.1)),
+            }
+        }
+        candidates.sort_unstable();
+        for (_, _, to) in candidates {
+            let params = obj!("name"=>string(name),"expected_uuid"=>string(vm.field("uuid")?),"host"=>string(to));
+            match migration::plan(ctx, view, from, params, end) {
+                Ok(plan) => {
+                    let load = self.assigned.entry(to.into()).or_default();
+                    load.cpus += cpus;
+                    load.bytes += bytes;
+                    load.slots += 1;
+                    return Ok(plan);
+                }
+                Err(e) => failures.push(format!("{to}: {}", e.1)),
+            }
+        }
+        Err(format!(
+            "no eligible destination for {name} ({})",
+            failures.join(", ")
+        )
+        .into())
+    }
+}
+
 fn reject(name: &str, stage: &str, e: Error) -> V {
     obj!("node"=>string(name),"stage"=>string(stage),"reason"=>string(e.1))
+}
+
+// A complete IPC pass replaces the per-host HTTPS compute reads. Keep
+// the authenticated detail pass, admission and budget CAS on the owner.
+// Mixed versions, missing replies or stale budgets fall back to direct reads.
+fn native(
+    db: &mut Api,
+    ctx: &Context,
+    view: &V,
+    quick: &V,
+    policy: &str,
+    budgets: &std::collections::BTreeMap<String, V>,
+    expected: usize,
+) -> Result<V> {
+    let cpus = count(quick, "cpus")?;
+    let mib = count(quick, "memory_mib")?;
+    let ram = mib.checked_mul(1 << 20).ok_or("memory out of range")?;
+    if quick.get("node").is_some() || quick.text("os") == "windows" {
+        return Err("host-specific sizing".into());
+    }
+    let report = db.call(
+        "control",
+        "schedule",
+        &obj!(
+        "group_id"=>string(&ctx.control),"policy"=>string(policy),
+        "cpus"=>V::Int(cpus.into()),"memory_mib"=>V::Int(mib.into())),
+        "read",
+    )?;
+    if report.field("group_id")? != ctx.control
+        || report.field("cluster_id")? != ctx.cluster
+        || count(&report, "unanswered")? != 0
+        || count(&report, "probed")? != expected as u64
+    {
+        return Err("incomplete or foreign capacity report".into());
+    }
+    let mut samples = obj!();
+    for row in report.list("candidates")? {
+        let host = row.field("host")?;
+        let data = row.at("capacity");
+        if samples.get(host).is_some()
+            || count(data, "node")? != count(member(view, host)?, "node")?
+            || count(data, "required_cpus")? != cpus
+            || count(data, "required_bytes")? != ram
+            || count(row, "capacity_revision")?
+                != budgets.get(host).map_or(Ok(0), |e| count(e, "modified"))?
+        {
+            return Err("stale capacity report".into());
+        }
+        samples.put(host, data.clone())?;
+    }
+    Ok(samples)
 }
 
 pub fn select(
@@ -226,16 +385,13 @@ pub fn select(
     let (_, view) = registry(ctx, opts.via.as_deref(), end)?;
     let mut hosts = Vec::new();
     let mut rejected = Vec::new();
-    let reservations = if ctx.control.is_empty() {
-        vec![]
-    } else {
-        let mut api = database::control(ctx)?;
-        database::scan(&mut api, &database::params(ctx), "reservations/")?
-    };
+    let mut reservations = Vec::new();
+    let mut route = None;
     let mut budgets = std::collections::BTreeMap::new();
     if !ctx.control.is_empty() {
         let mut db = database::control(ctx)?;
         let base = database::params(ctx);
+        reservations = database::scan(&mut db, &base, "reservations/")?;
         if database::current(
             &mut db,
             &base,
@@ -248,6 +404,7 @@ pub fn select(
         for row in database::scan(&mut db, &base, "capacity/")? {
             budgets.insert(row.field("key")?["capacity/".len()..].to_owned(), row);
         }
+        route = Some(db);
     }
     let vm_key = format!("reservations/vm/{}", body.field("name")?);
     if reservations.iter().any(|entry| entry.text("key") == vm_key) {
@@ -270,12 +427,21 @@ pub fn select(
     }
     let vm = body.field("name")?;
     hosts.sort_unstable_by_key(|host| (tie(vm, host), *host));
+    let samples = route.and_then(|mut db| {
+        db.io.get_mut().sock.until = end.min(Instant::now() + Duration::from_secs(4));
+        native(&mut db, ctx, &view, &quick, policy, &budgets, hosts.len()).ok()
+    });
+    let mode = if samples.is_some() { "ipc" } else { "direct" };
     // Bound a stalled peer's share of the deadline. Leave time for
     // detailed reads, reconfirmation and the single submission.
     let budget = end.saturating_duration_since(Instant::now()) / 3;
     let per_host = budget / hosts.len().div_ceil(WORKERS).max(1) as u32;
     let until = Instant::now() + budget;
     let scores = parallel(&hosts, |name| {
+        if let Some(report) = &samples {
+            let v = report.get(name).ok_or("no eligible capacity sample")?;
+            return score(v, false, budgets.get(*name));
+        }
         let mut api = target(ctx, name, &view, until.min(Instant::now() + per_host))?;
         if api.host.at("client").text("role") != "admin" {
             return Err("administrator role required".into());
@@ -329,7 +495,7 @@ pub fn select(
         let plan = obj!(
             "node"=>string(&owner.name), "provider"=>string("vm"), "method"=>string("create"),
             "policy"=>string(policy), "revision"=>now.at("applied").clone(),
-            "computeProbes"=>V::Int(probes as i128), "computeFits"=>V::Int(ranked.len() as i128),
+            "computeTransport"=>string(mode),"computeProbes"=>V::Int(probes as i128), "computeFits"=>V::Int(ranked.len() as i128),
             "detailedChecks"=>V::Int(checked as i128),
             "reserved_cpus"=>budgets.get(&owner.name).map_or(V::Int(0),|r|r.at("reserved_cpus").clone()),
             "reserved_mib"=>budgets.get(&owner.name).map_or(V::Int(0),|r|r.at("reserved_mib").clone()),
@@ -341,7 +507,7 @@ pub fn select(
     if opts.dry {
         let report = obj!(
             "node"=>V::Null, "policy"=>string(policy), "revision"=>view.at("applied").clone(),
-            "computeProbes"=>V::Int(probes as i128), "computeFits"=>V::Int(ranked.len() as i128),
+            "computeTransport"=>string(mode),"computeProbes"=>V::Int(probes as i128), "computeFits"=>V::Int(ranked.len() as i128),
             "detailedChecks"=>V::Int(checked as i128), "rejected"=>V::List(rejected)
         );
         println!("{}", report.json());

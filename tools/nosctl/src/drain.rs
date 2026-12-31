@@ -220,7 +220,14 @@ fn retire_databases(ctx: &Context, view: &V, p: &V, end: Instant) -> Result<()> 
     Ok(())
 }
 
-fn inspect(ctx: &Context, o: &Options, name: &str, kind: &str, to: Option<&str>) -> Result<V> {
+fn inspect(
+    ctx: &Context,
+    o: &Options,
+    name: &str,
+    kind: &str,
+    to: Option<&str>,
+    auto: bool,
+) -> Result<V> {
     let end = o.deadline();
     let (seed, view) = registry(ctx, o.via.as_deref(), end)?;
     check_registry(ctx, &view, name, end)?;
@@ -272,7 +279,15 @@ fn inspect(ctx: &Context, o: &Options, name: &str, kind: &str, to: Option<&str>)
         return Err("host forwards still present".into());
     }
     let mut moves = Vec::new();
-    for vm in api.call("vm", "list", &obj!(), "read")?.list("vms")? {
+    let mut allocation = placement::Evacuation::default();
+    let source = api.call("vm", "list", &obj!(), "read")?;
+    let mut guests: Vec<_> = source.list("vms")?.iter().collect();
+    if auto {
+        guests.sort_by_key(|vm| {
+            std::cmp::Reverse((vm.at("memory_mib").as_u64(), vm.at("cpus").as_u64()))
+        });
+    }
+    for vm in guests {
         if remove
             || vm.at("folder") != &V::Bool(true)
             || vm.text("state") != "running"
@@ -282,12 +297,19 @@ fn inspect(ctx: &Context, o: &Options, name: &str, kind: &str, to: Option<&str>)
                 format!("resolve VM or folder {} before retirement", vm.text("name")).into(),
             );
         }
+        if auto {
+            moves.push(allocation.choose(ctx, &view, name, vm, None, end)?);
+            continue;
+        }
         let params = obj!("name"=>string(vm.field("name")?),"expected_uuid"=>string(vm.field("uuid")?),
-            "host"=>string(to.ok_or("choose --to for VM evacuation")?));
+            "host"=>string(to.ok_or("choose --to or --auto for VM evacuation")?));
         moves.push(migration::plan(ctx, &view, name, params, end)?)
     }
     let mut p = obj!("kind"=>string(kind),"owner"=>owner,"seed"=>identity(&view,&via)?,
         "ticket"=>V::Int(ticket.into()),"moves"=>V::List(moves),"safeToRemove"=>V::Bool(remove),"blockers"=>V::List(vec![]));
+    if auto {
+        p.put("automatic", V::Bool(true))?;
+    }
     p.put("databases", V::List(databases(ctx, &view, name, end)?))?;
     for provider in GROUPS {
         let group = discover(ctx, &view, &p, provider, end)?;
@@ -464,7 +486,12 @@ pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
                 "action",
             )?;
             for (i, m) in p.list("moves")?.iter().enumerate() {
-                migration::step(ctx, &view, r, m, &format!("move{i}"), end, true)?;
+                let (_, fresh) = registry(ctx, Some(seed), end)?;
+                verify(&fresh, pin)?;
+                if uint(member(&fresh, name)?, "drain_ticket")? != ticket {
+                    return Err("drain ticket changed".into());
+                }
+                migration::step(ctx, &fresh, r, m, &format!("move{i}"), end, true)?;
             }
         }
         empty(ctx, &view, p, end)?;
@@ -503,6 +530,7 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     if ctx.direct || o.node.is_some() {
         return Err("use a bound context and node name".into());
     }
+    let auto = kind == "drain" && a.flag("--auto");
     let to = if kind == "drain" {
         a.opt("--to")?
     } else {
@@ -512,7 +540,10 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         None
     };
     a.done()?;
-    let p = match inspect(ctx, o, &name, &kind, to.as_deref()) {
+    if auto && to.is_some() {
+        return Err("choose either --auto or --to".into());
+    }
+    let p = match inspect(ctx, o, &name, &kind, to.as_deref(), auto) {
         Ok(v) => v,
         Err(e) if o.dry => {
             commands::show(

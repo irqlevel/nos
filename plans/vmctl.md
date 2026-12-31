@@ -42,6 +42,13 @@ guide](../docs/nosctl.md#managed-vms) for commands and deployment limits.
   Releasing it while an old execution context might resume violates the
   contract. Every boot must honor the durable marker. There is no
   timer-only ownership change or automatic failback.
+* `nosctl vm relocate` moves a stopped guest once to its prepared
+  standby. Both name reservations must attest quiescence at the same
+  stopped revision while the bindings are durable. The handoff deletes
+  prior disk proofs and records the UUID alongside the new owner in one
+  transaction. The target can only open idle disks or its own previous
+  session after reboot. `nbs-test.py --phase relocate` checks the guest
+  heartbeat, old permit refusal and disk and port generations.
 * The four-guest `nbs-test.py --phase ha --arch x86_64` test runs a guest
   emitting serial pulses. The harness kills its owning QEMU process,
   verifies termination, transfers ownership and reboots the original

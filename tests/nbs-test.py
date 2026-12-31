@@ -660,7 +660,7 @@ def compute_phase(a, b, d, call, inventory, route):
     need("remote release acknowledged", call(d, "vmctl", "unbind", identity))
 
 
-def managed_phase(a, b, c, call, inventory, route, fence):
+def managed_phase(a, b, c, call, inventory, route, fence, planned):
     """Cold restart with an independent, persistent power interlock."""
     enc = lambda v: json.dumps(v, separators=(",", ":"))
     reg = inventory("cluster")
@@ -720,6 +720,32 @@ def managed_phase(a, b, c, call, inventory, route, fence):
     early = power(b, rev)
     need("standby cannot start on the primary decision", early and not job_ok(early, "vmctl.power"), early)
     need("only the current owner executes before fencing", running(a) and not running(b))
+    if planned:
+        move = dict(req, expected=rev, action="relocate", uuid=HA_UUID, host="b", power="running")
+        need("relocation of a running VM refused", "error" in call(b, "rdb", "placement", move, include_error=True))
+        decision = call(c, "rdb", "placement", dict(req, expected=rev, action="power", power="stopped"))
+        stop = decision["revision"]
+        params = dict(identity, start=False, expected=stop, attempt=0, controller_epoch=epoch)
+        need("stop the original VM", job_ok(job_done(a, a.run("mgmt start vmctl power " + enc(params))), "vmctl.power"))
+        need("writer released", ipct.wait_for(lambda: volume().get("writer", "missing") is None, 30, 0.3))
+        move["expected"] = stop
+        need("source quiesced", call(a, "vmctl", "quiesce", dict(identity, expected=stop)))
+        need("both acknowledgements required", "error" in call(c, "rdb", "placement", move, include_error=True))
+        need("target quiesced", call(b, "vmctl", "quiesce", dict(identity, expected=stop)))
+        need("other target refused", "error" in call(c, "rdb", "placement", dict(move, host="c"), include_error=True))
+        moved = call(c, "rdb", "placement", move)
+        need("new decision committed", moved and moved["matched"], moved)
+        need("late replay rejected", "error" in call(b, "rdb", "placement", move, include_error=True))
+        need("no old writer proof", call(b, "rdb", "get", dict(route, key="writers/ha"))["entries"] == [])
+        need("planned receipt", call(b, "rdb", "get", dict(route, key="relocations/ha"))["entries"][0]["value"] == HA_UUID)
+        need("old permit rejected", not job_ok(power(a, rev), "vmctl.power"))
+        need("restart on prepared standby", job_ok(power(b, moved["revision"]), "vmctl.power"))
+        need("only new owner running", ipct.wait_for(lambda: running(b) and not running(a), 30, 0.3))
+        now = volume()
+        need("writer generation advanced", now["writer"] == "b" and now["generation"] > prior["generation"], now)
+        newport = next(v for v in inventory("vnet")["ports"] if v["id"] == port["port"])
+        need("planned VNet handoff", newport["node"] == nodes["b"] and newport["generation"] > port["generation"], newport)
+        return
     fence(False)
     need("surviving majority", ipct.wait_for(lambda: (call(b, "rdb", "status", dict(name="control")) or {})
          .get("confirmed") and inventory("cluster").get("confirmed"), 90, 1))
@@ -788,7 +814,7 @@ def managed_phase(a, b, c, call, inventory, route, fence):
          and not running(a) and running(b))
 
 
-def retire_phase(shells, ids, fence=None):
+def retire_phase(shells, ids, fence=None, planned=False):
     """Retire the initial leader while its data still needs three replicas."""
     a, b, c, d = shells
     token = token_of(a.run("cluster invite d %s %s" % (hubmod.Hub.ip(3), key_of(d))))
@@ -844,7 +870,7 @@ def retire_phase(shells, ids, fence=None):
         len(rdb_status(h).get("hosts", [])) == 3 and rdb_status(h).get("stable") for h in shells[:3]), 60, 1))
     if fence:
         compute_phase(a, b, d, call, inventory, route)
-        return managed_phase(a, b, c, call, inventory, route, fence)
+        return managed_phase(a, b, c, call, inventory, route, fence, planned)
     write = dict(route, key="user/owner", value="b", expected=0)
     wrote = call(c, "rdb", "put", write)
     need("RDB write through follower", wrote and wrote.get("changed") == 1, wrote)
@@ -953,7 +979,7 @@ def main():
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], default="aarch64")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--tcg", action="store_true", help="use emulation even when an accelerator is available")
-    ap.add_argument("--phase", choices=["all", "plain", "retire", "ha"], default="all")
+    ap.add_argument("--phase", choices=["all", "plain", "retire", "ha", "relocate"], default="all")
     ap.add_argument("--iso", default=os.path.join(ROOT, "nos-test.iso"),
                     help="x86-64: an ISO whose command line has udpshell=%d" % SHELL_PORT)
     args = ap.parse_args()
@@ -963,7 +989,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix="nos-nbs-")
     print("nbs-test: %s, %s, scratch in %s" % (args.arch, accel, tmp), flush=True)
     ip = hubmod.Hub.ip
-    ha = args.phase == "ha"
+    ha = args.phase in ("ha", "relocate")
     retiring = args.phase == "retire" or ha
     if retiring and args.arch != "x86_64":
         sys.exit("retirement checks use hv.ko on x86_64")
@@ -1128,7 +1154,7 @@ def main():
                     process = procs[0]
                     kill(0)
                     need("power fence witnessed by the hypervisor", process.poll() is not None)
-            retire_phase(sh, ids, fence if ha else None)
+            retire_phase(sh, ids, fence if ha else None, args.phase == "relocate")
             raise PlainDone
         out = b.run("nbs volume create disk1 64")
         check("made again with the same size: the same volume", ("volume disk1 (%d)" % vol1) in out, out)

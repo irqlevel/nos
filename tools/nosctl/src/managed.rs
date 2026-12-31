@@ -1,5 +1,5 @@
 //! Opt-in power reconciliation. Ordinary jobs remain observation-only.
-//! Cross-host restart requires an independently verified, persistent power
+//! Crash recovery on another host requires a verified, persistent power
 //! fence and a prepared standby. No management outage proves isolation.
 use super::*;
 use api::Api;
@@ -292,6 +292,84 @@ fn adopt(
     commands::show(obj!("placement"=>doc,"revision"=>V::Int(revision.into())))
 }
 
+// A planned, one-way move uses two stopped and durably bound
+// definitions. The decision and its receipt share a single Raft entry.
+fn relocate(ctx: &Context, o: &Options, mut a: Args, db: &mut Api, doc: &V, d: &V) -> Result<()> {
+    let name = doc.field("name")?;
+    let uuid = doc.field("uuid")?;
+    let dest = a.need("--to")?;
+    let start = a.flag("--start");
+    if !o.dry && a.need("--confirm")? != name {
+        return Err("confirm the VM name".into());
+    }
+    a.done()?;
+    if doc.text("restart") != "anywhere" || doc.field("standby")? != dest {
+        return Err("select the prepared standby of an anywhere placement".into());
+    }
+    let rev = uint(d, "modified")?;
+    if d.text("value").starts_with("standby-") {
+        let receipt =
+            read(db, ctx, &format!("relocations/{name}"))?.ok_or("already failed over")?;
+        if receipt.field("value")? != uuid
+            || uint(&receipt, "modified")? < uint(d, "created")?
+            || uint(&receipt, "modified")? > rev
+        {
+            return Err("different relocation receipt".into());
+        }
+        return commands::show(
+            obj!("replay"=>V::Bool(true),"owner"=>string(dest),"decision"=>d.clone()),
+        );
+    }
+    if d.text("value") != "stopped" {
+        return Err("set desired stopped and wait for shutdown first".into());
+    }
+    let end = o.deadline();
+    let (_, view) = registry(ctx, o.via.as_deref(), end)?;
+    let owner = endpoint(&view, doc, false)?.field("name")?;
+    if endpoint(&view, doc, true)?.at("maintenance") != &V::Bool(false) {
+        return Err("standby in maintenance".into());
+    }
+    let mut src = target(ctx, owner, &view, end)?;
+    let mut dst = target(ctx, &dest, &view, end)?;
+    let source = definition(&mut src, name)?;
+    let standby = definition(&mut dst, name)?;
+    for (api, row) in [(&mut src, &source), (&mut dst, &standby)] {
+        route(ctx, api, &view)?;
+        commands::ready(api, "vmctl", "quiesce", "action")?;
+        stopped(row, uuid)?;
+        if row.text("control_group") != ctx.control
+            || digest(row, ctx)? != doc.field("config_sha256")?
+        {
+            return Err("sealed definition differs from placement".into());
+        }
+    }
+    let mut check = obj!("name"=>string(name),"uuid"=>string(uuid),"node"=>doc.at("node").clone(),
+        "config_sha256"=>doc.at("config_sha256").clone());
+    portable(ctx, &view, &mut check, &mut src, &mut dst, &source)?;
+    for key in ["volumes", "nbs", "vnet", "port"] {
+        if check.at(key) != doc.at(key) {
+            return Err(format!("changed placement dependency: {key}").into());
+        }
+    }
+    let mut p = request(ctx, name, "relocate", rev)?;
+    p.put("host", string(&dest))?;
+    p.put("uuid", string(uuid))?;
+    p.put("power", string(if start { "running" } else { "stopped" }))?;
+    if o.dry {
+        return commands::show(p);
+    }
+    let mut proof = binding(ctx, doc);
+    proof.put("expected", V::Int(rev.into()))?;
+    for api in [&mut src, &mut dst] {
+        api.call("vmctl", "quiesce", &proof, "action")?;
+    }
+    let revision = update(db, &p)?;
+    commands::show(
+        obj!("committed"=>V::Bool(true),"owner"=>string(dest),"desired"=>p.at("power").clone(),
+        "revision"=>V::Int(revision.into())),
+    )
+}
+
 pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     if ctx.control.is_empty() || ctx.direct {
         return Err("bind the control database first".into());
@@ -345,6 +423,9 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     let doc = document(ctx, &row)?;
     let d = desired(&mut db, ctx, &name, &row)?;
     let rev = uint(&d, "modified")?;
+    if verb == "relocate" {
+        return relocate(ctx, o, a, &mut db, &doc, &d);
+    }
     if verb == "desired" {
         if a.0.is_empty() {
             return commands::show(obj!("placement"=>doc,"decision"=>d));

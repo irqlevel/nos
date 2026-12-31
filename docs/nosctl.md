@@ -168,7 +168,11 @@ the host's virtualization extension enabled. Older or unreachable
 hosts are skipped. Explicit `--node` and direct mode keep their
 single-host semantics.
 
-1. Up to four workers probe compute capacity. Only sizing fields go to
+1. With a bound control database, explicit CPU and memory and no NUMA
+   pin, Linux placement first asks the native scheduler to probe hosts
+   over IPC. If that pass is incomplete, unavailable or stale, or the
+   request needs host defaults, up to four workers probe compute capacity
+   directly. Only sizing fields go to
    the VM provider in this pass. It applies the Linux or Windows
    defaults, checks VM slots, CPU availability under the host's core
    policy and the optional NUMA constraint, and free guest memory.
@@ -190,7 +194,7 @@ single-host semantics.
    writing. At most one automatic create per hypervisor can hold this
    admission through image preparation and optional startup.
 
-The dry-run JSON reports `node`, `computeProbes`, `computeFits`,
+The dry-run JSON reports `node`, `computeTransport` (`ipc` or `direct`), `computeProbes`, `computeFits`,
 `detailedChecks`, the winning `capacity` and `rejected` reasons. A
 failed search returns exit 1 and submits no job. A successful automatic
 create includes the selected `node` in the reply. A failed or uncertain
@@ -661,6 +665,27 @@ networked, use VNet with an existing port on the primary. A local
 cloud-init seed disk is not portable in this version. Back up the VM
 and verify the fencing system before enabling unattended recovery.
 
+For a **planned cold move** to the prepared standby, stop the VM and
+wait until both copies report `off`. Check that the disk writer is idle.
+Both hosts must be reachable.
+
+```sh
+nosctl vm desired worker stopped
+nosctl vm relocate worker --to b --start --dry-run
+nosctl vm relocate worker --to b --start --confirm worker
+nosctl vm desired worker
+```
+
+Relocation validates the same definitions, groups, volumes and VNet port
+as adoption. Each host confirms an empty VM slot under its start lock.
+RDB consumes both attestations at the same stopped revision, erases old
+writer receipts and records a one-way change of owner. Without `--start`
+the new owner remains stopped. With it the controller starts a new boot
+on the target. Guest memory is lost. After a lost reply repeat the same
+command to inspect the receipt. The source copy stays sealed, and both
+budgets remain until management is released. This operation cannot
+evacuate a failed host or replace a missing disk writer fence.
+
 Cross-host restart is opt-in. The administrator supplies a trusted local
 verifier with an absolute executable path. The verifier must consult an
 independent authority that can prove the previous physical host is
@@ -837,11 +862,22 @@ when a previous observation had already completed the operation.
 ## Planned retirement
 
 ```sh
+nosctl node drain a --auto --via c --dry-run
+nosctl node drain a --auto --via c --wait --timeout 1800
 nosctl node drain a --to b --via c --dry-run
 nosctl node drain a --to b --via c --wait --timeout 1800
 nosctl node remove a --via c --dry-run
 nosctl node remove a --confirm a --via c --timeout 180
 ```
+
+Use either `--to` for one destination or `--auto` to spread running guests.
+Automatic evacuation considers larger guests first, subtracts reservations
+and earlier planned moves from CPU, RAM and slots, then verifies each
+migration including NBS ownership and the VNet port. It records the
+chosen destinations before sealing the source. It checks each again
+before sending the first request. A resumed operation keeps its original
+destinations. An incomplete plan sends no moves. Automatic selection
+does not reserve capacity against unrelated changes during evacuation.
 
 Drain is for **permanent retirement**. Use `node maintenance a on` for
 temporary maintenance. Drain installs a registry ticket and seals new VM

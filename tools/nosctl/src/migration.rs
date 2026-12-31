@@ -143,8 +143,28 @@ pub fn step(
         if arrived(&mut src, &mut dst, p)? {
             return Ok(obj!("verified"=>V::Bool(true),"host"=>string(to)));
         }
-    } else if plan(ctx, view, from, p.at("params").clone(), end)? != *p {
-        return Err("migration preconditions changed".into());
+    } else {
+        let fresh = if r.data.at("plan").at("automatic") == &V::Bool(true) {
+            let source = src.call(
+                "vm",
+                "get",
+                &obj!("name"=>p.at("params").at("name").clone()),
+                "read",
+            )?;
+            placement::Evacuation::default().choose(
+                ctx,
+                view,
+                from,
+                source.at("vm"),
+                Some(to),
+                end,
+            )?
+        } else {
+            plan(ctx, view, from, p.at("params").clone(), end)?
+        };
+        if fresh != *p {
+            return Err("migration preconditions changed".into());
+        }
     }
     let reply = r.job(&mut src, key, "migrate", p.at("params"), wait)?;
     if wait && !arrived(&mut src, &mut dst, p).map_err(|e| Error(4, e.1))? {

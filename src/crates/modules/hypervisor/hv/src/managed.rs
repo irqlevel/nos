@@ -1,7 +1,7 @@
 //! Execution of an explicitly adopted VM. A durable binding closes the
 //! ordinary start path. The power job consumes a single conditional permit
 //! on a confirmed control member while holding the VM name. No timer can
-//! authorize a standby. An external power fence must precede transfer.
+//! authorize a standby. An unplanned transfer requires a power fence.
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use kcore::mgmt::{Call, Kind, Method, Provider, Status, Writer};
@@ -105,7 +105,12 @@ impl Permit<'_> {
             let info = request("system", "info", |_| {})?;
             let boot = text(&info, "boot_id")?;
             let mut session = Sessions { owner: &me, boot, prior: prior.as_ref(), proofs: Vec::new() };
-            let moving = portable(&doc, spec, &uuid, node, spare, &mut session)?;
+            // A planned move confers no authority to seize a writer,
+            // even if a stale session was observed during handover.
+            let fenced = if spare && db.get(&format!("relocations/{}", folder.name))?.is_none() {
+                Some(text(&doc, "host")?)
+            } else { None };
+            let moving = portable(&doc, spec, &uuid, node, fenced, &mut session)?;
             let mut sink = |b: &[u8]| { proof.extend_from_slice(b); true };
             let mut w = Writer::new(&mut sink);
             w.begin_object();
@@ -200,7 +205,7 @@ impl Sessions<'_> {
 /// A standby uses the old generation only for a writer on the fenced
 /// primary. Every other foreign writer, missing volume or unconfirmed
 /// switch binding blocks admission before a vCPU is built.
-fn portable(doc: &Value, spec: &mut Spec, uuid: &str, node: u64, spare: bool, sessions: &mut Sessions)
+fn portable(doc: &Value, spec: &mut Spec, uuid: &str, node: u64, fenced: Option<&str>, sessions: &mut Sessions)
     -> Result<Option<(u64, u64)>, String>
 {
     let volumes = doc.get("volumes").and_then(Value::as_list).ok_or("no disk inventory")?;
@@ -220,11 +225,11 @@ fn portable(doc: &Value, spec: &mut Spec, uuid: &str, node: u64, spare: bool, se
             !v.get("readers").and_then(Value::as_list).is_some_and(|r| r.is_empty()) {
             return Err(String::from("volume identity, health or readers changed"));
         }
-        let fenced = if spare { Some(text(doc, "host")?) } else { None };
         let (generation, token) = sessions.verify(&v, number, uuid, fenced)?;
         spec.managed_disks.push((number, generation, token));
     }
     if spec.net {
+        let spare = sessions.owner != text(doc, "host")?;
         if spec.network.as_deref().and_then(config::cluster_network).is_none() {
             return Err(String::from("host-local network"));
         }
@@ -322,8 +327,16 @@ fn handle(state: &State, method: &str, data: &[u8], call: &mut Call) -> Result<u
         if method != "quiesce" {
             let digest = spec.as_ref().map(|v| text(v, "config_sha256")).transpose()?;
             store::bind(&state.vms, &folder, uuid, group, digest)?;
-        } else if store::load(&folder)?.options.uuid != Some(uuid) {
-            return Err(String::from("wrong VM identity"));
+        } else {
+            let (raw, cfg) = store::load_text(&folder)?;
+            // An interrupted adoption can still be released before its
+            // first bind. A previously acknowledged seal may not disappear.
+            let marker = format!("{}{}\n", store::MANAGED, group);
+            if cfg.options.uuid != Some(uuid) || (!raw.starts_with(&marker) &&
+                (raw.starts_with(store::MANAGED) ||
+                 db.get(&format!("bindings/{}/{}", name, nbsdrive::this_host()?))?.is_some())) {
+                return Err(String::from("wrong VM identity or missing binding"));
+            }
         }
         {
             let rev = revision.unwrap_or(0);
