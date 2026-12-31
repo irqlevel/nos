@@ -526,6 +526,11 @@ impl Keeper {
 
     /// One turn: the table asked for, where a VM here is on a network of
     /// the cluster's, and what it says done.
+    pub fn observation(&self) -> Option<(u64, u64, u64)> {
+        if self.gone.load(Ordering::Acquire) || self.failed.lock().is_some() { return None; }
+        *self.known.lock()
+    }
+
     fn turn(&self) {
         /* With no VM here on a cluster network and no table had yet, asked
          * all the same -- a host may be the way in of a public address for
@@ -566,10 +571,10 @@ impl Keeper {
             kcore::flog!(crate::HV, "vnet's table had again");
         }
         let mut subnets = Vec::new();
-        if subnets.try_reserve_exact(table.networks.len()).is_ok() {
-            subnets.extend(table.networks.iter().map(|n| (n.net, n.prefix)));
-            self.switch.cluster_networks(&subnets);
-        }
+        *self.known.lock() = None;
+        if subnets.try_reserve_exact(table.networks.len()).is_err() { return; }
+        subnets.extend(table.networks.iter().map(|n| (n.net, n.prefix)));
+        let subnets_ok = self.switch.cluster_networks(&subnets);
         let mtu = table.networks.iter().map(|n| n.mtu).max().unwrap_or(0);
         let mut unsealed = Vec::new();
         if unsealed.try_reserve_exact(table.networks.len()).is_err() {
@@ -578,9 +583,11 @@ impl Keeper {
         unsealed.extend(table.networks.iter().filter(|n| !n.encrypt).map(|n| n.vni));
         unsealed.sort_unstable();
         unsealed.dedup();
-        self.tunnel.set_table(table.node, &table.hosts, &table.remote, mtu, &unsealed);
+        let tunnel_ok = self.tunnel.set_table(table.node, &table.hosts, &table.remote, mtu, &unsealed);
         self.public(&table);
-        for why in self.firewalls.refresh_cluster(&self.switch, &table.firewalls) {
+        let errors = self.firewalls.refresh_cluster(&self.switch, &table.firewalls);
+        let installed = subnets_ok && tunnel_ok && errors.is_empty();
+        for why in errors {
             kcore::flog_limited!(crate::HV, "a firewall of the cluster's not changed here -- {}", why);
         }
         self.judged_by(&table);
@@ -611,6 +618,7 @@ impl Keeper {
             self.switch.shut(slot);
             kcore::flog!(crate::HV, "port {} of vnet's on switch port {} shut -- revoked by vnet", port, slot);
         }
+        if !installed { return; }
         *self.known.lock() = Some((table.instance, table.revision, table.hosts_digest));
         self.confirm();
     }

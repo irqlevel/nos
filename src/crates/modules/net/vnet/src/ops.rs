@@ -70,12 +70,12 @@ pub fn member_view(state: &ModState) -> Result<View, String> {
 
 /// `cmd`, as the state answers it -- asked again while the member cannot
 /// take it yet.
-fn ask(state: &ModState, cmd: &Command) -> Result<Answer, Refused> {
+pub(crate) fn ask(state: &ModState, cmd: &Command) -> Result<Answer, Refused> {
     raftmember::ask(&state.group.runner.shared, cmd, &state.group.runner.no_member(NO_MEMBER)).map_err(Refused::from)
 }
 
 /// An answer that is done: its value; a refusal as what it is.
-fn done(a: Answer, field: &'static str) -> Result<u64, Refused> {
+pub(crate) fn done(a: Answer, field: &'static str) -> Result<u64, Refused> {
     match a {
         Answer::Done(v) => Ok(v),
         Answer::Refused(why) => Err(Refused::of(why, field)),

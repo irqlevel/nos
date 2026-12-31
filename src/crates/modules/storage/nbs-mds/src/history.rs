@@ -206,6 +206,10 @@ impl core::fmt::Display for Asked<'_> {
         match self.0 {
             Command::Init { name, .. } => write!(f, "the NBS cluster {} made", name),
             Command::Add { host, .. } => write!(f, "{} a member", host),
+            Command::Drain { hold, retire, .. } => write!(f, "drain {} retire={}", hold.host, retire),
+            Command::ImageBegin { name, .. } => write!(f, "import image {}", name),
+            Command::ImageFinish { name, freeze, .. } => write!(f, "finish image {} freeze={}", name, freeze),
+            Command::ImageDelete { name, .. } => write!(f, "delete image {}", name),
             Command::Remove { host } => write!(f, "{} out of the members", host),
             Command::SetEncrypt { on } => write!(f, "traffic encryption {}", if *on { "on" } else { "off" }),
             Command::DeviceAdd { host, ident, .. } => write!(f, "device {} of {} added", ident, host),

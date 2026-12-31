@@ -247,6 +247,7 @@ impl Model {
             return Err(Refusal::NotInitialized);
         }
         match cmd {
+            Command::Drain { .. } | Command::Reconcile { .. } => unreachable!("covered by lifecycle test"),
             Command::NetworkCreate { name, net, prefix, mtu, out } => {
                 if !m_net_name(name) {
                     return Err(Refusal::BadName);
@@ -1115,6 +1116,33 @@ fn vnetmeta_attach() -> Result<(), String> {
 
 /// A snapshot that breaks a rule -- two ports at one address, a port of no
 /// firewall -- refused, though its bytes are well formed.
+fn vnetmeta_managed() -> Result<(), String> {
+    let mut s = made();
+    let create = Command::Reconcile { group: [9; 16], revision: s.revision(), name: "app".into(), net: LAN,
+        vni: 0, prefix: 24, mtu: 1400, out: true, manager: "ops".into(), adopt: false };
+    if Command::decode(&create.encode()) != Some(create.clone()) || !matches!(s.apply_command(2, &create), Answer::Done(_))
+        || !matches!(s.apply_command(3, &create), Answer::Refused(_)) {
+        return Err("unguarded VNet apply".into());
+    }
+    s.apply_command(4, &Command::Add { host: "b".into(), member: 8 });
+    let hold = members::Drain { host: "b".into(), node: 2, member: 8, ticket: 22 };
+    let drain = |retire| Command::Drain { group: [9; 16], hold: hold.clone(), retire };
+    let port = port_of(port(&mut s, 5, 1, "app", 2, 0))?;
+    if Command::decode(&drain(false).encode()) != Some(drain(false)) || s.apply_command(6, &drain(false)) != Answer::Done(8)
+        || !matches!(s.apply_command(7, &drain(true)), Answer::Refused(_)) {
+        return Err("retired with a port".into());
+    }
+    let mut s = State::decode(&s.encode()).map_err(|e| format!("{:?}", e))?;
+    if !s.network("app").is_some_and(|n| n.manager == "ops" && n.version == 2 && n.encrypt)
+        || s.hold("b") != Some(&hold) || s.evacuated(&hold) {
+        return Err("VNet metadata lost".into());
+    }
+    s.apply_command(8, &Command::PortMove { port: port.id, to: 1, expect: port.node });
+    if s.apply_command(9, &drain(true)) != Answer::Done(8) || s.roll().member("b").is_some()
+        || State::decode(&s.encode()).is_err() { return Err("VNet removal failed".into()); }
+    Ok(())
+}
+
 fn vnetmeta_snapshot_rules() -> Result<(), String> {
     let mut s = made();
     net(&mut s, 2, "lan", LAN, 24);
@@ -1261,6 +1289,7 @@ pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("vnetmeta_public", vnetmeta_public),
     ("vnetmeta_firewalls", vnetmeta_firewalls),
     ("vnetmeta_attach", vnetmeta_attach),
+    ("vnetmeta_managed", vnetmeta_managed),
     ("vnetmeta_snapshot_rules", vnetmeta_snapshot_rules),
     ("vnetmeta_bounds", vnetmeta_bounds),
 ];

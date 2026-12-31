@@ -36,7 +36,11 @@ use crate::{member_view, view, ModState};
 
 const DESCRIPTOR: &str = include_str!("nbs.descriptor.json");
 
-const METHODS: [Method; 20] = [
+const METHODS: [Method; 24] = [
+    Method { name: "image_import", kind: MethodKind::Action },
+    Method { name: "inventory", kind: MethodKind::Read },
+    Method { name: "drain", kind: MethodKind::Action },
+    Method { name: "image_delete", kind: MethodKind::Action },
     Method { name: "status", kind: MethodKind::Read },
     Method { name: "hosts", kind: MethodKind::Read },
     Method { name: "cs", kind: MethodKind::Read },
@@ -119,6 +123,10 @@ fn provide(state: &Arc<ModState>, method: &str, params: &[u8], call: &mut Call) 
         Err(e) => return invalid(call, e),
     };
     match method {
+        "image_import" => image_import(state, p, call),
+        "inventory" => inventory(state, p, call),
+        "drain" => drain(state, p, call),
+        "image_delete" => image_delete(state, p, call),
         "status" => status(state, p, call),
         "hosts" => hosts(state, p, call),
         "cs" => cs(state, p, call),
@@ -432,6 +440,112 @@ fn status(state: &ModState, p: Params<'_>, call: &mut Call) -> Status {
         }
         w.end_object();
     })
+}
+
+fn inventory(state: &ModState, p: Params, call: &mut Call) -> Status {
+    if let Err(e) = p.finish() { return invalid(call, e); }
+    let v = match state.group.confirmed(crate::NO_MEMBER) {
+        Ok(v) => v,
+        Err(why) => return failed(call, Failure::Other(why)),
+    };
+    answer(call, |w| {
+        w.begin_object();
+        raftmember::offered::inventory(w, &v, v.state.drains(), |h| v.state.evacuated(h));
+        w.key("storage");
+        w.begin_list();
+        for cs in v.state.cs() {
+            w.begin_object();
+            w.field_str("host", &cs.host);
+            w.field_uint("reserved", cs.reserved);
+            w.field_uint("free", cs.free());
+            w.field_bool("available", cs.state == CsState::Up && cs.free() > 0 && v.state.member(&cs.host).is_some());
+            w.end_object();
+        }
+        w.end_list();
+        w.end_object();
+    })
+}
+
+fn drain(state: &ModState, p: Params, call: &mut Call) -> Status {
+    let (group, hold, retire) = match raftmember::offered::drain_request(p) {
+        Ok(r) => r,
+        Err(why) => return failed(call, Failure::Other(why)),
+    };
+    match state.group.ask(&nbsmeta::Command::Drain { group, hold, retire }, crate::NO_MEMBER) {
+        Ok(id) => answer(call, |w| {
+            w.begin_object();
+            w.field_uint("member", id);
+            w.end_object();
+        }),
+        Err(why) => failed(call, Failure::Other(why)),
+    }
+}
+
+fn image_import(state: &ModState, mut p: Params, call: &mut Call) -> Status {
+    let name = match name_param(&mut p, call) {
+        Ok(name) => String::from(name),
+        Err(s) => return s,
+    };
+    let v = match state.group.confirmed(crate::NO_MEMBER) {
+        Ok(v) => v,
+        Err(why) => return failed(call, Failure::Other(why)),
+    };
+    let Some(cluster) = v.state.cluster() else { return failed(call, Failure::Other(String::from(crate::NO_MEMBER))) };
+    let group = cluster.id;
+    match p.opt_str("group_id", 32) {
+        Ok(Some(s)) if codec::unhex(s) != Some(group) => return failed(call, Failure::Refused(Refusal::Stale)),
+        Err(e) => return invalid(call, e),
+        _ => {}
+    }
+    let cmd = match p.opt_uint("volume", 1, u64::from(u32::MAX)) {
+        Ok(Some(id)) => {
+            let freeze = match p.bool("freeze") { Ok(f) => f, Err(e) => return invalid(call, e) };
+            nbsmeta::Command::ImageFinish { group, name, id: id as u32, freeze }
+        }
+        Ok(None) => {
+            let size_mib = match p.uint("size_mib", 1, VOLUME_MIB_MAX) { Ok(n) => n, Err(e) => return invalid(call, e) };
+            let host = match crate::store::this_host(&v) {
+                Ok(h) => h,
+                Err(why) => return failed(call, Failure::Other(why)),
+            };
+            nbsmeta::Command::ImageBegin { group, name, host, size_mib }
+        }
+        Err(e) => return invalid(call, e),
+    };
+    if let Err(e) = p.finish() { return invalid(call, e); }
+    match crate::store::ask(state, &cmd) {
+        Ok(nbsmeta::Answer::Volume { id }) => answer(call, |w| {
+            w.begin_object();
+            w.field_uint("volume", u64::from(id));
+            w.field_str("group_id", &codec::hex(&group));
+            w.end_object();
+        }),
+        Ok(_) => failed(call, Failure::Other(String::from("unexpected image response"))),
+        Err(f) => failed(call, f),
+    }
+}
+
+fn image_delete(state: &ModState, mut p: Params, call: &mut Call) -> Status {
+    let name = match name_param(&mut p, call) {
+        Ok(name) => String::from(name),
+        Err(s) => return s,
+    };
+    let id = match p.uint("volume", 1, u64::from(u32::MAX)) {
+        Ok(id) => id as u32,
+        Err(e) => return invalid(call, e),
+    };
+    let group = match p.str("group_id", 32) {
+        Ok(s) => match codec::unhex(s) {
+            Some(id) => id,
+            None => return refuse(call, Status::Invalid, "invalid group id", Some("group_id")),
+        },
+        Err(e) => return invalid(call, e),
+    };
+    if let Err(e) = p.finish() { return invalid(call, e); }
+    made(call, crate::store::ask(state, &nbsmeta::Command::ImageDelete { group, name, id }).and_then(|a| {
+        if let nbsmeta::Answer::Volume { id } = a { Ok(id) }
+        else { Err(Failure::Other(String::from("unexpected image delete response"))) }
+    }))
 }
 
 fn hosts(state: &ModState, p: Params<'_>, call: &mut Call) -> Status {
@@ -755,10 +869,14 @@ fn volumes(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status {
         Ok(l) => l.unwrap_or(VOLUMES_PAGE) as usize,
         Err(e) => return invalid(call, e),
     };
+    let confirm = match p.opt_bool("confirmed") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return invalid(call, e),
+    };
     if let Err(e) = p.finish() {
         return invalid(call, e);
     }
-    let v = match member_view(state) {
+    let v = match if confirm { state.group.confirmed(crate::NO_MEMBER) } else { member_view(state) } {
         Ok(v) => v,
         Err(why) => return failed(call, Failure::Other(why)),
     };
@@ -796,10 +914,14 @@ fn volume(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status {
         Ok(n) => n,
         Err(s) => return s,
     };
+    let confirm = match p.opt_bool("confirmed") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return invalid(call, e),
+    };
     if let Err(e) = p.finish() {
         return invalid(call, e);
     }
-    let v = match member_view(state) {
+    let v = match if confirm { state.group.confirmed(crate::NO_MEMBER) } else { member_view(state) } {
         Ok(v) => v,
         Err(why) => return failed(call, Failure::Other(why)),
     };

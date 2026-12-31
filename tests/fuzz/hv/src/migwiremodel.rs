@@ -67,6 +67,7 @@ fn written(m: &Msg) -> Vec<u8> {
 fn kind(m: &Msg) -> &'static str {
     match m {
         Msg::Offer(_) => "offer",
+        Msg::Check(_) => "check",
         Msg::Accept { .. } => "accept",
         Msg::Refuse { .. } => "refuse",
         Msg::File { .. } => "file",
@@ -175,7 +176,8 @@ fn pages(r: &mut Input) -> (Vec<Page>, Vec<u8>) {
 
 fn message(r: &mut Input) -> Msg {
     let id = r.u64();
-    match r.below(12) {
+    match r.below(13) {
+        12 => Msg::Check(offer(r)),
         0 => Msg::Offer(offer(r)),
         1 => Msg::Accept { id },
         2 => Msg::Refuse { id, why: why(r) },

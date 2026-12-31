@@ -18,6 +18,7 @@ pub enum Command {
     /// the `default` firewall with it.
     Init { group: [u8; 16], name: String, host: String, member: u64 },
     Add { host: String, member: u64 },
+    Drain { group: [u8; 16], hold: members::Drain, retire: bool },
     Remove { host: String },
     /// The leader's digest of checkpoint `at`, which every member holds its
     /// own to.
@@ -25,6 +26,8 @@ pub enum Command {
     /// A network: its name, its subnet -- `net`/`prefix` -- its MTU, and
     /// whether its VMs go out to the world.
     NetworkCreate { name: String, net: u32, prefix: u8, mtu: u16, out: bool },
+    Reconcile { group: [u8; 16], revision: u64, vni: u32, name: String, net: u32, prefix: u8,
+                mtu: u16, out: bool, manager: String, adopt: bool },
     NetworkDelete { name: String },
     /// Whether the packets of network `name` between hosts are sealed in
     /// the tunnel. New networks have it on; `false` is for a private
@@ -212,6 +215,8 @@ impl From<members::Refusal> for Refusal {
 
 const INIT: u8 = 1;
 const ADD: u8 = 2;
+const DRAIN: u8 = 5;
+const RECONCILE: u8 = 13;
 const REMOVE: u8 = 3;
 const DIGEST: u8 = 4;
 const NETWORK_CREATE: u8 = 10;
@@ -306,6 +311,15 @@ impl Command {
                 w.str(host);
                 w.u64(*member);
             }
+            Command::Drain { group, hold, retire } => {
+                w.u8(DRAIN);
+                w.fixed(group);
+                w.str(&hold.host);
+                w.u64(hold.node);
+                w.u64(hold.member);
+                w.u64(hold.ticket);
+                w.u8(u8::from(*retire));
+            }
             Command::Remove { host } => {
                 w.u8(REMOVE);
                 w.str(host);
@@ -322,6 +336,19 @@ impl Command {
                 w.u8(*prefix);
                 w.u16(*mtu);
                 w.u8(u8::from(*out));
+            }
+            Command::Reconcile { group, revision, vni, name, net, prefix, mtu, out, manager, adopt } => {
+                w.u8(RECONCILE);
+                w.fixed(group);
+                w.u64(*revision);
+                w.u32(*vni);
+                w.str(name);
+                w.u32(*net);
+                w.u8(*prefix);
+                w.u16(*mtu);
+                w.u8(u8::from(*out));
+                w.str(manager);
+                w.u8(u8::from(*adopt));
             }
             Command::NetworkDelete { name } => {
                 w.u8(NETWORK_DELETE);
@@ -404,6 +431,12 @@ impl Command {
             INIT => Command::Init { group: r.fixed()?, name: name(&mut r, members::NAME_MAX)?,
                                     host: name(&mut r, HOST_MAX)?, member: r.u64()? },
             ADD => Command::Add { host: name(&mut r, HOST_MAX)?, member: r.u64()? },
+            DRAIN => Command::Drain {
+                group: r.fixed()?,
+                hold: members::Drain { host: String::from(r.str(members::NAME_MAX)?), node: r.u64()?,
+                                       member: r.u64()?, ticket: r.u64()? },
+                retire: match r.u8()? { 0 => false, 1 => true, _ => return None },
+            },
             REMOVE => Command::Remove { host: name(&mut r, HOST_MAX)? },
             DIGEST => Command::Digest { at: r.u64()?, digest: r.fixed()? },
             NETWORK_CREATE => {
@@ -416,6 +449,13 @@ impl Command {
                 };
                 Command::NetworkCreate { name, net, prefix, mtu, out }
             }
+            RECONCILE => Command::Reconcile {
+                group: r.fixed()?, revision: r.u64()?, vni: r.u32()?, name: name(&mut r, NETWORK_NAME_MAX)?,
+                net: r.u32()?, prefix: r.u8()?, mtu: r.u16()?,
+                out: match r.u8()? { 0 => false, 1 => true, _ => return None },
+                manager: name(&mut r, members::NAME_MAX)?,
+                adopt: match r.u8()? { 0 => false, 1 => true, _ => return None },
+            },
             NETWORK_DELETE => Command::NetworkDelete { name: name(&mut r, NETWORK_NAME_MAX)? },
             NETWORK_ENCRYPT => {
                 let name = name(&mut r, NETWORK_NAME_MAX)?;

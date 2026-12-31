@@ -590,10 +590,13 @@ impl Tunnel {
     /// at one address and port are said: what is sent to one reaches
     /// whichever the address's NAT forwards it to. Task context: allocates
     /// and logs outside the locks.
-    pub fn set_table(&self, node: u64, hosts: &[TableHost], remote: &[RemotePort], mtu: u16, unsealed: &[u32]) {
+    pub fn set_table(&self, node: u64, hosts: &[TableHost], remote: &[RemotePort], mtu: u16, unsealed: &[u32]) -> bool {
         let mut plain_list = Vec::new();
-        if plain_list.try_reserve_exact(unsealed.len()).is_err() {
-            return;
+        let mut sorted = Vec::new();
+        let mut fresh: Vec<Peer> = Vec::new();
+        if plain_list.try_reserve_exact(unsealed.len()).is_err() || sorted.try_reserve_exact(remote.len()).is_err()
+            || fresh.try_reserve_exact(HOSTS).is_err() {
+            return false;
         }
         plain_list.extend_from_slice(unsealed);
         plain_list.sort_unstable();
@@ -644,8 +647,7 @@ impl Tunnel {
             }
             None => self.clash_said.store(false, Ordering::Release),
         }
-        let mut sorted = Vec::new();
-        if sorted.try_reserve_exact(remote.len()).is_ok() {
+        {
             sorted.extend_from_slice(remote);
             sorted.sort_unstable_by_key(|r| (r.vni, r.address));
             let old = core::mem::replace(&mut *self.remote.lock(), sorted);
@@ -653,8 +655,6 @@ impl Tunnel {
         }
         /* The hosts: those the table has but this one, at most HOSTS --
          * the room taken when the tunnel was made */
-        let mut fresh: Vec<Peer> = Vec::new();
-        let _ = fresh.try_reserve_exact(HOSTS);
         for h in hosts.iter().filter(|h| h.node != node && h.underlay != 0).take(HOSTS) {
             if fresh.len() < fresh.capacity() {
                 fresh.push(Peer::new(h));
@@ -685,6 +685,7 @@ impl Tunnel {
             core::mem::replace(&mut *peers, fresh)
         };
         drop(gone);
+        !self.clash_said.load(Ordering::Acquire)
     }
 
     /// The node of host `name`, as the table has the hosts: where a port

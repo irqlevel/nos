@@ -91,6 +91,13 @@ impl App for Vnet {
         self.half.host_of(core, node)
     }
 
+    fn before_submit(&mut self, core: &mut Core<Vnet>, cmd: &Command) -> Result<(), String> {
+        if let Command::Drain { hold, retire: true, .. } = cmd {
+            return raftmember::offered::hand_over(core, hold);
+        }
+        Ok(())
+    }
+
     fn wanted(&self, core: &Core<Vnet>) -> (Vec<u64>, Vec<u64>) {
         self.half.wanted(core)
     }

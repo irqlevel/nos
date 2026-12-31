@@ -26,6 +26,7 @@ use crate::{
 
 /* VNM1 had no per-network `encrypt` byte; a VNM1 snapshot reads with every
  * network's encryption on, and a new snapshot is always written as VNM2. */
+const DRAIN_MAGIC: [u8; 4] = *b"VNM3";
 const MAGIC: [u8; 4] = *b"VNM2";
 const OLD_MAGIC: [u8; 4] = *b"VNM1";
 const BAD: RestoreError = RestoreError("not vnet's state");
@@ -46,6 +47,7 @@ enum At {
 /// A state frozen -- its tables held as they were -- and written out a
 /// record at a time.
 pub struct FrozenState {
+    extended: bool,
     state: State,
     at: At,
     /// The tables as lists, taken at the freeze.
@@ -66,7 +68,8 @@ impl FrozenState {
         let ports = state.ports.values().copied().collect();
         let public = state.public.values().copied().collect();
         let firewalls = state.firewalls.values().cloned().collect();
-        FrozenState { state, at: At::Header, networks, ports, public, firewalls, i: 0, pending: Vec::new(), sent: 0 }
+        let extended = !state.drains.is_empty() || state.networks.values().any(|n| !n.manager.is_empty());
+        FrozenState { extended, state, at: At::Header, networks, ports, public, firewalls, i: 0, pending: Vec::new(), sent: 0 }
     }
 
     /// The next record's bytes into `pending`: false once there are none.
@@ -77,7 +80,17 @@ impl FrozenState {
         w.buf.clear();
         self.at = match self.at {
             At::Header => {
-                w.fixed(&MAGIC);
+                let extended = self.extended;
+                w.fixed(if extended { &DRAIN_MAGIC } else { &MAGIC });
+                if extended {
+                    w.u32(s.drains.len() as u32);
+                    for d in &s.drains {
+                        w.str(&d.host);
+                        w.u64(d.node);
+                        w.u64(d.member);
+                        w.u64(d.ticket);
+                    }
+                }
                 match s.members.group() {
                     Some(g) => {
                         w.u8(1);
@@ -130,6 +143,11 @@ impl FrozenState {
                     w.u8(u8::from(n.out));
                     w.u8(u8::from(n.encrypt));
                     w.u32(n.next);
+                    if self.extended {
+                        w.str(&n.manager);
+                        w.u64(n.version);
+                        w.u64(n.generation);
+                    }
                     self.i += 1;
                     At::Networks
                 }
@@ -210,7 +228,22 @@ impl Frozen for FrozenState {
 /// before anything is made of it, and held to every rule applying keeps.
 pub(crate) fn read<S: Source>(r: &mut Stream<S>) -> Result<State, RestoreError> {
     let magic = r.fixed::<4>().ok_or(BAD)?;
-    if magic != MAGIC && magic != OLD_MAGIC {
+    let mut drains = Vec::new();
+    if magic == DRAIN_MAGIC {
+        let count = r.u32().ok_or(BAD)? as usize;
+        if count > members::REMOVED_MAX {
+            return Err(RestoreError("too many drain holds"));
+        }
+        for _ in 0..count {
+            let d = members::Drain { host: r.str(members::NAME_MAX).ok_or(BAD)?, node: r.u64().ok_or(BAD)?,
+                                     member: r.u64().ok_or(BAD)?, ticket: r.u64().ok_or(BAD)? };
+            if !d.valid() || drains.iter().any(|h: &members::Drain| h.node == d.node || h.host == d.host || h.ticket == d.ticket) {
+                return Err(RestoreError("invalid drain hold"));
+            }
+            drains.push(d);
+        }
+    }
+    if magic != DRAIN_MAGIC && magic != MAGIC && magic != OLD_MAGIC {
         return Err(BAD);
     }
     let mut s = State::new();
@@ -247,6 +280,13 @@ pub(crate) fn read<S: Source>(r: &mut Stream<S>) -> Result<State, RestoreError> 
         removed.push(Removed { host, id: r.u64().ok_or(BAD)?, at: r.u64().ok_or(BAD)? });
     }
     s.members = members::Members::from_parts(group, list, removed);
+    if drains.iter().any(|d| s.members.group().is_none() || match s.members.member(&d.host) {
+        Some(m) => m.id != d.member,
+        None => d.member != 0 && !s.members.removed().iter().any(|m| m.id == d.member && m.host == d.host),
+    }) {
+        return Err(RestoreError("drain hold for another member"));
+    }
+    s.drains = drains;
     let n = r.u32().ok_or(BAD)? as usize;
     if n > NETWORKS_MAX {
         return Err(RestoreError("more networks than are kept"));
@@ -270,7 +310,16 @@ pub(crate) fn read<S: Source>(r: &mut Stream<S>) -> Result<State, RestoreError> 
             }
         };
         let next = r.u32().ok_or(BAD)?;
-        if networks.insert(vni, Network { name, vni, net, prefix, mtu, out, encrypt, next }).is_some() {
+        let (manager, version, generation) = if magic == DRAIN_MAGIC {
+            (r.str(members::NAME_MAX).ok_or(BAD)?, r.u64().ok_or(BAD)?, r.u64().ok_or(BAD)?)
+        } else {
+            (String::new(), 0, 0)
+        };
+        if generation > version || (manager.is_empty() && version != 0)
+            || (!manager.is_empty() && (!members::valid_name(&manager) || version == 0)) {
+            return Err(BAD);
+        }
+        if networks.insert(vni, Network { name, vni, net, prefix, mtu, out, encrypt, next, manager, version, generation }).is_some() {
             return Err(RestoreError("a network's number twice"));
         }
     }

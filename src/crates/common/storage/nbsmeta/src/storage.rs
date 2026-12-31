@@ -306,6 +306,32 @@ impl State {
             Command::VolumeCreate { name, size_mib, host } => {
                 self.volume_create(name, *size_mib, host).map(|id| Answer::Volume { id })
             }
+            // Unlike an idempotent volume_create, an import must never
+            // acquire a same-size disk another host created during download.
+            Command::ImageBegin { group, name, host, size_mib } => {
+                if self.cluster().is_none_or(|c| c.id != *group) || self.volume(name).is_some() {
+                    Err(Refusal::Stale)
+                } else {
+                    self.volume_create(name, *size_mib, host).map(|id| Answer::Volume { id })
+                }
+            }
+            Command::ImageFinish { group, name, id, freeze } => {
+                if self.cluster().is_none_or(|c| c.id != *group)
+                    || self.volume(name).is_none_or(|v| v.kind != Kind::Volume || v.id != *id) {
+                    Err(Refusal::Stale)
+                } else {
+                    let result = if *freeze { self.freeze(name) } else { self.volume_delete(name) };
+                    result.map(|id| Answer::Volume { id })
+                }
+            }
+            Command::ImageDelete { group, name, id } => {
+                if self.cluster().is_some_and(|c| c.id == *group)
+                    && self.volume(name).is_some_and(|v| v.kind == Kind::Image && v.id == *id) {
+                    self.volume_delete(name).map(|id| Answer::Volume { id })
+                } else {
+                    Err(Refusal::Stale)
+                }
+            }
             Command::VolumeDelete { name } => self.volume_delete(name).map(|id| Answer::Volume { id }),
             Command::VolumeResize { name, size_mib } => {
                 self.volume_resize(name, *size_mib).map(|id| Answer::Volume { id })
@@ -348,7 +374,7 @@ impl State {
                     .map(|(chunk, incarnation)| Answer::Chunk { chunk, incarnation })
             }
             /* The members' and SetEncrypt's are lib.rs's */
-            Command::Init { .. } | Command::Add { .. } | Command::Remove { .. } | Command::SetEncrypt { .. } => {
+            Command::Init { .. } | Command::Add { .. } | Command::Drain { .. } | Command::Remove { .. } | Command::SetEncrypt { .. } => {
                 Err(Refusal::Malformed)
             }
         };

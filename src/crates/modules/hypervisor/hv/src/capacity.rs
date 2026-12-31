@@ -70,6 +70,11 @@ pub fn compute(state: &State, mut options: Options, windows: bool) -> Result<Com
     hv::run::ensure_runnable(&state.machine).map_err(|e| alloc::format!("no guest can run here -- {}", e))?;
     cloud::defaults(&mut options, windows, cloud::HVBOOT);
     let spec = guest::spec(options)?;
+    available(state, &spec)
+}
+
+pub fn available(state: &State, spec: &guest::Spec) -> Result<Compute, String> {
+    if state.vms.admission().0 != 0 { return Err(String::from("host is draining")); }
     let listed = state.vms.listed_count();
     if listed >= crate::vms::MAX_VMS {
         return Err(String::from("no free VM slot"));

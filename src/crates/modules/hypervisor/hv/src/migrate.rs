@@ -795,6 +795,27 @@ pub fn migrate(state: &State, word: &str, host: &str, cold: bool, work: &mut dyn
     moved
 }
 
+/// The source and receiver run the same compatibility checks as a move.
+/// Check has its own tag, so even an older receiver cannot start an import.
+pub fn check(state: &State, word: &str, host: &str, work: &dyn Work) -> Result<(Vec<String>, bool), String> {
+    let me = nbsdrive::this_host()?;
+    if host == me || host.is_empty() || host.contains('@') { return Err(String::from("invalid destination")); }
+    let taken = state.vms.inspect_state(word)?;
+    let p = plan(state, &taken, &me)?;
+    let mb = Mailbox::new(S_LIMITS).map_err(|e| String::from(e.name()))?;
+    let to = alloc::format!("{}@{}", migwire::MAILBOX, host);
+    let from = offer(&mb, &to, host, &p.offer, state, work, true)?;
+    if kcore::ipc::peer_name(from).as_deref() != Some(host) { return Err(String::from("wrong receiver")); }
+    let mut names = Vec::new();
+    for (_, path) in &p.written {
+        let crate::devices::Source::Volume(name) = crate::devices::source(path) else {
+            return Err(String::from("no NBS writer"));
+        };
+        names.push(String::from(name));
+    }
+    Ok((names, !p.offer.nics.is_empty()))
+}
+
 fn send_away(state: &State, word: &str, host: &str, cold: bool, work: &mut dyn Work) -> Result<Moved, String> {
     let me = nbsdrive::this_host()?;
     if host == me {
@@ -829,7 +850,7 @@ fn send_away(state: &State, word: &str, host: &str, cold: bool, work: &mut dyn W
     /* The offer, and D's answer: nothing is paused yet, and a refusal
      * leaves the VM as it was */
     let to = alloc::format!("{}@{}", migwire::MAILBOX, host);
-    let d = match offer(&mb, &to, host, &p.offer, state, &*work) {
+    let d = match offer(&mb, &to, host, &p.offer, state, &*work, false) {
         Ok(d) => d,
         Err(e) => {
             trace_end(id, trace::MigSide::Old, trace::MigHow::Refused, 0, 0, 0);
@@ -1092,8 +1113,11 @@ fn send_away(state: &State, word: &str, host: &str, cold: bool, work: &mut dyn W
 
 /// The offer sent to `to`, and D's acceptance: the address it answered
 /// from, which the rest goes to.
-fn offer(mb: &Mailbox, to: &str, host: &str, o: &Offer, state: &State, work: &dyn Work) -> Result<Addr, String> {
-    let bytes = Msg::Offer(o.clone()).encode().ok_or_else(|| String::from("its offer is past a message's bound"))?;
+fn offer(mb: &Mailbox, to: &str, host: &str, o: &Offer, state: &State, work: &dyn Work, probe: bool)
+    -> Result<Addr, String>
+{
+    let msg = if probe { Msg::Check(o.clone()) } else { Msg::Offer(o.clone()) };
+    let bytes = msg.encode().ok_or_else(|| String::from("its offer is past a message's bound"))?;
     mb.send_to(to, migwire::TAG, 0, &bytes).map_err(|e| alloc::format!("{} not reached: {}", to, e.name()))?;
     let until = now_ms() + OFFER_MS;
     loop {
@@ -1492,6 +1516,18 @@ fn serve(state: Arc<State>) {
             continue;
         }
         match Msg::decode(&m.data) {
+            Some(Msg::Check(o)) => {
+                let id = o.id;
+                let reply = if kcore::ipc::peer_name(m.from).as_deref() != Some(&o.from) {
+                    Msg::Refuse { id, why: String::from("wrong sender") }
+                } else {
+                    match destination(&state, &o) {
+                        Ok(_) => Msg::Accept { id },
+                        Err(why) => Msg::Refuse { id, why: clip(&why) },
+                    }
+                };
+                let _ = send(&mb, m.from, &reply);
+            }
             Some(Msg::Offer(offer)) => {
                 if let Some(id) = incoming(&state, &mb, m.from, offer) {
                     if ran.len() == REMEMBERED {
@@ -1685,96 +1721,122 @@ struct Incoming<'a> {
     dest: Dest,
 }
 
+struct Destination {
+    folder: Folder,
+    spec: crate::guest::Spec,
+    shape: hv::place::Shape,
+    shapes: Vec<hv::disk::Shape>,
+    logged: bool,
+    written_disks: Vec<(usize, String)>,
+    read_disks: Vec<(usize, String)>,
+}
+
+fn destination(state: &State, offer: &Offer) -> Result<Destination, String> {
+    let oom = || String::from("out of memory");
+    if let Some(why) = store::name_refused(&offer.name) {
+        return Err(why);
+    }
+    let path = store::join(&state.vms_root, &offer.name).ok_or_else(oom)?;
+    if kcore::fs::list(&path).is_ok() || kcore::fs::size(&path).is_ok() {
+        return Err(alloc::format!("{} is here already", path));
+    }
+    if offer.vendor != LinuxGuest::vendor_of(&state.machine).code() {
+        return Err(String::from("its CPU's extension is not this host's: between AMD-V and VT-x no VM moves"));
+    }
+    let folder = Folder { name: offer.name.clone(), path };
+    let config = crate::config::parse(&offer.config).map_err(|e| alloc::format!("its vm.toml: {}", e))?;
+    let spec = crate::guest::spec(store::options(&folder, &config)?)?;
+    let shape = hv::place::Shape::from_parts(offer.cpus, offer.smt, offer.llc).with_cpu(spec.shape.cpu);
+    if hv::policy::model_digest(shape) != offer.model {
+        return Err(alloc::format!("its CPU is not this host's: the CPUID it has read would change under it -- {}",
+                                  model_difference(shape, &offer.cpuid, "there", "here")));
+    }
+    let hz = kcore::time::cycle_counter_hz().filter(|&hz| hz != 0)
+        .ok_or_else(|| String::from("this host's TSC rate is not known"))?;
+    if u128::from(hz.abs_diff(offer.tsc_hz)) * 1_000_000
+        > u128::from(hv::run::TSC_TOLERANCE_PPM) * u128::from(offer.tsc_hz)
+    {
+        return Err(alloc::format!("its TSC ran at {} Hz, this host's at {}: more than {} ppm apart", offer.tsc_hz,
+                                  hz, hv::run::TSC_TOLERANCE_PPM));
+    }
+    if spec.mem_bytes != offer.mem_bytes || spec.cpus != offer.cpus {
+        return Err(String::from("its vm.toml says other memory or CPUs than it has"));
+    }
+    if !spec.forwards.is_empty() || spec.public.is_some() || spec.port.is_some() {
+        return Err(String::from("forward=, public= and port= are a host's own, and do not move"));
+    }
+    match (spec.net, offer.nics.as_slice()) {
+        (false, []) => {}
+        (true, [nic]) => {
+            let cluster = spec.network.as_deref().and_then(crate::config::cluster_network)
+                .ok_or_else(|| String::from("its NIC is on a host's network"))?;
+            if spec.network.as_deref() != Some(nic.network.as_str()) || spec.uuid.is_none() {
+                return Err(String::from("its NIC is not its vm.toml's"));
+            }
+            if !crate::vnet::networks().iter().any(|n| n.name == cluster) {
+                return Err(alloc::format!("vnet here has no network {} -- or there is no vnet here", cluster));
+            }
+        }
+        _ => return Err(String::from("its NIC is not its vm.toml's")),
+    }
+    if offer.disks.len() != spec.disks.len() {
+        return Err(String::from("its disks are not its vm.toml's"));
+    }
+    let mut written_disks = Vec::new();
+    let mut read_disks = Vec::new();
+    let mut shapes = Vec::new();
+    shapes.try_reserve_exact(spec.disks.len()).map_err(|_| oom())?;
+    for (i, ((path, ro), d)) in spec.disks.iter().zip(&offer.disks).enumerate() {
+        if d.read_only != *ro {
+            return Err(alloc::format!("its disk {} is read alone on one host and written on the other", path));
+        }
+        match crate::devices::source(path) {
+            crate::devices::Source::Volume(_) => {
+                let list = if *ro { &mut read_disks } else { &mut written_disks };
+                list.try_reserve(1).map_err(|_| oom())?;
+                list.push((i, path.clone()));
+            }
+            crate::devices::Source::File(p) => {
+                let file = p.strip_prefix(folder.path.as_str()).and_then(|r| r.strip_prefix('/'));
+                if !*ro || !file.is_some_and(|f| offer.files.iter().any(|(n, _)| n == f)) {
+                    return Err(alloc::format!("its disk {} is no file of its folder read alone", path));
+                }
+                read_disks.try_reserve(1).map_err(|_| oom())?;
+                read_disks.push((i, String::from(p)));
+            }
+            _ => return Err(alloc::format!("its disk {} is a device of a host's own", path)),
+        }
+        let mut id = [0u8; 20];
+        if d.serial.len() > id.len() {
+            return Err(alloc::format!("its disk {}'s id is longer than a disk's", path));
+        }
+        id[..d.serial.len()].copy_from_slice(d.serial.as_bytes());
+        shapes.push(hv::disk::Shape { bytes: d.bytes, block: d.block, read_only: d.read_only,
+                                      discards: d.discards, writes_zeroes: d.writes_zeroes, id });
+    }
+    if written_disks.is_empty() {
+        return Err(String::from("it writes no volume of NBS's: nothing decides which host runs it"));
+    }
+    hv::run::ensure_runnable(&state.machine).map_err(|e| alloc::format!("{}", e))?;
+    crate::capacity::available(state, &spec)?;
+    if state.vms.status_of(&offer.name).is_some() || state.vms.doing(&offer.name).is_some() {
+        return Err(String::from("destination VM name is in use"));
+    }
+    let size = offer.files.iter().try_fold(0u64, |sum, (_, n)| sum.checked_add(*n))
+        .ok_or_else(|| String::from("file size overflow"))?;
+    if kcore::fs::space(&folder.path).ok().is_none_or(|s| s.free_bytes < size) {
+        return Err(String::from("insufficient or unknown free space"));
+    }
+    Ok(Destination { folder, spec, shape, shapes, logged: config.console_log, written_disks, read_disks })
+}
+
 impl<'a> Incoming<'a> {
     /// What D checks before it takes anything, and what it makes: its name
     /// held, its CPUs placed, its guest built over stand-ins, its folder
     /// made with the offered files in it, empty.
     fn new(state: &'a State, mb: &'a Mailbox, s: Addr, offer: Offer) -> Result<Incoming<'a>, String> {
         let oom = || String::from("out of memory");
-        if let Some(why) = store::name_refused(&offer.name) {
-            return Err(why);
-        }
-        let path = store::join(&state.vms_root, &offer.name).ok_or_else(oom)?;
-        if kcore::fs::list(&path).is_ok() || kcore::fs::size(&path).is_ok() {
-            return Err(alloc::format!("{} is here already", path));
-        }
-        if offer.vendor != LinuxGuest::vendor_of(&state.machine).code() {
-            return Err(String::from("its CPU's extension is not this host's: between AMD-V and VT-x no VM moves"));
-        }
-        let folder = Folder { name: offer.name.clone(), path };
-        let config = crate::config::parse(&offer.config).map_err(|e| alloc::format!("its vm.toml: {}", e))?;
-        let spec = crate::guest::spec(store::options(&folder, &config)?)?;
-        let shape = hv::place::Shape::from_parts(offer.cpus, offer.smt, offer.llc).with_cpu(spec.shape.cpu);
-        if hv::policy::model_digest(shape) != offer.model {
-            return Err(alloc::format!("its CPU is not this host's: the CPUID it has read would change under it -- {}",
-                                      model_difference(shape, &offer.cpuid, "there", "here")));
-        }
-        let hz = kcore::time::cycle_counter_hz().filter(|&hz| hz != 0)
-            .ok_or_else(|| String::from("this host's TSC rate is not known"))?;
-        if u128::from(hz.abs_diff(offer.tsc_hz)) * 1_000_000
-            > u128::from(hv::run::TSC_TOLERANCE_PPM) * u128::from(offer.tsc_hz)
-        {
-            return Err(alloc::format!("its TSC ran at {} Hz, this host's at {}: more than {} ppm apart", offer.tsc_hz,
-                                      hz, hv::run::TSC_TOLERANCE_PPM));
-        }
-        if spec.mem_bytes != offer.mem_bytes || spec.cpus != offer.cpus {
-            return Err(String::from("its vm.toml says other memory or CPUs than it has"));
-        }
-        if !spec.forwards.is_empty() || spec.public.is_some() || spec.port.is_some() {
-            return Err(String::from("forward=, public= and port= are a host's own, and do not move"));
-        }
-        match (spec.net, offer.nics.as_slice()) {
-            (false, []) => {}
-            (true, [nic]) => {
-                let cluster = spec.network.as_deref().and_then(crate::config::cluster_network)
-                    .ok_or_else(|| String::from("its NIC is on a host's network"))?;
-                if spec.network.as_deref() != Some(nic.network.as_str()) || spec.uuid.is_none() {
-                    return Err(String::from("its NIC is not its vm.toml's"));
-                }
-                if !crate::vnet::networks().iter().any(|n| n.name == cluster) {
-                    return Err(alloc::format!("vnet here has no network {} -- or there is no vnet here", cluster));
-                }
-            }
-            _ => return Err(String::from("its NIC is not its vm.toml's")),
-        }
-        if offer.disks.len() != spec.disks.len() {
-            return Err(String::from("its disks are not its vm.toml's"));
-        }
-        let mut written_disks = Vec::new();
-        let mut read_disks = Vec::new();
-        let mut shapes = Vec::new();
-        shapes.try_reserve_exact(spec.disks.len()).map_err(|_| oom())?;
-        for (i, ((path, ro), d)) in spec.disks.iter().zip(&offer.disks).enumerate() {
-            if d.read_only != *ro {
-                return Err(alloc::format!("its disk {} is read alone on one host and written on the other", path));
-            }
-            match crate::devices::source(path) {
-                crate::devices::Source::Volume(_) => {
-                    let list = if *ro { &mut read_disks } else { &mut written_disks };
-                    list.try_reserve(1).map_err(|_| oom())?;
-                    list.push((i, path.clone()));
-                }
-                crate::devices::Source::File(p) => {
-                    let file = p.strip_prefix(folder.path.as_str()).and_then(|r| r.strip_prefix('/'));
-                    if !*ro || !file.is_some_and(|f| offer.files.iter().any(|(n, _)| n == f)) {
-                        return Err(alloc::format!("its disk {} is no file of its folder read alone", path));
-                    }
-                    read_disks.try_reserve(1).map_err(|_| oom())?;
-                    read_disks.push((i, String::from(p)));
-                }
-                _ => return Err(alloc::format!("its disk {} is a device of a host's own", path)),
-            }
-            let mut id = [0u8; 20];
-            if d.serial.len() > id.len() {
-                return Err(alloc::format!("its disk {}'s id is longer than a disk's", path));
-            }
-            id[..d.serial.len()].copy_from_slice(d.serial.as_bytes());
-            shapes.push(hv::disk::Shape { bytes: d.bytes, block: d.block, read_only: d.read_only,
-                                          discards: d.discards, writes_zeroes: d.writes_zeroes, id });
-        }
-        if written_disks.is_empty() {
-            return Err(String::from("it writes no volume of NBS's: nothing decides which host runs it"));
-        }
+        let Destination { folder, spec, shape, shapes, logged, written_disks, read_disks } = destination(state, &offer)?;
         let mut written = Vec::new();
         written.try_reserve_exact(offer.files.len()).map_err(|_| oom())?;
         written.resize(offer.files.len(), 0);
@@ -1782,7 +1844,6 @@ impl<'a> Incoming<'a> {
         zeros.try_reserve_exact(PAGE as usize).map_err(|_| oom())?;
         zeros.resize(PAGE as usize, 0);
 
-        let logged = config.console_log;
         let mut coming = state.vms.coming(&state.machine, &state.cores, &offer.name, spec, logged)?;
         /* The shape its CPUs were told, whatever this host's placement
          * would make of them: what its CPUID says at its next boot here too */
@@ -1829,7 +1890,7 @@ impl<'a> Incoming<'a> {
             }
             let Some(msg) = Msg::decode(&m.data) else { continue };
             if msg.id() != self.offer.id || m.from != self.s {
-                if let Msg::Offer(o) = msg {
+                if let Msg::Offer(o) | Msg::Check(o) = msg {
                     let _ = send(self.mb, m.from, &Msg::Refuse { id: o.id, why: String::from(
                         "another VM is moving here -- once it has, try again") });
                 }

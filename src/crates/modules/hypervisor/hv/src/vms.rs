@@ -1125,6 +1125,7 @@ struct VmView {
 }
 
 struct Table {
+    drain_ticket: u64,
     next: u32,
     vms: Vec<Vm>,
     /// The module is on its way out: no VM is added from here on.
@@ -1501,6 +1502,16 @@ fn at_prompt(text: &[u8]) -> bool {
     text.contains(&b'\n') && (text.ends_with(b"# ") || text.ends_with(b"$ ") || text.ends_with(b"Shell> "))
 }
 
+const DRAIN_MARKER: &str = "/etc/hv/drain";
+
+fn saved_ticket() -> u64 {
+    match kcore::fs::read(DRAIN_MARKER, 8) {
+        Ok(b) if b.len() == 8 => u64::from_le_bytes(b.as_slice().try_into().unwrap_or([255; 8])).max(1),
+        Err(kcore::error::Error::NotFound) => 0,
+        _ => u64::MAX, // A damaged seal must never reopen admission.
+    }
+}
+
 impl Vms {
     pub fn new(rekey_s: u64, keylife_s: u64) -> Option<Vms> {
         let mut vms = Vec::new();
@@ -1508,7 +1519,7 @@ impl Vms {
         let mut reserved = Vec::new();
         reserved.try_reserve_exact(MAX_RESERVED).ok()?;
         Some(Vms {
-            table: Mutex::new(Table { next: 0, vms, closing: false, reserved })?,
+            table: Mutex::new(Table { next: 0, vms, closing: false, reserved, drain_ticket: saved_ticket() })?,
             switch: Mutex::new(None)?,
             claims: Arc::new(Claims::new()?),
             changes: store::Changes::new()?,
@@ -1518,6 +1529,30 @@ impl Vms {
             rekey_s,
             keylife_s,
         })
+    }
+
+    pub fn admission(&self) -> (u64, usize) {
+        let t = self.table.lock();
+        (t.drain_ticket, t.reserved.len())
+    }
+
+    /// The admission cut and all reservations are serialized by the table lock.
+    /// Even a failed write leaves admission shut. A retry syncs the same seal.
+    pub fn drain(&self, ticket: u64) -> Result<(), String> {
+        {
+            let mut t = self.table.lock();
+            if t.drain_ticket != 0 && t.drain_ticket != ticket {
+                return Err(String::from("another drain is in progress"));
+            }
+            if !t.reserved.is_empty() {
+                return Err(String::from("VM operations are still in progress"));
+            }
+            t.drain_ticket = ticket;
+        }
+        store::make_dirs("/etc/hv").map_err(|e| alloc::format!("drain directory: {}", e))?;
+        kcore::fs::write(DRAIN_MARKER, &ticket.to_le_bytes())
+            .and_then(|_| kcore::fs::File::open(DRAIN_MARKER, true)?.sync())
+            .map_err(|_| String::from("cannot persist VM drain"))
     }
 
     /// The claims the guests' disks hold on their images (`disk::Claims`).
@@ -1547,6 +1582,9 @@ impl Vms {
         }
         let refused = {
             let mut table = self.table.lock();
+            if table.drain_ticket != 0 && what != DELETED {
+                return Err(String::from("this host is draining"));
+            }
             if table.closing {
                 Some(No::Closing)
             } else if let Some(vm) = table.vms.iter().find(|vm| vm.name.as_deref() == Some(name)) {
@@ -1587,6 +1625,9 @@ impl Vms {
         held.push_str(name);
         let refused = {
             let mut table = self.table.lock();
+            if table.drain_ticket != 0 {
+                return Err(String::from("this host is draining"));
+            }
             match Self::name_taken(&table, Some(name)) {
                 Some(taken) => Some(taken.said(name)),
                 None if table.reserved.len() >= MAX_RESERVED => {
@@ -1843,6 +1884,14 @@ impl Vms {
     /// folder alone -- that is what it is started from again -- running, and
     /// being stopped by nothing else.
     pub fn take_for_state(&self, word: &str, why: Held) -> Result<StateHold<'_>, String> {
+        self.state_snapshot(word, Some(why))
+    }
+
+    pub fn inspect_state(&self, word: &str) -> Result<StateHold<'_>, String> {
+        self.state_snapshot(word, None)
+    }
+
+    fn state_snapshot(&self, word: &str, hold: Option<Held>) -> Result<StateHold<'_>, String> {
         let id = self.id_of(word)?;
         let (shared, name, folder, disks, disk_cpu, port) = {
             let table = self.table.lock();
@@ -1855,6 +1904,11 @@ impl Vms {
         let (Some(name), Some(folder)) = (name, folder) else {
             return Err(alloc::format!("vm {} has no folder: only a VM of one -- what it is started from again -- has \
                                        its state taken", id));
+        };
+        let Some(why) = hold else {
+            if shared.stopping.load(Ordering::Acquire) { return Err(String::from("VM busy")); }
+            let guest = shared.serving.lock().clone().ok_or_else(|| String::from("VM is not running"))?;
+            return Ok(StateHold { vms: self, shared, guest, name, id, folder, disks, disk_cpu, port, done: true });
         };
         if shared.stopping.swap(true, Ordering::AcqRel) {
             return Err(alloc::format!("vm {} is being stopped", id));
@@ -1966,6 +2020,9 @@ impl Vms {
         }
         let id = {
             let mut table = self.table.lock();
+            if table.drain_ticket != 0 {
+                return Err(String::from("this host is draining"));
+            }
             let no = if table.closing {
                 Some(No::Closing)
             } else if table.vms.len() >= MAX_VMS {
@@ -2332,7 +2389,7 @@ impl Vms {
         let mut handed = None;
         let refused = {
             let mut table = self.table.lock();
-            if table.closing || table.vms.len() >= MAX_VMS || Self::listed_as(&table, name).is_some() {
+            if table.closing || table.drain_ticket != 0 || table.vms.len() >= MAX_VMS || Self::listed_as(&table, name).is_some() {
                 Some(vm)
             } else {
                 /* Into the room taken when the table was made (`MAX_VMS`). */

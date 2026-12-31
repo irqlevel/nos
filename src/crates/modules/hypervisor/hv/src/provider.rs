@@ -62,7 +62,9 @@ use crate::State;
 
 const DESCRIPTOR: &str = include_str!("vm.descriptor.json");
 
-const METHODS: [Method; 32] = [
+const METHODS: [Method; 34] = [
+    Method { name: "drain", kind: Kind::Action },
+    Method { name: "migrate_check", kind: Kind::Read },
     Method { name: "list", kind: Kind::Read },
     Method { name: "get", kind: Kind::Read },
     Method { name: "host", kind: Kind::Read },
@@ -246,6 +248,8 @@ fn provide(state: &State, method: &str, params: &[u8], call: &mut Call) -> Statu
         Err(e) => return invalid(call, e),
     };
     match method {
+        "drain" => drain(state, p, call),
+        "migrate_check" => migrate_check(state, p, call),
         "list" => list(state, p, call),
         "get" => get(state, p, call),
         "host" => host(state, p, call),
@@ -833,6 +837,46 @@ fn forward_json(w: &mut Writer, r: &forward::Row, name: Option<&str>) {
     w.end_object();
 }
 
+fn drain(state: &State, mut p: Params, call: &mut Call) -> Status {
+    let ticket = match p.uint("ticket", 1, u64::MAX - 1) {
+        Ok(t) => t,
+        Err(e) => return invalid(call, e),
+    };
+    if let Err(s) = finish(p, call) { return s; }
+    // A standalone provider call must not permanently seal a host before
+    // the registry has committed this exact retirement ticket.
+    let me = match nbsdrive::this_host() {
+        Ok(name) => name,
+        Err(why) => return failed(call, &why),
+    };
+    let mut body = Vec::new();
+    const MAX: usize = 512 * 1024;
+    let status = kcore::mgmt::call("cluster", "inventory", b"{}", MAX, &mut |b| {
+        if body.try_reserve(b.len()).is_err() { return false; }
+        body.extend_from_slice(b);
+        true
+    });
+    let limits = mgmtwire::Limits { bytes: MAX, values: 32768, ..mgmtwire::Limits::PARAMS };
+    if status != Status::Ok || !mgmtwire::json::parse(&body, &limits).ok().is_some_and(|v| {
+        v.get("confirmed").and_then(Value::as_bool) == Some(true)
+            && v.get("hosts").and_then(Value::as_list).unwrap_or_default().iter().any(|h| {
+                h.get("name").and_then(Value::as_str) == Some(&me)
+                    && h.get("maintenance").and_then(Value::as_bool) == Some(true)
+                    && h.get("drain_ticket").and_then(Value::as_u64) == Some(ticket)
+            })
+    }) {
+        return refuse(call, Status::Conflict, "registry drain is not confirmed", Some("ticket"));
+    }
+    match state.vms.drain(ticket) {
+        Ok(()) => answer(call, |w| {
+            w.begin_object();
+            w.field_uint("drain_ticket", ticket);
+            w.end_object();
+        }),
+        Err(why) => failed(call, &why),
+    }
+}
+
 fn host(state: &State, p: Params, call: &mut Call) -> Status {
     if let Err(s) = finish(p, call) {
         return s;
@@ -843,6 +887,15 @@ fn host(state: &State, p: Params, call: &mut Call) -> Status {
     let pool = kcore::frame::huge_pool();
     answer(call, |w| {
         w.begin_object();
+        let (ticket, pending) = state.vms.admission();
+        w.field_uint("drain_ticket", ticket);
+        w.field_uint("pending", pending as u64);
+        w.field_bool("vnet_active", switch.is_some());
+        if let Some((instance, revision, digest)) = state.vms.keeper().and_then(|k| k.observation()) {
+            w.field_uint("instance", instance);
+            w.field_uint("revision", revision);
+            w.field_uint("hosts_digest", digest);
+        }
         w.key("extension");
         match machine.ext() {
             Ok(ext) => w.str(ext.vendor().name()),
@@ -1899,6 +1952,26 @@ fn snapshot(state: &State, mut p: Params, call: &mut Call) -> Status {
 /// it running here as it was, and after it is not heard: the VM is the
 /// other host's from there. Refused where it cannot go -- its disk not a
 /// volume, the other host's CPU or its folder there -- running on.
+fn migrate_check(state: &State, mut p: Params, call: &mut Call) -> Status {
+    let name = match name_param(&mut p, "name", call) { Ok(n) => n, Err(s) => return s };
+    let host = match p.str("host", migwire::NAME_MAX) { Ok(h) => h, Err(e) => return invalid(call, e) };
+    let word = match instance(state, name, &mut p, call) { Ok(w) => w, Err(s) => return s };
+    if let Err(s) = finish(p, call) { return s; }
+    let checked = crate::migrate::check(state, &word, host, &Job::new(call, &state.unloading));
+    match checked {
+        Ok((volumes, network)) => answer(call, |w| {
+            w.begin_object();
+            w.field_bool("network", network);
+            w.key("volumes");
+            w.begin_list();
+            for name in volumes { w.str(&name); }
+            w.end_list();
+            w.end_object();
+        }),
+        Err(why) => failed(call, &why),
+    }
+}
+
 fn migrate(state: &State, mut p: Params, call: &mut Call) -> Status {
     let name = match name_param(&mut p, "name", call) {
         Ok(n) => n,
@@ -1940,6 +2013,7 @@ fn migrate(state: &State, mut p: Params, call: &mut Call) -> Status {
 /// size, the image poured onto it, frozen; what fails leaves nothing. VMs
 /// are made of clones of it (`create`'s `image`).
 fn image(state: &State, mut p: Params, call: &mut Call) -> Status {
+    let group = match p.opt_str("group_id", 32) { Ok(g) => g, Err(e) => return invalid(call, e) };
     let (name, from) = match (p.str("name", IMAGE_MAX), p.str("from", URL_MAX)) {
         (Ok(n), Ok(f)) => (n, f),
         (Err(e), _) | (_, Err(e)) => return invalid(call, e),
@@ -1957,12 +2031,13 @@ fn image(state: &State, mut p: Params, call: &mut Call) -> Status {
     }
     let made = {
         let mut job = Job::new(call, &state.unloading);
-        crate::image::make_image(&state.vms_root, &state.vms, name, from, &mut job)
+        crate::image::make_image(&state.vms_root, &state.vms, name, from, group, &mut job)
     };
     match made {
-        Ok(size) => answer(call, |w| {
+        Ok((size, id)) => answer(call, |w| {
             w.begin_object();
             w.field_str("image", name);
+            w.field_uint("volume", u64::from(id));
             w.field_uint("size_bytes", size);
             w.end_object();
         }),

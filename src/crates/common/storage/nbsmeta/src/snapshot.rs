@@ -23,6 +23,7 @@ use members::Members;
    versions (N9); NBM6: the copy-ups pending (N10); NBM7: the next attach
    generation, the cluster's, and the tokens of the sessions that let each
    volume go (the review of 2026-11); NBM8: traffic encryption on or off */
+const DRAIN_MAGIC: [u8; 4] = *b"NBM9";
 const MAGIC: [u8; 4] = *b"NBM8";
 /* NBM7 is NBM8 without the `encrypt` byte right after the magic: read with
  * encryption on, never written. */
@@ -69,7 +70,17 @@ impl FrozenState {
         w.buf.clear();
         self.at = match self.at {
             At::Header => {
-                w.fixed(&MAGIC);
+                let extended = !s.drains.is_empty();
+                w.fixed(if extended { &DRAIN_MAGIC } else { &MAGIC });
+                if extended {
+                    w.u32(s.drains.len() as u32);
+                    for d in &s.drains {
+                        w.str(&d.host);
+                        w.u64(d.node);
+                        w.u64(d.member);
+                        w.u64(d.ticket);
+                    }
+                }
                 w.u8(u8::from(s.encrypt));
                 match s.cluster() {
                     Some(c) => {
@@ -326,7 +337,22 @@ const BAD: RestoreError = RestoreError("not NBS's metadata");
 /// before anything is made of it -- not yet held to the rules.
 pub(crate) fn read<S: Source>(r: &mut Stream<S>) -> Result<State, RestoreError> {
     let magic = r.fixed::<4>().ok_or(BAD)?;
-    let encrypt = if magic == MAGIC {
+    let mut drains = Vec::new();
+    if magic == DRAIN_MAGIC {
+        let count = r.u32().ok_or(BAD)? as usize;
+        if count > members::REMOVED_MAX {
+            return Err(RestoreError("too many drain holds"));
+        }
+        for _ in 0..count {
+            let d = members::Drain { host: r.str(members::NAME_MAX).ok_or(BAD)?, node: r.u64().ok_or(BAD)?,
+                                     member: r.u64().ok_or(BAD)?, ticket: r.u64().ok_or(BAD)? };
+            if !d.valid() || drains.iter().any(|h: &members::Drain| h.node == d.node || h.host == d.host || h.ticket == d.ticket) {
+                return Err(RestoreError("invalid drain hold"));
+            }
+            drains.push(d);
+        }
+    }
+    let encrypt = if magic == MAGIC || magic == DRAIN_MAGIC {
         match r.u8().ok_or(BAD)? {
             0 => false,
             1 => true,
@@ -375,6 +401,13 @@ pub(crate) fn read<S: Source>(r: &mut Stream<S>) -> Result<State, RestoreError> 
         removed.push(Removed { host, id, at });
     }
     s.members = Members::from_parts(cluster, members, removed);
+    if drains.iter().any(|d| s.members.group().is_none() || match s.members.member(&d.host) {
+        Some(m) => m.id != d.member,
+        None => d.member != 0 && !s.members.removed().iter().any(|m| m.id == d.member && m.host == d.host),
+    }) {
+        return Err(RestoreError("drain hold for another member"));
+    }
+    s.drains = drains;
     let n = usize::from(r.u8().ok_or(BAD)?);
     if n > CS_MAX {
         return Err(RestoreError("more chunk servers than are kept"));

@@ -17,11 +17,45 @@ use crate::{
 impl State {
     /// A command of the networks', the ports', the public addresses' or the
     /// firewalls', the group made.
-    pub(crate) fn change(&mut self, command: &Command) -> Result<Answer, Refusal> {
+    pub(crate) fn change(&mut self, index: u64, command: &Command) -> Result<Answer, Refusal> {
         match command {
             Command::NetworkCreate { name, net, prefix, mtu, out } => self.network_create(name, *net, *prefix, *mtu, *out),
             Command::NetworkDelete { name } => self.network_delete(name),
-            Command::NetworkEncrypt { name, encrypt } => self.network_encrypt(name, *encrypt),
+            Command::NetworkEncrypt { name, encrypt } => self.network_encrypt(name, *encrypt, index),
+            Command::Reconcile { group, revision, vni, name, net, prefix, mtu, out, manager, adopt } => {
+                if self.group().is_none_or(|g| g.id != *group) || self.revision != *revision
+                    || !members::valid_name(manager) || index == 0 {
+                    return Err(Refusal::Stale);
+                }
+                let id = match self.network(name) {
+                    None if *vni == 0 && !*adopt => {
+                        let Answer::Done(id) = self.network_create(name, *net, *prefix, *mtu, *out)? else {
+                            return Err(Refusal::Malformed);
+                        };
+                        id as u32
+                    }
+                    Some(n) if n.vni == *vni && (n.net, n.prefix, n.mtu, n.out) == (*net, *prefix, *mtu, *out) => {
+                        if !n.manager.is_empty() && n.manager != *manager {
+                            return Err(Refusal::Stale);
+                        }
+                        if n.manager == *manager && n.encrypt {
+                            return Ok(Answer::Done(u64::from(n.vni)));
+                        }
+                        // Adoption, including re-adoption after an imperative edit,
+                        // requires an explicit review of this VNI and revision.
+                        if !*adopt { return Err(Refusal::Stale); }
+                        self.moved();
+                        *vni
+                    }
+                    _ => return Err(Refusal::Stale),
+                };
+                let n = Arc::make_mut(&mut self.networks).get_mut(&id).ok_or(Refusal::NoSuchNetwork)?;
+                if *vni == 0 || !n.encrypt { n.generation = index; }
+                n.encrypt = true;
+                n.manager = manager.clone();
+                n.version = index;
+                Ok(Answer::Done(u64::from(id)))
+            }
             Command::PortCreate { uuid, nic, network, node, address, firewall } => {
                 self.port_create(uuid, *nic, network, *node, *address, firewall)
             }
@@ -39,7 +73,7 @@ impl State {
             }
             Command::FirewallDelete { name } => self.firewall_delete(name),
             /* The group's own: lib.rs's */
-            Command::Init { .. } | Command::Add { .. } | Command::Remove { .. } | Command::Digest { .. } => {
+            Command::Init { .. } | Command::Add { .. } | Command::Drain { .. } | Command::Remove { .. } | Command::Digest { .. } => {
                 Err(Refusal::Malformed)
             }
         }
@@ -82,7 +116,7 @@ impl State {
         }
         let vni = self.next_vni;
         self.next_vni += 1;
-        let n = Network { name: String::from(name), vni, net, prefix, mtu, out, encrypt: true, next: net + 2 };
+        let n = Network { manager: String::new(), version: 0, generation: 0, name: String::from(name), vni, net, prefix, mtu, out, encrypt: true, next: net + 2 };
         Arc::make_mut(&mut self.networks).insert(vni, n);
         self.moved();
         Ok(Answer::Done(u64::from(vni)))
@@ -90,11 +124,15 @@ impl State {
 
     /// A network's encryption set. The revision moves only when the flag
     /// itself does: setting it to what it already is leaves the revision.
-    fn network_encrypt(&mut self, name: &str, encrypt: bool) -> Result<Answer, Refusal> {
+    fn network_encrypt(&mut self, name: &str, encrypt: bool, index: u64) -> Result<Answer, Refusal> {
         let vni = self.network(name).map(|n| n.vni).ok_or(Refusal::NoSuchNetwork)?;
         if self.networks.get(&vni).is_some_and(|n| n.encrypt != encrypt) {
             if let Some(n) = Arc::make_mut(&mut self.networks).get_mut(&vni) {
                 n.encrypt = encrypt;
+                if !n.manager.is_empty() {
+                    n.version = index;
+                    n.generation = index;
+                }
             }
             self.moved();
         }

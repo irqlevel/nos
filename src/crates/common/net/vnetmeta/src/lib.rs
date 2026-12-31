@@ -133,6 +133,11 @@ pub fn valid_subnet(net: u32, prefix: u8) -> bool {
 /// A network of the cluster's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Network {
+    /// Zero for legacy objects. An imperative edit to a managed network
+    /// advances the generation and preserves its recorded manager.
+    pub manager: String,
+    pub version: u64,
+    pub generation: u64,
     pub name: String,
     /// Its number, the VNI.
     pub vni: u32,
@@ -219,6 +224,7 @@ pub struct Firewall {
 /// vnet's state: what its log's entries make.
 #[derive(Clone, Debug)]
 pub struct State {
+    drains: Vec<members::Drain>,
     members: members::Members,
     /// By number.
     networks: Arc<BTreeMap<u32, Network>>,
@@ -250,6 +256,7 @@ pub struct State {
 impl Default for State {
     fn default() -> State {
         State {
+            drains: Vec::new(),
             members: members::Members::new(),
             networks: Arc::default(),
             ports: Arc::default(),
@@ -272,7 +279,7 @@ impl Default for State {
 /// member keeps of its own -- its digests -- is not compared.
 impl PartialEq for State {
     fn eq(&self, o: &State) -> bool {
-        self.members == o.members && self.networks == o.networks && self.ports == o.ports
+        self.drains == o.drains && self.members == o.members && self.networks == o.networks && self.ports == o.ports
             && self.public == o.public && self.firewalls == o.firewalls && self.next_vni == o.next_vni
             && self.next_port == o.next_port && self.next_generation == o.next_generation
             && self.next_firewall == o.next_firewall && self.revision == o.revision
@@ -372,8 +379,60 @@ impl State {
 
     /* ---- applying ---- */
 
+    pub fn drains(&self) -> &[members::Drain] {
+        &self.drains
+    }
+
+    pub fn hold(&self, host: &str) -> Option<&members::Drain> {
+        self.drains.iter().find(|d| d.host == host)
+    }
+
+    fn drain(&mut self, index: u64, group: &[u8; 16], hold: &members::Drain, retire: bool) -> Result<u64, Refusal> {
+        if !hold.matches(self.roll(), group) || self.drains.iter().any(|d| {
+            (d.host == hold.host || d.node == hold.node || d.ticket == hold.ticket) && d != hold
+        }) {
+            return Err(Refusal::MemberInUse);
+        }
+        if hold.member != 0 && self.roll().members().len() <= 1 {
+            return Err(Refusal::LastMember);
+        }
+        if retire {
+            if self.hold(&hold.host) != Some(hold) || !self.evacuated(hold) {
+                return Err(Refusal::MemberInUse);
+            }
+            if hold.member != 0 {
+                self.members.remove(index, &hold.host).map_err(Refusal::from)?;
+            }
+        } else if self.hold(&hold.host).is_none() {
+            if self.drains.len() >= members::REMOVED_MAX {
+                return Err(Refusal::Full);
+            }
+            self.drains.push(hold.clone());
+        }
+        Ok(hold.member)
+    }
+
+    pub fn evacuated(&self, hold: &members::Drain) -> bool {
+        !self.ports().any(|p| p.node == hold.node) && !self.public().any(|p| p.gateway == hold.node)
+    }
+
     /// `command`, applied at entry `index`: what its proposer is answered.
     pub fn apply_command(&mut self, index: u64, command: &Command) -> Answer {
+        match command {
+            Command::Drain { group, hold, retire } => {
+                return match self.drain(index, group, hold, *retire) {
+                    Ok(id) => Answer::Done(id),
+                    Err(reason) => Answer::Refused(reason),
+                };
+            }
+            Command::Add { host, .. } | Command::Remove { host }
+                if self.hold(host).is_some() => return Answer::Refused(Refusal::MemberInUse),
+            Command::PortCreate { node, .. } | Command::PortMove { to: node, .. }
+            | Command::PublicAdd { gateway: node, .. } | Command::PublicSet { gateway: node, .. }
+                if self.drains.iter().any(|d| d.node == *node) => return Answer::Refused(Refusal::MemberInUse),
+            _ => {}
+        }
+
         let done = match command {
             Command::Init { group, name, host, member } => self.init(index, *group, name, host, *member),
             Command::Add { host, member } => self.members.add(index, host, *member).map_err(Refusal::from)
@@ -390,7 +449,7 @@ impl State {
             /* The networks, ports, public addresses and firewalls: apply.rs's,
                each change moving the revision -- a refusal, or one asked
                again that found it done, not */
-            other => self.change(other),
+            other => self.change(index, other),
         };
         done.unwrap_or_else(Answer::Refused)
     }

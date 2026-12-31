@@ -192,6 +192,7 @@ struct MChunk {
 
 #[derive(Default, Clone)]
 struct Model {
+    cluster: [u8; 16],
     init: bool,
     /// Traffic encryption on (`SetEncrypt` changes it); on by default.
     encrypt: bool,
@@ -622,7 +623,7 @@ impl Model {
                 self.encrypt = *on;
                 Ok(Answer::Done { member: 0 })
             }
-            Command::Init { name, host, member, .. } => {
+            Command::Init { cluster, name, host, member } => {
                 if self.init {
                     return Err(Initialized);
                 }
@@ -633,6 +634,7 @@ impl Model {
                     return Err(BadMember);
                 }
                 self.init = true;
+                self.cluster = *cluster;
                 self.members.push((host.clone(), *member));
                 Ok(Answer::Done { member: *member })
             }
@@ -784,6 +786,25 @@ impl Model {
                                                       writer: None, readers: Vec::new(), chunks, kind: Kind::Volume,
                                                       origin: 0, keys, released: Vec::new() });
                 Ok(Answer::Volume { id })
+            }
+            // Group retirement is modeled separately in raft-fuzz's nbsmeta_drain.
+            Command::Drain { .. } => unreachable!("not issued by the storage workload"),
+            Command::ImageBegin { group, name, host, size_mib } => {
+                if *group != self.cluster || self.vols.contains_key(name) { return Err(Stale); }
+                self.change(&Command::VolumeCreate { name: name.clone(), host: host.clone(), size_mib: *size_mib }, unfair)
+            }
+            Command::ImageFinish { group, name, id, freeze } => {
+                if *group != self.cluster || !self.vols.get(name).is_some_and(|v| v.id == *id && v.kind == Kind::Volume) {
+                    return Err(Stale);
+                }
+                let cmd = if *freeze { Command::Freeze { name: name.clone() } } else { Command::VolumeDelete { name: name.clone() } };
+                self.change(&cmd, unfair)
+            }
+            Command::ImageDelete { group, name, id } => {
+                if *group != self.cluster || !self.vols.get(name).is_some_and(|v| v.kind == Kind::Image && v.id == *id) {
+                    return Err(Stale);
+                }
+                self.change(&Command::VolumeDelete { name: name.clone() }, unfair)
             }
             Command::VolumeDelete { name } => {
                 if !self.init {
@@ -1891,7 +1912,12 @@ fn command(r: &mut Rng, s: &State, m: &Model, fresh: &mut u64) -> Command {
                 (_, Some(n)) if r.chance(40) => n,
                 _ => volume(r),
             };
-            Command::VolumeDelete { name }
+            if r.chance(20) {
+                let id = m.vols.get(&name).map_or(1, |v| v.id + u32::from(r.chance(20)));
+                Command::ImageDelete { group: if r.chance(90) { m.cluster } else { [8; 16] }, name, id }
+            } else {
+                Command::VolumeDelete { name }
+            }
         }
         60..=67 => {
             let name = volume(r);

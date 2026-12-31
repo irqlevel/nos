@@ -402,6 +402,37 @@ fn nbsmeta_bounds() -> Result<(), String> {
 
 /// A snapshot that breaks a rule -- a member twice, a member removed, a
 /// member of no cluster -- refused, though its bytes are well formed.
+fn nbsmeta_drain() -> Result<(), String> {
+    let mut s = made();
+    add(&mut s, 2, "b", 22);
+    add(&mut s, 3, "c", 33);
+    for (i, h) in ["a", "b", "c"].iter().enumerate() {
+        s.apply_command(4 + i as u64, &Command::DeviceAdd { host: String::from(*h), ident: format!("disk:{}", h), slots: 100 });
+    }
+    let create = Command::VolumeCreate { name: "base".into(), size_mib: 8, host: "a".into() };
+    let Answer::Volume { id } = s.apply_command(7, &create) else { return Err("no test volume".into()) };
+    let delete = Command::ImageDelete { group: CLUSTER, name: "base".into(), id };
+    let hold = members::Drain { host: "b".into(), node: 2, member: 22, ticket: 91 };
+    let drain = |retire| Command::Drain { group: CLUSTER, hold: hold.clone(), retire };
+    if Command::decode(&delete.encode()) != Some(delete.clone()) || Command::decode(&drain(false).encode()) != Some(drain(false))
+        || !matches!(s.apply_command(8, &delete), Answer::Refused(_))
+        || !matches!(s.apply_command(9, &drain(false)), Answer::Refused(_)) {
+        return Err("unprotected disk or last three replicas".into());
+    }
+    s.apply_command(10, &Command::Freeze { name: "base".into() });
+    expect("delete", s.apply_command(11, &delete), Answer::Volume { id })?;
+    s.apply_command(12, &create);
+    s.apply_command(13, &Command::Freeze { name: "base".into() });
+    if !matches!(s.apply_command(14, &delete), Answer::Refused(_)) { return Err("deleted a replacement".into()); }
+    s.apply_command(15, &Command::VolumeDelete { name: "base".into() });
+    expect("seal", s.apply_command(16, &drain(false)), Answer::Done { member: 22 })?;
+    let mut s = State::decode(&s.encode()).map_err(|e| format!("{:?}", e))?;
+    if s.hold("b") != Some(&hold) || !s.evacuated(&hold) { return Err("NBS drain lost".into()); }
+    expect("retire", s.apply_command(17, &drain(true)), Answer::Done { member: 22 })?;
+    if State::decode(&s.encode()).is_err() || s.member("b").is_some() { return Err("NBS retirement lost".into()); }
+    Ok(())
+}
+
 fn nbsmeta_snapshot_rules() -> Result<(), String> {
     let mut s = made();
     add(&mut s, 2, "b", 22);
@@ -435,5 +466,6 @@ pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("nbsmeta_replace", nbsmeta_replace),
     ("nbsmeta_voters", nbsmeta_voters),
     ("nbsmeta_bounds", nbsmeta_bounds),
+    ("nbsmeta_drain", nbsmeta_drain),
     ("nbsmeta_snapshot_rules", nbsmeta_snapshot_rules),
 ];

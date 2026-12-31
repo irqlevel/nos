@@ -196,12 +196,12 @@ def need(name, ok, detail=""):
         raise Stop(name)
 
 
-def rootfs(tmp, arch, name, cluster):
+def rootfs(tmp, arch, name, cluster, retire=False):
     """A root for host `name`: the three modules, and hosts.toml naming this
     host alone, in a cluster of its own until it joins one."""
     rootdir = os.path.join(tmp, "root-" + name)
     os.makedirs(os.path.join(rootdir, "etc", "ipc"))
-    for m in MODULES:
+    for m in MODULES + (("vnet", "hv", "rdb") if retire else ()):
         ko = pt.module_path(arch, m)
         if not os.path.exists(ko):
             sys.exit("no %s -- build the tree first" % ko)
@@ -212,6 +212,12 @@ def rootfs(tmp, arch, name, cluster):
         f.write("# nbs-test.py\ninsmod /ipcnet.ko\nipcnet start\ninsmod /cluster.ko\n"
                 "insmod /nbs-mds.ko compact=%d scrub=%d out_after=%d\ninsmod /nbs-cs.ko\n"
                 % (COMPACT, SCRUB_S, OUT_S))
+        if retire:
+            f.write("insmod /vnet.ko\ninsmod /hv.ko\nhv on\ninsmod /rdb.ko\n")
+    if retire:
+        with open(os.path.join(rootdir, "source.raw"), "wb") as f:
+            f.write(bytes([0x61]) * 510 + bytes([0x55, 0xaa]))
+            f.truncate(4 << 20)
     image = os.path.join(tmp, "root-%s.img" % name)
     subprocess.run([os.path.join(ROOT, "scripts", "mkrootfs.sh"), image, "64", rootdir, "1024"], cwd=ROOT, check=True,
                    stdout=subprocess.DEVNULL)
@@ -574,11 +580,152 @@ def plain_phase(a, b, c, sh, hub, ids):
     check("plain: every chunk at three replicas at the end", ipct.wait_for(lambda: whole(a), 90, 2), a.run("nbs status"))
 
 
+def retire_phase(shells, ids):
+    """Retire the initial leader while its data still needs three replicas."""
+    a, b, c, d = shells
+    token = token_of(a.run("cluster invite d %s %s" % (hubmod.Hub.ip(3), key_of(d))))
+    need("d joins the registry", token and "joined as node" in d.run("cluster join %s" % token))
+    need("four IPC peers", ipct.wait_for(lambda: all(ipct.peer_up(x, "d") for x in shells[:3]), 60, 1))
+    need("four storage members", "d is member" in a.run("nbs host add d") and
+         ipct.wait_for(lambda: agreed(shells, 4), 60, 1))
+    need("storage on d", "in the metadata" in d.run("nbs devices add " + ids["d"][0]))
+    need("VNet on a", "fabric made" in a.run("vnet init fabric"))
+    for name in "bcd":
+        out = a.run("vnet host add " + name)
+        need("VNet on " + name, "member" in out, out)
+
+    def call(host, provider, method, params=None):
+        cmd = "mgmt call " + provider + " " + method
+        if params:
+            cmd += " " + json.dumps(params, separators=(",", ":"))
+        result = json_of(host.run(cmd))
+        if result and "error" in result and method != "put":
+            return None
+        return result
+
+    def inventory(provider):
+        return call(b, provider, "inventory") or {}
+
+    def stable(provider, count):
+        view = inventory(provider)
+        return view.get("stable") and view.get("confirmed") and len(view.get("hosts", [])) == count
+
+    for p in ("cluster", "vnet", "nbs"):
+        need("confirmed " + p, ipct.wait_for(lambda: stable(p, 4), 60, 1))
+    # Import from a real file and ensure a second import cannot acquire it.
+    group = inventory("nbs")["group_id"]
+    body = json.dumps(dict(group_id=group, name="base", **{"from": "/source.raw"}), separators=(",", ":"))
+    result = job_done(b, b.run("mgmt start vm image " + body))
+    need("guarded image import finished", job_ok(result, "vm.image"), result)
+    image = call(b, "nbs", "volume", dict(name="base", confirmed=True))
+    need("image frozen", image and image["kind"] == "image", image)
+    conflict = job_done(c, c.run("mgmt start vm image " + body))
+    check("second import refused", conflict and not job_ok(conflict, "vm.image"), conflict)
+    need("image identity unchanged", image["volume"] == call(b, "nbs", "volume", dict(name="base", confirmed=True))["volume"])
+
+    made = call(a, "rdb", "init", dict(name="control"))
+    need("control RDB initialized", made)
+    route = dict(name="control", group_id=made["group_id"])
+    for peer in "bc":
+        params = json.dumps(dict(route, host=peer), separators=(",", ":"))
+        joined = job_done(a, a.run("mgmt start rdb member_add " + params))
+        need("added RDB member " + peer, job_ok(joined, "rdb.member_add"), joined)
+    def rdb_status(shell):
+        return call(shell, "rdb", "status", dict(name="control")) or {}
+    need("three active RDB voters", ipct.wait_for(lambda: all(
+        len(rdb_status(h).get("hosts", [])) == 3 and rdb_status(h).get("stable") for h in shells[:3]), 60, 1))
+    write = dict(route, key="user/owner", value="b", expected=0)
+    wrote = call(c, "rdb", "put", write)
+    need("RDB write through follower", wrote and wrote.get("changed") == 1, wrote)
+    stale = call(a, "rdb", "put", write)
+    check("stale CAS refused on a second member", stale and stale.get("error", {}).get("code") == "conflict", stale)
+    saved = call(b, "rdb", "get", dict(route, key="user/owner"))
+    need("linearizable read on another member", saved and saved["entries"][0]["value"] == "b", saved)
+    # Three independent clients race through different members. The shell
+    # round trip and the virtual disks are deliberately included in timing.
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    gate = threading.Barrier(3, timeout=30)
+    rounds = 40
+
+    def race(index):
+        outcomes = []
+        for turn in range(rounds):
+            gate.wait()
+            start = time.monotonic()
+            result = call(shells[index], "rdb", "put", dict(route, key="user/race/%d" % turn,
+                          value=str(index), expected=0))
+            outcomes.append((result, time.monotonic() - start))
+        return outcomes
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        raced = list(pool.map(race, range(3)))
+    elapsed = time.monotonic() - started
+    times = sorted(t * 1000 for client in raced for _, t in client)
+    winners = {}
+    for turn, replies in enumerate(zip(*raced)):
+        won = [i for i, (r, _) in enumerate(replies) if r and r.get("changed") == 1]
+        conflicts = sum(1 for r, _ in replies if r and r.get("error", {}).get("code") == "conflict")
+        need("exactly one RDB winner in round %d" % turn, len(won) == 1 and conflicts == 2, replies)
+        winners["user/race/%d" % turn] = str(won[0])
+    print("RDB load: %d attempts in %.2fs, %.1f/s, p50 %.2fms p95 %.2fms p99 %.2fms" %
+          (len(times), elapsed, len(times) / elapsed, *(times[(p * len(times) + 99) // 100 - 1] for p in (50, 95, 99))))
+    for idx, shell in enumerate(shells[:3]):
+        got = {}
+        cursor = {}
+        while True:
+            page = call(shell, "rdb", "scan", dict(route, prefix="user/race/", limit=5, **cursor))
+            need("RDB read page on %d" % idx, page and page.get("entries"), page)
+            got.update((e["key"], e["value"]) for e in page["entries"])
+            if not page["more"]:
+                break
+            cursor = dict(after=page["entries"][-1]["key"], revision=page["revision"])
+        need("all RDB winners visible on %d" % idx, got == winners, got)
+    old = next(m["member"] for m in rdb_status(b)["hosts"] if m["host"] == "a")
+    need("remove original RDB leader", ipct.wait_for(lambda: call(b, "rdb", "member_remove",
+         dict(route, host="a", member=old)) or len(rdb_status(b).get("hosts", [])) == 2, 60, 1))
+    need("RDB converges on two voters", ipct.wait_for(lambda: rdb_status(c).get("stable")
+         and len(rdb_status(c).get("hosts", [])) == 2, 60, 1))
+    after = call(c, "rdb", "get", dict(route, key="user/owner"))
+    check("RDB history survives leadership transfer", after and after["entries"] == saved["entries"]
+          and after["revision"] > saved["revision"], after)
+
+    view = inventory("cluster")
+    host = next(h for h in view["hosts"] if h["name"] == "a")
+    ticket = dict(host="a", node=host["node"], ticket=234123, retire=False)
+    request = dict(ticket, key=host["key"], cluster_id=view["cluster_id"])
+    out = a.run('mgmt call vm drain {"ticket":234123}')
+    check("VM admission cannot be sealed before maintenance", "mgmt: conflict" in out, out)
+    need("registry hold", call(b, "cluster", "drain", request))
+    need("VM admission shut", call(a, "vm", "drain", dict(ticket=ticket["ticket"])))
+    check("new VM refused", "draining" in a.run("hv create blocked /missing mem=64"))
+    for p in ("vnet", "nbs"):
+        view = inventory(p)
+        member = next(h["member"] for h in view["hosts"] if h["host"] == "a")
+        spec = dict(ticket, group_id=view["group_id"], member=member)
+        need(p + " admission shut", call(b, p, "drain", spec))
+        need(p + " evacuation confirmed", ipct.wait_for(lambda: any(
+            h["evacuated"] and h["host"] == "a" for h in inventory(p).get("holds", [])), 200, 1))
+        spec["retire"] = True
+        need(p + " safe leader transfer", ipct.wait_for(lambda: call(b, p, "drain", spec)
+             or stable(p, 3), 60, 1))
+        need(p + " stable after removal", ipct.wait_for(lambda: stable(p, 3), 60, 1))
+    request["retire"] = True
+    need("registry transfer", ipct.wait_for(lambda: call(b, "cluster", "drain", request)
+         or stable("cluster", 3), 60, 1))
+    need("registry quorum", ipct.wait_for(lambda: stable("cluster", 3), 60, 1))
+    check("retired original node number", any(t["node"] == ticket["node"] for t in inventory("cluster")["retired"]))
+    vol = call(b, "nbs", "volume", dict(name="disk1", confirmed=True))
+    check("volume healthy on surviving hosts", vol and vol["health"] == "ok" and
+          sorted(h["host"] for h in vol["replicas"]) == list("bcd"), vol)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], default="aarch64")
     ap.add_argument("--keep", action="store_true")
-    ap.add_argument("--phase", choices=["all", "plain"], default="all")
+    ap.add_argument("--phase", choices=["all", "plain", "retire"], default="all")
     ap.add_argument("--iso", default=os.path.join(ROOT, "nos-test.iso"),
                     help="x86-64: an ISO whose command line has udpshell=%d" % SHELL_PORT)
     args = ap.parse_args()
@@ -588,7 +735,10 @@ def main():
     tmp = tempfile.mkdtemp(prefix="nos-nbs-")
     print("nbs-test: %s, %s, scratch in %s" % (args.arch, accel, tmp), flush=True)
     ip = hubmod.Hub.ip
-    images = [rootfs(tmp, args.arch, h, os.urandom(16).hex()) for h in ALL]
+    retiring = args.phase == "retire"
+    if retiring and args.arch != "x86_64":
+        sys.exit("retirement checks use hv.ko on x86_64")
+    images = [rootfs(tmp, args.arch, h, os.urandom(16).hex(), retiring) for h in ALL]
     guids = {h: [uuid.uuid4() for _ in POOL_PARTS] for h in ALL}
     # c's third partition a copy of a's first, as if a's disk were moved to c
     guids["c"][2] = guids["a"][0]
@@ -598,7 +748,7 @@ def main():
     # device until wiped
     scribble(pools[0], 1)
     n = len(HOSTS)
-    hub = hubmod.Hub(len(ALL), HUB_BASE, shell_port=SHELL_PORT).start()
+    hub = hubmod.Hub(len(ALL), HUB_BASE + (800 if retiring else 0), shell_port=SHELL_PORT).start()
     procs, logs = [None] * len(ALL), []
 
     def qmp(i):
@@ -733,6 +883,11 @@ def main():
         m = re.search(r"volume disk1 \((\d+)\), 64 MiB", out)
         need("a volume of 64 MiB made", m is not None, out)
         vol1 = int(m.group(1))
+        if retiring:
+            need("d boots", pt.wait_log(boot(3), "boot: complete", 300) and addressed(3))
+            sh.append(ipct.Shell(hub.shell(3)))
+            retire_phase(sh, ids)
+            raise PlainDone
         out = b.run("nbs volume create disk1 64")
         check("made again with the same size: the same volume", ("volume disk1 (%d)" % vol1) in out, out)
         out = b.run("nbs volume create disk1 128")
@@ -815,6 +970,26 @@ def main():
         check("and there on a, c its own host", "8 MiB, 2 chunks of 4 MiB, its own host c" in out, out)
         out = c.run('mgmt call nbs volume_create {"name":"api1","size_mib":12}')
         check("made again through the bus with another size: a conflict", "mgmt: conflict" in out, out)
+
+        # A name alone never authorizes image deletion. Use a disposable
+        # volume on the real three-replica group, then reuse the same name.
+        inv = json_of(a.run("mgmt call nbs inventory"))
+        need("NBS quorum inventory", inv and inv["confirmed"] and inv["stable"], inv)
+        for previous in (None, "again"):
+            created = json_of(b.run('mgmt call nbs volume_create {"name":"baseguard","size_mib":4}'))
+            vol = created["volume"]
+            def image_delete(number):
+                return b.run('mgmt call nbs image_delete {"name":"baseguard","group_id":"%s","volume":%d}' %
+                             (inv["group_id"], number))
+            out = image_delete(vol)
+            check("a mutable volume survives image deletion", "mgmt: " in out, out)
+            b.run('mgmt call nbs volume_freeze {"name":"baseguard"}')
+            if previous:
+                out = image_delete(old)
+                check("a replacement image survives the old request", "mgmt: " in out, out)
+            out = json_of(image_delete(vol))
+            need("delete only the frozen volume with the confirmed ID", out and out["volume"] == vol, out)
+            old = vol
 
         # -- the digest: every 64 entries, every member's held to the leader's --
         for k in range(1, 61):

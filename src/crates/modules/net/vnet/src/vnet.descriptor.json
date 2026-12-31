@@ -15,6 +15,9 @@
   "icon": "network"
  },
  "methods": {
+    "inventory": {"kind":"read","title":{"en":"Confirmed inventory","ru":"Подтверждённый состав"}},
+    "drain": {"kind":"action","title":{"en":"Drain or retire","ru":"Освободить или исключить"},"params":{"group_id":{"type":"string","required":true,"title":{"en":"Group ID","ru":"ID группы"}},"host":{"type":"string","required":true,"title":{"en":"Host","ru":"Хост"}},"node":{"type":"int","required":true,"title":{"en":"Node","ru":"Узел"}},"member":{"type":"int","required":true,"title":{"en":"Member","ru":"Участник"}},"ticket":{"type":"int","required":true,"title":{"en":"Ticket","ru":"Номер операции"}},"retire":{"type":"bool","required":true,"title":{"en":"Retire","ru":"Исключить"}}}},
+    "reconcile": {"kind":"action","title":{"en":"Apply network","ru":"Применить сеть"},"params":{"group_id":{"type":"string","required":true,"title":{"en":"Group ID","ru":"ID группы"}},"revision":{"type":"int","required":true,"title":{"en":"Revision","ru":"Ревизия"}},"vni":{"type":"int","required":true,"title":{"en":"VNI","ru":"vni"}},"name":{"type":"string","required":true,"title":{"en":"Name","ru":"Имя"}},"subnet":{"type":"string","required":true,"title":{"en":"Subnet","ru":"Подсеть"}},"mtu":{"type":"int","required":true,"title":{"en":"MTU","ru":"mtu"}},"out":{"type":"bool","required":true,"title":{"en":"Out","ru":"Выход"}},"manager":{"type":"string","required":true,"title":{"en":"Manager","ru":"Владелец"}},"adopt":{"type":"bool","required":true,"title":{"en":"Adopt","ru":"Принять"}}}},
   "status": {
    "kind": "read",
    "title": {
@@ -185,66 +188,7 @@
     }
    }
   },
-  "network_create": {
-   "kind": "action",
-   "title": {
-    "en": "New network",
-    "ru": "Новая сеть"
-   },
-   "help": {
-    "en": "A network of the cluster's: its subnet -- a private range's, /16 to /28, apart from every other network's -- its first address the VMs' gateway on every host.",
-    "ru": "Сеть кластера: её подсеть -- из частного диапазона, от /16 до /28, не пересекающаяся с другими сетями -- первый адрес служит машинам шлюзом на каждом хосте."
-   },
-   "params": {
-    "name": {
-     "type": "string",
-     "title": {
-      "en": "Name",
-      "ru": "Имя"
-     },
-     "required": true,
-     "help": {
-      "en": "Lowercase letters, digits and -, at most 26.",
-      "ru": "Строчные буквы, цифры и -, не длиннее 26."
-     }
-    },
-    "subnet": {
-     "type": "string",
-     "title": {
-      "en": "Subnet",
-      "ru": "Подсеть"
-     },
-     "required": true,
-     "help": {
-      "en": "a.b.c.d/prefix: 10.10.0.0/24.",
-      "ru": "a.b.c.d/префикс: 10.10.0.0/24."
-     }
-    },
-    "mtu": {
-     "type": "int",
-     "title": {
-      "en": "MTU",
-      "ru": "MTU"
-     },
-     "min": 576,
-     "max": 1440,
-     "default": 1420
-    },
-    "out": {
-     "type": "bool",
-     "title": {
-      "en": "Out to the world",
-      "ru": "Выход в мир"
-     },
-     "default": true,
-     "help": {
-      "en": "Its VMs masqueraded by their own host.",
-      "ru": "Машины выходят через NAT своего хоста."
-     }
-    },
-    "encrypt": {"type": "bool", "title": {"en": "Encrypt", "ru": "Шифровать"}, "default": true, "help": {"en": "Seal packets between hosts (ChaCha20-Poly1305). Off only on a private underlay.", "ru": "Шифровать пакеты между хостами (ChaCha20-Poly1305). Выкл. только в приватной сети."}}
-   }
-  },
+  "network_create": {"kind":"action","title":{"en":"New network","ru":"Новая сеть"},"help":{"en":"A network of the cluster's: its subnet -- a private range's, /16 to /28, apart from every other network's -- its first address the VMs' gateway on every host.","ru":"Сеть кластера: её подсеть -- из частного диапазона, от /16 до /28, не пересекающаяся с другими сетями -- первый адрес служит машинам шлюзом на каждом хосте."},"params":{"name":{"type":"string","title":{"en":"Name","ru":"Имя"},"required":true,"help":{"en":"Lowercase letters, digits and -, at most 26.","ru":"Строчные буквы, цифры и -, не длиннее 26."}},"subnet":{"type":"string","title":{"en":"Subnet","ru":"Подсеть"},"required":true,"help":{"en":"a.b.c.d/prefix: 10.10.0.0/24.","ru":"a.b.c.d/префикс: 10.10.0.0/24."}},"mtu":{"type":"int","title":{"en":"MTU","ru":"MTU"},"min":576,"max":1440,"default":1420},"out":{"type":"bool","title":{"en":"Out to the world","ru":"Выход в мир"},"default":true,"help":{"en":"Its VMs masqueraded by their own host.","ru":"Машины выходят через NAT своего хоста."}},"encrypt":{"type":"bool","title":{"en":"Encrypt","ru":"Шифровать"},"default":true,"help":{"en":"Seal packets between hosts (ChaCha20-Poly1305). Off only on a private underlay.","ru":"Шифровать пакеты между хостами (ChaCha20-Poly1305). Выкл. только в приватной сети."}}}},
   "network_encrypt": {
    "kind": "action",
    "title": {"en": "Encryption", "ru": "Шифрование"},

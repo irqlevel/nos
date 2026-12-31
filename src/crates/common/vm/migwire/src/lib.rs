@@ -176,6 +176,8 @@ pub struct Page {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
     Offer(Offer),
+    /// A read-only probe, never a request to construct or start a guest.
+    Check(Offer),
     /// D has built the VM and takes the rest.
     Accept { id: u64 },
     /// D will not run it, and why.
@@ -215,12 +217,13 @@ const RUNNING: u8 = 9;
 const ABORTED: u8 = 10;
 const CANCEL: u8 = 11;
 const FLOWS: u8 = 12;
+const CHECK: u8 = 13;
 
 impl Msg {
     /// The migration it is of.
     pub fn id(&self) -> u64 {
         match self {
-            Msg::Offer(o) => o.id,
+            Msg::Offer(o) | Msg::Check(o) => o.id,
             Msg::Accept { id } | Msg::Refuse { id, .. } | Msg::File { id, .. } | Msg::Pages { id, .. }
             | Msg::Ack { id, .. } | Msg::State { id, .. } | Msg::Done { id, .. } | Msg::Running { id }
             | Msg::Aborted { id, .. } | Msg::Cancel { id, .. } | Msg::Flows { id, .. } => *id,
@@ -233,7 +236,7 @@ impl Msg {
     pub fn valid(&self) -> bool {
         let name = |s: &str| !s.is_empty() && s.len() <= NAME_MAX && !s.chars().any(|c| c.is_control());
         match self {
-            Msg::Offer(o) => {
+            Msg::Offer(o) | Msg::Check(o) => {
                 name(&o.name) && name(&o.from) && o.mem_bytes != 0 && o.mem_bytes % PAGE == 0 && o.cpus != 0
                     && o.cpus <= CPUS_MAX && o.tsc_hz != 0 && o.config.len() <= CONFIG_MAX
                     && o.disks.len() <= DISKS_MAX
@@ -275,8 +278,8 @@ impl Msg {
         let mut w = Writer::new();
         w.buf.try_reserve(self.size_hint()).ok()?;
         match self {
-            Msg::Offer(o) => {
-                w.u8(OFFER);
+            Msg::Offer(o) | Msg::Check(o) => {
+                w.u8(if matches!(self, Msg::Check(_)) { CHECK } else { OFFER });
                 w.u64(o.id);
                 put_str(&mut w, &o.name);
                 put_str(&mut w, &o.from);
@@ -408,7 +411,7 @@ impl Msg {
             Msg::File { data, .. } | Msg::State { data, .. } => 64 + data.len(),
             Msg::Pages { pages, data, .. } => 32 + 8 * pages.len() + data.len(),
             Msg::Flows { flows, .. } => 32 + 15 * flows.len(),
-            Msg::Offer(o) => 4096 + o.config.len() + 24 * o.cpuid.len(),
+            Msg::Offer(o) | Msg::Check(o) => 4096 + o.config.len() + 24 * o.cpuid.len(),
             _ => 1024,
         }
     }
@@ -421,7 +424,7 @@ impl Msg {
         }
         let mut r = Reader::new(bytes);
         let msg = match r.u8()? {
-            OFFER => {
+            tag @ (OFFER | CHECK) => {
                 let id = r.u64()?;
                 let name = read_name(&mut r)?;
                 let from = read_name(&mut r)?;
@@ -497,8 +500,9 @@ impl Msg {
                     files.push((file, size));
                 }
                 let pages = r.u64()?;
-                Msg::Offer(Offer { id, name, from, mem_bytes, cpus, vendor, model, tsc_hz, smt: shape & 1 != 0,
-                                   llc: shape & 2 != 0, config, cpuid, disks, nics, files, pages })
+                let offer = Offer { id, name, from, mem_bytes, cpus, vendor, model, tsc_hz, smt: shape & 1 != 0,
+                                   llc: shape & 2 != 0, config, cpuid, disks, nics, files, pages };
+                if tag == CHECK { Msg::Check(offer) } else { Msg::Offer(offer) }
             }
             ACCEPT => Msg::Accept { id: r.u64()? },
             REFUSE => Msg::Refuse { id: r.u64()?, why: read_why(&mut r)? },

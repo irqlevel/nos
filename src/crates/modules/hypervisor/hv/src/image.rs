@@ -600,7 +600,7 @@ pub fn image_command(root: &str, vms: &crate::vms::Vms, args: &str, work: &mut d
     };
     /* Its name as hv's other words give a volume, nbs:<name>, or alone */
     let name = name.strip_prefix("nbs:").unwrap_or(name);
-    if let Err(e) = make_image(root, vms, name, from, work) {
+    if let Err(e) = make_image(root, vms, name, from, None, work) {
         kcore::task::set_exit_code(1);
         let _ = writeln!(work, "hv: {}", e);
     }
@@ -628,8 +628,8 @@ impl Drop for Scratch {
 /// another host made of the name meanwhile. Its size, in bytes: the disk's,
 /// as the volume has it -- `hv image` and the vm provider's `image`.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn make_image(root: &str, vms: &crate::vms::Vms, name: &str, from: &str, work: &mut dyn Work)
-                         -> Result<u64, String> {
+pub(crate) fn make_image(root: &str, vms: &crate::vms::Vms, name: &str, from: &str, group: Option<&str>,
+                         work: &mut dyn Work) -> Result<(u64, u32), String> {
     /* A name NBS would refuse refused first: after a download of gigabytes,
      * the volume's create refused it */
     if !nbsmeta::valid_volume(name) {
@@ -660,13 +660,14 @@ pub(crate) fn make_image(root: &str, vms: &crate::vms::Vms, name: &str, from: &s
     };
     let file = scratch.as_ref().map_or(from, |s| s.0.as_str());
     let size = disk_size(file, &target)?;
-    crate::nbs::create(name, size)?;
-    let made = pour_volume(file, name, false, work).and_then(|_| crate::nbs::freeze(name).map(|_| ()));
+    let (id, group) = crate::nbs::begin_import(name, size, group)?;
+    let made = pour_checked(file, name, false, Some(id), work)
+        .and_then(|_| crate::nbs::finish_import(name, &group, id, true));
     drop(scratch);
     if let Err(e) = made {
         let left = match crate::nbs::volume(name) {
-            Ok(Some(v)) if v.kind == "volume" && v.host == me => match crate::nbs::delete(name) {
-                Ok(()) => alloc::format!("{} deleted", target),
+            Ok(Some(v)) if v.kind == "volume" && v.host == me => match crate::nbs::finish_import(name, &group, id, false) {
+                Ok(_) => alloc::format!("{} deleted", target),
                 Err(why) => alloc::format!("not deleted -- {}", why),
             },
             Ok(Some(v)) => alloc::format!("{} left as it is: {} {}, host {}'s", target,
@@ -678,7 +679,7 @@ pub(crate) fn make_image(root: &str, vms: &crate::vms::Vms, name: &str, from: &s
     }
     let _ = writeln!(work, "hv: {} is an image now, {} MiB, read-only for good -- hv create <vm> image={} makes a vm \
                             of a clone of it", target, size.div_ceil(MIB), target);
-    Ok(size.div_ceil(MIB) * MIB)
+    Ok((size.div_ceil(MIB) * MIB, id))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -689,6 +690,13 @@ pub(crate) fn make_image(root: &str, vms: &crate::vms::Vms, name: &str, from: &s
 /// or why not, said with what the volume holds then, and with a let-go that
 /// failed too.
 pub fn pour_volume(from: &str, volume: &str, force: bool, work: &mut dyn Work) -> Result<Poured, String> {
+    pour_checked(from, volume, force, None, work)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn pour_checked(from: &str, volume: &str, force: bool, expected: Option<u32>, work: &mut dyn Work)
+    -> Result<Poured, String>
+{
     let file = File::open(from, false).map_err(|e| alloc::format!("{}: {}", from, e))?;
     let len = file.size().map_err(|e| alloc::format!("{}: {}", from, e))?;
     let mut image = Image { file, len };
@@ -703,6 +711,10 @@ pub fn pour_volume(from: &str, volume: &str, force: bool, work: &mut dyn Work) -
     let me = nbsdrive::this_host()?;
     let mut d = nbsdrive::Drive::open(volume, &me, true, force, None)
         .map_err(|e| alloc::format!("{}: {}", name, e))?;
+    if expected.is_some_and(|id| id != d.session().volume() || !d.session().fresh()) {
+        let _ = d.stop();
+        return Err(String::from("image volume replaced or no longer empty"));
+    }
     let (room, fresh) = (d.session().size(), d.session().fresh());
     /* The disk whole blocks of the volume's: a last part of one, zeros after */
     let disk = size.div_ceil(nbsdrive::BLOCK) * nbsdrive::BLOCK;

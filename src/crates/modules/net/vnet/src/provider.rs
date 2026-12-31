@@ -42,7 +42,10 @@ use crate::{ModState, NO_MEMBER};
 
 const DESCRIPTOR: &str = include_str!("vnet.descriptor.json");
 
-const METHODS: [Method; 32] = [
+const METHODS: [Method; 35] = [
+    Method { name: "inventory", kind: Kind::Read },
+    Method { name: "drain", kind: Kind::Action },
+    Method { name: "reconcile", kind: Kind::Action },
     Method { name: "status", kind: Kind::Read },
     Method { name: "hosts", kind: Kind::Read },
     Method { name: "networks", kind: Kind::Read },
@@ -140,6 +143,9 @@ fn provide(state: &Arc<ModState>, method: &str, params: &[u8], call: &mut Call) 
         Err(e) => return invalid(call, e),
     };
     let done = match method {
+        "inventory" => inventory(state, p, call),
+        "drain" => drain(state, p, call),
+        "reconcile" => reconcile(state, p, call),
         "status" => status(state, p, call),
         "hosts" => hosts(state, p, call),
         "networks" => networks(state, p, call),
@@ -298,28 +304,102 @@ fn hosts(state: &ModState, p: Params<'_>, call: &mut Call) -> Result<Status, Ref
     }))
 }
 
+fn write_networks(w: &mut Writer, s: &vnetmeta::State) {
+    w.key("networks");
+    w.begin_list();
+    for n in s.networks() {
+        let ports = s.ports().filter(|p| p.vni == n.vni).count() as u64;
+        w.begin_object();
+        w.field_str("name", &n.name);
+        w.field_uint("vni", u64::from(n.vni));
+        w.field_str("subnet", &alloc::format!("{}/{}", Ip(n.net), n.prefix));
+        w.field_str("gateway", &alloc::format!("{}", Ip(n.gateway())));
+        w.field_uint("mtu", u64::from(n.mtu));
+        w.field_bool("out", n.out);
+        w.field_bool("encrypt", n.encrypt);
+        w.field_str("manager", &n.manager);
+        w.field_uint("version", n.version);
+        w.field_uint("generation", n.generation);
+        w.field_uint("ports", ports);
+        w.field_uint("free", usable(n).saturating_sub(ports));
+        w.end_object();
+    }
+    w.end_list();
+}
+
+fn inventory(state: &ModState, p: Params, call: &mut Call) -> Result<Status, Refused> {
+    finish(p)?;
+    let v = state.group.confirmed(crate::NO_MEMBER)?;
+    let hosts = registry::hosts()?;
+    Ok(answer(call, |w| {
+        w.begin_object();
+        raftmember::offered::inventory(w, &v, v.state.drains(), |h| v.state.evacuated(h));
+        w.field_uint("instance", state.instance);
+        w.field_uint("revision", v.state.revision());
+        w.field_uint("hosts_digest", hosts_digest(&hosts));
+        write_networks(w, &v.state);
+        w.key("ports");
+        w.begin_list();
+        for port in v.state.ports() {
+            w.begin_object();
+            w.field_uint("id", port.id);
+            w.field_uint("node", port.node);
+            w.field_uint("vni", u64::from(port.vni));
+            w.field_str("vm", &ops::uuid_text(&port.uuid));
+            w.field_uint("generation", port.generation);
+            w.end_object();
+        }
+        w.end_list();
+        w.key("gateways");
+        w.begin_list();
+        for addr in v.state.public() { w.uint(addr.gateway); }
+        w.end_list();
+        w.end_object();
+    }))
+}
+
+fn drain(state: &ModState, p: Params, call: &mut Call) -> Result<Status, Refused> {
+    let (group, hold, retire) = raftmember::offered::drain_request(p)?;
+    let id = state.group.ask(&vnetmeta::Command::Drain { group, hold, retire }, crate::NO_MEMBER)?;
+    Ok(answer(call, |w| {
+        w.begin_object();
+        w.field_uint("member", id);
+        w.end_object();
+    }))
+}
+
+fn reconcile(state: &ModState, mut p: Params, call: &mut Call) -> Result<Status, Refused> {
+    let group = codec::unhex(text(&mut p, "group_id", 32)?)
+        .ok_or_else(|| Refused::invalid(String::from("invalid group id"), "group_id"))?;
+    let revision = number(&mut p, "revision", 0, u64::MAX)?;
+    let vni = number(&mut p, "vni", 0, u64::from(u32::MAX))? as u32;
+    let name = String::from(text(&mut p, "name", NAME_MAX)?);
+    let manager = String::from(text(&mut p, "manager", NAME_MAX)?);
+    let (net, prefix) = ops::parse_subnet(text(&mut p, "subnet", SUBNET_MAX)?)
+        .ok_or_else(|| Refused::invalid(String::from("invalid subnet"), "subnet"))?;
+    let mtu = number(&mut p, "mtu", u64::from(MTU_MIN), u64::from(MTU_MAX))? as u16;
+    let flag = |e: Invalid| Refused::invalid(String::from(e.why), e.field);
+    let out = p.bool("out").map_err(flag)?;
+    let adopt = p.bool("adopt").map_err(flag)?;
+    finish(p)?;
+    if ops::covered(&registry::hosts()?, net, prefix).is_some() {
+        return Err(Refused::invalid(String::from("subnet covers a host"), "subnet"));
+    }
+    let cmd = vnetmeta::Command::Reconcile { group, revision, vni, name, net, prefix, mtu, out, manager, adopt };
+    let id = ops::done(ops::ask(state, &cmd)?, "name")?;
+    Ok(answer(call, |w| {
+        w.begin_object();
+        w.field_uint("vni", id);
+        w.end_object();
+    }))
+}
+
 fn networks(state: &ModState, p: Params<'_>, call: &mut Call) -> Result<Status, Refused> {
     finish(p)?;
     let v = ops::member_view(state)?;
     Ok(answer(call, |w| {
         w.begin_object();
-        w.key("networks");
-        w.begin_list();
-        for n in v.state.networks() {
-            let ports = v.state.ports().filter(|p| p.vni == n.vni).count() as u64;
-            w.begin_object();
-            w.field_str("name", &n.name);
-            w.field_uint("vni", u64::from(n.vni));
-            w.field_str("subnet", &alloc::format!("{}/{}", Ip(n.net), n.prefix));
-            w.field_str("gateway", &alloc::format!("{}", Ip(n.gateway())));
-            w.field_uint("mtu", u64::from(n.mtu));
-            w.field_bool("out", n.out);
-            w.field_bool("encrypt", n.encrypt);
-            w.field_uint("ports", ports);
-            w.field_uint("free", usable(n).saturating_sub(ports));
-            w.end_object();
-        }
-        w.end_list();
+        write_networks(w, &v.state);
         w.end_object();
     }))
 }

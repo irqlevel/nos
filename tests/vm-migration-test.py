@@ -348,6 +348,9 @@ def main():
             """`mig` moved from `src` to `dst` -- live, or `cold`: the checks of
             the move, its counter and uptime then, and its writer's files."""
             s, d = hosts[src], hosts[dst]
+            out = s.run('mgmt call vm migrate_check {"name":"mig","host":"%s"}' % dst)
+            need("%s: destination checked without moving the guest" % label,
+                 '"volumes":[' in out and '"network":true' in out and listed(s, "mig") and not listed(d, "mig"), out)
             up_before, before = reading(s, "mig")
             progress = x("mig", "wc -c < /tmp/simd0")
             if args.simd:

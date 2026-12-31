@@ -96,6 +96,7 @@ pub fn valid_name(name: &str) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct State {
+    drains: Vec<members::Drain>,
     /// The cluster, its members and those removed.
     members: members::Members,
     /// Whether traffic of this cluster between hosts is encrypted (TLS
@@ -143,6 +144,7 @@ pub struct State {
 impl Default for State {
     fn default() -> State {
         State {
+            drains: Vec::new(),
             members: members::Members::new(),
             encrypt: true,
             cs: Vec::new(),
@@ -167,7 +169,7 @@ impl Default for State {
 /// member keeps of its own -- its digests -- is not compared.
 impl PartialEq for State {
     fn eq(&self, o: &State) -> bool {
-        self.members == o.members && self.encrypt == o.encrypt && self.cs == o.cs
+        self.drains == o.drains && self.members == o.members && self.encrypt == o.encrypt && self.cs == o.cs
             && self.sets == o.sets && self.chunks == o.chunks && self.volumes == o.volumes
             && self.next_device == o.next_device && self.next_volume == o.next_volume
             && self.next_generation == o.next_generation
@@ -271,8 +273,74 @@ impl State {
         self.members.learners()
     }
 
+    pub fn drains(&self) -> &[members::Drain] {
+        &self.drains
+    }
+
+    pub fn hold(&self, host: &str) -> Option<&members::Drain> {
+        self.drains.iter().find(|d| d.host == host)
+    }
+
+    fn drain(&mut self, index: u64, group: &[u8; 16], hold: &members::Drain, retire: bool) -> Result<u64, Refusal> {
+        if !hold.matches(self.roll(), group) || self.drains.iter().any(|d| {
+            (d.host == hold.host || d.node == hold.node || d.ticket == hold.ticket) && d != hold
+        }) {
+            return Err(Refusal::Stale);
+        }
+        if hold.member != 0 && self.roll().members().len() <= 1 {
+            return Err(Refusal::LastMember);
+        }
+        if retire {
+            if self.hold(&hold.host) != Some(hold) || !self.evacuated(hold) {
+                return Err(Refusal::Stale);
+            }
+            if hold.member != 0 {
+                self.members.remove(index, &hold.host).map_err(Refusal::from)?;
+            }
+        } else if self.hold(&hold.host).is_none() {
+            if self.drains.len() >= members::REMOVED_MAX {
+                return Err(Refusal::Full);
+            }
+            if self.cs.iter().any(|c| c.host == hold.host && c.reserved != 0)
+                && self.cs.iter().filter(|c| c.host != hold.host && c.state == CsState::Up && c.free() > 0
+                    && self.member(&c.host).is_some()).count() < REPLICAS as usize {
+                return Err(Refusal::Full);
+            }
+            if let Some(cs) = self.cs.iter_mut().find(|c| c.host == hold.host) {
+                for device in &mut cs.devices {
+                    device.state = DeviceState::Draining;
+                }
+            }
+            self.drains.push(hold.clone());
+        }
+        Ok(hold.member)
+    }
+
+    pub fn evacuated(&self, hold: &members::Drain) -> bool {
+        !self.volumes().iter().any(|v| v.writer.as_ref().is_some_and(|a| a.host == hold.host)
+            || v.readers.contains(&hold.host))
+            && !self.cs.iter().any(|c| c.host == hold.host && c.reserved != 0)
+            && self.copying.is_empty()
+            && self.sets.iter().all(|s| s.chunks == 0 || (s.joiner.is_none() && s.active() == REPLICAS))
+    }
+
     /// `command`, applied at entry `index`: what its proposer is answered.
     pub fn apply_command(&mut self, index: u64, command: &Command) -> Answer {
+        match command {
+            Command::Drain { group, hold, retire } => {
+                return match self.drain(index, group, hold, *retire) {
+                    Ok(id) => Answer::Done { member: id },
+                    Err(reason) => Answer::Refused(reason),
+                };
+            }
+            Command::Add { host, .. } | Command::Remove { host }
+            | Command::DeviceAdd { host, .. } | Command::VolumeCreate { host, .. }
+            | Command::ImageBegin { host, .. }
+            | Command::Clone { host, .. } | Command::Attach { host, .. }
+                if self.hold(host).is_some() => return Answer::Refused(Refusal::Stale),
+            _ => {}
+        }
+
         if let Command::SetEncrypt { on } = command {
             if self.cluster().is_none() {
                 return Answer::Refused(Refusal::NotInitialized);

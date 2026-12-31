@@ -89,14 +89,16 @@ pub fn volume(name: &str) -> Result<Option<Volume>, String> {
 
 /// Volume `name` made of `bytes` -- whole MiB, rounded up -- its own host
 /// this one: its number.
-pub fn create(name: &str, bytes: u64) -> Result<u32, String> {
-    let size_mib = bytes.div_ceil(MIB);
-    number(call("volume_create", &|w| {
+pub fn begin_import(name: &str, bytes: u64, group: Option<&str>) -> Result<(u32, String), String> {
+    let v = call("image_import", &|w| {
         w.begin_object();
         w.field_str("name", name);
-        w.field_uint("size_mib", size_mib);
+        if let Some(g) = group { w.field_str("group_id", g); }
+        w.field_uint("size_mib", bytes.div_ceil(MIB));
         w.end_object();
-    }).map_err(|(_, why)| of(name, why))?)
+    }).map_err(|(_, why)| of(name, why))?;
+    let group = String::from(v.get("group_id").and_then(Value::as_str).ok_or("missing group ID")?);
+    Ok((number(v)?, group))
 }
 
 /// Volume `name` grown to `bytes`, whole MiB rounded up.
@@ -111,9 +113,12 @@ pub fn resize(name: &str, bytes: u64) -> Result<u32, String> {
 }
 
 /// Volume `name` made an image: read-only for good.
-pub fn freeze(name: &str) -> Result<u32, String> {
-    number(call("volume_freeze", &|w| {
+pub fn finish_import(name: &str, group: &str, id: u32, freeze: bool) -> Result<u32, String> {
+    number(call("image_import", &|w| {
         w.begin_object();
+        w.field_str("group_id", group);
+        w.field_uint("volume", u64::from(id));
+        w.field_bool("freeze", freeze);
         w.field_str("name", name);
         w.end_object();
     }).map_err(|(_, why)| of(name, why))?)

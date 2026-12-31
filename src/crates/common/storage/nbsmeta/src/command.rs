@@ -18,6 +18,7 @@ pub enum Command {
     /// `host`'s member out, for good: its incarnation never taken again. Done
     /// again where it is out already. Its cs, kept by the host's name, stays:
     /// a member replaced keeps its data.
+    Drain { group: [u8; 16], hold: members::Drain, retire: bool },
     Remove { host: String },
     /// Whether traffic of this cluster between hosts goes encrypted. On at
     /// `Init`; `on: false` is for a private network only, and turns off TLS
@@ -46,6 +47,9 @@ pub enum Command {
     VolumeCreate { name: String, size_mib: u64, host: String },
     /// Volume `name` gone, its chunks counted down. Done where it is gone.
     VolumeDelete { name: String },
+    ImageBegin { group: [u8; 16], name: String, host: String, size_mib: u64 },
+    ImageFinish { group: [u8; 16], name: String, id: u32, freeze: bool },
+    ImageDelete { group: [u8; 16], name: String, id: u32 },
     /// Volume `name` grown to `size_mib` MiB: never made smaller.
     VolumeResize { name: String, size_mib: u64 },
     /// Volume `name` attached on `host`: for writing -- a new generation, the
@@ -157,10 +161,14 @@ pub enum Command {
 
 const INIT: u8 = 1;
 const ADD: u8 = 2;
+const DRAIN: u8 = 30;
 const REMOVE: u8 = 3;
 const DEVICE_ADD: u8 = 4;
 const DEVICE_DRAIN: u8 = 5;
 const VOLUME_CREATE: u8 = 6;
+const IMAGE_DELETE: u8 = 31;
+const IMAGE_BEGIN: u8 = 32;
+const IMAGE_FINISH: u8 = 33;
 const VOLUME_DELETE: u8 = 7;
 const VOLUME_RESIZE: u8 = 8;
 const ATTACH: u8 = 9;
@@ -206,6 +214,15 @@ impl Command {
                 w.str(host);
                 w.u64(*member);
             }
+            Command::Drain { group, hold, retire } => {
+                w.u8(DRAIN);
+                w.fixed(group);
+                w.str(&hold.host);
+                w.u64(hold.node);
+                w.u64(hold.member);
+                w.u64(hold.ticket);
+                w.u8(u8::from(*retire));
+            }
             Command::Remove { host } => {
                 w.u8(REMOVE);
                 w.str(host);
@@ -235,6 +252,26 @@ impl Command {
                 w.str(name);
                 w.u64(*size_mib);
                 w.str(host);
+            }
+            Command::ImageBegin { group, name, host, size_mib } => {
+                w.u8(IMAGE_BEGIN);
+                w.fixed(group);
+                w.str(name);
+                w.str(host);
+                w.u64(*size_mib);
+            }
+            Command::ImageFinish { group, name, id, freeze } => {
+                w.u8(IMAGE_FINISH);
+                w.fixed(group);
+                w.str(name);
+                w.u32(*id);
+                w.u8(u8::from(*freeze));
+            }
+            Command::ImageDelete { group, name, id } => {
+                w.u8(IMAGE_DELETE);
+                w.fixed(group);
+                w.str(name);
+                w.u32(*id);
             }
             Command::VolumeDelete { name } => {
                 w.u8(VOLUME_DELETE);
@@ -377,6 +414,12 @@ impl Command {
                 let member = r.u64()?;
                 Command::Add { host, member }
             }
+            DRAIN => Command::Drain {
+                group: r.fixed()?,
+                hold: members::Drain { host: String::from(r.str(members::NAME_MAX)?), node: r.u64()?,
+                                       member: r.u64()?, ticket: r.u64()? },
+                retire: match r.u8()? { 0 => false, 1 => true, _ => return None },
+            },
             REMOVE => Command::Remove { host: String::from(r.str(ipcwire::HOST_MAX)?) },
             SET_ENCRYPT => {
                 let on = match r.u8()? {
@@ -404,6 +447,10 @@ impl Command {
                 let size_mib = r.u64()?;
                 Command::VolumeCreate { name, size_mib, host: host(&mut r)? }
             }
+            IMAGE_BEGIN => Command::ImageBegin { group: r.fixed()?, name: volume(&mut r)?, host: host(&mut r)?, size_mib: r.u64()? },
+            IMAGE_FINISH => Command::ImageFinish { group: r.fixed()?, name: volume(&mut r)?, id: r.u32()?,
+                freeze: match r.u8()? { 0 => false, 1 => true, _ => return None } },
+            IMAGE_DELETE => Command::ImageDelete { group: r.fixed()?, name: volume(&mut r)?, id: r.u32()? },
             VOLUME_DELETE => Command::VolumeDelete { name: volume(&mut r)? },
             VOLUME_RESIZE => {
                 let name = volume(&mut r)?;

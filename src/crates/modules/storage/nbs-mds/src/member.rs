@@ -287,6 +287,9 @@ impl App for Mds {
     /// found silent: a look at it started, and the change refused for now,
     /// asked again by the client once the look has an answer.
     fn before_submit(&mut self, core: &mut Core<Mds>, cmd: &Command) -> Result<(), String> {
+        if let Command::Drain { hold, retire: true, .. } = cmd {
+            return raftmember::offered::hand_over(core, hold);
+        }
         /* The cs's own refusal as failed is taken as it is: it answers, and
            what it refused is what is wrong */
         let Command::ReplicaDown { set, cs, refused: false, name, generation, .. } = cmd else { return Ok(()) };

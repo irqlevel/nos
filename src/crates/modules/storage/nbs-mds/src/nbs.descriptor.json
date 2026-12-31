@@ -8,6 +8,10 @@
   },
   "ui": {"section": "storage", "order": 20, "icon": "database"},
   "methods": {
+    "image_import": {"kind":"action","title":{"en":"Reserve or finish import","ru":"Начать или завершить импорт"},"params":{"name":{"type":"string","required":true,"title":{"en":"Name","ru":"Имя"}},"group_id":{"type":"string","required":false,"title":{"en":"Group ID","ru":"ID группы"}},"size_mib":{"type":"int","required":false,"title":{"en":"Size in MiB","ru":"Размер в МиБ"}},"volume":{"type":"int","required":false,"title":{"en":"Volume","ru":"Номер тома"}},"freeze":{"type":"bool","required":false,"title":{"en":"Freeze","ru":"Заморозить"}}}},
+    "inventory": {"kind":"read","title":{"en":"Confirmed inventory","ru":"Подтверждённый состав"}},
+    "drain": {"kind":"action","title":{"en":"Drain or retire","ru":"Освободить или исключить"},"params":{"group_id":{"type":"string","required":true,"title":{"en":"Group ID","ru":"ID группы"}},"host":{"type":"string","required":true,"title":{"en":"Host","ru":"Хост"}},"node":{"type":"int","required":true,"title":{"en":"Node","ru":"Узел"}},"member":{"type":"int","required":true,"title":{"en":"Member","ru":"Участник"}},"ticket":{"type":"int","required":true,"title":{"en":"Ticket","ru":"Номер операции"}},"retire":{"type":"bool","required":true,"title":{"en":"Retire","ru":"Исключить"}}}},
+    "image_delete": {"kind":"action","title":{"en":"Delete","ru":"Удалить"},"params":{"group_id":{"type":"string","required":true,"title":{"en":"Group ID","ru":"ID группы"}},"name":{"type":"string","required":true,"title":{"en":"Name","ru":"Имя"}},"volume":{"type":"int","required":true,"title":{"en":"Volume","ru":"Номер тома"}}},"confirm":{"en":"The volume and everything on it are gone for good. Type its name to go on.","ru":"Том и всё, что на нём, будут удалены навсегда. Введите его имя, чтобы продолжить."},"confirm_typed":"name"},
     "status": {
       "kind": "read",
       "title": {"en": "Member", "ru": "Участник"},
@@ -24,29 +28,8 @@
       "kind": "read",
       "title": {"en": "Chunk servers", "ru": "Серверы чанков"}
     },
-    "volumes": {
-      "kind": "read",
-      "title": {"en": "Volumes", "ru": "Тома"},
-      "help": {
-        "en": "Up to 256 volumes by their numbers, from `from` on; `next` is where the rest begin.",
-        "ru": "До 256 томов по их номерам, начиная с `from`; `next` — откуда начинаются остальные."
-      },
-      "params": {
-        "from": {"type": "int", "title": {"en": "From number", "ru": "С номера"}},
-        "limit": {"type": "int", "title": {"en": "At most", "ru": "Не больше"}}
-      }
-    },
-    "volume": {
-      "kind": "read",
-      "title": {"en": "Volume", "ru": "Том"},
-      "help": {
-        "en": "One volume, and which hosts hold its replicas: a VM started on the first reads its own.",
-        "ru": "Один том и хосты, на которых лежат его реплики: ВМ, запущенная на первом, читает свои."
-      },
-      "params": {
-        "name": {"type": "string", "required": true, "title": {"en": "Name", "ru": "Имя"}}
-      }
-    },
+    "volumes": {"kind":"read","title":{"en":"Volumes","ru":"Тома"},"help":{"en":"Up to 256 volumes by their numbers, from `from` on; `next` is where the rest begin.","ru":"До 256 томов по их номерам, начиная с `from`; `next` — откуда начинаются остальные."},"params":{"confirmed":{"type":"bool","required":false,"title":{"en":"confirmed","ru":"Подтвердить"}},"from":{"type":"int","title":{"en":"From number","ru":"С номера"}},"limit":{"type":"int","title":{"en":"At most","ru":"Не больше"}}}},
+    "volume": {"kind":"read","title":{"en":"Volume","ru":"Том"},"help":{"en":"One volume, and which hosts hold its replicas: a VM started on the first reads its own.","ru":"Один том и хосты, на которых лежат его реплики: ВМ, запущенная на первом, читает свои."},"params":{"confirmed":{"type":"bool","required":false,"title":{"en":"confirmed","ru":"Подтвердить"}},"name":{"type":"string","required":true,"title":{"en":"Name","ru":"Имя"}}}},
     "volume_create": {
       "kind": "action",
       "title": {"en": "New volume", "ru": "Новый том"},
