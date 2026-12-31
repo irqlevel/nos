@@ -36,6 +36,21 @@ struct Holds {
     list: Vec<Holding>,
 }
 
+impl Holds {
+    fn taken(&self) -> Taken {
+        let mut taken = Taken::none();
+        for h in &self.list {
+            taken.cpus |= h.vcpus | h.disk;
+            for (cpu, load) in taken.load.iter_mut().enumerate() {
+                if !(h.vcpus & bit(cpu as u32)).is_empty() {
+                    *load += 1;
+                }
+            }
+        }
+        taken
+    }
+}
+
 struct Inner {
     /// A guest's cores are its own (`Policy::Own`), or may be shared.
     own: AtomicBool,
@@ -121,15 +136,7 @@ impl Cores {
         }
         let mut holds = self.inner.holds.lock();
         holds.list.try_reserve(1).map_err(|_| String::from("out of memory"))?;
-        let mut taken = Taken::none();
-        for h in &holds.list {
-            taken.cpus |= h.vcpus | h.disk;
-            for (cpu, load) in taken.load.iter_mut().enumerate() {
-                if !(h.vcpus & bit(cpu as u32)).is_empty() {
-                    *load += 1;
-                }
-            }
-        }
+        let taken = holds.taken();
         let p = place::place(&topo, policy, enabled, online, &taken, wanted, n, disks).map_err(|r| {
             let mut why = describe(r);
             if let Some(node) = node {
@@ -143,6 +150,20 @@ impl Cores {
         holds.list.push(Holding { id, vcpus, disk: if disks { bit(p.disk) } else { CpuSet::EMPTY }, holder });
         drop(holds);
         Ok((p, Hold { inner: self.inner.clone(), id }))
+    }
+
+    /// Enabled CPUs, the number still available to one guest, and
+    /// vCPUs already assigned within its NUMA constraint. Never take a hold.
+    pub fn room(&self, machine: &Machine, node: Option<usize>) -> (u32, u32, u64) {
+        let mut enabled = machine.enabled_mask();
+        if let Some(node) = node {
+            enabled &= kcore::numa::node_cpus(node);
+        }
+        let policy = if self.own() { Policy::Own } else { Policy::Shared };
+        let taken = self.inner.holds.lock().taken();
+        let assigned = enabled.iter().map(|cpu| u64::from(taken.load[cpu as usize])).sum();
+        let free = place::room(&hv::topology::host(), policy, enabled, &taken);
+        (enabled.count_ones(), free, assigned)
     }
 
     /// The rule, and every hold: `hv cores`.

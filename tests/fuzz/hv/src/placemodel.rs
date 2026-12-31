@@ -144,6 +144,10 @@ fn check(topo: &Topology, own: bool, enabled: CpuSet, online: CpuSet, taken_by: 
     /* The reason that comes first, or none. */
     let held = cores_of(topo, taken);
     let free = on_cores(topo, enabled, !held);
+    let room = if own { free } else { enabled };
+    let rule = if own { Cores::Own } else { Cores::Shared };
+    assert_eq!(place::room(topo, rule, enabled, taken_by), room.count_ones(),
+               "capacity disagrees with placement for enabled {:?} and taken {:?}", enabled, taken);
     let due = if (enabled).is_empty() {
         Some(Refused::NoneOn)
     } else if let Some(w) = wanted.filter(|&w| (enabled & bit(w)).is_empty()) {

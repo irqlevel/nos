@@ -646,7 +646,7 @@ pub fn take_port(root: &str, vms: &Vms, held: &crate::vms::Reserved, asked: Opti
 /// VM holds or is being given (`Vms::ports_held`). No VMs' folder yet -- the
 /// first VM made, which makes it -- is no vm.toml naming any: it was "not
 /// found", and the first `hv create ... port=N` refused.
-fn port_for(root: &str, vms: &Vms, asked: Option<u32>) -> Result<u32, String> {
+pub(crate) fn port_for(root: &str, vms: &Vms, asked: Option<u32>) -> Result<u32, String> {
     let mut used = [false; net::MAX_PORTS];
     for p in vms.ports_held().ok_or_else(|| String::from("out of memory"))? {
         if let Some(u) = used.get_mut(p) {

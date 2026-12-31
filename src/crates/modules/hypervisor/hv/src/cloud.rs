@@ -481,6 +481,19 @@ pub fn create(root: &str, vms: &Vms, name: &str, recipe: &Recipe, o: Options, wo
     made
 }
 
+/// The create job and the read-only capacity check plan the same guest.
+pub fn defaults(o: &mut Options, windows: bool, hvboot: &str) {
+    if windows {
+        o.firmware = true;
+        o.hyperv = true;
+        o.cpus = o.cpus.or(Some(DEFAULT_WINDOWS_CPUS));
+    }
+    o.kernel = String::from(if o.firmware { crate::config::CLOUDHV } else { hvboot });
+    o.mem_mib = o.mem_mib.or(Some(if windows { DEFAULT_WINDOWS_MEM_MIB } else { DEFAULT_MEM_MIB }));
+    o.net = true;
+    o.restart = true;
+}
+
 fn make(root: &str, vms: &Vms, name: &str, recipe: &Recipe, mut o: Options, work: &mut dyn Work)
         -> Result<Created, String> {
     /* Checked as a start would check it, before anything is fetched: a VM
@@ -512,15 +525,7 @@ fn make(root: &str, vms: &Vms, name: &str, recipe: &Recipe, mut o: Options, work
         return Err(String::from("size= is a file's: a device's disk is the device's size, a volume's the \
                                  volume's"));
     }
-    if recipe.windows {
-        o.firmware = true;
-        o.hyperv = true;
-        o.cpus = o.cpus.or(Some(DEFAULT_WINDOWS_CPUS));
-    }
-    o.kernel = String::from(if o.firmware { crate::config::CLOUDHV } else { recipe.hvboot });
-    o.mem_mib = o.mem_mib.or(Some(if recipe.windows { DEFAULT_WINDOWS_MEM_MIB } else { DEFAULT_MEM_MIB }));
-    o.net = true;
-    o.restart = true;
+    defaults(&mut o, recipe.windows, recipe.hvboot);
     o.uuid = o.uuid.or_else(|| Some(crate::guest::random_uuid()));
     let path = store::join(root, name).ok_or_else(|| String::from("out of memory"))?;
     let folder = Folder { name: String::from(name), path };
@@ -753,11 +758,11 @@ pub fn download_to(url: &str, path: &str, work: &mut dyn Work) -> Result<u64, St
     Ok(len)
 }
 
-/// Image `image` of NBS's cloned into volume `volume` -- one that is not
-/// there yet: a VM's disk is its own -- kept in `made` as it is made, and
-/// grown to `size` where it is given, never under the image's: its size.
-fn clone_image(image: &str, volume: &str, size: Option<u64>, made: &mut Made, work: &mut dyn Work)
-               -> Result<u64, String> {
+/// Check the image and the target without creating a volume.
+pub fn clone_size(image: &str, volume: &str, size: Option<u64>) -> Result<u64, String> {
+    if !nbsmeta::valid_volume(volume) {
+        return Err(alloc::format!("{} is no volume name", volume));
+    }
     let of = crate::nbs::volume(image)?.ok_or_else(|| alloc::format!("no image nbs:{} -- `hv image` makes one", image))?;
     if of.kind == "volume" {
         return Err(alloc::format!("nbs:{} is a volume: a VM is made of an image, or a snapshot -- `hv image` makes \
@@ -770,14 +775,23 @@ fn clone_image(image: &str, volume: &str, size: Option<u64>, made: &mut Made, wo
     if size.is_some_and(|s| s < of.size) {
         return Err(alloc::format!("size= is less than the image's disk, {} MiB", of.size.div_ceil(MIB)));
     }
+    Ok(of.size)
+}
+
+/// Image `image` of NBS's cloned into volume `volume` -- one that is not
+/// there yet: a VM's disk is its own -- kept in `made` as it is made, and
+/// grown to `size` where it is given, never under the image's: its size.
+fn clone_image(image: &str, volume: &str, size: Option<u64>, made: &mut Made, work: &mut dyn Work)
+               -> Result<u64, String> {
+    let original = clone_size(image, volume, size)?;
     crate::nbs::clone(image, volume)?;
     made.volume = Some(String::from(volume));
     let size = match size {
-        Some(s) if s > of.size => {
+        Some(s) if s > original => {
             crate::nbs::resize(volume, s)?;
             s.div_ceil(MIB) * MIB
         }
-        _ => of.size,
+        _ => original,
     };
     let _ = writeln!(work, "hv: nbs:{} cloned from nbs:{}, {} MiB -- thin: its chunks copied as they are written",
                      volume, image, size / MIB);

@@ -1737,6 +1737,11 @@ impl Vms {
         Some(Folder { name: n, path: p })
     }
 
+    /// Count active slots without allocating a snapshot of every VM.
+    pub fn listed_count(&self) -> usize {
+        self.table.lock().vms.len()
+    }
+
     /// The VM of this name on the list, if one is: its number, and whether
     /// it runs.
     pub fn status_of(&self, name: &str) -> Option<(u32, bool)> {

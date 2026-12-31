@@ -570,7 +570,7 @@ fn pour_failed(why: String, target: &str, stopped: bool, wrote: bool) -> String 
 /// The size of the disk `from` is an image of -- a qcow2 image, or a raw
 /// disk (`pour_source`): what a volume is made for it to be poured onto
 /// (`hv image`).
-fn disk_size(from: &str, to: &str) -> Result<u64, String> {
+pub(crate) fn disk_size(from: &str, to: &str) -> Result<u64, String> {
     let file = File::open(from, false).map_err(|e| alloc::format!("{}: {}", from, e))?;
     let len = file.size().map_err(|e| alloc::format!("{}: {}", from, e))?;
     let mut image = Image { file, len };

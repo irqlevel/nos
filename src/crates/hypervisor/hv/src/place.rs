@@ -300,6 +300,27 @@ fn threads(topo: &Topology, mask: CpuSet, core: u32) -> CpuSet {
     out
 }
 
+/// CPUs on which an own-core guest may run: enabled and without
+/// any thread of the same core held by another guest or its disks.
+fn unheld(topo: &Topology, enabled: CpuSet, held: CpuSet) -> CpuSet {
+    let mut free = CpuSet::EMPTY;
+    for cpu in 0..MAX_CPUS as u32 {
+        if !(enabled & bit(cpu)).is_empty() && (held & bit(topo.core(cpu))).is_empty() {
+            free |= bit(cpu);
+        }
+    }
+    free
+}
+
+/// Capacity of a single additional guest, using the same exclusions as
+/// placement. In shared mode an existing tenant counts as load only.
+pub fn room(topo: &Topology, policy: Cores, enabled: CpuSet, taken: &Taken) -> u32 {
+    match policy {
+        Cores::Own => unheld(topo, enabled, cores_of(topo, taken.cpus)).count_ones(),
+        Cores::Shared => enabled.count_ones(),
+    }
+}
+
 fn own(topo: &Topology, enabled: CpuSet, online: CpuSet, taken: &Taken, wanted: Option<u32>, n: u32, disks: bool)
     -> Result<Placement, Refused>
 {
@@ -311,12 +332,7 @@ fn own(topo: &Topology, enabled: CpuSet, online: CpuSet, taken: &Taken, wanted: 
     }
     /* The CPUs a vCPU may be on: the extension on, the core no other
      * guest's. */
-    let mut free = CpuSet::EMPTY;
-    for cpu in 0..MAX_CPUS as u32 {
-        if !(enabled & bit(cpu)).is_empty() && (held & bit(topo.core(cpu))).is_empty() {
-            free |= bit(cpu);
-        }
-    }
+    let free = unheld(topo, enabled, held);
     if n > free.count_ones() {
         return Err(Refused::NoCores { asked: n, room: free.count_ones() });
     }

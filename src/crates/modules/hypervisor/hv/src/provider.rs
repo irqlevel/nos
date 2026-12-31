@@ -49,6 +49,7 @@ use kcore::consts::NS_PER_MS;
 use kcore::mgmt::{Call, Kind, Method, Provider, Status, Writer};
 use mgmtwire::{Invalid, Params, Value};
 
+use crate::capacity;
 use crate::cloud;
 use crate::config::{self, Options};
 use crate::firewalls::Refused;
@@ -61,10 +62,11 @@ use crate::State;
 
 const DESCRIPTOR: &str = include_str!("vm.descriptor.json");
 
-const METHODS: [Method; 31] = [
+const METHODS: [Method; 32] = [
     Method { name: "list", kind: Kind::Read },
     Method { name: "get", kind: Kind::Read },
     Method { name: "host", kind: Kind::Read },
+    Method { name: "capacity", kind: Kind::Read },
     Method { name: "networks", kind: Kind::Read },
     Method { name: "local_images", kind: Kind::Read },
     Method { name: "config_get", kind: Kind::Read },
@@ -270,7 +272,9 @@ fn provide(state: &State, method: &str, params: &[u8], call: &mut Call) -> Statu
         "start" => start(state, p, call),
         "stop" => stop(state, p, call),
         "restart" => restart(state, p, call),
-        "create" => create(state, p, call),
+        "capacity" if value.get("name").is_none() => compute(state, p, call),
+        "capacity" => create(state, p, call, true),
+        "create" => create(state, p, call, false),
         "clone" => clone(state, p, call),
         "delete" => delete(state, p, call),
         "image" => image(state, p, call),
@@ -835,7 +839,7 @@ fn host(state: &State, p: Params, call: &mut Call) -> Status {
     }
     let machine = &state.machine;
     let switch = state.vms.switch_now();
-    let listed = state.vms.listed().map_or(0, |l| l.len());
+    let listed = state.vms.listed_count();
     let pool = kcore::frame::huge_pool();
     answer(call, |w| {
         w.begin_object();
@@ -1587,7 +1591,44 @@ fn restart(state: &State, mut p: Params, call: &mut Call) -> Status {
     }
 }
 
-fn create(state: &State, mut p: Params, call: &mut Call) -> Status {
+fn dimensions(p: &mut Params, call: &mut Call) -> Result<(bool, Options), Status> {
+    let windows = match p.opt_str("os", 7) {
+        Ok(None | Some("linux")) => false,
+        Ok(Some("windows")) => true,
+        Ok(Some(_)) => return Err(refuse(call, Status::Invalid, "is \"linux\" or \"windows\"", Some("os"))),
+        Err(e) => return Err(invalid(call, e)),
+    };
+    let fields = (|| -> Result<_, Invalid> {
+        let mem_mib = p.opt_uint("memory_mib", 64, u64::MAX)?;
+        let cpus = p.opt_uint("cpus", 1, u64::from(u32::MAX))?.map(|n| n as u32);
+        let node = p.opt_uint("node", 0, u64::from(u32::MAX))?.map(|n| n as u32);
+        Ok(Options { mem_mib, cpus, node, ..Options::default() })
+    })();
+    Ok((windows, fields.map_err(|e| invalid(call, e))?))
+}
+
+fn compute(state: &State, mut p: Params, call: &mut Call) -> Status {
+    let (windows, o) = match dimensions(&mut p, call) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    if let Err(s) = finish(p, call) {
+        return s;
+    }
+    if capacity::Admission::busy() {
+        return refuse(call, Status::Busy, "automatic creation in progress", None);
+    }
+    match capacity::compute(state, o, windows) {
+        Ok(info) => answer(call, |w| {
+            w.begin_object();
+            info.write(w);
+            w.end_object();
+        }),
+        Err(why) => refuse(call, Status::Conflict, &why, None),
+    }
+}
+
+fn create(state: &State, mut p: Params, call: &mut Call, inspect: bool) -> Status {
     let name = match name_param(&mut p, "name", call) {
         Ok(n) => n,
         Err(s) => return s,
@@ -1614,6 +1655,8 @@ fn create(state: &State, mut p: Params, call: &mut Call) -> Status {
             "" => return refuse(call, Status::Invalid, "is an image's name", Some("image")),
             i => cloud::Source::Image(i),
         },
+        // The URL and its credentials are sent only to the chosen host.
+        (None, None, None) if inspect => cloud::Source::Url(""),
         (None, None, None) => {
             return refuse(call, Status::Invalid,
                           "is wanted -- or a local image, `file`, or an image of NBS's, `image`", Some("url"));
@@ -1627,17 +1670,16 @@ fn create(state: &State, mut p: Params, call: &mut Call) -> Status {
                           Some("file"));
         }
     };
-    let windows = match p.opt_str("os", 7) {
-        Ok(None | Some("linux")) => false,
-        Ok(Some("windows")) => true,
-        Ok(Some(_)) => return refuse(call, Status::Invalid, "is \"linux\" or \"windows\"", Some("os")),
+    let (windows, mut o) = match dimensions(&mut p, call) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
+    let automatic = match p.opt_bool("check_capacity") {
+        Ok(v) => v.unwrap_or(false),
         Err(e) => return invalid(call, e),
     };
     let fields = (|| -> Result<_, Invalid> {
         let size = p.opt_uint("size_bytes", 1, u64::MAX)?;
-        let mem = p.opt_uint("memory_mib", 64, u64::MAX)?;
-        let cpus = p.opt_uint("cpus", 1, u64::from(u32::MAX))?;
-        let node = p.opt_uint("node", 0, u64::from(u32::MAX))?;
         let network = p.opt_str("network", config::NETWORK_NAME_MAX)?;
         let firewall = p.opt_str("firewall", firewall::NAME_MAX)?;
         let public = p.opt_str("public", PUBLIC_MAX)?;
@@ -1648,10 +1690,10 @@ fn create(state: &State, mut p: Params, call: &mut Call) -> Status {
         let start = p.opt_bool("start")?.unwrap_or(false);
         let onto = p.opt_str("onto", DEVICE_MAX)?;
         let force = p.opt_bool("force")?.unwrap_or(false);
-        Ok((size, mem, cpus, node, network, firewall, public, password, user_data, port, protected, start, onto,
+        Ok((size, network, firewall, public, password, user_data, port, protected, start, onto,
             force))
     })();
-    let (size, mem, cpus, node, network, firewall, public, password, user_data, port, protected, start, onto, force) =
+    let (size, network, firewall, public, password, user_data, port, protected, start, onto, force) =
         match fields {
         Ok(f) => f,
         Err(e) => return invalid(call, e),
@@ -1664,7 +1706,7 @@ fn create(state: &State, mut p: Params, call: &mut Call) -> Status {
         return s;
     }
     let nodes = kcore::numa::node_count() as u64;
-    if node.is_some_and(|n| n >= nodes) {
+    if o.node.is_some_and(|n| u64::from(n) >= nodes) {
         return refuse(call, Status::Invalid, &alloc::format!("is a NUMA node of this machine's: it has {} (system.numa)",
                                                              nodes), Some("node"));
     }
@@ -1713,22 +1755,47 @@ fn create(state: &State, mut p: Params, call: &mut Call) -> Status {
             return refuse(call, Status::Unsupported, &alloc::format!("no guest can run here -- {}", e), Some("start"));
         }
     }
-    // Keep the new identity across the gap between creating and starting.
-    let uuid = crate::guest::random_uuid();
-    let o = Options {
-        uuid: Some(uuid),
-        mem_mib: mem,
-        cpus: cpus.map(|n| n as u32),
-        node: node.map(|n| n as u32),
-        network: network.map(String::from),
-        firewall: firewall.map(String::from),
-        public,
-        port: port.map(|n| n as u32),
-        forwards,
-        ..Options::default()
-    };
+    o.network = network.map(String::from);
+    o.firewall = firewall.map(String::from);
+    o.public = public;
+    o.port = port.map(|n| n as u32);
+    o.forwards = forwards;
     let recipe = cloud::Recipe { source, windows, size, onto, force, password, hvboot: cloud::HVBOOT, user_data,
                                  protected };
+    // The guard covers the final check, image creation and optional
+    // start, including all early exits. Probes take no reservation.
+    let _admission = if automatic && !inspect {
+        let Some(guard) = capacity::Admission::begin() else {
+            return refuse(call, Status::Busy, "automatic creation in progress", None);
+        };
+        Some(guard)
+    } else {
+        None
+    };
+    if automatic || inspect {
+        if inspect && capacity::Admission::busy() {
+            return refuse(call, Status::Busy, "automatic creation in progress", None);
+        }
+        let info = match capacity::compute(state, o.clone(), windows) {
+            Ok(info) => info,
+            Err(why) => return refuse(call, Status::Conflict, &why, None),
+        };
+        let disk = match capacity::inspect(state, name, &recipe, &o) {
+            Ok(disk) => disk,
+            Err(why) => return refuse(call, Status::Conflict, &why, None),
+        };
+        if inspect {
+            return answer(call, |w| {
+                w.begin_object();
+                info.write(w);
+                disk.write(w);
+                w.end_object();
+            });
+        }
+    }
+    // Keep the new identity across the gap between creating and starting.
+    let uuid = crate::guest::random_uuid();
+    o.uuid = Some(uuid);
     let mut job = Job::new(call, &state.unloading);
     let created = cloud::create(&state.vms_root, &state.vms, name, &recipe, o, &mut job);
     /* Started once it is made, when asked: by the same job, its reservation

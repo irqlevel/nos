@@ -44,6 +44,8 @@ mod boot;
 #[cfg(target_arch = "x86_64")]
 mod clone;
 #[cfg(target_arch = "x86_64")]
+mod capacity;
+#[cfg(target_arch = "x86_64")]
 mod cloud;
 #[cfg(target_arch = "x86_64")]
 mod config;

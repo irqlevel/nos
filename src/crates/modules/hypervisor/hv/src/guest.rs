@@ -626,7 +626,7 @@ pub fn from_pool() -> bool {
 
 /// Whether the huge pool has a guest of `mem_bytes` in it: whole 2 MiB
 /// blocks, and that many of them free -- or what to tell the user.
-fn pool_has(mem_bytes: u64) -> Result<(), String> {
+pub(crate) fn pool_has(mem_bytes: u64) -> Result<(), String> {
     const MIB: u64 = 1024 * 1024;
     let block = kcore::frame::HUGE_SIZE;
     if mem_bytes % block != 0 {

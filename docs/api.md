@@ -310,6 +310,23 @@ where available. A missing identity is null. `vm.create` returns the new
 UUID. The start, stop, restart, migrate and delete jobs accept an optional
 `expected_uuid`. A stale request fails before affecting a replacement.
 
+### Placement checks
+
+The x86-64 `vm.capacity` read has two forms. Without `name`, pass only
+optional `os`, `cpus`, `memory_mib` and `node` (NUMA). The response
+reports enabled and available CPUs, assigned vCPUs, requested CPU and RAM,
+guest memory pool size and free bytes, and VM slot usage. This path reads
+in-memory state only. Supplying `name` also checks the proposed folder,
+image and network and returns a disk budget. Omit both `file` and
+`image` for a URL estimate. No URL or guest credentials are needed.
+The read never creates a folder, downloads an image or claims a volume.
+
+An automatic `vm.create` carries `check_capacity: true`. The host
+rechecks the request and serializes automatic admission locally. An
+overlapping automatic job can fail with `busy`. Normal explicit creates
+retain their original behavior. See [automatic placement](nosctl.md#automatic-vm-placement)
+for selection, time-of-check limits and disk estimates.
+
 ## What it costs
 
 Measured by `api-test.py`, which prints them:
