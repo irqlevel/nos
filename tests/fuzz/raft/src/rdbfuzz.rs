@@ -164,6 +164,123 @@ fn isolation() -> Result<(), String> {
     Ok(())
 }
 
+fn watch() -> Result<(), String> {
+    let mut s = empty();
+    let changes = |n: u64| transaction((0..40).map(|i| put(format!("user/{i}").as_bytes(), n)).collect());
+    apply(&mut s, 5, &changes(1)).unwrap();
+    let old = s.clone();
+    apply(&mut s, 8, &transaction(vec![put(b"other", 2)])).unwrap();
+    apply(&mut s, 11, &changes(2)).unwrap();
+    assert_eq!(apply(&mut s, 12, &changes(2)).unwrap().changed, 0);
+    apply(&mut s, 14, &transaction(vec![Mutation::Delete(b"user/0".to_vec())])).unwrap();
+    let first = s.watch(b"user/", 0).unwrap();
+    assert!(first.more);
+    assert_eq!(first.revision, 8);
+    assert_eq!(first.batches.len(), 1);
+    assert_eq!(first.batches[0].revision, 5);
+    assert_eq!(first.batches[0].changes.len(), 40);
+    let next = s.watch(b"user/", first.revision).unwrap();
+    assert!(!next.more);
+    assert_eq!(next.revision, 14);
+    assert_eq!(next.batches.len(), 2);
+    assert_eq!(next.batches[0].changes.len(), 40);
+    assert!(next.batches[1].changes[0].deleted);
+    assert_eq!(next.batches[1].changes[0].key.as_ref(), b"user/0");
+    assert_eq!(s.watch(b"unused", 0).unwrap().revision, 14);
+    assert_eq!(old.watch(b"", 0).unwrap().revision, 5);
+    assert_eq!(old.watch(b"", 8).unwrap_err(), rdb::CursorError::Future);
+    let saved = snapshot(s.freeze(), 75);
+    let mut copy = empty();
+    copy.restore(&mut SnapshotReader::new(&saved)).unwrap();
+    assert_eq!(copy.watch(b"", 13).unwrap_err(), rdb::CursorError::Compacted);
+    assert!(copy.watch(b"", 14).unwrap().batches.is_empty());
+    for i in 15..100 { apply(&mut s, i, &changes(i)).unwrap(); }
+    assert!(s.watch_floor() > 14);
+    assert_eq!(s.watch(b"", 14).unwrap_err(), rdb::CursorError::Compacted);
+    for i in 100..400 { apply(&mut s, i, &transaction(vec![put(b"k", i)])).unwrap(); }
+    assert_eq!(s.watch_floor(), 143);
+    assert_eq!(s.watch(b"k", 143).unwrap().batches[0].revision, 144);
+    Ok(())
+}
+
+fn leases() -> Result<(), String> {
+    use rdb::lease::{change, Clock};
+    let mut s = empty();
+    let mut clock = Clock::default();
+    let grant = change(&s, "work", "a", 0, Some(2))?;
+    assert!(apply(&mut s, 1, &grant).unwrap().matched);
+    assert!(!apply(&mut s, 2, &grant).unwrap().matched);
+    assert!(change(&s, "work", "b", 1, Some(2)).is_err());
+    assert!(change(&s, "work", "a", 1, Some(0)).is_err());
+    assert!(clock.poll(&s, 1, 100).is_none());
+    assert!(clock.poll(&s, 1, 2099).is_none());
+    let expiry = clock.poll(&s, 1, 2100).unwrap();
+    let renew = change(&s, "work", "a", 1, Some(2))?;
+    assert!(apply(&mut s, 3, &renew).unwrap().matched);
+    assert!(!apply(&mut s, 4, &expiry).unwrap().matched);
+    assert!(!apply(&mut s, 5, &renew).unwrap().matched);
+    let mut fenced = transaction(vec![put(b"guarded", 19)]);
+    fenced.compare.push(Compare::Created(b"leases/work".to_vec(), 1));
+    assert!(apply(&mut s, 6, &fenced).unwrap().matched);
+    assert!(clock.poll(&s, 1, 3000).is_none());
+    assert!(clock.poll(&s, 2, 6000).is_none());
+    assert!(clock.poll(&s, 2, 7999).is_none());
+    let expiry = clock.poll(&s, 2, 8000).unwrap();
+    assert!(apply(&mut s, 7, &expiry).unwrap().matched);
+    assert_eq!(value(&s, b"system/lease-count"), 0);
+    let grant = change(&s, "work", "b", 0, Some(3))?;
+    assert!(apply(&mut s, 8, &grant).unwrap().matched);
+    assert!(!apply(&mut s, 9, &expiry).unwrap().matched);
+    assert!(!apply(&mut s, 10, &fenced).unwrap().matched);
+    let revoke = change(&s, "work", "b", 8, None)?;
+    assert!(apply(&mut s, 11, &revoke).unwrap().matched);
+    assert_eq!(value(&s, b"system/lease-count"), 0);
+    for i in 12..140 {
+        let grant = change(&s, &format!("job{i}"), "worker", 0, Some(3))?;
+        assert!(apply(&mut s, i, &grant).unwrap().matched);
+    }
+    let full = change(&s, "extra", "worker", 0, Some(3))?;
+    assert_eq!(apply(&mut s, 140, &full), Err(Error::Counter));
+    assert_eq!(s.prefix(b"leases/", b"").count(), 128);
+    Ok(())
+}
+
+fn retention() -> Result<(), String> {
+    let mut s = empty();
+    let mut gc = rdb::retention::Sweep::default();
+    for i in 1..=90 {
+        let k = format!("operations/{:03}", 100 - i);
+        apply(&mut s, i, &transaction(vec![put(k.as_bytes(), i % 2)])).unwrap();
+    }
+    let mut index = 91;
+    let mut raced = false;
+    for _ in 0..2 {
+        loop {
+            let (done, tx) = gc.step(&s, b"operations/", 10, |e| e.value[0] == 1);
+            if let Some(tx) = tx {
+                if !raced {
+                    let Mutation::Delete(k) = &tx.success[0] else { panic!() };
+                    apply(&mut s, index, &transaction(vec![put(k, 0)])).unwrap();
+                    index += 1;
+                    raced = true;
+                    assert!(!apply(&mut s, index, &tx).unwrap().matched);
+                } else {
+                    assert!(apply(&mut s, index, &tx).unwrap().matched);
+                }
+                index += 1;
+            }
+            if done { break; }
+        }
+    }
+    assert!(raced);
+    assert_eq!(s.keys(), 56);
+    for i in 1..=90 {
+        let k = format!("operations/{:03}", 100 - i);
+        if i % 2 == 0 || i > 70 { assert!(s.get(k.as_bytes()).is_some()); }
+    }
+    Ok(())
+}
+
 fn pages() -> Result<(), String> {
     let mut s = empty();
     for i in 1..=700u64 {
@@ -368,6 +485,9 @@ fn instance_snapshot() -> Result<(), String> {
 pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("rdb_atomic", atomic),
     ("rdb_isolation", isolation),
+    ("rdb_watch", watch),
+    ("rdb_leases", leases),
+    ("rdb_retention", retention),
     ("rdb_pages", pages),
     ("rdb_quota", quota),
     ("rdb_replicated", replicated),
@@ -453,6 +573,15 @@ pub fn run(seed: u64, steps: u64) -> Result<(), String> {
             copy.insert(k.clone(), ModelRow { v, created: old.map_or(i, |e| e.created), modified: i,
                                               version: old.map_or(1, |e| e.version + 1) });
         }
+        let before = revision;
+        let mut events = BTreeMap::new();
+        if !aborted {
+            for k in [&key, &other] {
+                if model.get(k).map(|row| row.v) != copy.get(k).map(|row| row.v) {
+                    events.insert(k.clone(), !copy.contains_key(k));
+                }
+            }
+        }
         let got = apply(&mut s, i, &t);
         if aborted {
             assert_eq!(got, Err(Error::Counter));
@@ -460,6 +589,16 @@ pub fn run(seed: u64, steps: u64) -> Result<(), String> {
             if changed != 0 { revision = i; }
             assert_eq!(got, Ok(Commit { matched, changed, revision }));
             model = copy;
+        }
+        let page = s.watch(b"", before).unwrap();
+        assert_eq!(page.revision, revision);
+        assert!(!page.more);
+        assert_eq!(page.batches.len(), usize::from(!events.is_empty()));
+        for b in page.batches {
+            assert_eq!(b.revision, i);
+            assert_eq!(b.changes.len(), events.len());
+            assert_eq!(b.changes.into_iter().map(|e| (e.key.to_vec(), e.deleted))
+                       .collect::<BTreeMap<_, _>>(), events);
         }
         if rng.chance(10) {
             let mut bytes = t.encode().unwrap();

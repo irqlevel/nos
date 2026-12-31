@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+mod maintenance;
 mod provider;
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
@@ -29,6 +30,7 @@ struct Database {
 struct Server {
     half: Half,
     address: String,
+    maintenance: maintenance::Maintenance,
 }
 
 impl Starter<Server> for Database {
@@ -47,7 +49,8 @@ impl Starter<Server> for Database {
             return Err(String::from("log belongs to a different RDB instance"));
         }
         let id = me.id;
-        let server = Server { address: Server::mailbox(Some(&me.name)), half: Half { me, lost: self.group.lost.clone() } };
+        let server = Server { maintenance: maintenance::Maintenance::default(),
+                              address: Server::mailbox(Some(&me.name)), half: Half { me, lost: self.group.lost.clone() } };
         self.group.runner.spawn(Server::TASK, raftmember::Member::new(server, rsm, id)?)
     }
 }
@@ -77,7 +80,18 @@ impl App for Server {
         if !self.half.on_message(&*self, core, m) { core.note_refused(); }
     }
 
-    fn turn(&mut self, core: &mut Core<Self>) { self.half.turn(core); }
+    fn turn(&mut self, core: &mut Core<Self>) {
+        self.half.turn(core);
+        if core.role() != raft::Role::Leader { return; }
+        let Some(state) = core.state().database() else { return };
+        let now = kcore::time::boot_time_ns() / 1_000_000;
+        let term = core.rsm().node().term();
+        if let Some(tx) = self.maintenance.poll(state, self.half.me.name == "control", term, now) {
+            if let Some(bytes) = tx.encode() {
+                core.ask(self, Command::Txn(bytes), raftmember::Pending::App(()));
+            }
+        }
+    }
 
     fn before_submit(&mut self, core: &mut Core<Self>, cmd: &Command) -> Result<(), String> {
         if let Command::Remove { host, member } = cmd {

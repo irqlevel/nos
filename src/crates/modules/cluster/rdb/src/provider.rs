@@ -10,7 +10,7 @@ use rdb::replica::{Answer, Command};
 
 use crate::{Database, NAME_MAX, NONE};
 
-const METHODS: [Method; 11] = [
+const METHODS: [Method; 13] = [
     Method { name: "list", kind: Kind::Read },
     Method { name: "status", kind: Kind::Read },
     Method { name: "init", kind: Kind::Action },
@@ -18,6 +18,8 @@ const METHODS: [Method; 11] = [
     Method { name: "member_remove", kind: Kind::Action },
     Method { name: "get", kind: Kind::Read },
     Method { name: "scan", kind: Kind::Read },
+    Method { name: "watch", kind: Kind::Read },
+    Method { name: "lease", kind: Kind::Action },
     Method { name: "put", kind: Kind::Action },
     Method { name: "delete", kind: Kind::Action },
     Method { name: "txn", kind: Kind::Action },
@@ -91,6 +93,8 @@ fn program(db: rdb::Id, text: &str) -> ResultOf<Transaction> {
             "modified" => Compare::Modified(user_key(&mut c)?, c.uint("revision", 0, u64::MAX)?),
             "created" => Compare::Created(user_key(&mut c)?, c.uint("revision", 1, u64::MAX)?),
             "value" => Compare::Value(user_key(&mut c)?, c.any("value", rdb::VALUE_MAX)?.as_bytes().to_vec()),
+            "lease" => Compare::Created(rdb::lease::key(c.str("lease", 64)?).ok_or_else(|| bad("invalid lease"))?,
+                                        c.uint("epoch", 1, u64::MAX)?),
             "empty" => Compare::Empty(user_key(&mut c)?),
             _ => return Err(bad("unknown comparison")),
         });
@@ -146,6 +150,9 @@ fn checkpoint(state: &rdb::State, id: u64, expected: u64, value: &str) -> Result
     let plan = doc.get("plan").ok_or_else(|| bad("missing plan"))?;
     let field = |k| plan.get(k).and_then(Value::as_str).ok_or_else(|| bad("incomplete operation plan"));
     let complete = doc.get("complete").and_then(Value::as_bool) == Some(true);
+    if doc.get("complete").is_some() && !complete {
+        return Err(bad("complete must be true or omitted"));
+    }
     let mut compare = alloc::vec![Compare::Modified(key.clone(), expected)];
     let mut success = alloc::vec![Mutation::Put(key, value.as_bytes().to_vec())];
     if field("kind")? == "job" && field("method")? == "create" && doc.get("sent-run").is_some() {
@@ -251,6 +258,8 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
             w.field_uint("keys", state.keys() as u64);
             w.field_uint("bytes", state.size());
             w.field_uint("revision", state.revision());
+            w.field_uint("watch_floor", state.watch_floor());
+            if name == "control" { w.field_uint("history_keep", crate::maintenance::KEEP as u64); }
             raftmember::offered::inventory(w, &view, &[], |_| false);
         });
     }
@@ -271,6 +280,36 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
         };
         return reply(call, |w| { w.field_str("host", host); w.field_uint("member", id); });
     }
+    if method == "watch" {
+        let prefix = p.opt_str("prefix", rdb::KEY_MAX)?.unwrap_or("");
+        let after = p.uint("after", 0, u64::MAX)?;
+        p.finish()?;
+        let page = state.watch(prefix.as_bytes(), after).map_err(|why| match why {
+            rdb::CursorError::Compacted => conflict("Compacted: rescan the prefix and resume from its revision"),
+            rdb::CursorError::Future => conflict("watch cursor ahead of database"),
+        })?;
+        return reply(call, |w| {
+            w.field_uint("revision", page.revision);
+            w.field_bool("more", page.more);
+            w.key("batches");
+            w.begin_list();
+            for batch in &page.batches {
+                w.begin_object();
+                w.field_uint("revision", batch.revision);
+                w.key("changes");
+                w.begin_list();
+                for change in &batch.changes {
+                    w.begin_object();
+                    w.field_str("key", &String::from_utf8_lossy(&change.key));
+                    w.field_bool("deleted", change.deleted);
+                    w.end_object();
+                }
+                w.end_list();
+                w.end_object();
+            }
+            w.end_list();
+        });
+    }
     if matches!(method, "get" | "scan") {
         let q = if method == "get" {
             Query::Get { db, key: p.str("key", rdb::KEY_MAX)?.as_bytes().to_vec() }
@@ -286,12 +325,29 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
             .map_err(|_| conflict("revision changed, restart the scan"))?;
         return reply(call, |w| rows(w, &page));
     }
-    let tx = if method == "txn" {
+    let mut epoch = None;
+    let tx = if method == "lease" {
+        let lease = p.str("lease", 64)?;
+        let owner = p.str("owner", 64)?;
+        let (expected, ttl) = match p.str("action", 8)? {
+            "grant" => (0, Some(p.uint("ttl", 1, rdb::lease::MAX_TTL)?)),
+            "renew" => (p.uint("expected", 1, u64::MAX)?, Some(p.uint("ttl", 1, rdb::lease::MAX_TTL)?)),
+            "revoke" => (p.uint("expected", 1, u64::MAX)?, None),
+            _ => return Err(bad("expected grant, renew or revoke")),
+        };
+        let tx = rdb::lease::change(state, lease, owner, expected, ttl).map_err(conflict)?;
+        epoch = Some(rdb::lease::key(lease).and_then(|k| state.get(&k)).map_or(0, |e| e.created));
+        tx
+    } else if method == "txn" {
         program(db, p.text("program", 16 * 1024)?)?
     } else if method == "checkpoint" {
         if name != "control" { return Err(bad("operations belong to control")); }
-        checkpoint(state, p.uint("operation", 1, u64::MAX)?, p.uint("expected", 0, u64::MAX)?,
-                   p.any("value", rdb::VALUE_MAX)?)?
+        let mut tx = checkpoint(state, p.uint("operation", 1, u64::MAX)?, p.uint("expected", 0, u64::MAX)?,
+                                p.any("value", rdb::VALUE_MAX)?)?;
+        if let Some(epoch) = p.opt_uint("controller_epoch", 1, u64::MAX)? {
+            tx.compare.push(Compare::Created(b"leases/nosctl-controller".to_vec(), epoch));
+        }
+        tx
     } else {
         let key = user_key(&mut p)?;
         let expected = p.uint("expected", 0, u64::MAX)?;
@@ -313,6 +369,7 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
     if method != "txn" && !c.matched { return Err(conflict("key revision changed")); }
     reply(call, |w| {
         w.field_uint("revision", c.revision);
+        if let Some(old) = epoch { w.field_uint("epoch", if old == 0 { c.revision } else { old }); }
         w.field_bool("matched", c.matched);
         w.field_uint("changed", u64::from(c.changed));
     })

@@ -385,6 +385,120 @@
             "en": "Expected modification revision",
             "ru": "Ожидаемая ревизия ключа"
           }
+        },
+        "controller_epoch": {
+          "type": "int",
+          "required": false,
+          "title": {
+            "en": "Controller lease epoch",
+            "ru": "Эпоха аренды контроллера"
+          }
+        }
+      }
+    },
+    "watch": {
+      "kind": "read",
+      "title": {
+        "en": "Watch changes",
+        "ru": "Изменения ключей"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "prefix": {
+          "type": "string",
+          "required": false,
+          "title": {
+            "en": "Key prefix",
+            "ru": "Префикс"
+          }
+        },
+        "after": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "After revision",
+            "ru": "После ревизии"
+          }
+        }
+      }
+    },
+    "lease": {
+      "kind": "action",
+      "title": {
+        "en": "Manage lease",
+        "ru": "Управление арендой"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "action": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "grant, renew or revoke",
+            "ru": "grant, renew или revoke"
+          }
+        },
+        "lease": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Lease name",
+            "ru": "Имя аренды"
+          }
+        },
+        "owner": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Owner",
+            "ru": "Владелец"
+          }
+        },
+        "ttl": {
+          "type": "int",
+          "required": false,
+          "title": {
+            "en": "TTL in seconds",
+            "ru": "Срок в секундах"
+          }
+        },
+        "expected": {
+          "type": "int",
+          "required": false,
+          "title": {
+            "en": "Expected revision",
+            "ru": "Ожидаемая ревизия"
+          }
         }
       }
     }

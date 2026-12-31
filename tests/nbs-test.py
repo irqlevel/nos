@@ -594,12 +594,12 @@ def retire_phase(shells, ids):
         out = a.run("vnet host add " + name)
         need("VNet on " + name, "member" in out, out)
 
-    def call(host, provider, method, params=None):
+    def call(host, provider, method, params=None, *, include_error=False):
         cmd = "mgmt call " + provider + " " + method
         if params:
             cmd += " " + json.dumps(params, separators=(",", ":"))
         result = json_of(host.run(cmd))
-        if result and "error" in result and method != "put":
+        if result and "error" in result and not include_error:
             return None
         return result
 
@@ -637,7 +637,7 @@ def retire_phase(shells, ids):
     write = dict(route, key="user/owner", value="b", expected=0)
     wrote = call(c, "rdb", "put", write)
     need("RDB write through follower", wrote and wrote.get("changed") == 1, wrote)
-    stale = call(a, "rdb", "put", write)
+    stale = call(a, "rdb", "put", write, include_error=True)
     check("stale CAS refused on a second member", stale and stale.get("error", {}).get("code") == "conflict", stale)
     saved = call(b, "rdb", "get", dict(route, key="user/owner"))
     need("linearizable read on another member", saved and saved["entries"][0]["value"] == "b", saved)
@@ -654,7 +654,7 @@ def retire_phase(shells, ids):
             gate.wait()
             start = time.monotonic()
             result = call(shells[index], "rdb", "put", dict(route, key="user/race/%d" % turn,
-                          value=str(index), expected=0))
+                          value=str(index), expected=0), include_error=True)
             outcomes.append((result, time.monotonic() - start))
         return outcomes
 
@@ -682,6 +682,9 @@ def retire_phase(shells, ids):
                 break
             cursor = dict(after=page["entries"][-1]["key"], revision=page["revision"])
         need("all RDB winners visible on %d" % idx, got == winners, got)
+    worker = dict(route, lease="worker", owner="tester")
+    granted = call(c, "rdb", "lease", dict(worker, action="grant", ttl=120))
+    need("lease granted through follower", granted and granted.get("epoch") == granted.get("revision", 0) > 0, granted)
     old = next(m["member"] for m in rdb_status(b)["hosts"] if m["host"] == "a")
     need("remove original RDB leader", ipct.wait_for(lambda: call(b, "rdb", "member_remove",
          dict(route, host="a", member=old)) or len(rdb_status(b).get("hosts", [])) == 2, 60, 1))
@@ -690,6 +693,19 @@ def retire_phase(shells, ids):
     after = call(c, "rdb", "get", dict(route, key="user/owner"))
     check("RDB history survives leadership transfer", after and after["entries"] == saved["entries"]
           and after["revision"] > saved["revision"], after)
+    renewed = call(b, "rdb", "lease", dict(worker, action="renew", ttl=2, expected=granted["revision"]))
+    need("new leader renews the same epoch", renewed and renewed.get("epoch") == granted["epoch"]
+         and renewed.get("revision", 0) > granted["revision"], renewed)
+    stale = call(c, "rdb", "lease", dict(worker, action="revoke", expected=granted["revision"]), include_error=True)
+    check("stale revoke refused on surviving voter", stale and stale.get("error", {}).get("code") == "conflict", stale)
+    def expired(shell):
+        page = call(shell, "rdb", "watch", dict(route, prefix="leases/", after=granted["revision"])) or {}
+        batches = page.get("batches", [])
+        return len(batches) == 2 and batches[0]["revision"] == renewed["revision"] and [
+            b["changes"] for b in batches] == [[dict(key="leases/worker", deleted=d)] for d in (False, True)]
+    need("renewal and committed expiry visible on both voters",
+         ipct.wait_for(lambda: expired(b) and expired(c), 30, 0.3))
+
 
     view = inventory("cluster")
     host = next(h for h in view["hosts"] if h["name"] == "a")

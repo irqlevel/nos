@@ -57,6 +57,7 @@ pub(super) fn restore(db: Id, r: &mut SnapshotReader<'_>) -> Result<State, Resto
     }
     let mut state = State::new(db).ok_or(bad)?;
     state.revision = r.u64().ok_or(bad)?;
+    state.history.floor = state.revision;
     state.count = r.u32().ok_or(bad)? as usize;
     state.bytes = r.remaining() as usize;
     if state.count > KEYS_MAX || state.bytes < state.count * (ROW_HEADER + 1) { return Err(bad); }

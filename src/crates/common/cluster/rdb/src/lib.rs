@@ -11,8 +11,11 @@
 extern crate alloc;
 
 mod index;
+pub mod lease;
 pub mod replica;
+pub mod retention;
 mod snapshot;
+mod watch;
 mod wire;
 
 use alloc::sync::Arc;
@@ -20,6 +23,7 @@ use alloc::vec::Vec;
 use raft::rsm::{RestoreError, SnapshotReader, StateMachine};
 
 pub use snapshot::FrozenState;
+pub use watch::{Batch, Change, CursorError, Updates};
 pub use wire::{decode_commit, decode_page};
 
 pub type Id = [u8; 16];
@@ -124,11 +128,13 @@ pub struct State {
     count: usize,
     bytes: usize,
     index: index::Index,
+    history: watch::History,
 }
 
 impl State {
     pub fn new(db: Id) -> Option<Self> {
-        (db != [0; 16]).then(|| Self { db, revision: 0, count: 0, bytes: 0, index: index::Index::default() })
+        (db != [0; 16]).then(|| Self { db, revision: 0, count: 0, bytes: 0, index: index::Index::default(),
+                                             history: watch::History::default() })
     }
 
     pub fn id(&self) -> Id {
@@ -145,6 +151,12 @@ impl State {
 
     pub fn get(&self, key: &[u8]) -> Option<&Entry> {
         self.index.get(key)
+    }
+
+    /// A borrowed ordered cursor over an immutable view, exclusive of after.
+    pub fn prefix<'a>(&'a self, prefix: &'a [u8], after: &'a [u8]) -> impl Iterator<Item = &'a Entry> {
+        self.index.from(prefix.max(after)).take_while(move |e| e.key.starts_with(prefix))
+            .filter(move |e| e.key.as_ref() != after)
     }
 
     fn matches(&self, cmp: &Compare) -> bool {
@@ -175,11 +187,11 @@ impl State {
             let old = self.get(op.key());
             let (key, value) = match op {
                 Mutation::Put(k, v) => (k, v),
-                Mutation::Delete(k) => {
+                Mutation::Delete(_) => {
                     if let Some(e) = old {
                         count -= 1;
                         bytes -= e.size();
-                        deletes.push(k);
+                        deletes.push(e.key.clone());
                     }
                     continue;
                 }
@@ -215,6 +227,7 @@ impl State {
         }
         let changed = (puts.len() + deletes.len()) as u8;
         if changed != 0 {
+            self.history.record(index, &puts, &deletes);
             for k in deletes {
                 self.index.delete(&k);
             }
@@ -246,12 +259,8 @@ impl State {
                 if revision != 0 && revision != self.revision {
                     return Err(Error::Stale);
                 }
-                let start = if after.is_empty() { &prefix } else { &after };
                 let mut size = wire::PAGE_HEADER;
-                for row in self.index.from(start).take_while(|e| e.key.starts_with(&prefix)) {
-                    if row.key.as_ref() == after.as_slice() {
-                        continue;
-                    }
+                for row in self.prefix(&prefix, &after) {
                     if page.entries.len() == usize::from(limit) || size + row.size() > REPLY_MAX {
                         page.more = true;
                         break;
