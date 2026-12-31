@@ -2964,7 +2964,7 @@ own, which opens one to the guest's port through `hv0`
 (`kcore::tcp::TcpStream::connect`, new for this) and relays the two. The
 connect is the relay's: one to a guest that does not answer waits out TCP's
 five seconds there, where the listener once did, every other client and the
-forward's own stop waiting behind it. The kernel has 64 TCP connections and a
+forward's own stop waiting behind it. The kernel has 192 TCP connections and a
 forwarded one takes two, so a forward carries eight at once and refuses the
 rest. A relay ends when either side's stream ends: there is no half-close, the
 kernel's TCP having no way for a program to end its sending and go on
@@ -6835,7 +6835,7 @@ someone else's; then speed.
    every address: a guest connected to 10.0.100.1:22 -- the control run's
    guests had the banner both ways -- and four connections that never
    logged in held every slot for logging in, on the Hetzner boxes the only
-   console there is. Forwards still draw on the same 64 connections the
+   console there is. Forwards still draw on the same 192 connections the
    machine has, every forward together at most twelve relays -- 24 of them
    -- where eight of eight each had been 128; and a relay closes its two
    first, each then waiting out its close for a minute in TIME-WAIT: a

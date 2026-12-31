@@ -52,8 +52,11 @@ use raft::rsm::{Frozen, RestoreError, SnapshotReader, StateMachine};
 pub type Fingerprint = [u8; 32];
 
 /// Hosts and open invitations a cluster takes at once: each host is a peer
-/// of every other's ipcnet, which takes 16.
-pub const HOSTS_MAX: usize = 16;
+/// of every other host. Keep room for their transport lanes and for
+/// independent API, storage and management traffic.
+pub const HOSTS_MAX: usize = 32;
+pub const ORIGINAL_HOSTS_MAX: usize = 16;
+const _: () = assert!(HOSTS_MAX <= raft::MAX_MEMBERS);
 /// Hosts removed the registry keeps: past this, a remove is refused rather
 /// than a removed key forgotten.
 pub const REMOVED_MAX: usize = 1024;
@@ -393,7 +396,7 @@ impl State {
         }
         match command {
             Command::Init { .. } => Err(Refusal::Initialized),
-            Command::Invite { now, id, host, ip, port, key, secret_hash, expires } => {
+            Command::Invite { expanded, now, id, host, ip, port, key, secret_hash, expires } => {
                 if !valid_name(host) {
                     return Err(Refusal::BadName);
                 }
@@ -418,7 +421,10 @@ impl State {
                 if *expires <= *now {
                     return Err(Refusal::Expired);
                 }
-                if self.hosts.len() + self.invitations.len() >= HOSTS_MAX {
+                // A failed invitation is also in the old log. Replay it
+                // with its original capacity, even on a larger machine.
+                let cap = if *expanded { HOSTS_MAX } else { ORIGINAL_HOSTS_MAX };
+                if self.hosts.len() + self.invitations.len() >= cap {
                     return Err(Refusal::Full);
                 }
                 self.invitations.push(Invitation {

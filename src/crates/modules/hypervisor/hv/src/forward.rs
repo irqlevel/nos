@@ -28,9 +28,9 @@
 //! rather than sleeping until either has something, the kernel's TCP having
 //! no event a task can wait on for two connections at once.
 //!
-//! The kernel has 64 TCP connections in all and a forwarded one takes two,
+//! The kernel has 192 TCP connections in all and a forwarded one takes two,
 //! so a forward relays at most `MAX_CONNS` at once, every forward together
-//! at most `MAX_RELAYS` -- what is left of the 64 is nos's own: its sshd, its
+//! at most `MAX_RELAYS` -- what is left of the pool is nos's own: its sshd, its
 //! API, a download -- and the rest are refused. A relay that ends closes its
 //! two first, and each then waits out its close in the kernel for up to a
 //! minute (TIME-WAIT), counted by no forward: the kernel takes such a slot

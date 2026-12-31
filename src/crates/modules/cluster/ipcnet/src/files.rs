@@ -40,7 +40,7 @@ pub const DEFAULT_NIC: &str = "eth0";
 const HOSTS_MAX_BYTES: usize = 16 * 1024;
 const PEM_MAX: usize = 16 * 1024;
 /// Peers at most: each is a control and four bulk connections, their tasks and buffers.
-pub const PEERS_MAX: usize = 16;
+pub const PEERS_MAX: usize = ipcwire::control::PEERS_MAX;
 /// Keys a peer may be pinned by: its own, and the one it moves to.
 const KEYS_MAX: usize = 2;
 /// How long the host's certificate is good for. Nobody looks at its dates

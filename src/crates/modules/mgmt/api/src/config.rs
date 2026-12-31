@@ -27,7 +27,7 @@ pub const DEFAULT_PORT: u16 = 39234;
 pub const DEFAULT_LISTEN: &str = "hv0";
 
 /// Connections at once, in all; of one client's key; and in their
-/// handshake. Each is a task and two of the kernel's 64 TCP slots, and a
+/// handshake. Each is a task and two of the kernel's 192 TCP slots, and a
 /// handshake costs a signature and two checks of one. A key's eight are
 /// the panel's: its stream, two for its requests, a stream a VM's console
 /// open -- one however many of its tabs show it -- and one for a stream

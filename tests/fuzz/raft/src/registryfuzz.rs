@@ -87,7 +87,7 @@ struct Model {
     next: u64,
 }
 
-const M_HOSTS_MAX: usize = 16;
+const M_HOSTS_MAX: usize = 32;
 const M_REMOVED_MAX: usize = 1024;
 const M_RETIRED_MAX: usize = 1024;
 const M_KEYS_MAX: usize = 2;
@@ -126,7 +126,7 @@ impl Model {
                 Answer::Done { node: 1 }
             }
             _ if self.cluster.is_none() => refuse(Refusal::NotInitialized),
-            Command::Invite { now, id, host, ip, port, key, secret_hash, expires } => {
+            Command::Invite { expanded, now, id, host, ip, port, key, secret_hash, expires } => {
                 let key_used = self.hosts.iter().any(|h| h.keys.contains(key)) || self.invites.iter().any(|i| i.key == *key);
                 if !m_name(host) {
                     refuse(Refusal::BadName)
@@ -146,7 +146,7 @@ impl Model {
                     refuse(Refusal::KeyRemoved)
                 } else if *expires <= *now {
                     refuse(Refusal::Expired)
-                } else if self.hosts.len() + self.invites.len() >= M_HOSTS_MAX {
+                } else if self.hosts.len() + self.invites.len() >= if *expanded { M_HOSTS_MAX } else { 16 } {
                     refuse(Refusal::Full)
                 } else {
                     self.invites.push(MInvite { id: *id, host: host.clone(), ip: *ip, port: *port, key: *key,
@@ -462,7 +462,7 @@ fn command(r: &mut Rng, p: &Pools, m: &Model, now: &mut u64) -> Command {
         let mut hash = [0u8; 32];
         hash[..8].copy_from_slice(&r.next().to_le_bytes());
         let expires = if r.chance(10) { now.saturating_sub(r.below(60)) } else { now + r.range(1, 1800) };
-        Command::Invite { now, id: p.id(r), host: p.name(r), ip: p.ip(r), port: p.port(r), key: p.key(r),
+        Command::Invite { expanded: r.chance(50), now, id: p.id(r), host: p.name(r), ip: p.ip(r), port: p.port(r), key: p.key(r),
                           secret_hash: hash, expires }
     } else if pick < 73 {
         Command::Join { now, invitation: invitation(r) }
@@ -851,7 +851,31 @@ fn init(s: &mut State) -> Result<(), String> {
 }
 
 fn invite(s: &mut State, now: u64, id: u64, host: &str, ip: u32, k: Fingerprint, expires: u64) -> Answer {
-    s.apply_command(&Command::Invite { now, id, host: host.into(), ip, port: 0, key: k, secret_hash: [9; 32], expires })
+    s.apply_command(&Command::Invite { expanded: false, now, id, host: host.into(), ip, port: 0, key: k, secret_hash: [9; 32], expires })
+}
+
+/// Replaying a full legacy registry cannot admit a previously refused peer.
+fn expanded_registry() -> Result<(), String> {
+    let mut s = State::new();
+    init(&mut s)?;
+    for n in 2u64..=33 {
+        let request = |expanded| Command::Invite { expanded, now: 110, id: n, host: format!("peer{}", n),
+            ip: 0x0a01_0000 + n as u32, port: 0, key: key(n), secret_hash: [9; 32], expires: 2000 };
+        if n == 17 {
+            let old = Command::decode(&request(false).encode()).unwrap();
+            assert_eq!(s.apply_command(&old), Answer::Refused(Refusal::Full));
+        }
+        let cmd = Command::decode(&request(n > 16).encode()).unwrap();
+        let reply = s.apply_command(&cmd);
+        if n == 33 { assert_eq!(reply, Answer::Refused(Refusal::Full)); break; }
+        assert_eq!(reply, Answer::Done { node: 0 });
+        assert_eq!(s.apply_command(&Command::Join { now: 110, invitation: n }), Answer::Done { node: n });
+    }
+    let copy = State::decode(&s.encode()).map_err(|e| format!("{:?}", e))?;
+    assert_eq!(copy.hosts().len(), 32);
+    assert_eq!(copy.learners().len(), 27);
+    assert_eq!(copy.peers_of("ex44").len(), 31);
+    Ok(())
 }
 
 /// A token is good once: the second join on its invitation is refused; and
@@ -1151,7 +1175,7 @@ fn ports() -> Result<(), String> {
     init(&mut s)?;
     let nat = IPS[5];
     let at = |s: &mut State, now: u64, id: u64, host: &str, port: u16, k: u64| {
-        s.apply_command(&Command::Invite { now, id, host: host.into(), ip: nat, port, key: key(k),
+        s.apply_command(&Command::Invite { expanded: false, now, id, host: host.into(), ip: nat, port, key: key(k),
                                            secret_hash: [9; 32], expires: 1000 })
     };
     let join = |s: &mut State, now: u64, id: u64| s.apply_command(&Command::Join { now, invitation: id });
@@ -1224,6 +1248,7 @@ pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("registry_drain", registry_drain),
     ("registry_maintenance", maintenance),
     ("registry_voters", voters),
+    ("registry_expanded", expanded_registry),
     ("registry_join_once", join_once),
     ("registry_expiry", expiry),
     ("registry_removed_key", removed_key),

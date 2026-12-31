@@ -61,7 +61,7 @@ impl TcpListener {
     ///
     /// `backlog` is how many connections nobody has accepted yet it holds
     /// at most (taken into 1..=16): past them a SYN is dropped, and its peer
-    /// tries again a second later. Each is one of the 64 connection slots
+    /// tries again a second later. Each is one of the 192 connection slots
     /// the whole kernel has, so a server that accepts few at a time asks for
     /// few, and a flood of SYNs at its port costs the kernel no more.
     pub fn bind(nic: &Nic, port: u16, backlog: usize) -> Result<Self> {

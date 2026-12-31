@@ -102,7 +102,7 @@ insmod /lib/modules/cluster.ko
   back; and the invitations open, each until its time. Every command
   carries the proposing member's clock, and every invitation past its time
   by an entry's clock is let go of as that entry is applied, on every member
-  alike. At most 16 hosts and open invitations together; the first five to
+  alike. At most 32 hosts and open invitations together; the first five to
   join vote, the rest are learners.
 - **Its folder**, /etc/cluster unless `insmod cluster.ko conf=` names
   another:
@@ -386,7 +386,14 @@ asks, and the typed name is the admin's word that they are gone.
 
 ## Limits
 
-- One cluster a host; at most 16 hosts and open invitations, five voters.
+- One cluster per host, at most 32 hosts and open invitations, five voters.
+  Upgrade all registry and IPC participants before the seventeenth
+  invitation or member. Expanded invitations have a separate log tag so
+  an old refusal at sixteen stays a refusal during replay. Each pair can
+  consume one control connection and four bulk connections. At 32 hosts
+  this leaves 37 of the 192 kernel TCP slots per host for other traffic.
+  Account for reconnects and closing connections when sizing a deployment.
+  The separate NBS, VNet and RDB groups still take up to 16 members each.
 - A removed host may not hear of its removal: the others drop its
   connections as they apply it, maybe before it has. Its `cluster` then
   says it has no leader -- or that it is removed, if it applied the entry.

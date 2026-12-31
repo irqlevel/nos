@@ -24,8 +24,7 @@ use super::files::{self, PeerConf};
 use super::server::Server;
 use super::{config, edit_peers, State};
 
-/// Requests at once, and their bytes: a list of sixteen peers is under a
-/// kilobyte and a half.
+/// Bound both requests and total bytes, including a full registry peer list.
 const LIMITS: Limits = Limits { messages: 8, bytes: 32 * 1024 };
 /// How long a receive waits at a time: how soon the module's unload is
 /// seen.

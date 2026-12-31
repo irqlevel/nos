@@ -23,6 +23,7 @@ const VERSION: u8 = 2;
 /// The format before: its addresses read with ports 0.
 const VERSION_NO_PORTS: u8 = 1;
 
+const TAG_EXPANDED_INVITE: u8 = 11;
 const TAG_DRAIN: u8 = 10;
 const TAG_INIT: u8 = 1;
 const TAG_INVITE: u8 = 2;
@@ -47,7 +48,7 @@ pub enum Command {
     /// inviting member's from the token -- until `expires`, proving the
     /// secret whose hash is `secret_hash`. `id` is the proposer's, a random
     /// number the token carries.
-    Invite { now: u64, id: u64, host: String, ip: u32, port: u16, key: Fingerprint, secret_hash: [u8; 32], expires: u64 },
+    Invite { expanded: bool, now: u64, id: u64, host: String, ip: u32, port: u16, key: Fingerprint, secret_hash: [u8; 32], expires: u64 },
     /// The host invitation `invitation` named, joined: it proved the secret
     /// over a connection pinned by the invitation's key.
     Join { now: u64, invitation: u64 },
@@ -101,8 +102,8 @@ impl Command {
                 w.u32(*ip);
                 w.u16(*port);
             }
-            Command::Invite { now, id, host, ip, port, key, secret_hash, expires } => {
-                w.u8(TAG_INVITE);
+            Command::Invite { expanded, now, id, host, ip, port, key, secret_hash, expires } => {
+                w.u8(if *expanded { TAG_EXPANDED_INVITE } else { TAG_INVITE });
                 w.u64(*now);
                 w.u64(*id);
                 w.str(host);
@@ -187,7 +188,8 @@ impl Command {
                 ip: r.u32()?,
                 port: if ports { r.u16()? } else { 0 },
             },
-            TAG_INVITE => Command::Invite {
+            TAG_INVITE | TAG_EXPANDED_INVITE if tag == TAG_INVITE || ports => Command::Invite {
+                expanded: tag == TAG_EXPANDED_INVITE,
                 now,
                 id: r.u64()?,
                 host: String::from(r.str(STR_MAX)?),

@@ -248,7 +248,8 @@ fn op_invite(state: &ModState, host: &str, ip: u32, port: u16, key: [u8; 32]) ->
         return Err(String::from("no randomness for an invitation"));
     };
     let now = now();
-    done(ask(state, &Command::Invite { now, id: invitation, host: String::from(host), ip, port, key,
+    let expanded = v.state.hosts().len() + v.state.invitations().len() >= registry::ORIGINAL_HOSTS_MAX;
+    done(ask(state, &Command::Invite { expanded, now, id: invitation, host: String::from(host), ip, port, key,
                                         secret_hash: token::secret_hash(&secret), expires: now + INVITE_SECS })?)?;
     /* Where the joiner calls this host: its address as the registry has it,
        at its port there -- ipcnet's own where none is said */

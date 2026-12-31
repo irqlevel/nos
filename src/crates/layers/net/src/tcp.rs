@@ -1,6 +1,6 @@
 //! TCP: the connections, the state machine and the timers behind them.
 //!
-//! One pool of 64 connections, a static rather than an allocation, with a
+//! One pool of 192 connections, a static rather than an allocation, with a
 //! lock per connection and one over the pool. A segment arrives on the
 //! receive path, is matched to a connection by its four addresses, and the
 //! state machine runs under that connection's lock alone; the blocking calls
@@ -138,7 +138,9 @@ use crate::wire::{self, eth, ip, tcp as seg, Mac, ETH_HDR_LEN, ETH_TYPE_IP,
 use kcore::trace::{self, TcpAck, TcpListen, TcpListenWhat, TcpLoss, TcpLossWhat, TcpOpen, TcpOpenWhat, TcpRecv,
                    TcpRecovery, TcpRtt, TcpSend, TcpVerdict, TcpWait, TcpWaitFor, TcpWhy};
 
-pub const MAX_CONNECTIONS: usize = 64;
+// The registry permits 31 other hosts. Each pair can have a control
+// stream and four bulk streams. Leave 37 slots for listeners and clients.
+pub const MAX_CONNECTIONS: usize = 192;
 
 /// A connection's word (`Tcp::word_of`): the slot's number and one in the
 /// low bits, the generation above them, as much of it as fits.
@@ -1498,7 +1500,7 @@ impl Conn {
 /* ---- the pool: which slot is whose ---- */
 
 /// No slot: the end of a hash chain, an empty bucket.
-const NONE: i8 = -1;
+const NONE: i16 = -1;
 
 /// What a slot is, as far as *finding* it goes -- and nothing more. A walk of
 /// the pool reads these and never a connection's own state, so it takes no
@@ -1592,9 +1594,9 @@ struct Pool {
     /// than in them, so that the walks of the slots stay short
     allows: [Allow; MAX_CONNECTIONS],
     /// Head slot of each bucket
-    buckets: [i8; HASH_SIZE],
+    buckets: [i16; HASH_SIZE],
     /// The chain through a bucket, per slot
-    next: [i8; MAX_CONNECTIONS],
+    next: [i16; MAX_CONNECTIONS],
     hashed: [bool; MAX_CONNECTIONS],
     next_ephemeral: u16,
 }
@@ -1649,7 +1651,7 @@ impl Pool {
             let bucket = hash_index(slot.local_ip, slot.local_port,
                 slot.remote_ip, slot.remote_port);
             self.next[index] = self.buckets[bucket];
-            self.buckets[bucket] = index as i8;
+            self.buckets[bucket] = index as i16;
             self.hashed[index] = true;
         }
         Some(index)
@@ -1662,12 +1664,12 @@ impl Pool {
             let bucket = hash_index(slot.local_ip, slot.local_port,
                 slot.remote_ip, slot.remote_port);
 
-            if self.buckets[bucket] == index as i8 {
+            if self.buckets[bucket] == index as i16 {
                 self.buckets[bucket] = self.next[index];
             } else {
                 let mut at = self.buckets[bucket];
                 while at >= 0 {
-                    if self.next[at as usize] == index as i8 {
+                    if self.next[at as usize] == index as i16 {
                         self.next[at as usize] = self.next[index];
                         break;
                     }
@@ -1764,9 +1766,8 @@ pub struct Tcp {
     timer_task: PreemptSpinLock<Option<TaskHandle>>,
 }
 
-/// The one of these. A static, pool and all -- 64 connections with two 8 KiB
-/// buffers each is about a megabyte, which is what the C++ had in .bss too,
-/// and what nothing would hand out from the heap.
+/// One static pool. The two 8 KiB rings per slot use 3 MiB in total.
+/// Large transfer buffers keep their separate global quota.
 pub static TCP: Tcp = Tcp {
     pool: PreemptSpinLock::new(Pool::new()),
     conns: [const { Conn::new() }; MAX_CONNECTIONS],

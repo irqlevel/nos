@@ -100,10 +100,10 @@ fn interfaces(call: &mut Call) -> Status {
 fn connections(call: &mut Call) -> Status {
     let st = TCP.stats();
     /* Each copied under its own lock, all of them before any is written */
-    let mut conns: [Option<tcp::ConnInfo>; tcp::MAX_CONNECTIONS] = [const { None }; tcp::MAX_CONNECTIONS];
-    for (index, slot) in conns.iter_mut().enumerate() {
-        *slot = TCP.snapshot(index);
-    }
+    // Keep this off the caller's stack as the connection table grows.
+    let mut conns = alloc::vec::Vec::new();
+    if conns.try_reserve_exact(tcp::MAX_CONNECTIONS).is_err() { return Status::Busy; }
+    for index in 0..tcp::MAX_CONNECTIONS { conns.push(TCP.snapshot(index)); }
     let used = conns.iter().flatten().count();
     call.answer(|w| {
         w.begin_object();

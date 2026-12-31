@@ -47,7 +47,7 @@ pub const TAG_KEY_USE: u32 = 7;
 pub const TAG_BULK_PLAIN: u32 = 8;
 
 /// Peers a host has at most, as ipcnet takes them.
-pub const PEERS_MAX: usize = 16;
+pub const PEERS_MAX: usize = 32;
 /// Keys a peer is pinned by: its own, and the one it moves to.
 pub const KEYS_MAX: usize = 2;
 /// An interface's name, as `net` names them.

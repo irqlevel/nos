@@ -467,7 +467,7 @@ separately authenticated API sessions. `--via` selects the inviter.
    A matching active member returns success after verification.
 2. Check the candidate name, IPC key, advertised IP and port, the
    invitation and host capacity, and conflicts. The registry currently
-   allows 16 hosts and open invitations combined. Support a reviewed
+   allows 32 hosts and open invitations combined. Support a reviewed
    IPC address override for NAT. Preview both identities in dry run.
 3. Call `cluster.invite` on `a` with `host, ip, port, key`. Deliver its
    single-use token directly in memory to the `cluster.join` job on
