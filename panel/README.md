@@ -81,8 +81,23 @@ cluster of three and of an NBS cluster of them.
 
 ## Cluster operations
 
+The **Hosts** overview combines enrolled machines from one confirmed
+registry. It shows VM inventory, compute totals, reservations, volume
+counts per NBS member and control database status. A missing host makes
+the totals partial. Each volume count describes the entire NBS group
+seen by that host. Switching on the controller persists the selected
+control UUID on that host and starts applying managed power decisions.
+
+Choose **spread** or **pack** in the VM form to rank hosts through
+the native scheduler. This requires the control database and controller
+module. Automatic placement supports URLs and shared NBS images.
+Only the chosen host receives the URL and password. A failed submission
+leaves the selected host in the journal for verification. Check Jobs
+before retrying a create whose outcome is unknown.
+
 The Jobs page also lists operations from a [control database](../docs/nosctl.md#rdb-deployment).
-Open the Jobs page on an enrolled control member first. The server pins
+The panel tries the selected host, known routes, then enrolled endpoints
+in batches of four to find a confirmed control member. The server pins
 the registry and database IDs in its local settings. A VM job records its
 owner and boot, then its handle, and can be verified again from Jobs or
 with `nosctl operation resume ID`. An optional `nosctl controller run`

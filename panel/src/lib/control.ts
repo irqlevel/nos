@@ -18,13 +18,13 @@ function text(v: unknown): string {
   if (typeof v !== 'string' || !v) throw Error('Missing control identity');
   return v;
 }
-async function request(h: HostLink, path: string, params?: Data): Promise<Data> {
+export async function request(h: HostLink, path: string, params?: Data): Promise<Data> {
   const r = await api(h, params ? 'POST' : 'GET', '/v1/' + path, params);
   if (r.status !== 200) throw Error('Control read or checkpoint failed (' + r.status + ')');
   return object(r.json);
 }
 
-async function connection(h: HostLink): Promise<Control | null> {
+export async function connection(h: HostLink): Promise<Control | null> {
   const local = store();
   const pin = 'rdb-host-' + h.id;
   const bound = local.prepare('SELECT value FROM settings WHERE key=?').get(pin)?.value;
@@ -44,15 +44,33 @@ async function connection(h: HostLink): Promise<Control | null> {
   const node = text(object(status.this_host).name);
   const key = 'rdb-cluster-' + cluster;
   const expected = local.prepare('SELECT value FROM settings WHERE key=?').get(key)?.value;
-  const routes = [h, ...hosts().filter(other => other.id !== h.id &&
-    local.prepare('SELECT value FROM settings WHERE key=?').get('rdb-host-' + other.id)?.value === cluster).map(link)];
+  const known = local.prepare('SELECT value FROM settings WHERE key=?');
+  const peers = hosts().filter(other => other.id !== h.id);
+  // The local member and pinned routes answer most calls. Only scan
+  // unbound endpoints when there is no usable route among those.
+  async function* routes() {
+    yield h;
+    const unknown: HostLink[] = [];
+    for (const other of peers) {
+      const pin = known.get('rdb-host-' + other.id)?.value;
+      if (pin === cluster) yield link(other);
+      else if (!pin) unknown.push(link(other));
+    }
+    for (let i = 0; i < unknown.length; i += 4) {
+      const batch = await Promise.all(unknown.slice(i, i + 4).map(async remote => {
+        const info = await request(remote, 'call/cluster/status', {}).catch(() => null);
+        return info?.member && !info.stopped && info.cluster_id === cluster ? remote : null;
+      }));
+      for (const remote of batch) if (remote) yield remote;
+    }
+  }
   let configured = Boolean(expected || bound);
-  for (const member of routes) {
+  for await (const member of routes()) {
     try {
       if (member.id === h.id && !providers.some(p => p.name === 'rdb')) continue;
       const registry = await request(member, 'call/cluster/inventory', {});
       if (!registry.confirmed || registry.cluster_id !== cluster || !Array.isArray(registry.hosts) ||
-          !registry.hosts.some(row => row.name === node && row.node === status.node)) throw Error('Unconfirmed registry');
+          !registry.hosts.some(row => row.name === node && row.node === status.node && row.key === object(status.this_host).key)) throw Error('Unconfirmed registry');
       const list = (await request(member, 'call/rdb/list', {})).databases;
       if (!Array.isArray(list)) throw Error('No database inventory');
       const slot = list.find(d => d.name === 'control');
@@ -93,7 +111,8 @@ async function identity(h: HostLink, c: Control) {
 
 /** A missing capability on an unmanaged host leaves the normal job path intact.
  * With a binding there is never a fallback after an uncertain submission. */
-export async function trackedVmJob(hostId: string, method: string, body: unknown): Promise<Response | null> {
+export async function trackedVmJob(hostId: string, method: string, body: unknown,
+    selected?: Binding & { node: string; incarnation: string; revision: string }): Promise<Response | null> {
   const row = host(hostId);
   if (!row) return null;
   let operation: number | undefined;
@@ -102,6 +121,8 @@ export async function trackedVmJob(hostId: string, method: string, body: unknown
     const h = link(row);
     const c = await connection(h);
     if (!c) return null;
+    if (selected && (c.node !== selected.node || c.incarnation !== selected.incarnation ||
+        c.database !== selected.database || c.cluster !== selected.cluster)) throw Error('Placement changed');
     operation = randomBytes(6).readUIntBE(0, 6) + 1;
     const resource = method === 'create' ? text(object(body).name) : '';
     const tracked = method === 'create';
@@ -119,6 +140,7 @@ export async function trackedVmJob(hostId: string, method: string, body: unknown
           !rows[0].modified || rows[0].reserved_cpus == null || rows[0].reserved_mib == null)))
         throw Error('Invalid capacity record');
       capacity = rows[0];
+      if (selected && String(capacity?.modified ?? 0) !== selected.revision) throw Error('Capacity changed');
     }
     const plan = { kind: 'job', provider: 'vm', method, host: c.node, resource,
       ...(tracked ? { dispatch: 'receipt-v1', capacity_revision: capacity?.modified ?? 0 } : {}) };

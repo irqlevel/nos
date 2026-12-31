@@ -15,13 +15,17 @@ export async function call(host: string, provider: string, method: string, param
 // Track only the opaque operation ID while the page watches its job.
 const operations = new Map<string, string>();
 
+export function trackJob(host: string, id: number, operation: unknown) {
+  if (operation) operations.set(host + '/' + id, String(operation));
+}
+
 export async function startJob(host: string, provider: string, method: string, params: unknown = {}):
     Promise<{ ok: true; id: number } | { ok: false; error: Refusal }> {
   const res = await fetch(`/api/h/${host}/jobs/${provider}/${method}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params),
   });
   const body = await res.json().catch(() => ({}));
-  if (res.status === 202 && body.operation) operations.set(host + '/' + body.id, String(body.operation));
+  if (res.status === 202) trackJob(host, body.id, body.operation);
   return res.status === 202 ? { ok: true, id: body.id } : { ok: false, error: body.error ?? { code: String(res.status), message: res.statusText } };
 }
 

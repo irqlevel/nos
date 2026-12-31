@@ -9,6 +9,7 @@
 //   POST jobs/<id>/cancel
 //   GET  history?since_ms=N         the host's numbers, as the panel kept them
 
+import { overview, schedule } from '@/lib/cluster';
 import { managedPower, operations, trackedVmJob } from '@/lib/control';
 import { history } from '@/lib/hub';
 import { gate, json, name, refused, relay } from '@/lib/route';
@@ -21,6 +22,7 @@ export async function GET(req: Request, ctx: Ctx) {
   const { host, path } = await ctx.params;
   const url = new URL(req.url);
   const [what, a, b] = path;
+  if (what === 'cluster-view' && !a) return overview(host);
   if (what === 'placement' && a && !b) return managedPower(host, a);
   if (what === 'operations' && !a) return operations(host, undefined, url.searchParams.get('after'));
   if (what === 'providers' && !a) {
@@ -60,8 +62,9 @@ export async function POST(req: Request, ctx: Ctx) {
       return refused(400, 'invalid', 'the parameters are JSON');
     }
   }
+  if (what === 'schedule' && !a) return schedule(host, body);
   if (what === 'placement' && a && !b && body) return managedPower(host, a, body);
-  if (a === 'vmctl' || (a === 'rdb' && (b === 'placement' || b === 'shard_txn'))) {
+  if (a === 'vmctl' || (a === 'rdb' && (b === 'placement' || b === 'shard_txn' || b === 'restore' || b === 'catalog'))) {
     return refused(403, 'forbidden', 'Use the managed resource controls');
   }
   if (what === 'operations' && a && /^\d{1,16}$/.test(a) && b === 'verify' && !c) return operations(host, a);

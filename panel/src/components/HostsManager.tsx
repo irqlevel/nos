@@ -6,6 +6,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { nosText } from './Dashboard';
 import { CopyButton } from './CopyButton';
 import { ClusterSetup } from './ClusterSetup';
+import { ClusterView } from './ClusterView';
 import type { NosInfo } from '@/lib/hub';
 import type { Words } from '@/lib/i18n';
 
@@ -114,6 +115,7 @@ export function HostsManager({ locale, w }: { locale: string; w: Words }) {
           </li>
         ))}
       </ul>
+      {list.length > 0 && <ClusterView locale={locale} hosts={list} />}
       {list.length > 0 && <ClusterSetup hosts={list} locale={locale} w={w} />}
       <form onSubmit={enroll} className="space-y-3 rounded-xl border border-line bg-card p-4" data-testid="enroll-form">
         <h2 className="text-sm font-medium text-fg">{w.enrollHost}</h2>

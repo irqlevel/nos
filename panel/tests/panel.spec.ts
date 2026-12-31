@@ -1385,6 +1385,39 @@ test('reserved create records a claim and verifies it through the owner', async 
   }).toPass({ timeout: 20_000 });
 });
 
+test('cluster inventory filters guests and scheduled creation follows its selected host', async ({ page }) => {
+  const id = await login(page);
+  await page.goto('/en/hosts');
+  const box = page.getByTestId('cluster-view');
+  await expect(box).toContainText('Partial inventory');
+  await expect(box).toContainText('mock-a');
+  await expect(box).toContainText('Desired · stopped');
+  for (const action of ['Disable', 'Enable']) {
+    page.once('dialog', dialog => dialog.accept());
+    await box.getByRole('button', { name: action, exact: true }).click();
+    await expect(box).toContainText(action === 'Disable' ? 'Off' : 'epoch 7');
+  }
+  const rejected = await page.evaluate(async host => (await fetch('/api/h/' + host + '/schedule', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ policy: 'spread', params: { name: 'local', cpus: 2, memory_mib: 1024, file: '/images/local' } }),
+  })).status, id);
+  expect(rejected).toBe(400);
+  await box.getByTestId('cluster-filter').fill('ledger');
+  await expect(box.getByRole('link', { name: 'ledger' })).toHaveAttribute('href', '/en/h/' + id + '/vms/ledger');
+  await expect(box.getByRole('link', { name: 'web' })).toHaveCount(0);
+  await box.getByRole('link', { name: 'Create VM' }).click();
+  await page.selectOption('select[name=placement]', 'spread');
+  await page.fill('input[name=name]', 'scheduled-app');
+  const response = page.waitForResponse(r => r.url().endsWith('/schedule'));
+  const verified = page.waitForResponse(r => r.url().endsWith('/verify') && r.ok());
+  await page.locator('form button[type=submit]').click();
+  const result = await response;
+  expect(result.status()).toBe(202);
+  expect(await result.json()).toMatchObject({ host: id, node: 'mock-a' });
+  await expect(page.getByRole('link', { name: 'scheduled-app →' })).toBeVisible();
+  await verified;
+});
+
 test('a managed VM requests power through its pinned decision and rejects stale updates', async ({ page }) => {
   const id = await login(page);
   await page.goto('/en/h/' + id + '/vms/ledger');

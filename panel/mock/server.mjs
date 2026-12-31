@@ -290,7 +290,7 @@ function consoleOf(v) {
 function vmJson(v) {
   const port = v.port;
   return {
-    name: v.name, id: v.id, state: v.state, folder: true, protected: v.protected, cpus: v.cpus,
+    name: v.name, uuid: v.name === 'ledger' ? ledgerID : null, id: v.id, state: v.state, folder: true, protected: v.protected, cpus: v.cpus,
     memory_mib: v.memory_mib, node: v.node, node_memory_pct: v.id !== null && v.node !== null ? 100 : null,
     net: v.net, port, ip: port === null ? null : '10.0.100.' + (port + 2),
     network: v.network, firewall: v.firewall, public: v.public, kernel: v.kernel,
@@ -562,11 +562,23 @@ const controlCheck = (p) => {
   if (p.name !== 'control' || p.group_id !== controlID) throw new Refused('conflict', 'database changed');
 };
 
+let workerEnabled = true;
 const reads = {
+  'control.status': () => ({ enabled: workerEnabled, group_id: controlID, controller_epoch: 7, blocked: 0 }),
+  'control.schedule': p => {
+    controlCheck({ name: 'control', group_id: p.group_id });
+    return { cluster_id: clusterID, group_id: controlID, candidates: [
+      { host: me.name, capacity: { node: 1 }, reserved_cpus: 0, reserved_mib: 0, capacity_revision: 0 },
+    ] };
+  },
+  'vm.capacity': p => {
+    if (p.url || p.password || p.user_data) throw new Refused('invalid', 'unexpected private field');
+    return { folder: '/vms/' + p.name, cpus: CPUS, available_cpus: CPUS };
+  },
   'cluster.inventory': () => ({ confirmed: cluster.member, cluster_id: clusterID, hosts: cluster.hosts }),
   'rdb.list': () => ({ databases: FRESH ? [] : [{ name: 'control', member: true, stopped: false, group_id: controlID }] }),
   'rdb.status': () => ({ name: 'control', confirmed: true, group_id: controlID, revision: controlRevision,
-                         member: 1, hosts: [{ host: me.name, member: 1 }] }),
+                         keys: operations.size, bytes: 1024, member: 1, stable: true, hosts: [{ host: me.name, member: 1, vote: "voter", leader: true }] }),
   'rdb.get': (p) => {
     controlCheck(p);
     if (placements.has(p.key)) return { entries: [placements.get(p.key)], revision: controlRevision, more: false };
@@ -581,8 +593,9 @@ const reads = {
   },
   'rdb.scan': (p) => {
     controlCheck(p);
-    const entries = Array.from(operations.keys()).sort().filter(k => k.startsWith(p.prefix ?? '') && k > (p.after ?? ''));
-    return { entries: entries.slice(0, 3).map(k => operations.get(k)), more: entries.length > 3, revision: controlRevision };
+    const rows = new Map([...operations, ...placements]);
+    const entries = Array.from(rows.keys()).sort().filter(k => k.startsWith(p.prefix ?? '') && k > (p.after ?? ''));
+    return { entries: entries.slice(0, 3).map(k => rows.get(k)), more: entries.length > 3, revision: controlRevision };
   },
   'system.info': () => ({
     boot_id: String(START),
@@ -791,11 +804,12 @@ const reads = {
     out.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
     return { alerts: out.map((a, id) => ({ id, ...a })) };
   },
-  'nbs.inventory': () => { nbsMember(); return { group_id: 'a'.repeat(32), confirmed: true }; },
+  'nbs.inventory': () => { nbsMember(); return { group_id: 'a'.repeat(32), confirmed: true, applied: 7, member: nbs.hosts[0].member, hosts: nbs.hosts }; },
   'nbs.volumes': () => {
     nbsMember();
     return { volumes: nbs.volumes.map((v) => nbsJson(v, false)) };
   },
+  'vnet.inventory': () => ({ group_id: 'b'.repeat(32), confirmed: true, applied: 7, member: 4011, hosts: [{ host: me.name, member: 4011 }] }),
   'vnet.status': () => (!vnet.member ? { member: false, stopped: null } : {
     member: true, vnet: vnet.name, node: 4011, role: 'leader', term: 2, leader: 'mock-a', applied: 30, members: 1,
     voters: 1, learners: 0, networks: vnet.networks.length, ports: vnet.ports.length, public: vnet.public.length,
@@ -828,6 +842,8 @@ const reads = {
 
 const creates = new Map();
 const actions = {
+  'control.enable': p => { controlCheck({ name: 'control', ...p }); workerEnabled = true; return reads['control.status'](); },
+  'control.disable': p => { controlCheck({ name: 'control', ...p }); workerEnabled = false; return reads['control.status'](); },
   'vmctl.submit': (p) => {
     const key = String(p.claim_rev);
     const prev = creates.get(key);

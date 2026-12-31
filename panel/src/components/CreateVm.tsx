@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 
 import { JobWatch } from './JobWatch';
-import { call, startJob } from '@/lib/client';
+import { call, startJob, trackJob } from '@/lib/client';
 import { bytes } from '@/lib/descriptor';
 import type { Words } from '@/lib/i18n';
 import { CLOUD_IMAGES as IMAGES, LocalImage, NbsVolume as Volume, VOLUME_NAME as VOLUME } from '@/lib/images';
@@ -89,6 +89,9 @@ export function CreateVm({ host, locale, w, image: given }: { host: string; loca
   const [node, setNode] = useState('');
   const [error, setError] = useState('');
   const [job, setJob] = useState<number | null>(null);
+  const [placement, setPlacement] = useState('local');
+  const [jobHost, setJobHost] = useState(host);
+  const [submitting, setSubmitting] = useState(false);
 
   const loadLocalImages = useCallback(async () => {
     const r = await call(host, 'vm', 'local_images');
@@ -212,6 +215,20 @@ export function CreateVm({ host, locale, w, image: given }: { host: string; loca
       params.public = publicIp;
     }
     setError('');
+    if (placement !== 'local') {
+      setSubmitting(true);
+      try {
+        const response = await fetch('/api/h/' + host + '/schedule', { method: 'POST',
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ policy: placement, params }) });
+        const reply = await response.json();
+        if (!response.ok || !reply.host || !reply.id) throw Error(reply.error?.message ?? w.failed);
+        trackJob(reply.host, reply.id, reply.operation);
+        setJobHost(reply.host);
+        setJob(reply.id);
+      } catch (e) { setError(String(e)); }
+      finally { setSubmitting(false); }
+      return;
+    }
     const r = await startJob(host, 'vm', 'create', params);
     if (r.ok) setJob(r.id);
     else setError(r.error.message);
@@ -222,6 +239,13 @@ export function CreateVm({ host, locale, w, image: given }: { host: string; loca
     <div className="max-w-xl space-y-4">
       <h1 className="text-2xl font-semibold text-fg">{w.createVm}</h1>
       <form onSubmit={submit} className="space-y-3 rounded-xl border border-line bg-card p-4">
+        <label className="block text-sm text-fg-soft">{ru ? 'Размещение' : 'Placement'}
+          <select className={input} name="placement" value={placement} onChange={e => setPlacement(e.target.value)}>
+            <option value="local">{ru ? 'Текущий узел' : 'Current host'}</option>
+            <option value="spread">{ru ? 'Кластер · больше свободных ресурсов' : 'Cluster · spread'}</option>
+            <option value="pack">{ru ? 'Кластер · плотное размещение' : 'Cluster · pack'}</option>
+          </select>
+        </label>
         <label className="block text-sm text-fg-soft">{w.name}
           <input value={name} onChange={(e) => setName(e.target.value)} name="name" className={input} />
         </label>
@@ -444,15 +468,15 @@ export function CreateVm({ host, locale, w, image: given }: { host: string; loca
             placeholder="203.0.113.9" className={input + ' font-mono text-xs'} />
         </label>}
         {error && <p role="alert" className="text-sm text-bad">{error}</p>}
-        <button type="submit" disabled={job !== null || (source === 'image' && !picked) || (source === 'local' && !pickedLocal)}
+        <button type="submit" disabled={submitting || job !== null || (source === 'image' && !picked) || (source === 'local' && !pickedLocal)}
           className="rounded-lg bg-accent px-3 py-2 text-sm font-medium text-bg hover:bg-accent-strong disabled:opacity-60">
           {w.create}
         </button>
       </form>
       {job !== null && (
         <>
-          <JobWatch host={host} id={job} w={w} />
-          <Link href={`/${locale}/h/${host}/vms/${name}`} className="text-sm text-accent hover:underline">{name} →</Link>
+          <JobWatch host={jobHost} id={job} w={w} />
+          <Link href={`/${locale}/h/${jobHost}/vms/${name}`} className="text-sm text-accent hover:underline">{name} →</Link>
         </>
       )}
     </div>
