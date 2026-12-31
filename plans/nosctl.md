@@ -19,11 +19,15 @@ inventory and guarded VM lifecycle are implemented. The boot ID is in
 the current client with updated kernel, cluster and hv modules. Fresh
 clusters need `config bind` after init. Group commands select an endpoint
 with `--via`. Join, conditional invitation revocation and runtime log
-level diff/apply work. The operations branch adds [RDB](rdb.md) instances, a
-shared operation journal for bound contexts, temporary VM admission
-claims, NBS image commands, preflight on both hosts, guarded retirement
-and a first VNet manifest. Resume is operator-driven. Continuous control
-loops, automatic claim resolution and HA remain future work.
+level diff/apply work. [RDB](rdb.md) provides the shared operation journal,
+temporary VM admission claims, durable reservations for managed VMs and
+[sharded transactions](../docs/nosctl.md#sharded-databases). NBS images,
+preflight on both hosts, guarded retirement and a first VNet manifest
+are available. The [controller](../docs/nosctl.md#background-observation)
+observes accepted jobs and completes pending distributed transactions.
+[Managed VMs](../docs/nosctl.md#managed-vms) opt into power reconciliation.
+A cold start on a prepared standby requires independent host fencing.
+An ambiguous external action still needs operator review.
 
 ## What an operator does
 
@@ -800,11 +804,13 @@ once a new CLI can identify a server that supports it.
   once N4 reads exist. Release resource writes only with guarded commits,
   installation evidence and idempotent retry tests. Add a resource kind
   at a time. Reuse the earlier node configuration and drain checks.
-- [ ] Treat publishing management endpoints and enforcing desired VM
-  power as independent decisions. Keep manual contexts usable without
-  registry endpoint publication and all CLI flows usable without vmctl.
-  Require the [fencing gate](reconciliation.md#r9-gate-automatic-failover-on-fencing)
-  before allowing automatic cross-host restarts.
+- [x] Keep endpoint publication independent from power reconciliation.
+  Existing contexts and unmanaged VM folders continue to work without
+  the controller. Require the [external fence](../docs/nosctl.md#fenced-cold-restart)
+  for automatic cross-host restarts.
+- [ ] Exercise the external interlock with a real power controller and
+  the failure cases in the [fencing gate](reconciliation.md#r9-gate-automatic-failover-on-fencing)
+  before deploying unattended recovery.
 
 ### Test plan
 

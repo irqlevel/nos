@@ -7,9 +7,10 @@ instance. A service can also provision its own instance, voters and log.
 RDB stores metadata. Disk contents, image downloads, console output and
 high-frequency telemetry stay outside the replicated state.
 
-The [implementation sequence](#implementation-sequence) distinguishes the
-library in this branch from the proposed module, client and controllers.
-The commands and directory layout below are design targets.
+The [operator guide](../docs/nosctl.md#rdb-deployment) documents the
+implemented interface. The architecture below includes longer-term targets.
+[Managed placement and sharded transactions](#managed-placement-and-sharded-transactions)
+describe the current protocol across instances.
 
 ## Boundaries and ownership
 
@@ -357,8 +358,8 @@ a configured slot name for offers, then validate the group UUID in Raft
 traffic. Each host configures its slots before module load. There is no
 registry alias allocator yet. User transactions write the `user/` namespace.
 Typed checkpoints use `operations/`, `resources/vnet/` and `reservations/`.
-The initial scheduler serializes in-flight managed creates per host and
-name. Numeric capacity budgeting above describes the subsequent policy.
+The scheduler serializes in-flight managed creates per host and name.
+Adopted VMs also reserve CPU and memory on each authorized machine.
 
 On x86-64 QEMU TCG, `python3 tests/nbs-test.py --phase retire --arch x86_64`
 ran four NOS guests including three voting RDB members. Each voter received
@@ -393,9 +394,9 @@ limits expiry batches to 16 leases. The operation history sweep examines
 maintenance proposals use the ordinary conditional transaction format.
 
 The [operator guide](../docs/nosctl.md#background-observation) describes
-the optional worker. It recovers evidence without submitting new external
-effects. VM execution fencing, autonomous retries of destructive effects,
-automatic partitioning and cross-group transactions remain open.
+the optional worker. It recovers evidence for ordinary jobs and drives
+explicitly managed power requests and pending shard decisions. Destructive
+administrative steps with an unknown outcome still need human review.
 
 With watch tracking enabled, three release runs of `rdb-load` on macOS
 arm64 measured 262,321–266,299 operations/s on three in-memory voters,
@@ -405,6 +406,63 @@ The four-guest TCG rerun completed 120 attempts in 2.82 s, with 40
 winners, p50 63.40 ms, p95 84.32 ms and p99 85.35 ms. The two
 remaining voters observed a renewal and an expiry after the original
 leader retired. An older revision could not revoke the renewed lease.
+
+## Managed placement and sharded transactions
+
+[Resource accounting](../src/crates/common/cluster/rdb/src/placement.rs)
+compares both budget revisions and debits logical CPU and memory in the
+same transaction as the name, UUID, spec, initial decision and HA resource
+indexes. [Typed transitions](../src/crates/modules/cluster/rdb/src/provider/managed.rs)
+compare the current decision and lease incarnation before granting a
+power attempt. A full host or conflicting owner aborts the whole write.
+A release requires a stopped decision and host quiescence receipts. The
+last owner's release record makes a lost unbind retryable. See the
+[host protocol](vmctl.md#implemented-ownership-protocol).
+
+[Sharded databases](../docs/nosctl.md#sharded-databases) implement a
+coarse-grained form of strict two-phase locking for an explicit logical
+key space. [The coordinator](../tools/nosctl/src/shard.rs) is a client of
+replicated state. Its process can die between any two messages.
+
+1. An idle catalog row carries a fixed ordered directory. Allocate a
+   monotonically increasing sequence by CAS. Atomically switch `I` to
+   `P`, persisting the full program and its request ID and fingerprint.
+   This locks the complete namespace including absence predicates.
+2. Visit involved groups in directory order. One participant transaction
+   compares the previous marker and every observed key revision, reserves
+   the final value bytes under longer temporary keys and records `P` with
+   the sequence. A committed marker is idempotent for that phase. A newer
+   marker rejects old packets. An abort can fence even a group which
+   never prepared. Markers are fixed-size rows allocated at provisioning.
+3. CAS the coordinator from `P` to `C` after all prepares, or to `A` on
+   a negative vote. An RPC timeout alone cannot decide anything. Retry
+   the original program to resolve an uncertain prepare. No participant
+   may abandon a prepared value on a timer.
+4. Commit promotes staged data and drops the temporary rows atomically
+   with the participant marker. Abort drops temporary rows and advances
+   the fence. After every participant resolves, publish `I` and the result
+   fingerprint together. Only this last step unlocks the logical database.
+   Retry the same ID and body to recover a lost final response.
+5. Reads require `I` before fetching, then recheck the same modification
+   revision before printing any rows. A concurrent complete transaction
+   also changes the revision, preventing mixed results.
+
+Both the RPC and the physical rows belong to the trusted coordinator.
+Application access uses the logical API. Direct manipulation of internal
+rows, Byzantine administrators, lost majorities and independent restores
+of participating histories are outside the protocol. Preserve the
+directory, coordinator and every participant together during recovery.
+
+The TLS simulation interrupts clients after each of seven durable writes
+for a two-group transfer, including after just one promotion. It checks
+reader blocking, cross-client recovery and exactly-once balances.
+Four clients also race transfers from the same observed key revisions.
+One wins. Retries of the three losers abort without changing either
+account. The NOS HTTPS gate exercises both groups on real virtual disks, including
+a failed second prepare. The protocol scales value placement across
+groups. The catalog serializes writers per map and keeps receipts until
+explicit future compaction. Online rebalancing, fine-grained locks and
+automatic splitting still require separate capacity and failure tests.
 
 ## Implementation sequence
 

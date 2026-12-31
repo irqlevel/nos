@@ -9,9 +9,9 @@ test should work on one VNet across three nodes before we generalize.
 the CLI and panel to a common operation journal, guarded VM creation
 claims and accepted VNet manifests. The [operator guide](../docs/nosctl.md)
 covers the executable subset. An optional controller follows RDB changes
-and records verified outcomes under a lease. Operators authorize remaining
-external steps. The planner covers one VNet per document. Scope below
-includes future work.
+and records verified outcomes under a lease. Explicitly adopted VMs have
+[managed power and optional external fencing](vmctl.md#implemented-ownership-protocol).
+The planner covers one VNet per document. Scope below includes future work.
 
 ## What to build first
 
@@ -46,7 +46,7 @@ release. Never make a client poll in the background to keep a VM alive.
 | Host firewall and TCP forward | Host policy files and the VM's saved configuration | Local hv switch and forwarding service | Compare a saved rule or mapping with its active state |
 | Volumes, membership and replicas | NBS metadata Raft group | NBS leader, chunk servers and writer | Create and grow volumes, observe existing repair |
 | VM configuration | Owner's VM folder and UUID | The owning hypervisor | Edit a stopped VM, show pending changes on a running VM |
-| Desired VM power and placement | Proposed [vmctl](vmctl.md) group | Elected planner and hv agents | Observe first. Enforce only after fencing tests |
+| Desired VM power and placement | RDB control | Leased nosctl worker and hv agents | Adoption required. A standby requires independent power fencing |
 
 The registry, VNet and NBS remain separate authorities. There is no
 transaction across their logs. Reuse the existing
@@ -440,13 +440,14 @@ try to make an unreachable member disappear from the registry.
 
 ### R8. Observe placement before enforcing it
 
-This is a later [vmctl](vmctl.md) milestone. Require an explicit operator
-decision to manage each VM. Start with a read-only planner comparing
+The [vmctl implementation](vmctl.md#implemented-ownership-protocol)
+covers explicit adoption and prepared standbys. Require an explicit
+operator decision to manage each VM. Start with a read-only planner comparing
 the proposed placement to actual `hv` reports. Verify its proposals
 against the existing hypervisor's CPU, memory, device and migration
 checks. Existing VM folders continue to work independently.
 
-- [ ] Store the VM UUID, spec generation, desired power state, selected
+- [x] Store the VM UUID, spec generation, desired power state, selected
   host, reservation, restart policy and monotonically increasing owner
   epoch in one replicated placement decision. Append a decision only
   when it changes. Keep unbounded telemetry out of the replicated log.
@@ -483,8 +484,10 @@ Reject stale starts and stale completions. Test loss of the leader, a
 partition of the previous owner, a suspended owner that resumes, reboot
 with old state, delayed replies and a management-only outage. Record
 every interval in which a vCPU could execute. The invariant is at most
-one host able to execute a managed VM at any instant. Keep failover
-disabled until the model and the real entry path pass those tests.
+one host able to execute a managed VM at any instant. Timer-based
+failover remains disabled. The implemented path requires an independent
+power interlock and a prepared standby. Validate the interlock on the
+target equipment before enabling unattended recovery.
 
 ## Acceptance and rollout
 

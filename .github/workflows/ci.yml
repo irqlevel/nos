@@ -387,6 +387,15 @@ jobs:
           (cd tools/nosctl && cargo build --locked --offline)
           NOSCTL_BIN="$PWD/out/nosctl/debug/nosctl" python3 tests/api-test.py --tcg
 
+      - name: Managed VMs and distributed RDB transactions (x86-64, TCG)
+        if: matrix.arch == 'x86_64'
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          (cd tools/nosctl && cargo build --locked --offline)
+          NOSCTL_BIN="$PWD/out/nosctl/debug/nosctl" python3 tests/api-test.py --arch x86_64 --tcg
+          make nos-test.iso TEST_ISO_ARGS=udpshell=9100
+          python3 tests/nbs-test.py --phase ha --arch x86_64 --tcg
+
       # The same kernel with both halves checking themselves (docs/build.md):
       # UBSAN=1 puts clang's sanitizer in front of every operation the C++
       # leaves undefined, RUSTUB=1 turns on core's checks of the preconditions

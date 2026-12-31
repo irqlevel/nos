@@ -11,6 +11,46 @@ for adoption, placement, execution rights and the failover gates.
 The existing [migration protocol](vm-migration.md) handles an explicit
 move. A controller needs to preserve its handover decision.
 
+## Implemented ownership protocol
+
+The current implementation uses the RDB `control` group, the
+[controller](../tools/nosctl/src/managed.rs) and the [vmctl provider in
+hv.ko](../src/crates/modules/hypervisor/hv/src/managed.rs). The separate
+module described below is an earlier proposal. See the [operator
+guide](../docs/nosctl.md#managed-vms) for commands and deployment limits.
+
+* An explicit adoption of an existing stopped VM reserves the UUID, name
+  and capacity. The creation revision identifies the immutable spec.
+  Each host checks the original configuration digest under the folder
+  lock before acknowledging its binding and checks it again on boot.
+  The desired decision's modification revision is the execution epoch.
+  Direct starts and restores check the marker after taking the name.
+* A power job rechecks the owner, member, CPU, RAM and UUID. Its permit
+  is a conditional transaction against the decision, previous attempt,
+  durable bindings and controller lease. Only a new power decision resets
+  the persistent attempt budget. The host suppresses autonomous guest
+  reset recovery while managed.
+* A backup is prepared at adoption. A lost API never transfers ownership.
+  An independently verified persistent power cut allows freezing the
+  original decision. Fresh evidence against that freeze permits a
+  one-way transfer. The host checks volume IDs and uses generation-bound
+  NBS handover. VNet checks group UUID, port ID and previous generation
+  in the replicated command. A stale delivery after a move away and
+  back cannot claim the new port.
+* With external fencing, no timing assumption about a paused vCPU is
+  needed. The interlock must remain in force across controller failure.
+  Releasing it while an old execution context might resume violates the
+  contract. Every boot must honor the durable marker. There is no
+  timer-only ownership change or automatic failback.
+* The four-guest `nbs-test.py --phase ha --arch x86_64` test runs a guest
+  emitting serial pulses. The harness kills its owning QEMU process,
+  verifies termination, transfers ownership and reboots the original
+  host from the old disk. It checks NBS and VNet generations, rejected
+  stale jobs and the single surviving guest. The TLS fixture independently
+  checks the controller adapter, a failed proof and recovery of a frozen
+  decision. Physical BMC and power-distribution integrations remain
+  deployment-specific.
+
 ## One-shot placement in nosctl
 
 [Automatic create](../docs/nosctl.md#automatic-vm-placement) uses
@@ -18,7 +58,7 @@ move. A controller needs to preserve its handover decision.
 network on a bounded shortlist. The selected host repeats the checks in
 its create job. This works over the existing registry and per-host API.
 It does not keep desired state, reserve resources for powered-off VMs or
-initiate recovery. The replicated controller below remains a separate plan.
+initiate recovery. Adoption is a separate, optional operation.
 
 ## Where it starts
 

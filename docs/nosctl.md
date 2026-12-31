@@ -206,11 +206,12 @@ and actual space availability. Choose `--node` explicitly to write an
 image onto an existing volume or a device. A local file path refers to
 the selected machine's copy. Distribute identical images or use NBS.
 
-Placement is a one-time decision. A dry run reserves nothing. Powered-off
-VMs have no CPU or memory reservation. Normal explicit operations can
-change availability between checks. Names remain local to each host.
-Inspect the selected host before retrying an interrupted operation.
-There is no cluster-wide name lock, automatic restart or rebalancing.
+Create makes a one-time decision. A dry run reserves nothing. In a bound
+context the planner accounts for managed CPU and memory commitments and
+checks the budget revision when taking the create claim. An unbound
+context has only live host inventory. Inspect the selected host before
+retrying an interrupted operation. For durable ownership and reservations
+use [managed VMs](#managed-vms).
 
 ## Inventory and operations
 
@@ -282,7 +283,7 @@ nosctl node remove a --dry-run
 
 Node settings cover live `log_level` only. Diff compares the value and
 apply skips a match and reads back a change. Concurrent edits can race.
-No background controller enforces VM power or configuration.
+Ordinary VM folders keep their existing host-local power policy.
 
 For replicated groups choose a known group member with `--via`. Select
 the writer for an attached volume's snapshot. The registry check does
@@ -480,10 +481,173 @@ lease. Pending work may require operator intervention.
 The worker verifies host identity, boot, job ID, provider and method.
 It can record completed VM jobs, imported images, confirmed image
 deletions, accepted VNet changes, migration handovers, completed drains
-and retired node identities. It issues no new VM jobs, deletions or
-membership changes. Inspect ambiguous submissions and use `operation
-resume` to authorize remaining steps. The panel follows the same
+and retired node identities. It never resubmits an uncertain job or
+removes a member. It also recovers distributed transactions and reconciles
+the power of explicitly adopted VMs. Inspect ambiguous submissions and
+use `operation resume` to authorize remaining steps. The panel follows the same
 operation changes on its Jobs page. Standalone hosts require no worker.
+
+## Managed VMs
+
+Upgrade all members first, including `rdb.ko`, `vnet.ko` and `hv.ko`.
+Run a voting or learning member of the same `control` database on each
+execution host. Enroll at least two surviving control seeds. Use an
+administrator context with `config bind-db`. Start with a powered-off,
+unprotected VM with a persisted UUID. Adoption is explicit.
+
+```sh
+nosctl vm manage worker --node a --restart here --dry-run
+nosctl vm manage worker --node a --restart here
+nosctl vm managed
+nosctl vm desired worker running
+nosctl controller run
+```
+
+Run the controller under a supervisor. A single `--once` pass also works.
+The default desired state on first adoption is `stopped`. To request
+immediate boot specify `--power running`. Repeating adoption completes
+missing bindings, preserving an existing decision. Use `vm desired NAME`
+to inspect the decision. For an adopted VM, `vm start` and `vm stop`
+commit the desired state. The panel shows that state alongside actual
+power. Check `vm describe NAME --node HOST` to verify execution.
+
+The control transaction claims the UUID and name and debits logical CPU
+and MiB budgets for the primary and any standby. `db get control
+capacity/a` shows the commitment. These are scheduling budgets. The
+hypervisor still checks actual memory, placement and devices. Other
+administrative workloads can exhaust physical capacity. The current
+planner does not reserve individual NUMA pages, cores or disk blocks.
+
+`hv` binds a stopped definition by writing a `# nos-managed` marker to
+its `vm.toml` under the VM name reservation. Leave this marker intact.
+RDB pins a SHA-256 digest of the original file. Each host checks it
+under the configuration lock at binding and again before each start.
+The ordinary boot, restore, migration, editing and deletion paths refuse
+the managed definition. The controller controls reset recovery while
+bound. `never` permits one start per running decision. `here` permits
+five attempts on that host. Attempts survive controller replacement.
+After exhausting the limit inspect the guest, request `stopped`, wait
+for shutdown and explicitly request `running` again. Changing policy
+or using ordinary live migration requires releasing management first.
+
+```sh
+nosctl vm desired worker stopped
+nosctl controller run --once
+nosctl vm unmanage worker --confirm worker
+```
+
+Each prepared host must confirm quiescence against the same stopped
+revision. Release returns both budgets and leaves the VM on disk.
+Repeat `unmanage` after a lost reply. Only the last owner can unseal
+the definition. A duplicate cold copy remains sealed. Treat it as a
+standby only and retire its files separately after verifying ownership.
+
+### Fenced cold restart
+
+```sh
+nosctl vm manage db1 --node a --restart anywhere --standby b --power running
+nosctl controller run --fence-agent /opt/nos/verify-power
+```
+
+Here `anywhere` selects one pre-authorized standby. Use at least three
+voters in independent failure domains for the registry, control, NBS
+and VNet. Before adoption provision the same stopped VM folder on both
+hosts with identical `vm.toml` and UUID, compatible CPU and boot assets,
+one to sixteen idle writable NBS volumes and no PCI passthrough. If
+networked, use VNet with an existing port on the primary. A local
+cloud-init seed disk is not portable in this version. Back up the VM
+and verify the fencing system before enabling unattended recovery.
+
+Cross-host restart is opt-in. The administrator supplies a trusted local
+verifier with an absolute executable path. The verifier must consult an
+independent authority that can prove the previous physical host is
+powered off and held off across controller failures and delayed messages.
+An outage, timeout, RDB lease, or an API health check cannot supply this
+proof. NOS ships no hardware-specific power integration. Never use a
+verifier that just echoes challenges or treats a failed check as success.
+
+The controller invokes the executable directly with argument `verify-off`.
+It sends one JSON object on standard input containing `cluster`, `host`,
+`node`, `uuid`, `revision` and a fresh `nonce`. The adapter has five seconds
+to exit successfully with up to 4096 bytes of JSON. Return the original
+object as `challenge`, booleans `powered_off` and `held` both true, and
+a non-secret audit identifier in `receipt`. Preserve integer precision
+and the original types. Identify the physical host by the enrolled
+cluster and member incarnation. Keep power inhibited independently
+until explicit administrative recovery.
+
+A fresh proof permits freezing the original decision. A second proof
+bound to the frozen revision permits ownership transfer. A failed
+verification leaves the old decision or the freeze in place. The
+standby consumes a conditional permit, checks the recorded volume IDs
+and writer generations and takes the exact VNet generation. Failed
+storage or network checks prevent execution. Recovering a host with
+the old disk cannot reuse a stale decision. There is no automatic
+failback. Never downgrade a bound host, remove its marker, start an
+unmanaged copy or boot an old control database while this policy is active.
+
+## Sharded databases
+
+Provision each physical group with `db create` first. The logical
+database uses the bound `control` group as coordinator. The directory
+pins the group UUIDs, order and enrolled replica endpoints at creation.
+It is immutable. Use two to eight distinct groups, which may run on
+different sets of hosts. Keys are assigned by the first 64 bits of
+SHA-256 in big endian order modulo the number of groups.
+
+```sh
+nosctl db shard create ledger --shards east@a,west@b
+nosctl db shard status ledger
+nosctl db shard txn ledger --id init-1 -f initial.json
+nosctl db shard txn ledger --id move-1 -f transfer.json --dry-run
+nosctl db shard txn ledger --id move-1 -f transfer.json
+nosctl db shard get ledger alice bob
+nosctl db shard scan ledger
+nosctl db shard recover ledger
+```
+
+Use a JSON array in `initial.json`.
+
+```json
+[
+  {"op":"put","key":"alice","value":"100","expected":0},
+  {"op":"put","key":"bob","value":"0","expected":0}
+]
+```
+
+A `transfer.json` can check both balances in one atomic transfer.
+
+```json
+[
+  {"op":"add","key":"alice","delta":-10,"min":0,"max":1000},
+  {"op":"add","key":"bob","delta":10,"min":0,"max":1000}
+]
+```
+
+`expected` compares the physical key's `modified` revision, with zero
+for absence. Use `check` with `expected` for a predicate alone and
+`delete` for removal. A failed comparison or counter bound aborts all
+changes. Check `committed` in the result. Use one stable request ID
+per program and retry with the same file. A lost response can leave the
+map locked. Run `recover` or allow the controller to finish it. A committed
+decision can only be completed. Unavailable participant or coordinator
+quorums can block progress. No timeout discards prepared rows.
+
+Use only `db shard` for application reads and writes. The internal
+`shards/` rows, physical reads and `rdb.shard_txn` RPC are for the trusted
+administrative protocol. Bypassing the coordinator loses the logical
+isolation guarantee. A multi-key read returns one consistent view or
+fails for retry. The coordinator serializes writes per logical database.
+Independent maps can progress separately. No atomicity extends to
+ordinary `db txn` calls on other keys, NBS, VNet or VM jobs.
+
+Transactions allow 1–16 distinct keys of up to 96 bytes, string values
+up to 2048 bytes and 4000 bytes of encoded operations. Counters are
+unsigned decimal strings with signed deltas and inclusive bounds.
+The coordinator retains request fingerprints for replay protection.
+Monitor its key and byte budgets. Receipts currently have no automatic
+pruning. Online resharding and migration of existing user keys are
+outside this interface.
 
 ## Images
 
