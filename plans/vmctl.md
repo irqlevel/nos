@@ -5,6 +5,12 @@ weighing how full each host is. A component of its own, after NBS. It is
 sketched here so that what it will need is kept ready in the plans before
 it ([raft.md](raft.md), [cluster.md](cluster.md), [nbs.md](nbs.md)).
 
+See [nosctl](nosctl.md) for the operator interface and the
+[reconciliation plan](reconciliation.md#continuous-vm-management)
+for adoption, placement, execution rights and the failover gates.
+The existing [migration protocol](vm-migration.md) handles an explicit
+move. A controller needs to preserve its handover decision.
+
 ## Where it starts
 
 - **A VM belongs to a host today.** Its folder, `/vms/<name>/vm.toml`, is on
@@ -67,11 +73,14 @@ the agent says no, and the VM goes to the next host.
 
 - **A VM's `restart`**: `never`, `here` (on its own host only), or
   `anywhere`.
-- **Fence first, restart second.** A host that cannot reach the
-  controller's majority for 20 s stops its VMs itself: its lease has lapsed.
-  The controller starts them elsewhere only after 30 s and a margin. NBS's
-  attach generation is the backstop: an old instance that kept running
-  anyway cannot write its disks once the new attach has fenced them.
+- **Fence first, restart second.** A replacement needs proof that the
+  previous host can no longer execute this VM. The proposed 20 s renewal
+  window and 30 s restart delay are timing experiments. Neither proves
+  fencing. Check execution rights on every vCPU entry, including after
+  a pause or reboot. Independently validate the NBS writer generation
+  and VNet port generation. Keep automatic failover disabled until
+  [the fencing tests](reconciliation.md#r9-gate-automatic-failover-on-fencing)
+  pass.
 - **A host back** with VMs that are placed elsewhere now stops them: its
   agent goes by the state.
 - **The VM's network** (the VM networks across hosts, later) moves its port
