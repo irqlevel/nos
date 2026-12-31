@@ -34,7 +34,7 @@ cd "$(dirname "$0")/../src/crates"
 # it alongside ours (see .cargo/config.toml), and it has crates.io
 # dependencies of its own -- resolution fails without them even though
 # core and alloc never build one.
-STD_MANIFEST="$(rustc --print sysroot)/lib/rustlib/src/crates/library/Cargo.toml"
+STD_MANIFEST="$(rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.toml"
 [ -f "$STD_MANIFEST" ] || { echo "vendor: no rust-src component ($STD_MANIFEST)" >&2; exit 1; }
 
 echo "vendor: for $(rustc --version)"
