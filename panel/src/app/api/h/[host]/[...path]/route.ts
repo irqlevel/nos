@@ -21,7 +21,7 @@ export async function GET(req: Request, ctx: Ctx) {
   const { host, path } = await ctx.params;
   const url = new URL(req.url);
   const [what, a, b] = path;
-  if (what === 'operations' && !a) return operations(host);
+  if (what === 'operations' && !a) return operations(host, undefined, url.searchParams.get('after'));
   if (what === 'providers' && !a) {
     return relay(host, 'GET', '/v1/providers');
   }

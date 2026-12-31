@@ -6,7 +6,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 
 /** Where the data is: the data disk's folder, or `PANEL_DATA`. */
 export const DATA = process.env.PANEL_DATA || path.join(process.cwd(), 'data');
@@ -19,6 +19,9 @@ export function store(): DatabaseSync {
     return db;
   }
   fs.mkdirSync(/*turbopackIgnore: true*/ DATA, { recursive: true, mode: 0o700 });
+  // Static page discovery also imports this module. Only the running
+  // appliance needs to open SQLite or load the native binding.
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   const d = new DatabaseSync(/*turbopackIgnore: true*/ path.join(DATA, 'panel.db'));
   d.exec(`
     PRAGMA journal_mode = WAL;

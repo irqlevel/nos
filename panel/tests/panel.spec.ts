@@ -1334,15 +1334,18 @@ test('cluster setup preflight never makes a new group beside an existing member'
 test('RDB operations track a VM job without its request body', async ({ page }) => {
   const id = await login(page);
   const base = '/api/h/' + id;
+  await page.goto('/en/h/' + id + '/jobs');
+  await expect(page.getByTestId('cluster-operations')).toBeVisible();
+  const idle = await page.waitForResponse(r => r.url().includes(base + '/operations?after='));
+  expect((await idle.json()).unchanged).toBe(true);
   const job = await page.evaluate(async (url) => {
     const r = await fetch(url + '/jobs/vm/image', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'rdb-check', from: 'https://example.test/disk?private=redact' }) });
     return r.json();
   }, base);
   expect(job.operation).toBeTruthy();
-  await page.goto('/en/h/' + id + '/jobs');
   const op = page.getByTestId('cluster-operations').getByRole('listitem').filter({ hasText: '#' + job.operation });
-  await expect(op).toContainText('vm.image');
+  await expect(op).toContainText('vm.image', { timeout: 10_000 });
   await expect(async () => {
     await op.getByRole('button', { name: 'Check job' }).click();
     await expect(op).toContainText('Done', { timeout: 1000 });

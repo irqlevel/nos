@@ -56,15 +56,29 @@ function ClusterOperations({ host, w }: { host: string; w: Words }) {
   const url = '/api/h/' + host + '/operations';
   useEffect(() => {
     const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let revision: string | undefined;
     async function read() {
-      const r = await fetch(url, { signal: controller.signal, cache: 'no-store' });
-      const body = await r.json();
-      if (!r.ok) throw Error(body.error?.message ?? w.failed);
-      setRows(body.configured ? body.items : null);
-      setProblem('');
+      try {
+        const path = revision === undefined ? url : url + '?after=' + encodeURIComponent(revision);
+        const r = await fetch(path, { signal: controller.signal, cache: 'no-store' });
+        const body = await r.json();
+        if (controller.signal.aborted) return;
+        if (!r.ok) throw Error(body.error?.message ?? w.failed);
+        if (!body.unchanged) setRows(body.configured ? body.items : null);
+        setProblem('');
+        if (!body.configured) return;
+        revision = String(body.revision);
+        timer = setTimeout(read, 3000);
+      } catch (e) {
+        if (controller.signal.aborted) return;
+        setProblem(String(e));
+        revision = undefined;
+        timer = setTimeout(read, 10000);
+      }
     }
-    void read().catch(e => { if (!controller.signal.aborted) setProblem(String(e)); });
-    return () => controller.abort();
+    void read();
+    return () => { controller.abort(); clearTimeout(timer); };
   }, [url, reload, w.failed]);
   async function verify(id: string) {
     setBusy(true);

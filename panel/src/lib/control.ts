@@ -125,13 +125,23 @@ export async function trackedVmJob(hostId: string, method: string, body: unknown
 }
 
 /** Show only a summary. Rechecking an accepted job never submits another job. */
-export async function operations(hostId: string, verify?: string): Promise<Response> {
+export async function operations(hostId: string, verify?: string, after?: string | null): Promise<Response> {
   const row = host(hostId);
   if (!row) return refused(404, 'not_found', 'No such host');
   try {
     const h = link(row);
     const c = await connection(h);
     if (!c) return json(200, { configured: false });
+    if (!verify && after != null) {
+      if (!/^(0|[1-9][0-9]{0,19})$/.test(after)) return refused(400, 'invalid', 'Invalid revision');
+      // An old member or a compacted watch requires a fresh, consistent scan.
+      const page = await request(c.member, 'call/rdb/watch',
+        { ...params(c), prefix: 'operations/', after }).catch(() => null);
+      if (page && Array.isArray(page.batches) && !page.batches.length && page.more === false &&
+          /^\d{1,20}$/.test(String(page.revision)) && BigInt(String(page.revision)) >= BigInt(after)) {
+        return json(200, { configured: true, database: c.database, unchanged: true, revision: page.revision });
+      }
+    }
     let cursor = {};
     let last = '';
     let revision: unknown;
@@ -140,7 +150,8 @@ export async function operations(hostId: string, verify?: string): Promise<Respo
       const r = verify
         ? await request(c.member, 'call/rdb/get', { ...params(c), key: 'operations/' + verify })
         : await request(c.member, 'call/rdb/scan', { ...params(c), prefix: 'operations/', ...cursor });
-      if (!Array.isArray(r.entries) || (revision !== undefined && r.revision !== revision)) throw Error('Stale page');
+      if (!Array.isArray(r.entries) || !/^\d{1,20}$/.test(String(r.revision)) ||
+          typeof r.more !== 'boolean' || (revision !== undefined && r.revision !== revision)) throw Error('Stale page');
       revision = r.revision;
       for (const entry of r.entries) {
         if (typeof entry.key !== 'string' || entry.key <= last) throw Error('Invalid RDB cursor');
@@ -158,9 +169,20 @@ export async function operations(hostId: string, verify?: string): Promise<Respo
           if (sent.id !== owner.id || sent.boot !== owner.boot || sent.name !== owner.name ||
               !/^\d{1,20}$/.test(id)) throw Error('Job owner or boot changed');
           const job = await request(h, 'jobs/' + id + '?notes_since=0');
-          if (job.provider !== plan.provider || job.method !== plan.method) throw Error('Job identity changed');
+          if (String(job.id) !== id || job.provider !== plan.provider || job.method !== plan.method)
+            throw Error('Job identity changed');
           if (job.state !== 'done') return json(200, { complete: false });
-          await checkpoint(c, { ...op, complete: true, outcome: text(job.status) }, entry.modified);
+          const outcome = text(job.status) === 'ok' ? 'ok' : 'failed';
+          try {
+            await checkpoint(c, { ...op, complete: true, outcome }, entry.modified);
+          } catch (e) {
+            // A concurrent controller can commit this exact observation first.
+            const fresh = await request(c.member, 'call/rdb/get', { ...params(c), key: last });
+            if (!Array.isArray(fresh.entries) || fresh.entries.length !== 1 || fresh.entries[0].key !== last) throw e;
+            const done = object(JSON.parse(text(fresh.entries[0].value)));
+            if (done.complete !== true || done.outcome !== outcome ||
+                Object.keys(op).some(k => JSON.stringify(done[k]) !== JSON.stringify(op[k]))) throw e;
+          }
           return json(200, { complete: true });
         }
         items.push({ id: String(op.id), kind: plan.kind === 'job' ? 'vm.' + text(plan.method) : text(plan.kind),
@@ -172,7 +194,7 @@ export async function operations(hostId: string, verify?: string): Promise<Respo
       if (!r.entries.length || items.length >= 65536) throw Error('Invalid RDB page');
       cursor = { after: last, revision };
     } while (true);
-    return json(200, { configured: true, database: c.database, items });
+    return json(200, { configured: true, database: c.database, revision, items });
   } catch (e) {
     return refused(503, 'control', String(e));
   }

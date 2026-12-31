@@ -49,8 +49,11 @@ own descriptors read from the tree and numbers that move, and what api.ko
 lets in at once with no api.toml -- two connections in their handshake, eight
 of one key, twelve in all -- one past them reset as nos resets it; and how many streams each
 VM's console has open (`api.status`'s `consoles`, the mock's own: one,
-however many tabs show it). To run the panel against
-it:
+however many tabs show it).
+
+Use Node 24.22.1 to match the appliance and avoid older runtimes' experimental
+SQLite warning. For a production build run `npm ci`, `npm run build` and
+`npm start -- -p 3100` inside `panel/`.
 
 ```
 cd panel && npm install
@@ -82,7 +85,10 @@ The Jobs page also lists operations from a [control database](../docs/nosctl.md#
 Open the Jobs page on an enrolled control member first. The server pins
 the registry and database IDs in its local settings. A VM job records its
 owner and boot, then its handle, and can be verified again from Jobs or
-with `nosctl operation resume ID`. The journal excludes the job body,
+with `nosctl operation resume ID`. An optional `nosctl controller run`
+worker can record results after the browser closes. The page polls for
+changes every three seconds, refreshing after a change or an expired
+watch cursor. The journal excludes the job body,
 client credentials, download URLs and logs. Standalone hosts continue
 to use the ordinary host jobs API. The panel retains its access credentials,
 login state, enrolled endpoints and metric history locally.

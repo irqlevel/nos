@@ -562,6 +562,13 @@ const reads = {
     controlCheck(p);
     return { entries: operations.has(p.key) ? [operations.get(p.key)] : [], more: false, revision: controlRevision };
   },
+  'rdb.watch': (p) => {
+    controlCheck(p);
+    const batches = Array.from(operations.values()).filter(e => e.modified > Number(p.after) && e.key.startsWith(p.prefix))
+      .sort((a, b) => a.modified - b.modified)
+      .map(e => ({ revision: e.modified, changes: [{ key: e.key, deleted: false }] }));
+    return { batches, more: false, revision: controlRevision };
+  },
   'rdb.scan': (p) => {
     controlCheck(p);
     const entries = Array.from(operations.keys()).sort().filter(k => k.startsWith(p.prefix ?? '') && k > (p.after ?? ''));
