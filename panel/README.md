@@ -76,6 +76,17 @@ With `--fresh` a mock is a host of no cluster yet -- the registry's or
 NBS's -- for the panel to make one of; without it, it is a member of a
 cluster of three and of an NBS cluster of them.
 
+## Cluster operations
+
+The Jobs page also lists operations from a [control database](../docs/nosctl.md#rdb-deployment).
+Open the Jobs page on an enrolled control member first. The server pins
+the registry and database IDs in its local settings. A VM job records its
+owner and boot, then its handle, and can be verified again from Jobs or
+with `nosctl operation resume ID`. The journal excludes the job body,
+client credentials, download URLs and logs. Standalone hosts continue
+to use the ordinary host jobs API. The panel retains its access credentials,
+login state, enrolled endpoints and metric history locally.
+
 ## More hosts
 
 The panel manages every host added on its Hosts page by its API's address

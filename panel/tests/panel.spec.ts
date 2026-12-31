@@ -1102,7 +1102,7 @@ test('images and snapshots: an image of a URL as a job, a VM of it from its row,
   await page.goto(`/en/h/${host}/images`);
   await expect(images.getByRole('row', { name: /im1-s1/ })).toContainText('snapshot');
   await images.getByRole('row', { name: /pw-img/ }).getByRole('button', { name: 'Delete' }).click();
-  const del = page.getByTestId('form-nbs-volume_delete');
+  const del = page.getByTestId('form-nbs-image_delete');
   await del.getByRole('button', { name: 'Delete' }).click();
   const confirm = del.getByRole('button', { name: 'Confirm' });
   await expect(confirm).toBeDisabled();
@@ -1328,4 +1328,33 @@ test('cluster setup preflight never makes a new group beside an existing member'
   const nbsCandidates = [candidate('a', true), candidate('b', true, true), candidate('c', true)];
   expect(() => validateSetup({ candidates: nbsCandidates, leaderId: 'a', clusterName: 'test', nbsName: 'store', devices }))
     .toThrow(/choose an existing member first/);
+});
+
+
+test('RDB operations track a VM job without its request body', async ({ page }) => {
+  const id = await login(page);
+  const base = '/api/h/' + id;
+  const job = await page.evaluate(async (url) => {
+    const r = await fetch(url + '/jobs/vm/image', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'rdb-check', from: 'https://example.test/disk?private=redact' }) });
+    return r.json();
+  }, base);
+  expect(job.operation).toBeTruthy();
+  await page.goto('/en/h/' + id + '/jobs');
+  const op = page.getByTestId('cluster-operations').getByRole('listitem').filter({ hasText: '#' + job.operation });
+  await expect(op).toContainText('vm.image');
+  await expect(async () => {
+    await op.getByRole('button', { name: 'Check job' }).click();
+    await expect(op).toContainText('Done', { timeout: 1000 });
+  }).toPass({ timeout: 15_000 });
+  await page.reload();
+  await expect(op).toContainText('Done');
+  const saved = await page.evaluate(async ({ base, key }) => {
+    async function read(method: string, args: object) {
+      return (await fetch(base + '/call/rdb/' + method, { method: 'POST', body: JSON.stringify(args) })).json();
+    }
+    const group = await read('status', { name: 'control' });
+    return await read('get', { name: 'control', group_id: group.group_id, key });
+  }, { base, key: 'operations/' + job.operation });
+  expect(saved.entries[0].value).not.toContain('private=redact');
 });

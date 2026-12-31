@@ -18,19 +18,38 @@ export function Images({ host, vm, nbs, locale, w }: {
   host: string; vm: Descriptor; nbs: Descriptor | null; locale: Locale; w: Words;
 }) {
   const [rows, setRows] = useState<NbsVolume[] | null>(null);
+  const [group, setGroup] = useState<string>();
   const [error, setError] = useState('');
   const [open, setOpen] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    const r = await call(host, 'nbs', 'volumes');
-    if (r.ok) {
-      setRows(((r.data as { volumes?: NbsVolume[] }).volumes ?? []).filter((v) => v.kind !== 'volume'));
-      setError('');
-    } else {
-      setRows(null);
-      setError(r.error.code === 'no_provider' ? w.noNbs : r.error.message);
+    setOpen(null);
+    const confirmed = Boolean(nbs?.methods.inventory);
+    const result: NbsVolume[] = [];
+    let from = 0;
+    let group: string | undefined;
+    if (confirmed) {
+      const inventory = await call(host, 'nbs', 'inventory');
+      if (!inventory.ok) { setRows(null); setError(inventory.error.message); return; }
+      group = (inventory.data as { group_id: string }).group_id;
     }
-  }, [host, w.noNbs]);
+    for (;;) {
+      const r = await call(host, 'nbs', 'volumes', confirmed ? { from, limit: 128, confirmed } : { from });
+      if (!r.ok) {
+        setRows(null);
+        setError(r.error.code === 'no_provider' ? w.noNbs : r.error.message);
+        return;
+      }
+      const page = r.data as { volumes?: NbsVolume[]; next?: number | null };
+      result.push(...(page.volumes ?? []).filter(v => v.kind !== 'volume'));
+      if (page.next == null) break;
+      if (!Number.isSafeInteger(page.next) || page.next <= from) { setError(w.failed); return; }
+      from = page.next;
+    }
+    setGroup(group);
+    setRows(result);
+    setError('');
+  }, [host, nbs, w.failed, w.noNbs]);
 
   useEffect(() => {
     void load();
@@ -77,7 +96,7 @@ export function Images({ host, vm, nbs, locale, w }: {
                       <td className="space-x-2 px-4 py-2 whitespace-nowrap">
                         <Link href={`${base}/vms/new?image=${encodeURIComponent(v.name)}`}
                           className="rounded px-2 py-0.5 text-xs text-accent hover:bg-accent-soft">{w.createVm}</Link>
-                        {del && (
+                        {del && (v.kind !== 'image' || (group && nbs?.methods.image_delete)) && (
                           <button type="button" onClick={() => setOpen(open === v.name ? null : v.name)}
                             className="rounded px-2 py-0.5 text-xs text-accent hover:bg-accent-soft">
                             {text(del.title, locale)}
@@ -88,8 +107,14 @@ export function Images({ host, vm, nbs, locale, w }: {
                     open === v.name && del ? (
                       <tr key={v.name + '/delete'} className="bg-bg-soft">
                         <td colSpan={5} className="px-4 py-3">
-                          <MethodForm host={host} provider="nbs" name="volume_delete" method={del} fixed={{ name: v.name }}
-                            locale={locale} w={w} onDone={() => void load()} />
+                          {v.kind === 'image' ? group && nbs?.methods.image_delete && (
+                            <MethodForm host={host} provider="nbs" name="image_delete" method={nbs.methods.image_delete}
+                              fixed={{ name: v.name, volume: v.volume, group_id: group }}
+                              locale={locale} w={w} onDone={() => void load()} />
+                          ) : (
+                            <MethodForm host={host} provider="nbs" name="volume_delete" method={del} fixed={{ name: v.name }}
+                              locale={locale} w={w} onDone={() => void load()} />
+                          )}
                         </td>
                       </tr>
                     ) : null,

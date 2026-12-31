@@ -12,7 +12,7 @@ export interface LocalImage {
 
 /** A volume of NBS's as the nbs provider's `volumes` lists it. */
 export interface NbsVolume {
-  name: string; kind: 'volume' | 'image' | 'snapshot'; size: number; origin: string | null; writer: string | null;
+  name: string; volume: number; kind: 'volume' | 'image' | 'snapshot'; size: number; origin: string | null; writer: string | null;
   host: string; health?: string; chunks_at_two?: number; chunks_at_one?: number; chunks_unreachable?: number;
   chunks_copying?: number; chunks_unlike?: number;
 }

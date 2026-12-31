@@ -9,6 +9,7 @@
 //   POST jobs/<id>/cancel
 //   GET  history?since_ms=N         the host's numbers, as the panel kept them
 
+import { operations, trackedVmJob } from '@/lib/control';
 import { history } from '@/lib/hub';
 import { gate, json, name, refused, relay } from '@/lib/route';
 
@@ -20,6 +21,7 @@ export async function GET(req: Request, ctx: Ctx) {
   const { host, path } = await ctx.params;
   const url = new URL(req.url);
   const [what, a, b] = path;
+  if (what === 'operations' && !a) return operations(host);
   if (what === 'providers' && !a) {
     return relay(host, 'GET', '/v1/providers');
   }
@@ -56,6 +58,14 @@ export async function POST(req: Request, ctx: Ctx) {
     } catch {
       return refused(400, 'invalid', 'the parameters are JSON');
     }
+  }
+  if (what === 'operations' && a && /^\d{1,16}$/.test(a) && b === 'verify' && !c) return operations(host, a);
+  if (what === 'call' && a === 'rdb' && b === 'checkpoint') {
+    return refused(403, 'forbidden', 'operation checkpoints are written by the panel server');
+  }
+  if (what === 'jobs' && a === 'vm' && b && name(b) && !c) {
+    const answer = await trackedVmJob(host, b, body ?? {});
+    if (answer) return answer;
   }
   if ((what === 'call' || what === 'jobs') && a && b && name(a) && name(b) && !c && !/^\d+$/.test(a)) {
     return relay(host, 'POST', `/v1/${what}/${a}/${b}`, body ?? {});

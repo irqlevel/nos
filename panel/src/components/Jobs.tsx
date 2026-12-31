@@ -23,6 +23,7 @@ export function Jobs({ host, w }: { host: string; w: Words }) {
   return (
     <div className="space-y-4">
       <h1 className="text-2xl font-semibold text-fg">{w.jobs}</h1>
+      <ClusterOperations key={host} host={host} w={w} />
       {jobs.length === 0 && <p className="text-sm text-muted">{w.nothingYet}</p>}
       <ul className="space-y-2">
         {jobs.slice().reverse().map((j) => (
@@ -39,5 +40,66 @@ export function Jobs({ host, w }: { host: string; w: Words }) {
         ))}
       </ul>
     </div>
+  );
+}
+
+
+interface Operation {
+  id: string; kind: string; node: string; complete: boolean; outcome: string; check: boolean;
+}
+
+function ClusterOperations({ host, w }: { host: string; w: Words }) {
+  const [rows, setRows] = useState<Operation[] | null>(null);
+  const [problem, setProblem] = useState('');
+  const [reload, setReload] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const url = '/api/h/' + host + '/operations';
+  useEffect(() => {
+    const controller = new AbortController();
+    async function read() {
+      const r = await fetch(url, { signal: controller.signal, cache: 'no-store' });
+      const body = await r.json();
+      if (!r.ok) throw Error(body.error?.message ?? w.failed);
+      setRows(body.configured ? body.items : null);
+      setProblem('');
+    }
+    void read().catch(e => { if (!controller.signal.aborted) setProblem(String(e)); });
+    return () => controller.abort();
+  }, [url, reload, w.failed]);
+  async function verify(id: string) {
+    setBusy(true);
+    try {
+      const r = await fetch(url + '/' + id + '/verify', { method: 'POST' });
+      if (!r.ok) throw Error((await r.json()).error?.message ?? w.failed);
+      setReload(n => n + 1);
+    } catch (e) { setProblem(String(e)); }
+    finally { setBusy(false); }
+  }
+  if (!rows && !problem) return null;
+  return (
+    <section className="rounded-xl border border-line bg-card" data-testid="cluster-operations">
+      <div className="flex items-center justify-between gap-3 px-4 py-3">
+        <h2 className="font-semibold text-fg">{w.clusterOperations}</h2>
+        <button type="button" className="text-sm text-accent" onClick={() => setReload(n => n + 1)}>{w.refresh}</button>
+      </div>
+      {problem && <p role="alert" className="px-4 pb-3 text-sm text-bad">{problem}</p>}
+      {rows?.length === 0 && <p className="px-4 pb-3 text-sm text-muted">{w.nothingYet}</p>}
+      <ul className="max-h-80 overflow-y-auto">
+        {rows?.map(op => (
+          <li key={op.id} className="flex flex-wrap items-center gap-3 border-t border-line px-4 py-3 text-sm">
+            <span className="font-mono text-muted">#{op.id}</span>
+            <span className="mr-auto">{op.kind} {op.node}</span>
+            <span className={!op.complete ? 'text-muted' : op.outcome && op.outcome !== 'ok' ? 'text-bad' : 'text-ok'}>
+              {!op.complete ? w.pending : op.outcome && op.outcome !== 'ok' ? w.failed : w.done}
+            </span>
+            {!op.complete && op.check && (
+              <button type="button" className="text-accent" disabled={busy} onClick={() => void verify(op.id)}>
+                {w.verifyJob}
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

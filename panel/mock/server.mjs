@@ -544,8 +544,31 @@ const nbsShare = (from, name, kind, host) => {
   return { volume: v.volume };
 };
 
+// Shared control records in this fixture follow the same compare-on-modified contract.
+const clusterID = crypto.randomBytes(16).toString('hex');
+const controlID = crypto.randomBytes(16).toString('hex');
+const operations = new Map();
+let controlRevision = 0;
+const controlCheck = (p) => {
+  if (p.name !== 'control' || p.group_id !== controlID) throw new Refused('conflict', 'database changed');
+};
+
 const reads = {
+  'cluster.inventory': () => ({ confirmed: cluster.member, cluster_id: clusterID, hosts: cluster.hosts }),
+  'rdb.list': () => ({ databases: FRESH ? [] : [{ name: 'control', member: true, stopped: false, group_id: controlID }] }),
+  'rdb.status': () => ({ name: 'control', confirmed: true, group_id: controlID, revision: controlRevision,
+                         member: 1, hosts: [{ host: me.name, member: 1 }] }),
+  'rdb.get': (p) => {
+    controlCheck(p);
+    return { entries: operations.has(p.key) ? [operations.get(p.key)] : [], more: false, revision: controlRevision };
+  },
+  'rdb.scan': (p) => {
+    controlCheck(p);
+    const entries = Array.from(operations.keys()).sort().filter(k => k.startsWith(p.prefix ?? '') && k > (p.after ?? ''));
+    return { entries: entries.slice(0, 3).map(k => operations.get(k)), more: entries.length > 3, revision: controlRevision };
+  },
   'system.info': () => ({
+    boot_id: String(START),
     version: '0.0.28-mock', revision: 'rev-' + me.name, arch: 'x86_64', cpu_model: 'AMD Ryzen 5 3600 6-Core Processor',
     cpus: CPUS, uptime_ms: uptimeMs(), time_s: Math.floor(Date.now() / 1000), log_level: 0,
     cmdline: 'root=UUID=0000 console=ttyS0',
@@ -689,6 +712,7 @@ const reads = {
   'vm.forwards': () => ({ forwards: [...vms.values()].filter((v) => v.state === 'running').flatMap((v) => v.forwards.map((f) => ({
     ...f, vm: v.name, id: v.id, guest_ip: '10.0.100.' + ((v.port ?? 0) + 2), active: 0, accepted: 3, refused: 0, failed: 0, stalled: 0 }))) }),
   'cluster.status': () => (cluster.member ? {
+    cluster_id: clusterID,
     member: true, this_host: thisHost(), cluster: cluster.name, node: (clusterHost(me.name) || { node: 1 }).node,
     role: 'leader', term: 3, leader: cluster.hosts[0].name, applied: 40 + cluster.invitations.length,
     hosts: cluster.hosts.length, voters: cluster.hosts.length, learners: 0, refused: 0, stopped: null,
@@ -749,6 +773,7 @@ const reads = {
     out.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
     return { alerts: out.map((a, id) => ({ id, ...a })) };
   },
+  'nbs.inventory': () => { nbsMember(); return { group_id: 'a'.repeat(32), confirmed: true }; },
   'nbs.volumes': () => {
     nbsMember();
     return { volumes: nbs.volumes.map((v) => nbsJson(v, false)) };
@@ -784,6 +809,14 @@ const reads = {
 };
 
 const actions = {
+  'rdb.checkpoint': (p) => {
+    controlCheck(p);
+    const key = 'operations/' + p.operation;
+    const prev = operations.get(key);
+    if ((prev?.modified ?? 0) !== p.expected) throw new Refused('conflict', 'key revision changed');
+    operations.set(key, { key, value: p.value, modified: ++controlRevision });
+    return { matched: true, changed: 1, revision: controlRevision };
+  },
   'vnet.network_create': (p) => {
     const name = need(p, 'name');
     if (!VNET_NAME.test(name)) throw new Refused('invalid', 'not a name: lowercase letters, digits and -, a network\'s up to 26', 'subnet');
@@ -981,6 +1014,13 @@ const actions = {
     nbsRoom(nbsChunks(size) - nbsChunks(v.size_mib));
     v.size_mib = size;
     return { volume: v.volume };
+  },
+  'nbs.image_delete': (p) => {
+    const row = nbs.volumes.find(v => v.name === p.name);
+    if (p.group_id !== 'a'.repeat(32) || !row || row.kind !== 'image' || row.volume !== p.volume) {
+      throw new Refused('conflict', 'image identity changed');
+    }
+    return actions['nbs.volume_delete'](p);
   },
   'nbs.volume_delete': (p) => {
     const at = nbs.volumes.findIndex((v) => v.name === need(p, 'name'));
