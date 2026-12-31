@@ -315,6 +315,15 @@ def common(k, pin, arch, sh=None):
     a = client(k, "admin", pin)
     s, _, body = a.request("POST", "/v1/call/system/set_log_level", {"level": 1})
     pt.check("an admin calls an action", s == 200 and body == {"log_level": 1}, (s, body))
+    action = "/v1/call/system/set_log_level"
+    boot = a.request("POST", "/v1/call/system/info", {})[2]["boot_id"]
+    for field, guard in (("expected", dict(expected=2)), ("boot_id", dict(boot_id="different"))):
+        s, _, body = a.request("POST", action, dict(level=3, **guard))
+        pt.check("log level rejects stale " + field, s == 409, (s, body))
+    s, _, body = a.request("POST", action, dict(level=2, expected=1, boot_id=boot))
+    pt.check("conditional update preserves the expected boot", s == 200 and body == {"log_level": 2}, (s, body))
+    s, _, body = a.request("POST", action, dict(level=1, expected=2, boot_id=boot))
+    pt.check("restore log level", s == 200 and body == {"log_level": 1}, (s, body))
     s, _, body = a.request("GET", "/v1/providers")
     methods = [m["name"] for p in body.get("providers", []) for m in p["methods"]]
     pt.check("and is shown every method", "power_off" in methods and "nap" in methods, methods)

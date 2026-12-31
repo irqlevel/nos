@@ -165,6 +165,11 @@ class Handler(BaseHTTPRequestHandler):
         elif (p, m) == ("rdb", "placement"):
             decision = JOURNAL["desired/ha"]
             assert body["expected"] == decision["modified"]
+            if body["action"] == "power":
+                owner = "standby-" if decision["value"].startswith("standby-") else ""
+                decision.update(modified=decision["modified"] + 1, value=owner + body["power"])
+                WRITES.append((n.name, p, m, body))
+                return self.send(dict(revision=decision["modified"], matched=True, changed=1))
             if body["action"] == "relocate":
                 assert body["host"] == "b" and decision["value"] == "stopped"
                 decision.update(modified=decision["modified"] + 1, value="standby-" + body["power"])
@@ -359,6 +364,7 @@ class Handler(BaseHTTPRequestHandler):
         elif (p, m) == ("system", "info"):
             self.send(dict(boot_id=n.boot, cpus=4, log_level=n.level))
         elif (p, m) == ("system", "set_log_level"):
+            assert body["expected"] == n.level and body["boot_id"] == n.boot
             n.level = body["level"]
             WRITES.append((n.name, p, m, body))
             self.send(dict(log_level=n.level))
@@ -604,6 +610,23 @@ print(json.dumps(dict(challenge=q, powered_off=True, held=True, receipt='indepen
     assert json.loads(cli(*move, "--confirm", "ha"))["owner"] == "b"
     assert json.loads(cli(*move, "--confirm", "ha"))["replay"]
     assert [w[2] for w in WRITES] == ["quiesce", "quiesce", "placement"]
+    WRITES.clear()
+    manifest = d / "managed.toml"
+    text = ('apiVersion = "nos/v1alpha1"\nkind = "ManagedVM"\n[metadata]\nname = "ha"\n'
+            'uuid = "' + vmid + '"\n[spec]\npower = "stopped"\n')
+    for invalid in [text.replace(vmid, "different"), text + "mtu = 1400\n", text.replace("stopped", "reboot")]:
+        manifest.write_text(invalid)
+        cli("apply", "-f", manifest, code=2)
+    manifest.write_text(text)
+    cli("diff", "-f", manifest, "--exit-code", code=5)
+    assert not json.loads(cli("apply", "-f", manifest, "--dry-run"))["applied"] and not WRITES
+    applied = json.loads(cli("apply", "-f", manifest, "--wait"))
+    assert applied["ready"] and applied["owner"] == "b" and JOURNAL["desired/ha"]["value"] == "standby-stopped"
+    assert not json.loads(cli("apply", "-f", manifest))["change"]
+    cli("diff", "-f", manifest, "--exit-code")
+    assert json.loads(cli("status", "vm", "ha"))["observed"] == "off"
+    assert json.loads(cli("wait", "vm", "ha", "--for", "ready"))["ready"]
+    assert len(WRITES) == 1 and WRITES[0][3]["expected"] == 33
     VOLUMES[0]["writer"] = "c"
     for x in (b, c):
         x.vms.pop()
@@ -976,7 +999,15 @@ def test(d):
     settings.write_text("log_level = 3\n")
     for action in ("diff", "apply", "apply"):
         result = json.loads(cli("node", "config", action, "b", "-f", settings))
-    assert not result["change"] and WRITES == [("b", "system", "set_log_level", dict(level=3))]
+    assert not result["change"] and WRITES == [("b", "system", "set_log_level", dict(level=3, expected=1, boot_id=b.boot))]
+    WRITES.clear()
+    settings.write_text('apiVersion = "nos/v1alpha1"\nkind = "NodeSettings"\n[metadata]\nname = "b"\n[spec]\nlog_level = 2\n')
+    cli("diff", "-f", settings, "--exit-code", code=5)
+    assert not json.loads(cli("apply", "-f", settings, "--dry-run"))["applied"] and not WRITES
+    cli("apply", "-f", settings)
+    cli("apply", "-f", settings)
+    cli("diff", "-f", settings, "--exit-code")
+    assert WRITES == [("b", "system", "set_log_level", dict(level=2, expected=3, boot_id=b.boot))]
     WRITES.clear()
     check = json.loads(cli("node", "remove", "c", "--dry-run", code=1))
     assert check["blockers"] and not check["safeToRemove"]

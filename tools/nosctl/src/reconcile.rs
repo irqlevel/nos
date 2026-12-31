@@ -1,4 +1,4 @@
-//! One finite reconciliation of a VNet. No prune, implicit adoption or VM restarts.
+//! One explicit manifest at a time. Never prune or implicitly adopt resources.
 use super::*;
 use config::Context;
 use groups::{identity, uint, verify};
@@ -17,6 +17,9 @@ struct Manifest {
     mtu: Option<u16>,
     out: Option<bool>,
     encrypt: Option<bool>,
+    uuid: Option<String>,
+    power: Option<String>,
+    log_level: Option<u64>,
 }
 impl conf::Keys for Manifest {
     fn table(&mut self, line: usize, name: &str, _: usize) -> std::result::Result<(), String> {
@@ -29,8 +32,8 @@ impl conf::Keys for Manifest {
     fn known(&mut self, line: usize, key: &str) -> std::result::Result<(), String> {
         match (self.section.as_str(), key) {
             ("", "apiVersion" | "kind")
-            | ("metadata", "name" | "manager")
-            | ("spec", "subnet" | "mtu" | "out" | "encrypt") => Ok(()),
+            | ("metadata", "name" | "manager" | "uuid")
+            | ("spec", "subnet" | "mtu" | "out" | "encrypt" | "power" | "log_level") => Ok(()),
             _ => Err(conf::error(line, "unknown manifest field")),
         }
     }
@@ -46,16 +49,16 @@ impl conf::Keys for Manifest {
             ("kind", Str(v)) => self.kind = v,
             ("name", Str(v)) => self.name = v,
             ("manager", Str(v)) => self.manager = Some(v),
+            ("uuid", Str(v)) => self.uuid = Some(v),
+            ("power", Str(v)) if matches!(v.as_str(), "running" | "stopped") => {
+                self.power = Some(v)
+            }
+            ("log_level", Int(v @ 0..=5)) => self.log_level = Some(v),
             ("subnet", Str(v)) => self.subnet = Some(v),
             ("mtu", Int(v @ 576..=1440)) => self.mtu = Some(v as u16),
             ("out", Bool(v)) => self.out = Some(v),
             ("encrypt", Bool(true)) => self.encrypt = Some(true),
-            _ => {
-                return Err(conf::error(
-                    line,
-                    "wrong type or value, encryption must be enabled",
-                ))
-            }
+            _ => return Err(conf::error(line, "invalid manifest field value")),
         }
         Ok(())
     }
@@ -74,9 +77,27 @@ fn manifest(text: &str) -> Result<Manifest> {
         return Err("manifest too large".into());
     }
     let mut m = Manifest::default();
-    conf::parse_tables(text, "VNet manifest", &mut m)?;
-    if m.api != "nos/v1alpha1" || m.kind != "VNet" || !vnetmeta::valid_network_name(&m.name) {
-        return Err("expected nos/v1alpha1 VNet with a valid name".into());
+    conf::parse_tables(text, "resource manifest", &mut m)?;
+    label(&m.name)?;
+    if m.api != "nos/v1alpha1" {
+        return Err("expected nos/v1alpha1".into());
+    }
+    let network = m.manager.is_some()
+        || m.subnet.is_some()
+        || m.out.is_some()
+        || m.mtu.is_some()
+        || m.encrypt.is_some();
+    match m.kind.as_str() {
+        "VNet"
+            if vnetmeta::valid_network_name(&m.name)
+                && m.uuid.is_none()
+                && m.power.is_none()
+                && m.log_level.is_none() => {}
+        "ManagedVM"
+            if !network && m.uuid.is_some() && m.power.is_some() && m.log_level.is_none() => {}
+        "NodeSettings"
+            if !network && m.uuid.is_none() && m.power.is_none() && m.log_level.is_some() => {}
+        _ => return Err("invalid or mixed fields for VNet, ManagedVM or NodeSettings".into()),
     }
     if let Some(s) = &m.subnet {
         subnet(s)?;
@@ -281,17 +302,21 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         return Err("choose a bound context and optionally --via MEMBER".into());
     }
     let end = o.deadline();
-    let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
-    let g = groups::read(&mut api, "vnet", None)?;
     if matches!(cmd, "status" | "wait") {
-        if a.pop()? != "vnet" || o.dry {
-            return Err("expected vnet NAME".into());
+        let kind = a.pop()?;
+        if !matches!(kind.as_str(), "vnet" | "vm") || o.dry {
+            return Err("expected vnet NAME or vm NAME".into());
         }
         let name = a.pop()?;
         if cmd == "wait" && a.need("--for")? != "ready" {
             return Err("expected --for ready".into());
         }
         a.done()?;
+        if kind == "vm" {
+            return managed::power_manifest(ctx, o, cmd, &name, None, false);
+        }
+        let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
+        let g = groups::read(&mut api, "vnet", None)?;
         return commands::show(observe(
             ctx,
             &view,
@@ -306,7 +331,26 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
     let adopt = a.flag("--adopt");
     let exit = cmd == "diff" && a.flag("--exit-code");
     a.done()?;
-    let mut p = plan(&g, manifest(&std::fs::read_to_string(file)?)?, adopt)?;
+    let m = manifest(&std::fs::read_to_string(file)?)?;
+    if adopt && m.kind != "VNet" {
+        return Err("--adopt is only for VNet".into());
+    }
+    if m.kind == "ManagedVM" {
+        return managed::power_manifest(
+            ctx,
+            o,
+            cmd,
+            &m.name,
+            m.uuid.as_deref().zip(m.power.as_deref()),
+            exit,
+        );
+    }
+    if m.kind == "NodeSettings" {
+        return node::runtime(ctx, o, cmd, &m.name, m.log_level, exit);
+    }
+    let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
+    let g = groups::read(&mut api, "vnet", None)?;
+    let mut p = plan(&g, m, adopt)?;
     p.put("via", identity(&view, &api.name)?)?;
     let action = p.field("action")?.to_owned();
     let mut record_existing = false;

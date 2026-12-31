@@ -22,6 +22,8 @@
     "interrupts": {"kind": "read", "title": {"en": "Interrupts", "ru": "Прерывания"}},
     "set_log_level": {"kind": "action", "title": {"en": "Set the log level", "ru": "Уровень журнала"},
       "params": {
+        "expected": {"type": "int", "min": 0, "max": 5, "title": {"en": "Previous level", "ru": "Предыдущий уровень"}},
+        "boot_id": {"type": "string", "title": {"en": "Expected boot ID", "ru": "Идентификатор загрузки"}},
         "level": {"type": "int", "min": 0, "max": 5, "required": true, "title": {"en": "Level", "ru": "Уровень"},
           "help": {"en": "0 is always shown; each level above it is louder.", "ru": "0 виден всегда; каждый уровень выше подробнее."}}
       }},

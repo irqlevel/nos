@@ -485,6 +485,91 @@ fn set(ctx: &Context, o: &Options, db: &mut Api, name: &str, rev: u64, value: &s
     commands::show(obj!("committed"=>V::Bool(true),"power"=>string(value)))
 }
 
+/// Power is the only mutable field of a ManagedVM. Never reset attempts
+/// by repeating an unchanged decision. A wait follows the same revision.
+pub fn power_manifest(
+    ctx: &Context,
+    o: &Options,
+    cmd: &str,
+    name: &str,
+    intent: Option<(&str, &str)>,
+    exit: bool,
+) -> Result<()> {
+    if ctx.control.is_empty() {
+        return Err("bind the control database first".into());
+    }
+    let end = o.deadline();
+    let mut db = database::control(ctx)?;
+    let key = format!("{PREFIX}{}", label(name)?);
+    let row = read(&mut db, ctx, &key)?.ok_or("adopt the VM first with vm manage")?;
+    let spec = document(ctx, &row)?;
+    let uuid = spec.field("uuid")?;
+    let d = desired(&mut db, ctx, name, &row)?;
+    let decision = d.field("value")?;
+    let standby = decision.starts_with("standby-");
+    let current = decision.strip_prefix("standby-").unwrap_or(decision);
+    if !matches!(current, "running" | "stopped") {
+        return Err("owner transition in progress".into());
+    }
+    let (pin, wanted) = intent.unwrap_or((uuid, current));
+    if uuid != pin {
+        return Err("managed VM UUID differs".into());
+    }
+    let (_, view) = registry(ctx, o.via.as_deref(), end)?;
+    let owner = endpoint(&view, &spec, standby)?;
+    let host = owner.field("name")?;
+    let changed = wanted != current;
+    let apply = changed && cmd == "apply" && !o.dry;
+    let mut rev = uint(&d, "modified")?;
+    if apply {
+        if wanted == "running" && owner.at("maintenance") != &V::Bool(false) {
+            return Err("owner in maintenance".into());
+        }
+        let mut p = request(ctx, name, "power", rev)?;
+        p.put("power", string(wanted))?;
+        rev = update(&mut db, &p)?;
+    }
+    let mut result = obj!("kind"=>string("ManagedVM"),"name"=>string(name),"uuid"=>string(uuid),
+        "owner"=>string(host),"current"=>string(current),"desired"=>string(wanted),"revision"=>V::Int(rev.into()),
+        "change"=>V::Bool(changed),"applied"=>V::Bool(apply));
+    let wait = cmd == "wait" || (cmd == "apply" && !o.dry && o.wait == Some(true));
+    if wait || cmd == "status" {
+        let mut api = target(ctx, host, &view, end)?;
+        loop {
+            let actual = definition(&mut api, name)?;
+            if actual.at("vm").text("uuid") != uuid
+                || actual.text("control_group") != ctx.control
+                || digest(&actual, ctx)? != spec.field("config_sha256")?
+            {
+                return Err("managed definition changed".into());
+            }
+            if uint(&desired(&mut db, ctx, name, &row)?, "modified")? != rev {
+                return Err("decision superseded".into());
+            }
+            let observed = actual.at("vm").field("state")?;
+            let ready = matches!(
+                (wanted, observed),
+                ("running", "running") | ("stopped", "off")
+            );
+            if ready || !wait {
+                result.put("observed", string(observed))?;
+                result.put("ready", V::Bool(ready))?;
+                break;
+            }
+            let delay = Duration::from_millis(400);
+            if Instant::now() + delay >= end {
+                return Err(Error(5, "waiting for managed power".into()));
+            }
+            std::thread::sleep(delay);
+        }
+    }
+    commands::show(result)?;
+    if exit && changed {
+        return Err(Error(5, "changes pending".into()));
+    }
+    Ok(())
+}
+
 pub fn manual(
     ctx: &Context,
     o: &Options,

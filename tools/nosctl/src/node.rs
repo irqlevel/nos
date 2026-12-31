@@ -49,16 +49,23 @@ pub fn settings(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         _ => return Err("expected get, diff or apply".into()),
     };
     a.done()?;
+    runtime(ctx, o, &verb, &name, desired, false)
+}
+
+pub fn runtime(
+    ctx: &Context,
+    o: &Options,
+    verb: &str,
+    name: &str,
+    desired: Option<u64>,
+    exit: bool,
+) -> Result<()> {
     let end = o.deadline();
     let (_, view) = registry(ctx, o.via.as_deref(), end)?;
-    let mut api = target(ctx, &name, &view, end)?;
-    let read = |api: &mut api::Api| -> Result<u64> {
-        api.call("system", "info", &obj!(), "read")?
-            .at("log_level")
-            .as_u64()
-            .ok_or_else(|| "missing log level".into())
-    };
-    let current = read(&mut api)?;
+    let mut api = target(ctx, name, &view, end)?;
+    let read = |api: &mut api::Api| api.call("system", "info", &obj!(), "read");
+    let info = read(&mut api)?;
+    let current = groups::uint(&info, "log_level")?;
     let Some(next) = desired else {
         if o.format == "json" {
             println!("{}", obj!("log_level"=>V::Int(current.into())).json())
@@ -70,14 +77,17 @@ pub fn settings(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     let change = next != current;
     let apply = change && verb == "apply" && !o.dry;
     if apply {
+        let boot = info.field("boot_id")?;
         commands::ready(&mut api, "system", "set_log_level", "action")?;
         api.call(
             "system",
             "set_log_level",
-            &obj!("level"=>V::Int(next.into())),
+            &obj!("level"=>V::Int(next.into()),"expected"=>V::Int(current.into()),"boot_id"=>string(boot)),
             "action",
         )?;
-        if read(&mut api).ok() != Some(next) {
+        if !read(&mut api)
+            .is_ok_and(|v| v.text("boot_id") == boot && v.at("log_level").as_u64() == Some(next))
+        {
             return Err(Error(
                 4,
                 "log level update unconfirmed, read it again".into(),
@@ -86,5 +96,8 @@ pub fn settings(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     }
     println!("{}",obj!("node"=>string(name),"field"=>string("log_level"),"scope"=>string("runtime"),
         "current"=>V::Int(current.into()),"desired"=>V::Int(next.into()),"change"=>V::Bool(change),"applied"=>V::Bool(apply)).json());
+    if exit && change {
+        return Err(Error(5, "changes pending".into()));
+    }
     Ok(())
 }

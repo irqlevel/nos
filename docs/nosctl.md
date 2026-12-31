@@ -819,6 +819,50 @@ images only. `get` aliases `describe`. Deletion checks the database group,
 the volume number and the image kind in the same NBS commit. A mutable
 volume, a snapshot or a new image under an old name fails that check.
 
+## Declarative power and runtime settings
+
+`diff` and `apply` accept one TOML document per file. A `ManagedVM`
+document controls an already adopted guest. Use the UUID reported by
+`nosctl vm desired worker`. The current owner can be the standby after
+a handoff. Applying the same power twice preserves the decision revision
+and the existing attempt budget.
+
+```toml
+apiVersion = "nos/v1alpha1"
+kind = "ManagedVM"
+[metadata]
+name = "worker"
+uuid = "14000000-0000-4000-8000-0123456789ab"
+[spec]
+power = "stopped"
+```
+
+```sh
+nosctl diff -f worker.toml --exit-code
+nosctl apply -f worker.toml --wait --timeout 90s
+nosctl status vm worker
+nosctl wait vm worker --for ready
+```
+
+Use `running` or `stopped`. A controller must be active for convergence.
+A wait verifies the actual VM UUID, control group and configuration on
+the recorded owner, and fails if another decision supersedes this one.
+A changed diff exits with code 5 when `--exit-code` is set.
+
+A `NodeSettings` document sets the current runtime log level (0 to 5)
+with the same read-back as `node config apply`. Both commands guard
+the previous value and boot ID at the provider. Upgrade the kernel
+before using guarded writes. Reapply after a reboot.
+
+```toml
+apiVersion = "nos/v1alpha1"
+kind = "NodeSettings"
+[metadata]
+name = "b"
+[spec]
+log_level = 2
+```
+
 ## Declarative VNet
 
 Save one document in `app.toml`.

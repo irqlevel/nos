@@ -431,16 +431,41 @@ fn interrupts(call: &mut Call) -> Status {
     })
 }
 
-/// `{"level": N}`, as `loglevel N` sets it.
+/// Runtime log changes, optionally pinned to the observed boot and level.
+/// All runtime setters enter here. Keep the lock across the two atomic
+/// log-level accesses only. Boot selection and reply building can allocate.
 fn set_log_level(mut p: Params, call: &mut Call) -> Status {
     let level = match p.uint("level", 0, u64::from(u32::MAX)) {
         Ok(v) => v as u32,
         Err(e) => return call.invalid(e),
     };
+    let expected = match p.opt_uint("expected", 0, u64::from(u32::MAX)) {
+        Ok(v) => v.map(|v| v as u32),
+        Err(e) => return call.invalid(e),
+    };
+    let boot = match p.opt_str("boot_id", 16) {
+        Ok(v) => v,
+        Err(e) => return call.invalid(e),
+    };
     if let Err(s) = finish(p, call) {
         return s;
     }
-    if !system::set_log_level(level) {
+    if let Some(pin) = boot {
+        if !boot_id().is_some_and(|id| alloc::format!("{:016x}", id) == pin) {
+            return call.refuse(Status::Conflict, "boot changed", Some("boot_id"));
+        }
+    }
+    use kcore::sync::PreemptSpinLock;
+    static CHANGE: PreemptSpinLock<()> = PreemptSpinLock::new(());
+    let changed = {
+        let _hold = CHANGE.lock();
+        if expected.is_some_and(|n| n != system::log_level()) { None }
+        else { Some(system::set_log_level(level)) }
+    };
+    let Some(ok) = changed else {
+        return call.refuse(Status::Conflict, "log level changed", Some("expected"));
+    };
+    if !ok {
         return call.refuse(Status::Invalid, "is past the highest level", Some("level"));
     }
     call.answer(|w| {

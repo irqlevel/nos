@@ -26,7 +26,12 @@ preflight on both hosts, guarded retirement and a first VNet manifest
 are available. The [controller](../docs/nosctl.md#background-observation)
 observes accepted jobs and completes pending distributed transactions.
 [Managed VMs](../docs/nosctl.md#managed-vms) opt into power reconciliation.
-A cold start on a prepared standby requires independent host fencing.
+Crash recovery on a prepared standby requires independent host fencing.
+An explicit cold relocation requires stopped acknowledgements from both
+hosts instead. The native scheduler filters by CPU and memory over IPC.
+Ordinary running VMs can use automatic evacuation during retirement.
+The [manifest interface](../docs/nosctl.md#declarative-power-and-runtime-settings)
+also handles power for adopted VMs and the runtime node log level.
 An ambiguous external action still needs operator review.
 
 ## What an operator does
@@ -800,7 +805,7 @@ once a new CLI can identify a server that supports it.
 
 **N7–N8. Declarative management and optional automation**
 
-- [ ] Start the [VNet comparison](reconciliation.md#first-slice-on-vnet)
+- [x] Start the [VNet comparison](reconciliation.md#first-slice-on-vnet)
   once N4 reads exist. Release resource writes only with guarded commits,
   installation evidence and idempotent retry tests. Add a resource kind
   at a time. Reuse the earlier node configuration and drain checks.

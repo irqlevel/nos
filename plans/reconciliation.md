@@ -11,7 +11,10 @@ claims and accepted VNet manifests. The [operator guide](../docs/nosctl.md)
 covers the executable subset. An optional controller follows RDB changes
 and records verified outcomes under a lease. Explicitly adopted VMs have
 [managed power and optional external fencing](vmctl.md#implemented-ownership-protocol).
-The planner covers one VNet per document. Scope below includes future work.
+The planner accepts one VNet, ManagedVM or NodeSettings per document.
+ManagedVM controls desired power with a UUID pin. NodeSettings covers
+runtime log level with a boot ID and old-value check. Scope below
+includes future work.
 
 ## What to build first
 
@@ -46,7 +49,7 @@ release. Never make a client poll in the background to keep a VM alive.
 | Host firewall and TCP forward | Host policy files and the VM's saved configuration | Local hv switch and forwarding service | Compare a saved rule or mapping with its active state |
 | Volumes, membership and replicas | NBS metadata Raft group | NBS leader, chunk servers and writer | Create and grow volumes, observe existing repair |
 | VM configuration | Owner's VM folder and UUID | The owning hypervisor | Edit a stopped VM, show pending changes on a running VM |
-| Desired VM power and placement | RDB control | Leased nosctl worker and hv agents | Adoption required. A standby requires independent power fencing |
+| Desired VM power and placement | RDB control | Leased native or external controller and hv agents | Adoption required. A planned move needs both hosts stopped. Crash recovery requires independent power fencing |
 
 The registry, VNet and NBS remain separate authorities. There is no
 transaction across their logs. Reuse the existing
