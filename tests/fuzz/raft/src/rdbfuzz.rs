@@ -1,0 +1,557 @@
+//! RDB as the actual Raft state machine, plus a separate ordered map model.
+//! Run these under the same kernel allocation bound as the other groups.
+
+use std::collections::BTreeMap;
+
+use raft::{Body, Config, Event, Frozen, MemStorage, Message, Rsm, SnapshotBuilder, SnapshotData,
+           SnapshotReader, StateMachine};
+use rdb::{decode_commit, decode_page, Commit, Compare, Error, Mutation, Page, Query, State, Transaction};
+
+use crate::rng::Rng;
+
+const DB: rdb::Id = [1; 16];
+
+fn empty() -> State {
+    State::new(DB).unwrap()
+}
+
+fn transaction(ops: Vec<Mutation>) -> Transaction {
+    Transaction { db: DB, compare: vec![], success: ops, failure: vec![] }
+}
+
+fn apply(s: &mut State, index: u64, t: &Transaction) -> Result<Commit, Error> {
+    let bytes = t.encode().unwrap();
+    assert_eq!(Transaction::decode(&bytes).as_ref(), Some(t));
+    let answer = s.apply(index, &bytes);
+    assert!(answer.len() <= raft::rsm::MAX_ANSWER);
+    decode_commit(&answer).unwrap()
+}
+
+fn read(s: &State, q: Query) -> Result<Page, Error> {
+    let bytes = q.encode().unwrap();
+    assert_eq!(Query::decode(&bytes), Some(q));
+    let data = s.query(&bytes);
+    assert!(data.len() <= rdb::REPLY_MAX);
+    decode_page(&data).unwrap()
+}
+
+fn list(prefix: &[u8], after: &[u8], revision: u64, limit: u16) -> Query {
+    Query::List { db: DB, prefix: prefix.to_vec(), after: after.to_vec(), revision, limit }
+}
+
+fn snapshot(mut f: impl Frozen, width: usize) -> SnapshotData {
+    let mut snap = SnapshotBuilder::new();
+    let mut chunk = Vec::new();
+    loop {
+        chunk.clear();
+        f.write(width, &mut chunk);
+        assert!(chunk.len() <= width);
+        if chunk.is_empty() { break; }
+        assert!(snap.push(&chunk));
+    }
+    snap.finish()
+}
+
+fn restore(s: &mut State, bytes: &[u8]) -> bool {
+    let mut b = SnapshotBuilder::new();
+    assert!(b.push(bytes));
+    s.restore(&mut SnapshotReader::new(&b.finish())).is_ok()
+}
+
+fn put(k: &[u8], n: u64) -> Mutation {
+    Mutation::Put(k.to_vec(), n.to_le_bytes().to_vec())
+}
+
+fn add(k: &[u8], delta: i64) -> Mutation {
+    Mutation::Add { key: k.to_vec(), delta, min: 0, max: u64::MAX }
+}
+
+fn value(s: &State, k: &[u8]) -> u64 {
+    u64::from_le_bytes(s.get(k).unwrap().value.as_ref().try_into().unwrap())
+}
+
+fn atomic() -> Result<(), String> {
+    let mut s = empty();
+    let init = transaction(vec![put(b"cpu", 12), put(b"ram", 32), put(b"admit", 1)]);
+    assert_eq!(apply(&mut s, 2, &init).unwrap().changed, 3);
+    let mut claim = transaction(vec![put(b"vm/a", 7), add(b"cpu", -8), add(b"ram", -64)]);
+    claim.compare = vec![Compare::Created(b"admit".to_vec(), 2), Compare::Modified(b"vm/a".to_vec(), 0),
+                         Compare::Value(b"admit".to_vec(), 1u64.to_le_bytes().to_vec()), Compare::Empty(b"vm/".to_vec())];
+    claim.failure.push(put(b"lost", 1));
+    assert_eq!(apply(&mut s, 3, &claim), Err(Error::Counter));
+    assert_eq!(value(&s, b"cpu"), 12);
+    assert_eq!(s.keys(), 3);
+    assert_eq!(s.revision(), 2);
+    claim.success[2] = add(b"ram", -16);
+    assert_eq!(apply(&mut s, 7, &claim), Ok(Commit { revision: 7, matched: true, changed: 3 }));
+    assert_eq!(apply(&mut s, 8, &claim), Ok(Commit { revision: 8, matched: false, changed: 1 }));
+    assert_eq!(apply(&mut s, 9, &claim).unwrap().revision, 8);
+    assert_eq!(value(&s, b"cpu"), 4);
+    assert_eq!(value(&s, b"ram"), 16);
+    assert_eq!((s.get(b"cpu").unwrap().created, s.get(b"cpu").unwrap().modified), (2, 7));
+    assert_eq!(apply(&mut s, 11, &transaction(vec![add(b"cpu", i64::MIN)])), Err(Error::Counter));
+    assert_eq!(apply(&mut s, 12, &transaction(vec![add(b"missing", 1)])), Err(Error::Counter));
+    apply(&mut s, 13, &transaction(vec![put(b"cpu", u64::MAX)])).unwrap();
+    assert_eq!(apply(&mut s, 14, &transaction(vec![add(b"cpu", 1)])), Err(Error::Counter));
+
+    // An ABA replacement has the same value and version as the original.
+    apply(&mut s, 15, &transaction(vec![Mutation::Delete(b"vm/a".to_vec())])).unwrap();
+    apply(&mut s, 16, &transaction(vec![put(b"vm/a", 7)])).unwrap();
+    let mut aba = transaction(vec![Mutation::Delete(b"vm/a".to_vec())]);
+    aba.compare = vec![Compare::Created(b"vm/a".to_vec(), 7)];
+    assert!(!apply(&mut s, 17, &aba).unwrap().matched);
+    assert_eq!(s.get(b"vm/a").unwrap().created, 16);
+    assert_eq!(apply(&mut s, 16, &init), Err(Error::Stale));
+    Ok(())
+}
+
+fn isolation() -> Result<(), String> {
+    let mut a = empty();
+    let mut b = State::new([2; 16]).unwrap();
+    let mut t = transaction(vec![put(b"a", 1), put(b"b", 2)]);
+    let wire = t.encode().unwrap();
+    assert_eq!(apply(&mut b, 1, &t), Err(Error::Foreign));
+    assert_eq!(read(&b, list(b"", b"", 0, 5)), Err(Error::Foreign));
+    for n in 0..wire.len() {
+        assert_eq!(decode_commit(&a.apply(1, &wire[..n])), Some(Err(Error::Invalid)));
+    }
+    let mut extra = wire.clone();
+    extra.push(0);
+    assert!(Transaction::decode(&extra).is_none());
+    // Malformed *unselected* branch must also fail the entire command.
+    t.failure = vec![put(b"x", 8), put(b"y", 9)];
+    let mut bad = t.encode().unwrap();
+    let pos = bad.len() - 11;
+    assert_eq!(bad[pos], b'y');
+    bad[pos] = b'x';
+    assert_eq!(decode_commit(&a.apply(2, &bad)), Some(Err(Error::Invalid)));
+    assert_eq!(a.keys(), 0);
+    t.failure[1] = put(b"x", 9);
+    assert!(t.encode().is_none());
+    assert!(transaction(vec![put(b"", 0)]).encode().is_none());
+    assert!(transaction(vec![Mutation::Put(vec![0], vec![0; rdb::VALUE_MAX + 1])]).encode().is_none());
+    assert!(transaction((0..4).map(|k| Mutation::Put(vec![k], vec![0; rdb::VALUE_MAX])).collect()).encode().is_none());
+    assert!(transaction((0..65).map(|k| put(&[k], 0)).collect()).encode().is_none());
+    assert!(list(b"x", b"y", 1, 5).encode().is_none());
+    assert!(list(b"", b"k", 0, 5).encode().is_none());
+
+    a.apply(3, &wire);
+    let frozen = a.freeze();
+    let size = a.size();
+    let mut changed = a.clone();
+    apply(&mut changed, 4, &transaction(vec![put(b"a", 88)])).unwrap();
+    apply(&mut a, 5, &transaction(vec![put(b"b", 99)])).unwrap();
+    let snap = snapshot(frozen, 1);
+    assert_eq!(snap.len(), size);
+    let data = snap.read(0, size as usize);
+    assert!(!restore(&mut b, data));
+    assert!(restore(&mut a, data));
+    assert_eq!((value(&a, b"a"), value(&a, b"b")), (1, 2));
+    assert_eq!(value(&changed, b"a"), 88);
+    for n in 0..data.len() {
+        assert!(!restore(&mut a, &data[..n]));
+    }
+    for i in [0, 4, 20, 28, 32, 34, 36, 44, 52] {
+        let mut bad = data.to_vec();
+        bad[i] = if i == 20 { 0 } else { 255 };
+        assert!(!restore(&mut a, &bad), "accepted damaged snapshot at {i}");
+    }
+    let mut dup = data.to_vec();
+    dup[32 + 37 + 28] = b'a';
+    assert!(!restore(&mut a, &dup));
+    assert!(!restore(&mut a, &[data, &[1]].concat()));
+    assert_eq!(snapshot(a.freeze(), 31), snap);
+    Ok(())
+}
+
+fn pages() -> Result<(), String> {
+    let mut s = empty();
+    for i in 1..=700u64 {
+        apply(&mut s, i, &transaction(vec![Mutation::Put(i.to_be_bytes().to_vec(), vec![i as u8; 1000])])).unwrap();
+    }
+    let page = read(&s, list(&[0], b"", 0, 128)).unwrap();
+    assert!(page.more && page.entries.len() < 128);
+    let last = page.entries.last().unwrap().key.clone();
+    let frozen = s.freeze();
+    for i in 1..=699u64 {
+        apply(&mut s, 700 + i, &transaction(vec![Mutation::Delete(i.to_be_bytes().to_vec())])).unwrap();
+    }
+    assert_eq!(s.keys(), 1);
+    assert_eq!(read(&s, list(&[0], &last, 700, 128)), Err(Error::Stale));
+    let snap = snapshot(frozen, 117);
+    assert!(snap.len() > 512 * 1024);
+    s.restore(&mut SnapshotReader::new(&snap)).unwrap();
+    assert_eq!(s.size(), snap.len());
+    assert_eq!(snapshot(s.freeze(), 65536), snap);
+    let mut next = 1u64;
+    let mut after = Vec::new();
+    loop {
+        let page = read(&s, list(&[0], &after, 700, 128)).unwrap();
+        for row in page.entries {
+            assert_eq!(row.key.as_ref(), next.to_be_bytes());
+            assert_eq!(row.modified, next);
+            after = row.key.to_vec();
+            next += 1;
+        }
+        if !page.more { break; }
+    }
+    assert_eq!(next, 701);
+    Ok(())
+}
+
+fn quota() -> Result<(), String> {
+    let mut s = empty();
+    let large = |i: u64| Mutation::Put(i.to_be_bytes().to_vec(), vec![0; rdb::VALUE_MAX]);
+    let n = (rdb::DATA_MAX / (rdb::VALUE_MAX + 28 + 8)) as u64;
+    for i in 1..=n {
+        apply(&mut s, i, &transaction(vec![large(i)])).unwrap();
+    }
+    let mut t = transaction(vec![large(n + 1), put(b"marker", 1)]);
+    assert_eq!(apply(&mut s, n + 1, &t), Err(Error::Full));
+    assert!(s.get(b"marker").is_none());
+    t.success[1] = Mutation::Delete(1u64.to_be_bytes().to_vec());
+    assert_eq!(apply(&mut s, n + 2, &t).unwrap().changed, 2);
+    assert_eq!(s.keys() as u64, n);
+    Ok(())
+}
+
+/// A real RSM per voter. Transport is deterministic and storage in memory.
+type Member = Rsm<MemStorage, State>;
+
+fn settle(ms: &mut [Member], mut held: Option<&mut Vec<Message>>) -> Vec<(usize, Event)> {
+    let mut events = Vec::new();
+    for _ in 0..100 {
+        let mut wire = Vec::new();
+        for (i, m) in ms.iter_mut().enumerate() {
+            let out = m.process().unwrap();
+            wire.extend(out.messages);
+            events.extend(out.events.into_iter().map(|e| (i, e)));
+        }
+        if wire.is_empty() && ms.iter().all(|m| !m.node().has_ready() && !m.taking_snapshot()) {
+            return events;
+        }
+        for msg in wire {
+            if msg.to == 3 && matches!(msg.body, Body::Append { .. } | Body::Snapshot { .. }) {
+                if let Some(q) = held.as_mut() {
+                    q.push(msg);
+                    continue;
+                }
+            }
+            ms[msg.to as usize - 1].step(msg).unwrap();
+        }
+    }
+    panic!("Raft never quiesced")
+}
+
+fn group(voters: &[u64]) -> (Vec<Member>, u64) {
+    let mut ms: Vec<_> = voters.iter().map(|&id| {
+        Rsm::new(Config::new(id), MemStorage::bootstrap(voters, &[]), empty(), id * 100).unwrap()
+    }).collect();
+    ms[0].campaign().unwrap();
+    settle(&mut ms, None);
+    assert_eq!(ms[0].role(), raft::Role::Leader);
+    ms[0].register(1).unwrap();
+    let client = settle(&mut ms, None).into_iter().find_map(|(i, e)| match e {
+        Event::Registered { client, .. } if i == 0 => Some(client),
+        _ => None,
+    }).unwrap();
+    (ms, client)
+}
+
+fn replicated() -> Result<(), String> {
+    let (mut ms, client) = group(&[1, 2, 3]);
+    let init = transaction(vec![put(b"remaining", 4)]).encode().unwrap();
+    ms[0].submit(client, 1, &init).unwrap();
+    settle(&mut ms, None);
+    let mut held = Vec::new();
+    let claim = transaction(vec![add(b"remaining", -1), put(b"held", 1)]).encode().unwrap();
+    ms[0].submit(client, 2, &claim).unwrap();
+    settle(&mut ms, Some(&mut held));
+    assert_eq!(value(ms[0].state(), b"remaining"), 3);
+    assert_eq!(value(ms[2].state(), b"remaining"), 4);
+    let query = Query::Get { db: DB, key: b"remaining".to_vec() }.encode().unwrap();
+    ms[2].read(42, query).unwrap();
+    let early = settle(&mut ms, Some(&mut held));
+    assert!(!early.iter().any(|(i, e)| *i == 2 && matches!(e, Event::Read { .. })));
+    for msg in held { ms[2].step(msg).unwrap(); }
+    let late = settle(&mut ms, None);
+    assert!(late.into_iter().any(|(i, e)| match e {
+        Event::Read { request: 42, answer } if i == 2 =>
+            decode_page(&answer).unwrap().unwrap().entries[0].value.as_ref() == 3u64.to_le_bytes(),
+        _ => false,
+    }));
+    ms[0].transfer_leader(2).unwrap();
+    settle(&mut ms, None);
+    assert_eq!(ms[1].role(), raft::Role::Leader);
+    // Retry an acknowledged command with its original session and sequence.
+    ms[1].submit(client, 2, &claim).unwrap();
+    settle(&mut ms, None);
+    for m in &ms {
+        assert_eq!(value(m.state(), b"remaining"), 3);
+        assert_eq!(m.state().revision(), ms[0].state().revision());
+    }
+    Ok(())
+}
+
+fn restart() -> Result<(), String> {
+    let (mut ms, client) = group(&[1]);
+    ms[0].set_snapshot_floor(256);
+    let first = transaction(vec![put(b"n", 0)]).encode().unwrap();
+    ms[0].submit(client, 1, &first).unwrap();
+    settle(&mut ms, None);
+    let inc = transaction(vec![add(b"n", 1)]).encode().unwrap();
+    for seq in 2..=100 {
+        ms[0].submit(client, seq, &inc).unwrap();
+        settle(&mut ms, None);
+    }
+    let old = ms.pop().unwrap();
+    assert!(old.node().storage().snapshot_meta().index > 0);
+    let index = old.state().revision();
+    ms.push(Rsm::new(Config::new(1), old.into_store(), empty(), 2).unwrap());
+    ms[0].campaign().unwrap();
+    settle(&mut ms, None);
+    ms[0].submit(client, 100, &inc).unwrap();
+    settle(&mut ms, None);
+    assert_eq!(value(ms[0].state(), b"n"), 99);
+    assert_eq!(ms[0].state().revision(), index);
+    Ok(())
+}
+
+pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
+    ("rdb_atomic", atomic),
+    ("rdb_isolation", isolation),
+    ("rdb_pages", pages),
+    ("rdb_quota", quota),
+    ("rdb_replicated", replicated),
+    ("rdb_restart", restart),
+];
+
+#[derive(Clone, Debug)]
+struct ModelRow {
+    v: u64,
+    created: u64,
+    modified: u64,
+    version: u64,
+}
+
+fn check_map(s: &State, model: &BTreeMap<Vec<u8>, ModelRow>, revision: u64) {
+    assert_eq!(s.keys(), model.len());
+    assert_eq!(s.revision(), revision);
+    let mut after = Vec::new();
+    let mut wanted = model.iter();
+    loop {
+        let page = read(s, list(b"", &after, revision, 27)).unwrap();
+        assert_eq!(page.revision, revision);
+        for row in page.entries {
+            let (key, want) = wanted.next().expect("extra key");
+            assert_eq!(row.key.as_ref(), key);
+            assert_eq!(row.value.as_ref(), want.v.to_le_bytes());
+            assert_eq!((row.created, row.modified, row.version), (want.created, want.modified, want.version));
+            after = key.clone();
+        }
+        if !page.more { break; }
+    }
+    assert!(wanted.next().is_none());
+}
+
+/// Independent copy-and-discard model. In particular use i128 arithmetic
+/// for bounded counters and a flat map instead of the paged implementation.
+pub fn run(seed: u64, steps: u64) -> Result<(), String> {
+    let mut rng = Rng::new(seed);
+    let mut s = empty();
+    let mut model: BTreeMap<Vec<u8>, ModelRow> = BTreeMap::new();
+    let mut revision = 0;
+    for i in 1..=steps {
+        let key = (rng.below(180) as u16).to_be_bytes().to_vec();
+        let other = vec![255, rng.below(80) as u8];
+        let current = model.get(&key);
+        let observed = current.map_or(0, |row| row.modified);
+        let expected = if rng.chance(80) { observed } else { i };
+        let matched = observed == expected;
+        let delta = rng.below(17) as i64 - 8;
+        let fresh = rng.below(101);
+        let first = if rng.chance(30) { Mutation::Delete(key.clone()) } else { put(&key, fresh) };
+        let second = if rng.chance(50) { put(&other, fresh) }
+                     else { Mutation::Add { key: other.clone(), delta, min: 0, max: 100 } };
+        let t = Transaction {
+            db: DB,
+            compare: vec![Compare::Modified(key.clone(), expected)],
+            success: vec![first, second],
+            failure: vec![Mutation::Delete(other.clone())],
+        };
+        let mut copy = model.clone();
+        let mut changed = 0;
+        let mut aborted = false;
+        for op in if matched { &t.success } else { &t.failure } {
+            let (k, v) = match op {
+                Mutation::Put(k, _) => (k, fresh),
+                Mutation::Delete(k) => {
+                    changed += u8::from(copy.remove(k).is_some());
+                    continue;
+                }
+                Mutation::Add { key, .. } => {
+                    let Some(v) = copy.get(key).map(|row| row.v as i128 + delta as i128)
+                        .filter(|v| (0..=100).contains(v)) else {
+                        aborted = true;
+                        break;
+                    };
+                    (key, v as u64)
+                }
+            };
+            let old = model.get(k);
+            if old.is_some_and(|row| row.v == v) { continue; }
+            changed += 1;
+            copy.insert(k.clone(), ModelRow { v, created: old.map_or(i, |e| e.created), modified: i,
+                                              version: old.map_or(1, |e| e.version + 1) });
+        }
+        let got = apply(&mut s, i, &t);
+        if aborted {
+            assert_eq!(got, Err(Error::Counter));
+        } else {
+            if changed != 0 { revision = i; }
+            assert_eq!(got, Ok(Commit { matched, changed, revision }));
+            model = copy;
+        }
+        if rng.chance(10) {
+            let mut bytes = t.encode().unwrap();
+            let at = rng.below(bytes.len() as u64) as usize;
+            bytes[at] ^= 1 << rng.below(8);
+            if let Some(other) = Transaction::decode(&bytes) {
+                assert_eq!(other.encode(), Some(bytes));
+            } else {
+                assert_eq!(decode_commit(&s.apply(i + 1, &bytes)), Some(Err(Error::Invalid)));
+            }
+        }
+        if rng.chance(3) {
+            let snap = snapshot(s.freeze(), rng.range(1, 400) as usize);
+            let mut restored = empty();
+            restored.restore(&mut SnapshotReader::new(&snap)).unwrap();
+            s = restored;
+        }
+        if i % 23 == 0 || i == steps || aborted { check_map(&s, &model, revision); }
+    }
+    Ok(())
+}
+
+
+/// Opt-in release-mode load test. One sample covers encoding, application
+/// and decoding a reply. Avoid keeping more than 50k timings in any block.
+pub fn load() -> Result<(), String> {
+    use std::time::Instant;
+    fn report(name: &str, mut ns: Vec<u64>, seconds: f64) {
+        ns.sort_unstable();
+        let pct = |p: usize| ns[(p * ns.len()).div_ceil(100) - 1] as f64 / 1000.0;
+        println!("{name:21} {:>7} ops  {:>10.0} ops/s  p50 {:>8.3} us  p95 {:>8.3} us  p99 {:>8.3} us",
+                 ns.len(), ns.len() as f64 / seconds, pct(50), pct(95), pct(99));
+    }
+    fn bench(name: &str, n: u64, mut op: impl FnMut(u64)) {
+        let mut ns = Vec::with_capacity(n as usize);
+        let begin = Instant::now();
+        for i in 1..=n {
+            let at = Instant::now();
+            op(i);
+            ns.push(at.elapsed().as_nanos() as u64);
+        }
+        report(name, ns, begin.elapsed().as_secs_f64());
+    }
+    let mut s = empty();
+    let mut idx = 0;
+    let key = |n: u64| n.to_be_bytes().to_vec();
+    let write = |n, v| transaction(vec![Mutation::Put(key(n), vec![v; 128])]).encode().unwrap();
+    let mut rng = Rng::new(73);
+    for keys in [1_000u64, 10_000, 50_000] {
+        for n in s.keys() as u64..keys {
+            idx += 1;
+            assert_eq!(decode_commit(&s.apply(idx, &write(n, 0))).unwrap().unwrap().changed, 1);
+        }
+        println!("{} keys, {} encoded snapshot bytes", keys, s.size());
+        bench("get", 50_000, |_| {
+            let q = Query::Get { db: DB, key: key(rng.below(keys)) }.encode().unwrap();
+            let p = decode_page(&s.query(&q)).unwrap().unwrap();
+            assert_eq!(p.entries.len(), 1);
+        });
+        bench("put", 50_000, |i| {
+            idx += 1;
+            let w = write(rng.below(keys), (i % 251) as u8);
+            decode_commit(&s.apply(idx, &w)).unwrap().unwrap();
+        });
+        let f = s.freeze();
+        let revision = s.revision();
+        bench("put with pinned root", 50_000, |i| {
+            idx += 1;
+            let w = write(rng.below(keys), (i % 251) as u8);
+            decode_commit(&s.apply(idx, &w)).unwrap().unwrap();
+        });
+        let at = Instant::now();
+        let data = snapshot(f, 32768);
+        let save = at.elapsed();
+        let mut restored = empty();
+        let at = Instant::now();
+        restored.restore(&mut SnapshotReader::new(&data)).unwrap();
+        println!("freeze stream {:.2} ms, restore {:.2} ms", save.as_secs_f64() * 1000.0, at.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(restored.revision(), revision);
+        assert_eq!(snapshot(restored.freeze(), 7777), data);
+    }
+    let init = transaction(vec![put(b"cpu", 500_000), put(b"ram", 1_000_000)]);
+    idx += 1;
+    apply(&mut s, idx, &init).unwrap();
+    bench("four-key claim", 50_000, |i| {
+        let mut t = transaction(vec![add(b"cpu", -8), add(b"ram", -16), put(b"owner", i), put(b"operation", i)]);
+        t.compare.push(Compare::Revision(s.revision()));
+        idx += 1;
+        assert_eq!(decode_commit(&s.apply(idx, &t.encode().unwrap())).unwrap().unwrap().changed, 4);
+    });
+    assert_eq!((value(&s, b"cpu"), value(&s, b"ram")), (100_000, 200_000));
+
+    // Eight clients deliberately race on one revision, one winner per
+    // round. A mutex serializes application, just as a single RSM does.
+    let state = std::sync::Mutex::new((idx, s));
+    let barrier = std::sync::Barrier::new(8);
+    let at = Instant::now();
+    let mut samples = Vec::with_capacity(40_000);
+    let mut won = 0;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+            let mut timings = Vec::with_capacity(5000);
+            let mut wins = 0;
+            for _ in 0..5000 {
+                let mut t = transaction(vec![add(b"cpu", -1)]);
+                t.compare.push(Compare::Revision(state.lock().unwrap().1.revision()));
+                barrier.wait();
+                let start = Instant::now();
+                let bytes = t.encode().unwrap();
+                {
+                    let mut guard = state.lock().unwrap();
+                    let (at, s) = &mut *guard;
+                    *at += 1;
+                    wins += usize::from(decode_commit(&s.apply(*at, &bytes)).unwrap().unwrap().matched);
+                }
+                timings.push(start.elapsed().as_nanos() as u64);
+                barrier.wait();
+            }
+            (timings, wins)
+        })).collect();
+        for worker in workers {
+            let (times, n) = worker.join().unwrap();
+            samples.extend(times);
+            won += n;
+        }
+    });
+    report("8 clients, attempts", samples, at.elapsed().as_secs_f64());
+    assert_eq!(won, 5000);
+    assert_eq!(value(&state.lock().unwrap().1, b"cpu"), 95_000);
+    println!("{} accepted, {} conflicts", won, 40_000 - won);
+
+    let (mut ms, client) = group(&[1, 2, 3]);
+    bench("three voters", 20_000, |seq| {
+        let w = write(seq % 1024, (seq % 251) as u8);
+        ms[0].submit(client, seq, &w).unwrap();
+        let events = settle(&mut ms, None);
+        assert!(events.iter().any(|(i, e)| *i == 0 && matches!(e, Event::Applied { seq: n, answer, .. }
+            if *n == seq && decode_commit(answer).unwrap().unwrap().changed == 1)));
+    });
+    let head = snapshot(ms[0].state().freeze(), 4096);
+    for m in &ms[1..] { assert_eq!(head, snapshot(m.state().freeze(), 8192)); }
+    println!("all voters converged, leader snapshots {}", ms[0].stats().snapshots);
+    Ok(())
+}

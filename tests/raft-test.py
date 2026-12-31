@@ -63,6 +63,10 @@ into a host program that holds it to:
     back by a snapshot, the leader refusing now and then; no command
     applied twice, each ask told truly what became of it, and every one
     asked once calm answered (RAFT_ASKS_STATS=1 says what each run did);
+  - RDB transactions against an independent ordered map, failure atomicity,
+    ordered pagination, snapshots, leader transfer and retry after restart.
+    For the optional load test, run out/raft-test/release/raft-fuzz rdb-load
+    after the gate has built it.
   - the wire target: messages written and read back, and noise and broken
     messages read without a panic, anything taken written back to its bytes;
   - the hostile target: one member fed messages no correct member sends --

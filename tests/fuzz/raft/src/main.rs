@@ -14,7 +14,7 @@
 //!
 //!     raft-fuzz unit | scenarios [name]
 //!     raft-fuzz node [--seed N] [--seeds K] [--steps S] [--seconds T] [--trace]
-//!     raft-fuzz wire|hostile|storage|log|rsm|registry|nbsmeta|vnetmeta|asks [--seed N] [--seeds K] [--iterations K] [--seconds T]
+//!     raft-fuzz wire|hostile|storage|log|rsm|registry|nbsmeta|vnetmeta|rdb|asks [--seed N] [--seeds K] [--iterations K] [--seconds T]
 //!
 //! one part at a time; with `--seconds`, seeds on from the first until the
 //! time is up -- a campaign.
@@ -24,6 +24,7 @@ mod heap;
 mod hostile;
 mod logfuzz;
 mod nbsmetafuzz;
+mod rdbfuzz;
 mod registryfuzz;
 mod review;
 mod review2;
@@ -67,6 +68,8 @@ const GATE_NBSMETA_SEEDS: u64 = 200;
 const NBSMETA_STEPS: u64 = 400;
 const GATE_VNETMETA_SEEDS: u64 = 200;
 const VNETMETA_STEPS: u64 = 600;
+const GATE_RDB_SEEDS: u64 = 100;
+const RDB_STEPS: u64 = 500;
 const GATE_ASKS_SEEDS: u64 = 300;
 const ASKS_STEPS: u64 = 3000;
 const HOSTILE_ITERATIONS: u64 = 3000;
@@ -143,7 +146,8 @@ fn unit() -> u32 {
 fn scenarios(only: Option<&str>) -> u32 {
     let mut failed = 0;
     for (name, f) in scenarios::ALL.iter().chain(review::ALL).chain(review2::ALL).chain(gaps::ALL).chain(logfuzz::SCENARIOS).chain(rsmfuzz::SCENARIOS)
-        .chain(registryfuzz::SCENARIOS).chain(nbsmetafuzz::SCENARIOS).chain(vnetmetafuzz::SCENARIOS).chain(asksfuzz::SCENARIOS) {
+        .chain(registryfuzz::SCENARIOS).chain(nbsmetafuzz::SCENARIOS).chain(vnetmetafuzz::SCENARIOS)
+        .chain(rdbfuzz::SCENARIOS).chain(asksfuzz::SCENARIOS) {
         if only.is_some_and(|o| o != *name) {
             continue;
         }
@@ -245,6 +249,7 @@ fn main() -> ExitCode {
                 + seeds("registry", registryfuzz::run, 1, GATE_REGISTRY_SEEDS, REGISTRY_STEPS, None)
                 + seeds("nbsmeta", nbsmetafuzz::run, 1, GATE_NBSMETA_SEEDS, NBSMETA_STEPS, None)
                 + seeds("vnetmeta", vnetmetafuzz::run, 1, GATE_VNETMETA_SEEDS, VNETMETA_STEPS, None)
+                + seeds("rdb", rdbfuzz::run, 1, GATE_RDB_SEEDS, RDB_STEPS, None)
                 + seeds("asks", asksfuzz::run, 1, GATE_ASKS_SEEDS, ASKS_STEPS, None)
         }
         "unit" => unit(),
@@ -262,10 +267,15 @@ fn main() -> ExitCode {
         "registry" => target(&args, "registry", registryfuzz::run, GATE_REGISTRY_SEEDS, REGISTRY_STEPS, seconds),
         "nbsmeta" => target(&args, "nbsmeta", nbsmetafuzz::run, GATE_NBSMETA_SEEDS, NBSMETA_STEPS, seconds),
         "vnetmeta" => target(&args, "vnetmeta", vnetmetafuzz::run, GATE_VNETMETA_SEEDS, VNETMETA_STEPS, seconds),
+        "rdb-load" => match guarded(rdbfuzz::load) {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("FAIL: rdb-load -- {}", e); 1 }
+        },
+        "rdb" => target(&args, "rdb", rdbfuzz::run, GATE_RDB_SEEDS, RDB_STEPS, seconds),
         "asks" => target(&args, "asks", asksfuzz::run, GATE_ASKS_SEEDS, ASKS_STEPS, seconds),
         _ => {
-            eprintln!("usage: raft-fuzz gate | unit | scenarios [name] | node [--seed N] [--seeds K] [--steps S] \
-                       [--seconds T] [--trace] | wire|hostile|storage|log|rsm|registry|nbsmeta|vnetmeta|asks [--seed N] [--seeds K] [--iterations K] [--seconds T]");
+            eprintln!("usage: raft-fuzz gate | unit | rdb-load | scenarios [name] | node [--seed N] [--seeds K] [--steps S] \
+                       [--seconds T] [--trace] | wire|hostile|storage|log|rsm|registry|nbsmeta|vnetmeta|rdb|asks [--seed N] [--seeds K] [--iterations K] [--seconds T]");
             return ExitCode::from(2);
         }
     };

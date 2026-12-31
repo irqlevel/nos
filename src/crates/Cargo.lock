@@ -1320,6 +1320,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rdb"
+version = "0.1.0"
+dependencies = [
+ "codec",
+ "raft",
+]
+
+[[package]]
 name = "registry"
 version = "0.1.0"
 dependencies = [
