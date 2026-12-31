@@ -1255,6 +1255,128 @@ fn port_param<'a>(p: &mut Params<'a>, key: &'a str, call: &mut Call) -> Result<u
     p.uint(key, 1, u64::from(u16::MAX)).map(|n| n as u16).map_err(|e| invalid(call, e))
 }
 
+/// One saved and live forward. Refuse replacement of either an existing
+/// VM port or a different guest port. The instance hold excludes stop or
+/// handover and the edit lock spans the listener bind and config write.
+pub(crate) fn guarded_forward(state: &State, data: &[u8], apply: bool, call: &mut Call) -> Status {
+    let mut do_it = || -> Result<Status, Status> {
+        let value = value_of(data, call)?;
+        let mut p = Params::new(&value).map_err(|e| invalid(call, e))?;
+        let name = name_param(&mut p, "name", call)?;
+        let uuid = config::uuid(p.str("uuid", 36).map_err(|e| invalid(call, e))?)
+            .ok_or_else(|| refuse(call, Status::Invalid, "invalid UUID", Some("uuid")))?;
+        let port = port_param(&mut p, "port", call)?;
+        let change = if apply {
+            Some((port_param(&mut p, "guest_port", call)?, p.str("config_sha256", 64).map_err(|e| invalid(call, e))?))
+        } else { None };
+        finish(p, call)?;
+        let folder = folder(state, name, call)?;
+        let result = forward_mapping(state, &folder, uuid, port, change)
+            .map_err(|why| refuse(call, Status::Conflict, &why, None))?;
+        Ok(answer(call, |w| {
+            w.begin_object();
+            w.field_str("name", name);
+            w.field_str("uuid", &config::uuid_text(&uuid));
+            w.field_uint("port", u64::from(port));
+            w.field_str("config_sha256", &result.digest);
+            w.field_bool("running", result.running);
+            for (key, value) in [("saved", result.saved), ("listener", result.listener)] {
+                w.key(key);
+                if let Some(n) = value { w.uint(u64::from(n)); } else { w.null(); }
+            }
+            w.end_object();
+        }))
+    };
+    do_it().unwrap_or_else(|s| s)
+}
+
+struct Mapping {
+    digest: String,
+    running: bool,
+    saved: Option<u16>,
+    listener: Option<u16>,
+}
+
+fn forward_mapping(state: &State, folder: &Folder, uuid: [u8; 16], port: u16, change: Option<(u16, &str)>)
+    -> Result<Mapping, String>
+{
+    let name = folder.name.as_str();
+    let vms = &state.vms;
+    let live = vms.status_of(name);
+    let mut running = None;
+    let _stopped;
+    match live {
+        Some((id, true)) => {
+            if vms.instance(name, uuid) != Some(id) { return Err(String::from("running UUID differs")); }
+            if change.is_some() {
+                let hold = vms.take_for_state(name, crate::vms::Held::Check)?;
+                if hold.folder != folder.path || hold.id != id { return Err(String::from("VM instance changed")); }
+                running = Some(hold);
+            }
+        }
+        Some((_, false)) => return Err(String::from("remove the completed instance before editing forwards")),
+        None if change.is_some() => _stopped = vms.reserve(name, "configuring a TCP forward")?,
+        None => {}
+    }
+    let edit = state.forwards.edit();
+    let listener = match state.forwards.destination(port) {
+        Some((id, guest)) if live == Some((id, true)) => Some(guest),
+        Some(_) => return Err(String::from("port already forwarded to a different VM")),
+        None => None,
+    };
+    let inspect = || -> Result<Mapping, String> {
+        let (raw, config) = store::load_text(folder)?;
+        store::unmanaged(&raw)?;
+        if config.options.uuid != Some(uuid) || !config.options.net {
+            return Err(String::from("VM identity changed or no NIC"));
+        }
+        let saved = config.options.forwards.iter().find(|f| f.0 == port).map(|f| f.1);
+        Ok(Mapping { digest: store::fingerprint(&raw), running: live.is_some(), saved, listener })
+    };
+    let available = || -> Result<(), String> {
+        for (owner, row) in folders(state).ok_or("cannot check other VM definitions")? {
+            if owner != name && row.map_err(|_| alloc::format!("cannot verify ports of {}", owner))?
+                .options.forwards.iter().any(|f| f.0 == port) {
+                return Err(alloc::format!("port {} already saved by {}", port, owner));
+            }
+        }
+        Ok(())
+    };
+    let old = inspect()?;
+    let Some((guest_port, expected)) = change else {
+        available()?;
+        return Ok(old);
+    };
+    if old.digest != expected || old.saved.is_some_and(|p| p != guest_port)
+        || listener.is_some_and(|p| p != guest_port) {
+        return Err(String::from("configuration or TCP destination changed"));
+    }
+    let persist = || store::checked_update(vms, folder, |raw, c| {
+        store::unmanaged(raw)?;
+        if c.options.uuid != Some(uuid) || store::fingerprint(raw) != expected {
+            return Err(String::from("VM changed under the forward"));
+        }
+        available()?;
+        if old.saved.is_none() {
+            c.options.forwards.try_reserve(1).map_err(|_| String::from("out of memory"))?;
+            c.options.forwards.push((port, guest_port));
+        }
+        Ok(())
+    }).map(|_| ());
+    if let Some(hold) = running.as_ref().filter(|_| listener.is_none()) {
+        let slot = hold.port.ok_or("running guest has no NIC")?;
+        let switch = vms.switch_now().ok_or("switch unavailable")?;
+        let to = forward::To { guest_ip: switch.ip_of(slot), guest_port,
+            host: vms.host_nic().ok_or("host interface unavailable")?, outer: vms.outer_nic(), switch, port: slot };
+        edit.publish(port, hold.id, to, &|| vms.on_list(hold.id), &mut Quiet, persist)?;
+    } else {
+        persist()?;
+    }
+    let mut now = inspect()?;
+    now.listener = state.forwards.destination(port).filter(|(id, _)| live == Some((*id, true))).map(|(_, p)| p);
+    Ok(now)
+}
+
 fn forward_add(state: &State, mut p: Params, call: &mut Call) -> Status {
     let name = match name_param(&mut p, "name", call) {
         Ok(n) => n,
@@ -1271,6 +1393,7 @@ fn forward_add(state: &State, mut p: Params, call: &mut Call) -> Status {
         Ok(f) => f,
         Err(s) => return s,
     };
+    let edit = state.forwards.edit();
     /* nos's port relayed to another VM now is that VM's. */
     let id = state.vms.status_of(name).map(|(id, _)| id);
     if let Some(other) = state.forwards.vm_of(port).filter(|&vm| Some(vm) != id) {
@@ -1292,12 +1415,12 @@ fn forward_add(state: &State, mut p: Params, call: &mut Call) -> Status {
     if let (Some(id), Some(host), Some(switch)) = (id, state.vms.host_nic(), state.vms.switch_now()) {
         if let Some(vm_port) = state.vms.port_of(id) {
             if state.forwards.vm_of(port) == Some(id) {
-                let _ = state.forwards.del(port);
+                let _ = edit.remove(port);
             }
             let to = forward::To {
                 guest_ip: switch.ip_of(vm_port), guest_port, host, outer: state.vms.outer_nic(), switch, port: vm_port,
             };
-            match state.forwards.add(port, id, to, &|| state.vms.on_list(id), &mut Quiet) {
+            match edit.publish(port, id, to, &|| state.vms.on_list(id), &mut Quiet, || Ok(())) {
                 Ok(()) => live = true,
                 Err(e) => return refuse(call, Status::Failed, &alloc::format!("kept in its vm.toml, but not relayed now \
                                                                                -- {}", e), None),
@@ -1328,6 +1451,7 @@ fn forward_del(state: &State, mut p: Params, call: &mut Call) -> Status {
         Ok(f) => f,
         Err(s) => return s,
     };
+    let edit = state.forwards.edit();
     let kept = match store::update(&state.vms, &folder, |c| {
         c.options.forwards.retain(|&(host, _)| host != port);
         Ok(())
@@ -1336,7 +1460,7 @@ fn forward_del(state: &State, mut p: Params, call: &mut Call) -> Status {
         Err(e) => return refuse(call, Status::Failed, &e, None),
     };
     let id = state.vms.status_of(name).map(|(id, _)| id);
-    let live = id.is_some() && state.forwards.vm_of(port) == id && state.forwards.del(port).is_ok();
+    let live = id.is_some() && state.forwards.vm_of(port) == id && edit.remove(port).is_ok();
     if !kept && !live {
         return refuse(call, Status::NotFound, &alloc::format!("port {} is not forwarded to {}", port, name),
                       Some("port"));

@@ -6,6 +6,16 @@
     "ru": "Управляемые ВМ"
   },
   "methods": {
+    "forward_check": {"kind":"read","title":{"en":"Inspect TCP forward","ru":"Проверить проброс TCP"},"params":{
+      "name": {"type":"string","required":true,"title":{"en":"VM","ru":"ВМ"}},
+      "uuid": {"type":"string","required":true,"title":{"en":"VM UUID","ru":"UUID ВМ"}},
+      "port": {"type":"int","min":1,"max":65535,"required":true,"title":{"en":"TCP port","ru":"Порт TCP"}}}},
+    "forward_apply": {"kind":"action","title":{"en":"Ensure TCP forward","ru":"Настроить проброс TCP"},"params":{
+      "name": {"type":"string","required":true,"title":{"en":"VM","ru":"ВМ"}},
+      "uuid": {"type":"string","required":true,"title":{"en":"VM UUID","ru":"UUID ВМ"}},
+      "port": {"type":"int","min":1,"max":65535,"required":true,"title":{"en":"TCP port","ru":"Порт TCP"}},
+      "guest_port": {"type":"int","min":1,"max":65535,"required":true,"title":{"en":"Guest port","ru":"Порт гостя"}},
+      "config_sha256": {"type":"string","required":true,"title":{"en":"Reviewed configuration SHA-256","ru":"SHA-256 проверенной конфигурации"}}}},
     "bind": {
       "kind": "action",
       "title": {

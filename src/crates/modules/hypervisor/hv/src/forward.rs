@@ -70,7 +70,7 @@ static NET: kcore::logs::Log = kcore::logs::Log::new("net");
 
 pub const MAX_FORWARDS: usize = 8;
 const MAX_CONNS: usize = 8;
-/// Relays of every forward together, at most: 24 of the kernel's 64
+/// Relays of every forward together, at most: 24 of the kernel's 192
 /// connections. Eight forwards of eight each were 128 once, and a client
 /// that held idle connections open through four of them took every one.
 const MAX_RELAYS: usize = 12;
@@ -171,6 +171,9 @@ struct Forward {
 
 /// Every forward.
 pub struct Forwards {
+    // Serializes edits from the shell, starts and API publication.
+    // Listener and relay tasks never acquire this lock.
+    edits: Mutex<()>,
     table: Mutex<Vec<Forward>>,
 }
 
@@ -312,11 +315,36 @@ fn relay_task(relay: Relay) {
     done.store(true, Ordering::Release);
 }
 
+/// Hold publication across validation, vm.toml and the live listener.
+pub struct Edit<'a> {
+    forwards: &'a Forwards,
+    _hold: kcore::sync::MutexGuard<'a, ()>,
+}
+
+impl Edit<'_> {
+    pub fn publish(&self, port: u16, vm: u32, to: To, listed: &dyn Fn() -> bool, out: &mut dyn Write,
+                   persist: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        self.forwards.add_locked(port, vm, to, listed, out, persist)
+    }
+
+    pub fn remove(&self, port: u16) -> Result<u32, String> {
+        self.forwards.del_locked(port)
+    }
+}
+
 impl Forwards {
     pub fn new() -> Option<Forwards> {
         let mut table = Vec::new();
         table.try_reserve_exact(MAX_FORWARDS).ok()?;
-        Some(Forwards { table: Mutex::new(table)? })
+        Some(Forwards { edits: Mutex::new(())?, table: Mutex::new(table)? })
+    }
+
+    pub fn edit(&self) -> Edit<'_> {
+        Edit { forwards: self, _hold: self.edits.lock() }
+    }
+
+    pub fn destination(&self, port: u16) -> Option<(u32, u16)> {
+        self.table.lock().iter().find(|f| f.port == port).map(|f| (f.vm, f.shared.guest_port))
     }
 
     /// `hv forward add <port> <vm> <guest-port>`: nos's `port` relayed to
@@ -328,6 +356,11 @@ impl Forwards {
     /// NIC, a forward on `eth0` said it was made and was reached by nobody.
     pub fn add(&self, port: u16, vm: u32, to: To, listed: &dyn Fn() -> bool, out: &mut dyn Write)
                -> Result<(), String> {
+        self.edit().publish(port, vm, to, listed, out, || Ok(()))
+    }
+
+    fn add_locked(&self, port: u16, vm: u32, to: To, listed: &dyn Fn() -> bool, out: &mut dyn Write,
+                  persist: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         let To { guest_ip, guest_port, host, outer, switch, port: guest_switch_port } = to;
         let public = match outer {
             Some(nic) => nic,
@@ -367,6 +400,9 @@ impl Forwards {
             port: guest_switch_port,
             relays,
         });
+        // Bind before a guarded config change. A bind error cannot
+        // persist a conflict, and no client reaches an unsaved mapping.
+        persist()?;
         let task = kcore::task::spawn_with("hv/forward", Listen { shared: shared.clone(), listener }, listen)
             .ok_or_else(|| String::from("no task for the forward"))?;
         let forward = Forward { port, vm, shared, task: Some(task) };
@@ -406,6 +442,10 @@ impl Forwards {
     /// `hv forward del <port>`: the forward of nos's `port` taken away, its
     /// listener and relays ended -- the VM it was to's number, or why not.
     pub fn del(&self, port: u16) -> Result<u32, String> {
+        self.edit().remove(port)
+    }
+
+    fn del_locked(&self, port: u16) -> Result<u32, String> {
         let forward = {
             let mut table = self.table.lock();
             table.iter().position(|f| f.port == port).map(|i| table.swap_remove(i))

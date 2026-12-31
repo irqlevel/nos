@@ -249,7 +249,7 @@ fn run() -> Result<()> {
     let resource_port = matches!(cmd.as_str(), "forward" | "vnet")
         || matches!(
             args.0.first().map(String::as_str),
-            Some("create" | "clone" | "address")
+            Some("create" | "clone" | "address" | "tcpforward")
         );
     let mut context = config.select(&mut args, resource_port)?;
     context.timeout = timeout;

@@ -6,6 +6,7 @@ use inventory::{parallel, registry, target};
 use operations::Record;
 use std::net::Ipv4Addr;
 
+pub(crate) mod forward;
 pub(crate) mod local;
 pub(crate) mod policy;
 
@@ -32,6 +33,8 @@ struct Manifest {
     host: Option<String>,
     host_id: Option<String>,
     file_sha256: Option<String>,
+    port: Option<u64>,
+    guest_port: Option<u64>,
 }
 impl conf::Keys for Manifest {
     fn table(&mut self, line: usize, name: &str, _: usize) -> std::result::Result<(), String> {
@@ -52,7 +55,7 @@ impl conf::Keys for Manifest {
             | (
                 "spec",
                 "subnet" | "mtu" | "out" | "encrypt" | "power" | "log_level" | "inbound"
-                | "outbound" | "rules",
+                | "outbound" | "rules" | "port" | "guest_port",
             ) => Ok(()),
             _ => Err(conf::error(line, "unknown manifest field")),
         }
@@ -71,6 +74,8 @@ impl conf::Keys for Manifest {
             ("manager", Str(v)) => self.manager = Some(v),
             ("host", Str(v)) => self.host = Some(v),
             ("host_id", Str(v)) => self.host_id = Some(v),
+            ("port", Int(v @ 1..=65535)) => self.port = Some(v),
+            ("guest_port", Int(v @ 1..=65535)) => self.guest_port = Some(v),
             ("file_sha256", Str(v)) => self.file_sha256 = Some(v),
             ("group_id", Str(v)) => self.group_id = Some(v),
             ("id", Int(v @ 1..=4294967295)) => self.id = Some(v),
@@ -120,6 +125,26 @@ fn manifest(text: &str) -> Result<Manifest> {
         || m.encrypt.is_some();
     let cluster_fields = m.group_id.is_some() || m.id.is_some() || m.revision.is_some();
     let local_fields = m.host.is_some() || m.host_id.is_some() || m.file_sha256.is_some();
+    if m.kind == "TCPForward" || m.port.is_some() || m.guest_port.is_some() {
+        if m.kind != "TCPForward"
+            || network
+            || cluster_fields
+            || m.log_level.is_some()
+            || m.power.is_some()
+            || m.file_sha256.is_some()
+            || m.inbound.is_some()
+            || m.outbound.is_some()
+            || m.rules.is_some()
+            || m.uuid.is_none()
+            || m.host.is_none()
+            || m.host_id.is_none()
+            || m.port.is_none()
+            || m.guest_port.is_none()
+        {
+            return Err("TCPForward needs the host and VM identities and both ports".into());
+        }
+        return Ok(m);
+    }
     if cluster_fields
         || local_fields
         || m.inbound.is_some()
@@ -375,8 +400,10 @@ pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
     Ok(result)
 }
 pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()> {
-    let local_read =
-        matches!(cmd, "status" | "wait") && a.0.first().is_some_and(|s| s == "hostfirewall");
+    let local_read = matches!(cmd, "status" | "wait")
+        && a.0
+            .first()
+            .is_some_and(|s| matches!(s.as_str(), "hostfirewall" | "tcpforward"));
     if ctx.direct || (o.node.is_some() && !local_read) {
         return Err("choose a bound context and optionally --via MEMBER".into());
     }
@@ -385,14 +412,19 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         let kind = a.pop()?;
         if !matches!(
             kind.as_str(),
-            "vnet" | "vm" | "vnetfirewall" | "hostfirewall"
+            "vnet" | "vm" | "vnetfirewall" | "hostfirewall" | "tcpforward"
         ) || o.dry
         {
-            return Err("expected vnet, vnetfirewall, hostfirewall or vm followed by NAME".into());
+            return Err("expected a resource kind followed by NAME".into());
         }
         let name = a.pop()?;
         if cmd == "wait" && a.need("--for")? != "ready" {
             return Err("expected --for ready".into());
+        }
+        if kind == "tcpforward" {
+            let port = number(&a.need("--port")?)?;
+            a.done()?;
+            return forward::status(ctx, o, &name, port, cmd == "wait");
         }
         a.done()?;
         if local_read {
@@ -431,6 +463,9 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
     let m = manifest(&std::fs::read_to_string(file)?)?;
     if adopt && m.kind != "VNet" {
         return Err("--adopt is only for VNet".into());
+    }
+    if m.kind == "TCPForward" {
+        return forward::command(ctx, o, cmd, m, exit);
     }
     if m.kind == "HostFirewall" {
         return local::command(ctx, o, cmd, m, exit);

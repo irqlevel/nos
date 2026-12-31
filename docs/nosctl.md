@@ -866,6 +866,44 @@ name = "b"
 log_level = 2
 ```
 
+## Declarative TCP forwarding
+
+Inspect an existing VM with `nosctl status tcpforward web --node b --port 8443`.
+Use the API host ID and VM UUID from that response. The VM needs a NIC
+and a writable, unmanaged definition. No listener is required for inspection.
+
+```toml
+apiVersion = "nos/v1alpha1"
+kind = "TCPForward"
+[metadata]
+name = "web"
+host = "b"
+host_id = "00000000-0000-4000-8000-000000000001"
+uuid = "14000000-0000-4000-8000-0123456789ab"
+[spec]
+port = 8443
+guest_port = 443
+```
+
+```sh
+nosctl diff -f forward.toml --exit-code
+nosctl apply -f forward.toml
+nosctl wait tcpforward web --node b --port 8443 --for ready
+```
+
+The response reports `saved` and `listener` guest ports separately. A stopped
+VM stores the mapping with `deferred = true` until the next start. Apply
+returns immediately in that case, even with `--wait`. A separate `wait`
+follows activation. Readiness verifies the listener and saved mapping.
+The guest firewall still governs access and the guest service must answer.
+
+The provider refuses a port saved by another VM or a change to an
+existing destination. To change one, remove the old mapping explicitly.
+The provider holds the VM and serializes listener publication across
+a version-checked configuration update. A running VM binds before
+persisting a new mapping. If publication fails after persistence,
+inspect the VM and reapply. Removing a manifest never deletes a forward.
+
 ## Declarative host firewall
 
 Use `nosctl status hostfirewall edge --node b` to review the saved

@@ -223,16 +223,7 @@ def rootfs(tmp, arch, name, cluster, retire=False, ha=False):
     if ha and name in ("a", "b", "d"):
         # A tiny long-mode guest with a heartbeat on COM1. Its execution
         # can be checked independently on both sides of the power cut.
-        class Zero:
-            @staticmethod
-            def randbytes(n):
-                return bytes(n)
-        guest = bytearray(load("hvb", "hvboot-test.py").bzimage(Zero(), 32768))
-        entry = 28 * 512 + 0x200
-        # mov dx,3f8 / mov al,'X' / out dx,al / mov ecx,10000000 /
-        # dec ecx / jnz / jmp to out
-        loop = bytes.fromhex("66 baf803 b058 ee b980969800 ffc9 75fc ebf4")
-        guest[entry:entry+len(loop)] = loop
+        guest = load("hvb", "hvboot-test.py").pulse_guest()
         with open(os.path.join(rootdir, "pulse"), "wb") as f:
             f.write(guest)
         folder = os.path.join(rootdir, "vms", "compute" if name == "d" else "ha")

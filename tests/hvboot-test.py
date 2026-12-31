@@ -117,6 +117,21 @@ def bzimage(rng, size):
     return bytes(b)
 
 
+def pulse_guest():
+    """A small long-mode test guest with a heartbeat on COM1."""
+    class Zero:
+        @staticmethod
+        def randbytes(n):
+            return bytes(n)
+    guest = bytearray(bzimage(Zero(), 32768))
+    entry = 28 * 512 + 0x200
+    # mov dx,3f8 / mov al,'X' / out dx,al / mov ecx,10000000 /
+    # dec ecx / jnz / jmp to out
+    loop = bytes.fromhex("66 baf803 b058 ee b980969800 ffc9 75fc ebf4")
+    guest[entry:entry+len(loop)] = loop
+    return guest
+
+
 def loaded(kernel):
     """What of a bzImage is read into RAM: its 64-bit part, after the setup
     sectors (setup_sects, 0 meaning 4) and the boot sector."""

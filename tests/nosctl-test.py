@@ -212,6 +212,20 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     return self.send(dict(state="missing", id=0))
             return self.send(dict(id=n.accepted, state="ok" if n.accepted else "absent"))
+        elif p == "vmctl" and m in ("forward_check", "forward_apply"):
+            pin = dict(name="shared", uuid="uuid-b", port=8080)
+            if n.name != "b" or any(body.get(k) != v for k, v in pin.items()):
+                return self.send(dict(error="wrong owner or UUID"), 409)
+            if m == "forward_apply":
+                assert body["config_sha256"] == "11" * 32 and body["guest_port"] == 80
+                WRITES.append((n.name, p, m, body))
+                n.forwarded = True
+                self.close_connection = True
+                return
+            saved = getattr(n, "forwarded", False)
+            running = getattr(n, "published", False)
+            self.send(dict(pin, config_sha256=("22" if saved else "11") * 32, running=running,
+                           saved=80 if saved else None, listener=80 if running else None))
         elif (p, m) == ("vmctl", "quiesce"):
             assert body["expected"] == JOURNAL["desired/ha"]["modified"]
             WRITES.append((n.name, p, m, body))
@@ -833,6 +847,29 @@ def policy_checks(d, a, b):
     WRITES.clear()
 
 
+def forward_checks(d, b):
+    file = d / "forward.toml"
+    content = ('apiVersion = "nos/v1alpha1"\nkind = "TCPForward"\n[metadata]\nname = "shared"\n'
+               'uuid = "uuid-b"\nhost = "b"\nhost_id = "' + b.identity + '"\n[spec]\nport = 8080\nguest_port = 80\n')
+    file.write_text(content.replace("uuid-b", "uuid-c"))
+    cli("apply", "-f", file, code=1)  # API rejects a foreign UUID with HTTP 409.
+    for bad in [content.replace("8080", "0"), content.replace(b.identity, "replacement"), content + 'power = "running"\n']:
+        file.write_text(bad)
+        cli("apply", "-f", file, code=2)
+    assert not WRITES
+    file.write_text(content)
+    cli("diff", "-f", file, "--exit-code", code=5)
+    cli("apply", "-f", file, code=4)
+    op = str(json.loads(CHECKPOINTS[-1])["id"])
+    assert json.loads(cli("operation", "resume", op))["deferred"]
+    assert not json.loads(cli("diff", "-f", file))["change"]
+    b.published = True
+    assert json.loads(cli("apply", "-f", file))["ready"]
+    file.write_text(content.replace("guest_port = 80", "guest_port = 81"))
+    cli("apply", "-f", file, code=2)
+    assert len(WRITES) == 1 and WRITES.pop()[2] == "forward_apply"
+
+
 def operations(d, a, b, c):
     manifest = d / "app.toml"
     manifest.write_text('apiVersion = "nos/v1alpha1"\nkind = "VNet"\n[metadata]\nname = "app"\n'
@@ -887,6 +924,7 @@ def operations(d, a, b, c):
     b.stale = False
     assert json.loads(cli("operation", "resume", apply_id, "--wait"))["ready"]
     policy_checks(d, a, b)
+    forward_checks(d, b)
     a.control = b.control = "00" * 16
     cli("operation", "list", code=2)  # cannot revert to the pre-binding journal
     b.control = CONTROL

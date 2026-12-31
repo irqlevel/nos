@@ -290,7 +290,10 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         "diff" | "apply" | "status" => return reconcile::command(ctx, o, cmd, a),
         "wait"
             if a.0.first().is_some_and(|s| {
-                matches!(s.as_str(), "vnet" | "vm" | "vnetfirewall" | "hostfirewall")
+                matches!(
+                    s.as_str(),
+                    "vnet" | "vm" | "vnetfirewall" | "hostfirewall" | "tcpforward"
+                )
             }) =>
         {
             return reconcile::command(ctx, o, cmd, a)

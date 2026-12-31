@@ -378,10 +378,18 @@ pub fn replace(vms: &Vms, folder: &Folder, text: &str) -> Result<bool, String> {
 pub fn update(vms: &Vms, folder: &Folder, change: impl FnOnce(&mut Config) -> Result<(), String>)
     -> Result<bool, String>
 {
+    checked_update(vms, folder, |_, c| change(c))
+}
+
+/// Compare version and identity on the same bytes that will become
+/// vm.toml.prev. Called under the start or running-instance hold.
+pub(crate) fn checked_update(vms: &Vms, folder: &Folder, change: impl FnOnce(&str, &mut Config) -> Result<(), String>)
+    -> Result<bool, String>
+{
     let _one = changing(vms, folder)?;
     let (text, was) = load_text(folder)?;
     let mut c = was.clone();
-    change(&mut c)?;
+    change(&text, &mut c)?;
     if c == was {
         return Ok(false);
     }

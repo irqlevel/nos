@@ -171,6 +171,9 @@ def rootfs(tmp, arch, k, rc, panel=None):
         shutil.copy(pt.module_path(arch, "hv"), rootdir)
         os.makedirs(os.path.join(rootdir, "lib"))
         shutil.copy(HVBOOT, os.path.join(rootdir, "lib", "hvboot"))
+        if os.environ.get("NOSCTL_BIN"):
+            with open(os.path.join(rootdir, "lib", "pulse"), "wb") as f:
+                f.write(load("hvb", os.path.join(HERE, "hvboot-test.py")).pulse_guest())
         shutil.copy(CLOUDHV, os.path.join(rootdir, "lib", "CLOUDHV.fd"))
         os.makedirs(os.path.join(rootdir, "images"))
         shutil.copy(os.path.join(tmp, "www", "raw.img"), os.path.join(rootdir, "images", "raw.img"))
@@ -1542,6 +1545,50 @@ def placement_checks(tmp, k, pin):
     pt.check("local firewall update is idempotent on a pinned host", preview["change"] and applied["ready"] and
              applied["effect"]["written"] and same["file_sha256"] == applied["file_sha256"] and
              same["rules"] == ["allow in tcp 443"] and "effect" not in same, (applied, same))
+    uid = "15000000-0000-4000-8000-0123456789ab"
+    text = 'kernel = "/lib/pulse"\nmemory = 128\nnet = true\nuuid = "' + uid + '"\n'
+    run("call", "vm", "config_set", json.dumps(dict(name="t1", text=text)), "--node", "compute")
+    def forward(port, dest=443):
+        with open(manifest, "w") as f:
+            f.write('apiVersion = "nos/v1alpha1"\nkind = "TCPForward"\n[metadata]\nname = "t1"\n'
+                    'host = "compute"\nhost_id = "' + local["host_id"] + '"\nuuid = "' + uid + '"\n'
+                    '[spec]\nport = %d\nguest_port = %d\n' % (port, dest))
+    def refused(reason):
+        failed = subprocess.run([binary, "--config", config, "apply", "-f", manifest],
+                                env=env, timeout=60, capture_output=True, text=True)
+        if failed.returncode == 0 or reason not in failed.stderr:
+            print("unexpected forward outcome", failed.returncode, failed.stdout, failed.stderr)
+            return False
+        return True
+    forward(39233)
+    pt.check("a saved panel port cannot be claimed even while stopped", refused("already saved by panel"))
+    forward(39229)
+    deferred = json.loads(run("apply", "-f", manifest))
+    pt.check("stopped guest records a deferred forward", deferred["deferred"] and not deferred["ready"] and
+             deferred["saved"] == 443 and deferred["listener"] is None, deferred)
+    run("vm", "start", "t1", "--node", "compute")
+    def listener(port):
+        return json.loads(run("wait", "tcpforward", "t1", "--node", "compute", "--port", str(port), "--for", "ready"))
+    # First start can persist the switch port assigned to t1.
+    started = listener(39229)
+    pt.check("first start publishes the saved listener", started["listener"] == 443)
+    forward(PORT)
+    refused_busy = refused("would not listen")
+    unchanged = listener(39229)
+    pt.check("a busy TCP port cannot change the saved config", refused_busy and
+             unchanged["config_sha256"] == started["config_sha256"], (started, unchanged))
+    forward(39230, 80)
+    live = json.loads(run("apply", "-f", manifest, "--wait"))
+    again = json.loads(run("apply", "-f", manifest))
+    pt.check("one live forward, idempotent on reapply", live["ready"] and live == again and live["listener"] == 80, live)
+    forward(39230, 8080)
+    pt.check("a conflicting target cannot replace the listener", refused("another destination") and listener(39230)["listener"] == 80)
+    run("vm", "stop", "t1", '{"secs":0}', "--node", "compute")
+    after = json.loads(run("status", "tcpforward", "t1", "--node", "compute", "--port", "39230"))
+    pt.check("guest stop removes the listener but keeps its destination", after["deferred"] and after["saved"] == 80, after)
+    run("vm", "start", "t1", "--node", "compute")
+    pt.check("both forwards restored once after restart", listener(39229)["ready"] and listener(39230)["ready"])
+    run("vm", "stop", "t1", '{"secs":0}', "--node", "compute")
     run("nbs", "init", "storage", "--via", "compute")
     images = json.loads(run("image", "list", "-o", "json"))
     pt.check("confirmed image inventory on a new NBS group", images["images"] == [], images)
