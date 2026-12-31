@@ -1,0 +1,284 @@
+//! Execution of an explicitly adopted VM. A durable binding closes the
+//! ordinary start path. The power job consumes a single conditional permit
+//! on the local control member while holding the VM name. No timer can
+//! authorize a standby. An external power fence must precede transfer.
+
+use alloc::{format, string::String, sync::Arc, vec::Vec};
+use kcore::mgmt::{Call, Kind, Method, Provider, Status, Writer};
+use mgmtwire::{Limits, Params, Value};
+use crate::{config, guest::Spec, provider, store::{self, Folder}, State};
+
+const METHODS: [Method; 4] = [
+    Method { name: "bind", kind: Kind::Action },
+    Method { name: "quiesce", kind: Kind::Action },
+    Method { name: "unbind", kind: Kind::Action },
+    Method { name: "power", kind: Kind::Job },
+];
+
+fn request(provider: &str, method: &str, write: impl FnOnce(&mut Writer)) -> Result<Value, String> {
+    let mut body = Vec::new();
+    let mut sink = |v: &[u8]| { body.extend_from_slice(v); true };
+    let mut w = Writer::new(&mut sink);
+    w.begin_object();
+    write(&mut w);
+    w.end_object();
+    if !w.ok() { return Err(String::from("invalid request")); }
+    let mut answer = Vec::new();
+    let limits = Limits { bytes: 512 * 1024, values: 32768, ..Limits::PARAMS };
+    let status = kcore::mgmt::call(provider, method, &body, limits.bytes, &mut |b| {
+        if answer.try_reserve(b.len()).is_err() { return false; }
+        answer.extend_from_slice(b);
+        true
+    });
+    let v = mgmtwire::json::parse(&answer, &limits).map_err(|_| format!("{} unavailable", provider))?;
+    if status != Status::Ok {
+        return Err(format!("{}.{}: {}", provider, method, v.get("error").and_then(|e| e.get("message"))
+            .and_then(Value::as_str).unwrap_or(status.name())));
+    }
+    Ok(v)
+}
+
+fn num(v: &Value, k: &str) -> Result<u64, String> {
+    v.get(k).and_then(Value::as_u64).ok_or_else(|| format!("missing {}", k))
+}
+
+fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str, String> {
+    v.get(k).and_then(Value::as_str).ok_or_else(|| format!("missing {}", k))
+}
+
+fn record(group: &str, prefix: &str, name: &str) -> Result<Option<Value>, String> {
+    let key = format!("{}/{}", prefix, name);
+    let response = request("rdb", "get", |w| {
+        w.field_str("name", "control");
+        w.field_str("group_id", group);
+        w.field_str("key", &key);
+    })?;
+    match response.get("entries").and_then(Value::as_list) {
+        Some([]) => Ok(None),
+        Some([row]) if text(row, "key")? == key => {
+            let v = mgmtwire::json::parse(text(row, "value")?.as_bytes(), &Limits::PARAMS)
+                .map_err(|_| String::from("invalid placement"))?;
+            Ok(Some(v))
+        }
+        _ => Err(String::from("invalid control reply")),
+    }
+}
+
+fn inventory(provider: &str, id: &str) -> Result<Value, String> {
+    let v = request(provider, "inventory", |_| {})?;
+    if v.get("confirmed").and_then(Value::as_bool) != Some(true) || text(&v, "group_id")? != id {
+        return Err(format!("unconfirmed or different {} group", provider));
+    }
+    Ok(v)
+}
+
+pub struct Permit<'a> {
+    pub uuid: [u8; 16],
+    group: &'a str,
+    revision: u64,
+    epoch: u64,
+    attempt: u64,
+}
+
+impl Permit<'_> {
+    pub fn authorize(&self, folder: &Folder, raw: &str, spec: &mut Spec, start: bool) -> Result<(), String> {
+        let doc = record(self.group, "resources/vm", &folder.name)?.ok_or("placement gone")?;
+        let me = nbsdrive::this_host()?;
+        let uuid = config::uuid_text(&self.uuid);
+        let marker = format!("{}{}\n", store::MANAGED, self.group);
+        if !raw.starts_with(&marker) || spec.uuid != Some(self.uuid) || text(&doc, "uuid")? != uuid ||
+            (start && store::fingerprint(raw) != text(&doc, "config_sha256")?) ||
+            spec.force || num(&doc, "cpus")? != u64::from(spec.cpus) ||
+            num(&doc, "memory_mib")?.checked_mul(1024 * 1024) != Some(spec.mem_bytes) {
+            return Err(String::from("managed configuration changed"));
+        }
+        // Cloud images default to reboot-on-reset. The controller owns
+        // the restart policy for as long as this definition is managed.
+        spec.restart = false;
+        let spare = text(&doc, "host")? != me;
+        let local = request("cluster", "status", |_| {})?;
+        let node = num(&doc, if spare { "standby_id" } else { "node" })?;
+        if text(&local, "cluster_id")? != text(&doc, "cluster")? || num(&local, "node")? != node ||
+            local.get("member").and_then(Value::as_bool) != Some(true) {
+            return Err(String::from("cluster member changed"));
+        }
+        // Slow replica recovery is not a failed boot. Inspect the resource
+        // identities before spending a permit. No ownership changes yet.
+        let moving = if start && text(&doc, "restart")? == "anywhere" {
+            portable(&doc, spec, &uuid, node, spare)?
+        } else { None };
+        let v = request("rdb", "placement", |w| {
+            w.field_str("name", "control");
+            w.field_str("group_id", self.group);
+            w.field_str("vm", &folder.name);
+            w.field_str("action", "permit");
+            w.field_uint("controller_epoch", self.epoch);
+            w.field_str("uuid", &uuid);
+            w.field_str("host", &me);
+            w.field_uint("expected", self.revision);
+            w.field_uint("attempt", self.attempt);
+            w.field_bool("start", start);
+        })?;
+        if v.get("matched").and_then(Value::as_bool) != Some(true) || num(&v, "changed")? == 0 {
+            return Err(String::from("execution permit refused"));
+        }
+        if let Some((id, prior)) = moving {
+            let group = text(&doc, "vnet")?;
+            let reply = request("vnet", "port_take", |w| {
+                w.field_str("group_id", group);
+                w.field_uint("node", node);
+                w.field_uint("port", id);
+                w.field_uint("generation", prior);
+            })?;
+            let generation = num(&reply, "generation")?;
+            if generation <= prior { return Err(String::from("stale VNet generation")); }
+            spec.managed_port = Some((id, generation));
+        }
+        Ok(())
+    }
+}
+
+/// A standby uses the old generation only for a writer on the fenced
+/// primary. Every other foreign writer, missing volume or unconfirmed
+/// switch binding blocks admission before a vCPU is built.
+fn portable(doc: &Value, spec: &mut Spec, uuid: &str, node: u64, spare: bool)
+    -> Result<Option<(u64, u64)>, String>
+{
+    let volumes = doc.get("volumes").and_then(Value::as_list).ok_or("no disk inventory")?;
+    if volumes.is_empty() || volumes.len() != spec.disks.len() || !spec.pci.is_empty() {
+        return Err(String::from("nonportable VM"));
+    }
+    inventory("nbs", text(doc, "nbs")?)?;
+    for ((path, ro), prior) in spec.disks.iter().zip(volumes) {
+        let name = path.strip_prefix("nbs:").ok_or("local disk")?;
+        if *ro || name != text(prior, "name")? { return Err(String::from("different disk")); }
+        let v = request("nbs", "volume", |w| {
+            w.field_str("name", name);
+            w.field_bool("confirmed", true);
+        })?;
+        let number = num(&v, "volume")?;
+        if number != num(prior, "volume")? || text(&v, "health")? != "ok" ||
+            !v.get("readers").and_then(Value::as_list).is_some_and(|r| r.is_empty()) {
+            return Err(String::from("volume identity, health or readers changed"));
+        }
+        let expected = match v.get("writer") {
+            Some(Value::Null) => 0,
+            Some(Value::Str(h)) if spare && h == text(doc, "host")? && num(&v, "generation")? > 0 =>
+                num(&v, "generation")?,
+            _ => return Err(String::from("unexpected NBS writer")),
+        };
+        spec.managed_disks.push((number, expected));
+    }
+    if spec.net {
+        if spec.network.as_deref().and_then(config::cluster_network).is_none() {
+            return Err(String::from("host-local network"));
+        }
+        let v = inventory("vnet", text(doc, "vnet")?)?;
+        let port = v.get("ports").and_then(Value::as_list).and_then(|ports|
+            ports.iter().find(|p| p.get("vm").and_then(Value::as_str) == Some(uuid))).ok_or("missing port")?;
+        let old = doc.get("port").ok_or("missing port identity")?;
+        let owner = num(port, "node")?;
+        let generation = num(port, "generation")?;
+        let prior = num(old, "generation")?;
+        let id = num(old, "id")?;
+        if num(port, "id")? != id || num(port, "vni")? != num(old, "vni")? ||
+            generation < prior || (owner != node && !(spare && owner == num(doc, "node")? && generation == prior)) {
+            return Err(String::from("VNet handover unconfirmed"));
+        }
+        if owner != node { return Ok(Some((id, prior))); }
+        if spare && generation <= prior { return Err(String::from("stale VNet generation")); }
+        spec.managed_port = Some((id, generation));
+    } else if doc.get("port").is_some() { return Err(String::from("missing network")); }
+    Ok(None)
+}
+
+pub fn register(state: Arc<State>) -> Result<Provider, Status> {
+    Provider::register("vmctl", &METHODS, include_str!("vmctl.descriptor.json"), move |m, data, call| {
+        match handle(&state, m, data, call) {
+            Ok(id) => provider::answer(call, |w| {
+                w.begin_object();
+                w.field_uint("id", u64::from(id));
+                w.end_object();
+            }),
+            Err(why) => provider::refuse(call, Status::Conflict, &why, None),
+        }
+    })
+}
+
+fn handle(state: &State, method: &str, data: &[u8], call: &mut Call) -> Result<u32, String> {
+    let doc = mgmtwire::json::parse(data, &Limits::PARAMS).map_err(|_| String::from("invalid parameters"))?;
+    let invalid = |e: mgmtwire::Invalid| format!("{} {}", e.field, e.why);
+    let mut p = Params::new(&doc).map_err(invalid)?;
+    let name = p.str("name", store::NAME_MAX).map_err(invalid)?;
+    let group = p.str("group_id", 32).map_err(invalid)?;
+    let uuid = config::uuid(p.str("uuid", 36).map_err(invalid)?).ok_or("bad VM UUID")?;
+    if !store::valid_name(name) || codec::unhex::<16>(group).is_none() { return Err(String::from("invalid identity")); }
+    let folder = store::folder_of(&state.vms_root, name)?;
+    if method != "power" {
+        let revision = p.opt_uint("expected", 1, u64::MAX).map_err(invalid)?;
+        p.finish().map_err(invalid)?;
+        let _hold = state.vms.reserve(name, if method == "bind" { "bound" } else { "released" })?;
+        let seal = method != "unbind";
+        let spec = record(group, "resources/vm", name)?;
+        if seal {
+            let v = spec.as_ref().ok_or("missing placement")?;
+            let me = nbsdrive::this_host()?;
+            if text(v, "uuid")? != config::uuid_text(&uuid) ||
+                !(text(v, "host")? == me || v.get("standby").and_then(Value::as_str) == Some(&me)) {
+                return Err(String::from("not assigned to this VM"));
+            }
+        } else {
+            if spec.is_some() { return Err(String::from("placement still active")); }
+            let release = record(group, "released", name)?.ok_or("missing release receipt")?;
+            let local = request("cluster", "status", |_| {})?;
+            if text(&release, "uuid")? != config::uuid_text(&uuid) ||
+                text(&release, "host")? != nbsdrive::this_host()? ||
+                text(&local, "cluster_id")? != text(&release, "cluster")? ||
+                num(&local, "node")? != num(&release, "node")? {
+                return Err(String::from("not the released owner"));
+            }
+        }
+        if seal && revision.is_none() { return Err(String::from("missing binding revision")); }
+        if method != "quiesce" {
+            let digest = spec.as_ref().map(|v| text(v, "config_sha256")).transpose()?;
+            store::bind(&state.vms, &folder, uuid, group, digest)?;
+        } else if store::load(&folder)?.options.uuid != Some(uuid) {
+            return Err(String::from("wrong VM identity"));
+        }
+        if seal {
+            let rev = revision.ok_or("missing binding revision")?;
+            let me = nbsdrive::this_host()?;
+            request("rdb", "placement", |w| {
+                w.field_str("name", "control");
+                w.field_str("group_id", group);
+                w.field_str("action", if method == "quiesce" { "quiesce" } else { "bound" });
+                w.field_str("vm", name);
+                w.field_str("uuid", &config::uuid_text(&uuid));
+                w.field_str("host", &me);
+                w.field_uint("expected", rev);
+            })?;
+        }
+        return Ok(0);
+    }
+    let start = p.bool("start").map_err(invalid)?;
+    let permit = Permit { uuid, group,
+        revision: p.uint("expected", 1, u64::MAX).map_err(invalid)?,
+        epoch: p.uint("controller_epoch", 1, u64::MAX).map_err(invalid)?,
+        attempt: p.uint("attempt", 0, u64::MAX).map_err(invalid)? };
+    p.finish().map_err(invalid)?;
+    if start {
+        // A powered-off guest may still occupy a completed list slot.
+        // Reap only that stopped instance and never a replacement.
+        if let Some((id, false)) = state.vms.status_of(name) {
+            if state.vms.instance(name, uuid) != Some(id) { return Err(String::from("stale VM slot")); }
+            state.vms.stop_vm(&format!("{}", id), 0, &state.forwards, &|| false, &|| false)?;
+        }
+        state.vms.managed(&state.machine, &state.cores, &state.forwards, folder, &permit, &mut String::new())
+    } else {
+        let id = state.vms.instance(name, uuid).ok_or("instance changed")?;
+        let (raw, c) = store::load_text(&folder)?;
+        permit.authorize(&folder, &raw, &mut store::options_checked(&folder, &c)?, false)?;
+        state.vms.stop_vm(&format!("{}", id), crate::vms::STOP_DEFAULT_S, &state.forwards,
+                          &|| false, &|| call.cancelled()).map(|r| r.id)
+    }
+}

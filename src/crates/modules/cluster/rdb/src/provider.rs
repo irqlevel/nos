@@ -1,6 +1,8 @@
 //! Management API for an explicitly selected database. Reads go through a
 //! Raft read barrier. Every change to an existing database pins its UUID.
 
+mod managed;
+
 use alloc::{string::String, sync::Arc, vec::Vec};
 use kcore::mgmt::{Call, Kind, Method, Provider, Status, Writer};
 use mgmtwire::{Invalid, Limits, Params, Value};
@@ -10,7 +12,7 @@ use rdb::replica::{Answer, Command};
 
 use crate::{Database, NAME_MAX, NONE};
 
-const METHODS: [Method; 13] = [
+const METHODS: [Method; 15] = [
     Method { name: "list", kind: Kind::Read },
     Method { name: "status", kind: Kind::Read },
     Method { name: "init", kind: Kind::Action },
@@ -23,6 +25,8 @@ const METHODS: [Method; 13] = [
     Method { name: "put", kind: Kind::Action },
     Method { name: "delete", kind: Kind::Action },
     Method { name: "txn", kind: Kind::Action },
+    Method { name: "shard_txn", kind: Kind::Action },
+    Method { name: "placement", kind: Kind::Action },
     Method { name: "checkpoint", kind: Kind::Action },
 ];
 
@@ -106,6 +110,33 @@ fn program(db: rdb::Id, text: &str) -> ResultOf<Transaction> {
     Ok(Transaction { db, compare, success, failure })
 }
 
+// Internal coordinator and participant RPC. Physical storage is isolated
+// from user transactions, VM metadata and controller leases. Only the
+// trusted coordinator submits these compare-on-version batches.
+fn shard_txn(db: rdb::Id, text: &str) -> ResultOf<Transaction> {
+    let v = mgmtwire::json::parse(text.as_bytes(), &Limits::PARAMS).map_err(|_| bad("bad shard batch"))?;
+    let mut p = Params::new(&v)?;
+    let mut compare = Vec::new();
+    let mut success = Vec::new();
+    for op in p.list("changes", rdb::OPS_MAX)? {
+        let mut c = Params::new(op)?;
+        let key = c.str("key", rdb::KEY_MAX)?;
+        if !key.starts_with("shards/") { return Err(bad("not a shard key")); }
+        let k = key.as_bytes().to_vec();
+        compare.push(Compare::Modified(k.clone(), c.uint("revision", 0, u64::MAX)?));
+        match c.str("op", 8)? {
+            "put" => success.push(Mutation::Put(k, c.any("value", rdb::VALUE_MAX)?.as_bytes().to_vec())),
+            "delete" => success.push(Mutation::Delete(k)),
+            "check" => {}
+            _ => return Err(bad("unknown shard mutation")),
+        }
+        c.finish()?;
+    }
+    p.finish()?;
+    if success.is_empty() { return Err(bad("empty shard batch")); }
+    Ok(Transaction { db, compare, success, failure: Vec::new() })
+}
+
 fn rows(w: &mut Writer, page: &rdb::Page) {
     w.field_uint("revision", page.revision);
     w.field_bool("more", page.more);
@@ -117,6 +148,12 @@ fn rows(w: &mut Writer, page: &rdb::Page) {
         if let Ok(value) = core::str::from_utf8(&row.value) { w.field_str("value", value); }
         else { w.field_str("hex", &codec::hex(&row.value)); }
         if let Ok(bytes) = row.value.as_ref().try_into() { w.field_uint("as_u64", u64::from_le_bytes(bytes)); }
+        if row.key.starts_with(b"capacity/") && row.value.len() == 16 {
+            if let (Ok(cpu), Ok(ram)) = (row.value[..8].try_into(), row.value[8..].try_into()) {
+                w.field_uint("reserved_cpus", u64::from_le_bytes(cpu));
+                w.field_uint("reserved_mib", u64::from_le_bytes(ram));
+            }
+        }
         w.field_uint("created", row.created);
         w.field_uint("modified", row.modified);
         w.field_uint("version", row.version);
@@ -163,6 +200,14 @@ fn checkpoint(state: &rdb::State, id: u64, expected: u64, value: &str) -> Result
         if !members::valid_name(node) || vm.is_empty() || vm.len() > 128 {
             return Err(bad("invalid reservation identity"));
         }
+        if !complete {
+            compare.push(Compare::Modified(alloc::format!("resources/vm/{}", vm).into_bytes(), 0));
+            if !old.as_ref().is_some_and(|v| v.get("sent-run").is_some()) {
+                if let Some(rev) = plan.get("capacity_revision").and_then(Value::as_u64) {
+                    compare.push(Compare::Modified(rdb::placement::budget(node), rev));
+                }
+            }
+        }
         let held = old.as_ref().is_some_and(|v| v.get("sent-run").is_some());
         for claim in [alloc::format!("reservations/node/{}", node), alloc::format!("reservations/vm/{}", vm)] {
             let k = claim.into_bytes();
@@ -193,6 +238,10 @@ fn checkpoint(state: &rdb::State, id: u64, expected: u64, value: &str) -> Result
 
 /// Reject offers to a registry member that is fenced for evacuation.
 fn may_join(host: &str) -> ResultOf<()> {
+    available(host, None)
+}
+
+fn available(host: &str, identity: Option<(&str, u64)>) -> ResultOf<()> {
     const MAX: usize = 512 * 1024;
     let mut data = Vec::new();
     let status = kcore::mgmt::call("cluster", "inventory", b"{}", MAX, &mut |b| {
@@ -203,8 +252,10 @@ fn may_join(host: &str) -> ResultOf<()> {
     let limits = Limits { bytes: MAX, values: 32768, ..Limits::PARAMS };
     if status != Status::Ok || !mgmtwire::json::parse(&data, &limits).ok().is_some_and(|v| {
         v.get("confirmed").and_then(Value::as_bool) == Some(true)
+            && identity.is_none_or(|(cluster, _)| v.get("cluster_id").and_then(Value::as_str) == Some(cluster))
             && v.get("hosts").and_then(Value::as_list).unwrap_or_default().iter().any(|h| {
                 h.get("name").and_then(Value::as_str) == Some(host)
+                    && identity.is_none_or(|(_, id)| h.get("node").and_then(Value::as_u64) == Some(id))
                     && h.get("maintenance").and_then(Value::as_bool) == Some(false)
             })
     }) {
@@ -340,6 +391,11 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
         tx
     } else if method == "txn" {
         program(db, p.text("program", 16 * 1024)?)?
+    } else if method == "shard_txn" {
+        shard_txn(db, p.text("program", 16 * 1024)?)?
+    } else if method == "placement" {
+        if name != "control" { return Err(bad("placements belong to control")); }
+        managed::program(state, &mut p)?
     } else if method == "checkpoint" {
         if name != "control" { return Err(bad("operations belong to control")); }
         let mut tx = checkpoint(state, p.uint("operation", 1, u64::MAX)?, p.uint("expected", 0, u64::MAX)?,

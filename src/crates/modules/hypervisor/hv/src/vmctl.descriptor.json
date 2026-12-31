@@ -1,0 +1,190 @@
+{
+  "schema": 1,
+  "provider": "vmctl",
+  "title": {
+    "en": "Managed VMs",
+    "ru": "Управляемые ВМ"
+  },
+  "methods": {
+    "bind": {
+      "kind": "action",
+      "title": {
+        "en": "Bind stopped VM",
+        "ru": "Закрепить остановленную ВМ"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Name",
+            "ru": "Имя"
+          }
+        },
+        "uuid": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "VM UUID",
+            "ru": "UUID ВМ"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Control UUID",
+            "ru": "UUID базы control"
+          }
+        },
+        "expected": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Desired revision",
+            "ru": "Ревизия состояния"
+          }
+        }
+      }
+    },
+    "unbind": {
+      "kind": "action",
+      "title": {
+        "en": "Release VM",
+        "ru": "Снять привязку ВМ"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Name",
+            "ru": "Имя"
+          }
+        },
+        "uuid": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "VM UUID",
+            "ru": "UUID ВМ"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Control UUID",
+            "ru": "UUID базы control"
+          }
+        }
+      }
+    },
+    "power": {
+      "kind": "job",
+      "title": {
+        "en": "Reconcile power",
+        "ru": "Применить состояние ВМ"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Name",
+            "ru": "Имя"
+          }
+        },
+        "uuid": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "VM UUID",
+            "ru": "UUID ВМ"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Control UUID",
+            "ru": "UUID базы control"
+          }
+        },
+        "start": {
+          "type": "bool",
+          "required": true,
+          "title": {
+            "en": "Start",
+            "ru": "Запуск"
+          }
+        },
+        "expected": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Desired revision",
+            "ru": "Ревизия состояния"
+          }
+        },
+        "controller_epoch": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Controller epoch",
+            "ru": "Эпоха контроллера"
+          }
+        },
+        "attempt": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Previous attempt",
+            "ru": "Прошлая попытка"
+          }
+        }
+      }
+    },
+    "quiesce": {
+      "kind": "action",
+      "title": {
+        "en": "Confirm stopped VM",
+        "ru": "Подтвердить остановку ВМ"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Name",
+            "ru": "Имя"
+          }
+        },
+        "uuid": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "VM UUID",
+            "ru": "UUID ВМ"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Control UUID",
+            "ru": "UUID базы control"
+          }
+        },
+        "expected": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Desired revision",
+            "ru": "Ревизия состояния"
+          }
+        }
+      }
+    }
+  }
+}

@@ -290,10 +290,53 @@ fn read_config(folder: &Folder) -> Result<(String, Vec<u8>), String> {
 
 /// The folder's vm.toml as it is written, and the configuration it says.
 pub fn load_text(folder: &Folder) -> Result<(String, Config), String> {
-    let (file, bytes) = read_config(folder)?;
+    parse_config(read_config(folder)?)
+}
+
+fn parse_config((file, bytes): (String, Vec<u8>)) -> Result<(String, Config), String> {
     let text = String::from_utf8(bytes).map_err(|_| alloc::format!("{} is not UTF-8 text", file))?;
     let c = config::parse(&text).map_err(|e| alloc::format!("{}: {}", file, e))?;
     Ok((text, c))
+}
+
+pub const MANAGED: &str = "# nos-managed ";
+
+/// The management marker is the only edit allowed after admission.
+pub fn fingerprint(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let text = raw.strip_prefix(MANAGED).and_then(|s| s.split_once('\n')).map_or(raw, |(_, body)| body);
+    codec::hex(&Sha256::digest(text.as_bytes()))
+}
+
+pub fn unmanaged(text: &str) -> Result<(), String> {
+    if text.starts_with(MANAGED) { Err(String::from("managed VM: change desired power or release ownership")) }
+    else { Ok(()) }
+}
+
+/// Bind under both the start reservation and the configuration lock. The
+/// marker travels with the definition and survives reboot and module reload.
+pub fn bind(vms: &Vms, folder: &Folder, uuid: [u8; 16], group: &str, digest: Option<&str>) -> Result<(), String> {
+    let _one = changing(vms, folder)?;
+    let (text, c) = load_text(folder)?;
+    if c.options.uuid != Some(uuid) || c.protected {
+        return Err(String::from("wrong UUID or protected VM"));
+    }
+    if let Some(expected) = digest {
+        if fingerprint(&text) != expected { return Err(String::from("vm.toml changed since admission")); }
+    }
+    let seal = digest.is_some();
+    let marker = alloc::format!("{}{}\n", MANAGED, group);
+    let next = if let Some(rest) = text.strip_prefix(&marker) {
+        if seal { return Ok(()); }
+        String::from(rest)
+    } else {
+        unmanaged(&text)?;
+        if !seal { return Ok(()); }
+        marker + &text
+    };
+    if next.len() > config::MAX_BYTES { return Err(String::from("configuration too large")); }
+    let file = join(&folder.path, CONFIG).ok_or_else(|| String::from("out of memory"))?;
+    kcore::fs::write(&file, next.as_bytes()).map_err(|e| alloc::format!("cannot persist owner: {}", e))
 }
 
 /// The folder's vm.toml made `text`, which was `was`: the old kept as
@@ -301,6 +344,9 @@ pub fn load_text(folder: &Folder) -> Result<(String, Config), String> {
 /// midway leaves it as it was, never half written (`kcore::fs::write`).
 /// Under `Changes`, which its callers here hold.
 fn write_config(folder: &Folder, was: &[u8], text: &str) -> Result<(), String> {
+    if was.starts_with(MANAGED.as_bytes()) || text.starts_with(MANAGED) {
+        return Err(String::from("release managed VM before editing its definition"));
+    }
     let file = join(&folder.path, CONFIG).ok_or_else(|| String::from("out of memory"))?;
     let prev = join(&folder.path, CONFIG_PREV).ok_or_else(|| String::from("out of memory"))?;
     kcore::fs::write(&prev, was).map_err(|e| alloc::format!("{} could not be written -- {}", prev, e))?;
@@ -787,8 +833,12 @@ fn take_away(root: &str, vms: &Vms, name: &str, keep: bool, force: bool,
     };
     let oom = || String::from("out of memory");
     let mut cluster = None;
-    let (protected, disks) = match load(&folder) {
-        Ok(c) => {
+    let raw = read_config(&folder);
+    if raw.as_ref().is_ok_and(|(_, bytes)| bytes.starts_with(MANAGED.as_bytes())) {
+        return Err(String::from("release managed VM before deleting"));
+    }
+    let (protected, disks) = match raw.and_then(parse_config) {
+        Ok((_, c)) => {
             if expected.is_some() && c.options.uuid != expected {
                 return Err(String::from("VM identity changed"));
             }

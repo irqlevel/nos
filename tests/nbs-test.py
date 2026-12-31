@@ -93,6 +93,7 @@ what it stores, then a volume's bytes through the chunk servers.
     tests/nbs-test.py                  arm64: HVF on an Apple Silicon Mac, TCG otherwise
     tests/nbs-test.py --arch x86_64    KVM where the host has it, from nos-test.iso
     tests/nbs-test.py --keep           keep the logs and images
+    tests/nbs-test.py --arch x86_64 --phase ha    managed cold restart after an observed power cut
     tests/nbs-test.py --phase plain    three hosts only: an NBS made with encrypt=no, toggled live,
                                        payload watched on the hub in cleartext and back in TLS
 
@@ -102,6 +103,7 @@ out/<arch>/modules/{ipcnet,cluster,nbs-mds,nbs-cs}.ko.
 """
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -196,7 +198,7 @@ def need(name, ok, detail=""):
         raise Stop(name)
 
 
-def rootfs(tmp, arch, name, cluster, retire=False):
+def rootfs(tmp, arch, name, cluster, retire=False, ha=False):
     """A root for host `name`: the three modules, and hosts.toml naming this
     host alone, in a cluster of its own until it joins one."""
     rootdir = os.path.join(tmp, "root-" + name)
@@ -218,6 +220,26 @@ def rootfs(tmp, arch, name, cluster, retire=False):
         with open(os.path.join(rootdir, "source.raw"), "wb") as f:
             f.write(bytes([0x61]) * 510 + bytes([0x55, 0xaa]))
             f.truncate(4 << 20)
+    if ha and name in ("a", "b"):
+        # A tiny long-mode guest with a heartbeat on COM1. Its execution
+        # can be checked independently on both sides of the power cut.
+        class Zero:
+            @staticmethod
+            def randbytes(n):
+                return bytes(n)
+        guest = bytearray(load("hvb", "hvboot-test.py").bzimage(Zero(), 32768))
+        entry = 28 * 512 + 0x200
+        # mov dx,3f8 / mov al,'X' / out dx,al / mov ecx,10000000 /
+        # dec ecx / jnz / jmp to out
+        loop = bytes.fromhex("66 baf803 b058 ee b980969800 ffc9 75fc ebf4")
+        guest[entry:entry+len(loop)] = loop
+        with open(os.path.join(rootdir, "pulse"), "wb") as f:
+            f.write(guest)
+        folder = os.path.join(rootdir, "vms", "ha")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "vm.toml"), "w") as f:
+            f.write('kernel = "/pulse"\nmemory = 128\ncpus = 1\ndisks = ["nbs:disk1"]\n'
+                    'net = true\nnetwork = "vnet:service"\nuuid = "' + HA_UUID + '"\n')
     image = os.path.join(tmp, "root-%s.img" % name)
     subprocess.run([os.path.join(ROOT, "scripts", "mkrootfs.sh"), image, "64", rootdir, "1024"], cwd=ROOT, check=True,
                    stdout=subprocess.DEVNULL)
@@ -580,7 +602,98 @@ def plain_phase(a, b, c, sh, hub, ids):
     check("plain: every chunk at three replicas at the end", ipct.wait_for(lambda: whole(a), 90, 2), a.run("nbs status"))
 
 
-def retire_phase(shells, ids):
+HA_UUID = "14000000-0000-4000-8000-0123456789ab"
+
+
+def managed_phase(a, b, c, call, inventory, route, fence):
+    """Cold restart with an independent, persistent power interlock."""
+    enc = lambda v: json.dumps(v, separators=(",", ":"))
+    reg = inventory("cluster")
+    nodes = {h["name"]: h["node"] for h in reg["hosts"]}
+    need("service network", call(a, "vnet", "network_create", dict(name="service", subnet="10.99.0.0/24")))
+    port = call(a, "vnet", "attach", dict(uuid=HA_UUID, network="service"))
+    need("original VNet port", port and port["generation"], port)
+    disk = call(a, "nbs", "volume", dict(name="disk1", confirmed=True))
+    limits = dict(cpus=2, memory_mib=512)
+    raw = call(a, "vm", "config_get", dict(name="ha"))["text"]
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    need("both configurations match the expected digest", all(
+        call(peer, "vm", "get", dict(name="ha"))["config_sha256"] == digest for peer in (a, b)))
+    doc = dict(name="ha", host="a", node=nodes["a"], standby="b", standby_id=nodes["b"],
+               cluster=reg["cluster_id"], uuid=HA_UUID, restart="anywhere", limit=limits,
+               config_sha256=digest,
+               standby_limit=limits, cpus=1, memory_mib=128, nbs=inventory("nbs")["group_id"],
+               volumes=[dict(name="disk1", volume=disk["volume"])], vnet=inventory("vnet")["group_id"],
+               port=dict(id=port["port"], vni=port["vni"], generation=port["generation"]))
+    req = dict(route, vm="ha")
+    placed = call(c, "rdb", "placement", dict(req, action="adopt", power="running", expected=0, value=enc(doc)))
+    need("one atomic placement for both nodes", placed and placed["matched"], placed)
+    duplicate = dict(doc, name="alias", uuid="14000000-0000-4000-8000-0123456789ac")
+    clash = call(b, "rdb", "placement", dict(route, vm="alias", action="adopt", power="stopped",
+                 expected=0, value=enc(duplicate)), include_error=True)
+    need("the same idle storage cannot back two placements", clash and "error" in clash, clash)
+    rev = placed["revision"]
+    identity = dict(name="ha", uuid=HA_UUID, group_id=route["group_id"])
+    need("edit between preflight and bind", call(b, "vm", "config_set", dict(name="ha", text=raw + "# edited\n")))
+    changed = call(b, "vmctl", "bind", dict(identity, expected=rev), include_error=True)
+    need("standby rejects a changed vm.toml", changed and "changed since admission" in str(changed), changed)
+    need("restore the admitted configuration", call(b, "vm", "config_set", dict(name="ha", text=raw)))
+    for peer in [a, b]:
+        need("binding durable before first start", call(peer, "vmctl", "bind", dict(identity, expected=rev)))
+        out = peer.run("hv start ha")
+        need("ordinary start refuses a managed VM", "managed VM" in out, out)
+    lease = call(b, "rdb", "lease", dict(route, action="grant", lease="nosctl-controller", owner="ha-test", ttl=600))
+    need("controller claim", lease and lease["epoch"], lease)
+    epoch = lease["epoch"]
+
+    def power(peer, version):
+        params = dict(identity, start=True, expected=version, attempt=0, controller_epoch=epoch)
+        return job_done(peer, peer.run("mgmt start vmctl power " + enc(params)))
+
+    def running(peer):
+        row = call(peer, "vm", "get", dict(name="ha")) or {}
+        vm = row.get("vm", {})
+        return vm.get("state") == "running" and vm.get("console_bytes", 0) > 0
+
+    def volume():
+        return call(b, "nbs", "volume", dict(name="disk1", confirmed=True)) or {}
+
+    need("primary power job", job_ok(power(a, rev), "vmctl.power"))
+    need("primary runs the guest heartbeat", ipct.wait_for(lambda: running(a), 30, 0.3))
+    prior = volume()
+    need("initial writer", prior.get("writer") == "a", prior)
+    early = power(b, rev)
+    need("standby cannot start on the primary decision", early and not job_ok(early, "vmctl.power"), early)
+    need("only the current owner executes before fencing", running(a) and not running(b))
+    fence(False)
+    need("surviving majority", ipct.wait_for(lambda: (call(b, "rdb", "status", dict(name="control")) or {})
+         .get("confirmed") and inventory("cluster").get("confirmed"), 90, 1))
+    frozen = call(b, "rdb", "placement", dict(req, expected=rev, controller_epoch=epoch, action="freeze"))
+    need("replicated freeze", frozen and frozen["matched"], frozen)
+    stale = call(c, "rdb", "placement", dict(req, expected=rev, controller_epoch=epoch, action="transfer",
+                 proof="obsolete"), include_error=True)
+    need("late proof is refused", stale and "error" in stale, stale)
+    transferred = call(c, "rdb", "placement", dict(req, expected=frozen["revision"], controller_epoch=epoch,
+                       action="transfer", proof="qemu-exited"))
+    need("one new owner epoch", transferred and transferred["revision"] > rev, transferred)
+    need("volume recovered on surviving copies", ipct.wait_for(lambda: volume().get("health") == "ok", 180, 2))
+    outcome = power(b, transferred["revision"])
+    need("standby runs the guest heartbeat", job_ok(outcome, "vmctl.power") and ipct.wait_for(lambda: running(b), 30, 0.3), outcome)
+    now = volume()
+    need("NBS writer generation advanced", now.get("writer") == "b" and
+         now["generation"] > prior["generation"], now)
+    moved = next(v for v in inventory("vnet")["ports"] if v["id"] == port["port"])
+    need("VNet binding advanced", moved["node"] == nodes["b"] and moved["generation"] > port["generation"], moved)
+    fence(True)
+    need("returning owner catches up", ipct.wait_for(lambda: ipct.peer_up(a, "b") and
+         (call(a, "rdb", "status", dict(name="control")) or {}).get("confirmed"), 90, 1))
+    stale = power(a, rev)
+    need("stale boot blocked after reboot", stale and not job_ok(stale, "vmctl.power"), stale)
+    need("persistent seal and a single running instance", "managed VM" in a.run("hv start ha")
+         and not running(a) and running(b))
+
+
+def retire_phase(shells, ids, fence=None):
     """Retire the initial leader while its data still needs three replicas."""
     a, b, c, d = shells
     token = token_of(a.run("cluster invite d %s %s" % (hubmod.Hub.ip(3), key_of(d))))
@@ -634,6 +747,8 @@ def retire_phase(shells, ids):
         return call(shell, "rdb", "status", dict(name="control")) or {}
     need("three active RDB voters", ipct.wait_for(lambda: all(
         len(rdb_status(h).get("hosts", [])) == 3 and rdb_status(h).get("stable") for h in shells[:3]), 60, 1))
+    if fence:
+        return managed_phase(a, b, c, call, inventory, route, fence)
     write = dict(route, key="user/owner", value="b", expected=0)
     wrote = call(c, "rdb", "put", write)
     need("RDB write through follower", wrote and wrote.get("changed") == 1, wrote)
@@ -741,20 +856,22 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], default="aarch64")
     ap.add_argument("--keep", action="store_true")
-    ap.add_argument("--phase", choices=["all", "plain", "retire"], default="all")
+    ap.add_argument("--tcg", action="store_true", help="use emulation even when an accelerator is available")
+    ap.add_argument("--phase", choices=["all", "plain", "retire", "ha"], default="all")
     ap.add_argument("--iso", default=os.path.join(ROOT, "nos-test.iso"),
                     help="x86-64: an ISO whose command line has udpshell=%d" % SHELL_PORT)
     args = ap.parse_args()
-    accel = ipct.accel_of(args.arch)
+    accel = "tcg" if args.tcg else ipct.accel_of(args.arch)
     if args.arch == "x86_64" and not os.path.exists(args.iso):
         sys.exit("no %s -- make nos-test.iso TEST_ISO_ARGS=udpshell=%d" % (args.iso, SHELL_PORT))
     tmp = tempfile.mkdtemp(prefix="nos-nbs-")
     print("nbs-test: %s, %s, scratch in %s" % (args.arch, accel, tmp), flush=True)
     ip = hubmod.Hub.ip
-    retiring = args.phase == "retire"
+    ha = args.phase == "ha"
+    retiring = args.phase == "retire" or ha
     if retiring and args.arch != "x86_64":
         sys.exit("retirement checks use hv.ko on x86_64")
-    images = [rootfs(tmp, args.arch, h, os.urandom(16).hex(), retiring) for h in ALL]
+    images = [rootfs(tmp, args.arch, h, os.urandom(16).hex(), retiring, ha) for h in ALL]
     guids = {h: [uuid.uuid4() for _ in POOL_PARTS] for h in ALL}
     # c's third partition a copy of a's first, as if a's disk were moved to c
     guids["c"][2] = guids["a"][0]
@@ -792,8 +909,13 @@ def main():
         return ok
 
     try:
-        boot_logs = [boot(i) for i in range(n)]
+        # On small CI runners, simultaneous TCG cold starts can starve
+        # the early scheduler self-test. Bring up the HA guests one at
+        # a time, keeping all four live throughout the handover.
+        boot_logs = [] if ha else [boot(i) for i in range(n)]
         for i in range(n):
+            if ha:
+                boot_logs.append(boot(i))
             if not check("%s boots" % HOSTS[i], pt.wait_log(boot_logs[i], "boot: complete", 300)):
                 return 1
         for i in range(n):
@@ -902,7 +1024,15 @@ def main():
         if retiring:
             need("d boots", pt.wait_log(boot(3), "boot: complete", 300) and addressed(3))
             sh.append(ipct.Shell(hub.shell(3)))
-            retire_phase(sh, ids)
+            def fence(restore):
+                if restore:
+                    need("original owner boots with its old disk",
+                         pt.wait_log(boot(0), "boot: complete", 300) and addressed(0))
+                else:
+                    process = procs[0]
+                    kill(0)
+                    need("power fence witnessed by the hypervisor", process.poll() is not None)
+            retire_phase(sh, ids, fence if ha else None)
             raise PlainDone
         out = b.run("nbs volume create disk1 64")
         check("made again with the same size: the same volume", ("volume disk1 (%d)" % vol1) in out, out)

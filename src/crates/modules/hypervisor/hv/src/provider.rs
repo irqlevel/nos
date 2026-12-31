@@ -504,7 +504,11 @@ fn get(state: &State, mut p: Params, call: &mut Call) -> Status {
     let Some(listed) = state.vms.listed() else {
         return refuse(call, Status::Busy, "no memory for the list of vms", None);
     };
-    let c = store::load(&folder);
+    let loaded = store::load_text(&folder);
+    let group = loaded.as_ref().ok().and_then(|(raw, _)| raw.strip_prefix(store::MANAGED))
+        .and_then(|s| s.lines().next()).map(String::from);
+    let digest = loaded.as_ref().ok().map(|(raw, _)| store::fingerprint(raw));
+    let c = loaded.map(|(_, c)| c);
     let options = c.as_ref().ok().map(|c| store::options(&folder, c));
     let doing = state.vms.doing(name);
     let rows = state.forwards.rows();
@@ -514,6 +518,8 @@ fn get(state: &State, mut p: Params, call: &mut Call) -> Status {
         w.begin_object();
         w.key("vm");
         vm_json(w, Some(name), Some(&c), on_list(&listed, name), doing, &judged);
+        if let Some(group) = &group { w.field_str("control_group", group); }
+        if let Some(digest) = &digest { w.field_str("config_sha256", digest); }
         if let Ok(conf) = &c {
             w.key("config");
             config_json(w, conf);
@@ -558,6 +564,7 @@ fn config_json(w: &mut Writer, c: &config::Config) {
     w.end_list();
     w.field_bool("restart", o.restart);
     w.field_bool("console_log", c.console_log);
+    w.field_bool("has_pci", !o.pci.is_empty());
     w.key("uuid");
     match &o.uuid {
         Some(u) => w.str(&config::uuid_text(u)),
@@ -1483,6 +1490,11 @@ fn disk_grow(state: &State, mut p: Params, call: &mut Call) -> Status {
 /// started from -- which may be anywhere -- or, with none on the list, the
 /// one under the VMs' folder. A VM with no folder is no folder's to protect.
 fn guarded(state: &State, name: &str, force: bool, call: &mut Call) -> Result<(), Status> {
+    if let Some(f) = state.vms.folder_listed(name) {
+        if store::load_text(&f).is_ok_and(|(raw, _)| raw.starts_with(store::MANAGED)) {
+            return Err(refuse(call, Status::Conflict, "change managed power through control", Some("name")));
+        }
+    }
     if force {
         return Ok(());
     }

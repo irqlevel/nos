@@ -12,6 +12,7 @@ extern crate alloc;
 
 mod index;
 pub mod lease;
+pub mod placement;
 pub mod replica;
 pub mod retention;
 mod snapshot;

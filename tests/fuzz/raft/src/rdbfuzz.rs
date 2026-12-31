@@ -203,6 +203,47 @@ fn watch() -> Result<(), String> {
     Ok(())
 }
 
+fn placements() -> Result<(), String> {
+    use rdb::placement::{account, change, used, Resources};
+    let mut s = empty();
+    let request = Resources { cpus: 2, mib: 768 };
+    let capacity = Resources { cpus: 4, mib: 2048 };
+    let claim = |s: &State, vm: &str, id: &str| {
+        let mut tx = change(s, vm, id, 0, Some(b"spec"));
+        for host in ["a", "b"] {
+            account(s, &mut tx, host, request, Some(capacity))?;
+        }
+        Some(tx)
+    };
+    let first = claim(&s, "one", "u1").unwrap();
+    let race = claim(&s, "two", "u2").unwrap();
+    assert!(apply(&mut s, 1, &first).unwrap().matched);
+    assert!(!apply(&mut s, 2, &race).unwrap().matched);
+    assert!(s.get(b"owners/u2").is_none());
+    let alias = claim(&s, "one-alias", "u1").unwrap();
+    assert!(!apply(&mut s, 3, &alias).unwrap().matched);
+    let next = claim(&s, "two", "u2").unwrap();
+    assert!(apply(&mut s, 4, &next).unwrap().matched);
+    assert!(claim(&s, "three", "u3").is_none());
+    for host in ["a", "b"] {
+        let got = used(&s, host).unwrap();
+        assert_eq!((got.cpus, got.mib), (4, 1536));
+    }
+    let mut release = change(&s, "one", "u1", 1, None);
+    for host in ["a", "b"] { account(&s, &mut release, host, request, None).unwrap(); }
+    assert!(apply(&mut s, 5, &release).unwrap().matched);
+    assert!(!apply(&mut s, 6, &release).unwrap().matched);
+    let race = claim(&s, "three", "u3").unwrap();
+    apply(&mut s, 7, &transaction(vec![put(b"reservations/node/b", 33)])).unwrap();
+    assert!(!apply(&mut s, 8, &race).unwrap().matched);
+    assert!(s.get(b"resources/vm/three").is_none());
+    assert_eq!(used(&s, "a").unwrap().mib, 768);
+    let mut copy = empty();
+    copy.restore(&mut SnapshotReader::new(&snapshot(s.freeze(), 3))).unwrap();
+    assert_eq!(used(&copy, "b").unwrap().cpus, 2);
+    Ok(())
+}
+
 fn leases() -> Result<(), String> {
     use rdb::lease::{change, Clock};
     let mut s = empty();
@@ -486,6 +527,7 @@ pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("rdb_atomic", atomic),
     ("rdb_isolation", isolation),
     ("rdb_watch", watch),
+    ("rdb_placements", placements),
     ("rdb_leases", leases),
     ("rdb_retention", retention),
     ("rdb_pages", pages),

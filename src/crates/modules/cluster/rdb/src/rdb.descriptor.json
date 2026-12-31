@@ -501,6 +501,152 @@
           }
         }
       }
+    },
+    "placement": {
+      "kind": "action",
+      "title": {
+        "en": "Manage VM placement",
+        "ru": "Размещение ВМ"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "expected": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Expected modification revision",
+            "ru": "Ожидаемая ревизия ключа"
+          }
+        },
+        "controller_epoch": {
+          "type": "int",
+          "required": false,
+          "title": {
+            "en": "Controller lease epoch",
+            "ru": "Эпоха аренды контроллера"
+          }
+        },
+        "vm": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "VM",
+            "ru": "ВМ"
+          }
+        },
+        "action": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Transition",
+            "ru": "Действие"
+          }
+        },
+        "value": {
+          "type": "string",
+          "required": false,
+          "title": {
+            "en": "Placement",
+            "ru": "Размещение"
+          }
+        },
+        "power": {
+          "type": "string",
+          "required": false,
+          "title": {
+            "en": "Desired power",
+            "ru": "Питание"
+          }
+        },
+        "proof": {
+          "type": "string",
+          "required": false,
+          "title": {
+            "en": "Fence receipt",
+            "ru": "Подтверждение изоляции"
+          }
+        },
+        "host": {
+          "type": "string",
+          "required": false,
+          "title": {
+            "en": "Owner",
+            "ru": "Владелец"
+          }
+        },
+        "uuid": {
+          "type": "string",
+          "required": false,
+          "title": {
+            "en": "VM UUID",
+            "ru": "UUID ВМ"
+          }
+        },
+        "start": {
+          "type": "bool",
+          "required": false,
+          "title": {
+            "en": "Start",
+            "ru": "Запуск"
+          }
+        },
+        "attempt": {
+          "type": "int",
+          "required": false,
+          "title": {
+            "en": "Attempt revision",
+            "ru": "Ревизия попытки"
+          }
+        }
+      }
+    },
+    "shard_txn": {
+      "kind": "action",
+      "title": {
+        "en": "Shard protocol batch",
+        "ru": "Операции участника транзакции"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "program": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Transaction JSON",
+            "ru": "Транзакция JSON"
+          }
+        }
+      }
     }
   }
 }

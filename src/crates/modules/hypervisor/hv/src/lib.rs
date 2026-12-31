@@ -79,6 +79,8 @@ mod net;
 #[cfg(target_arch = "x86_64")]
 mod probe;
 #[cfg(target_arch = "x86_64")]
+mod managed;
+#[cfg(target_arch = "x86_64")]
 mod provider;
 #[cfg(target_arch = "x86_64")]
 mod relay;
@@ -287,6 +289,8 @@ struct Hv {
     /// use goes.
     #[cfg(target_arch = "x86_64")]
     provider: Option<kcore::mgmt::Provider>,
+    #[cfg(target_arch = "x86_64")]
+    managed: Option<kcore::mgmt::Provider>,
     /// The `fw` provider, the host's firewalls: unregistered with it.
     #[cfg(target_arch = "x86_64")]
     fw_provider: Option<kcore::mgmt::Provider>,
@@ -325,6 +329,7 @@ impl Hv {
              * waits for them, so none starts a guest or a forward behind the
              * close; the fw provider's calls change what the switch judges
              * the guests by. */
+            drop(self.managed.take());
             drop(self.fw_provider.take());
             drop(self.provider.take());
             /* A VM coming in from another host given up -- or, past its
@@ -502,6 +507,14 @@ fn init(given: &kmod::Params, out: &mut Output) -> kcore::error::Result<Box<dyn 
         }
     };
     #[cfg(target_arch = "x86_64")]
+    let managed = match managed::register(state.clone()) {
+        Ok(p) => Some(p),
+        Err(status) => {
+            kcore::klog!(0, "hv: vmctl unavailable -- {}", status.name());
+            None
+        }
+    };
+    #[cfg(target_arch = "x86_64")]
     let fw_provider = match fw_provider::register(state.clone()) {
         Ok(p) => Some(p),
         Err(status) => {
@@ -537,6 +550,8 @@ fn init(given: &kmod::Params, out: &mut Output) -> kcore::error::Result<Box<dyn 
     Ok(Box::new(Hv {
         #[cfg(target_arch = "x86_64")]
         provider,
+        #[cfg(target_arch = "x86_64")]
+        managed,
         #[cfg(target_arch = "x86_64")]
         fw_provider,
         cmd: Some(cmd),

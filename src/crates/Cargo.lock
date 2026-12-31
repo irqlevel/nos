@@ -806,6 +806,7 @@ dependencies = [
  "nbsdrive",
  "nbsmeta",
  "netwire",
+ "sha2",
  "vmstate",
  "vnetmeta",
  "vnetwire",

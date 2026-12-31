@@ -40,6 +40,8 @@ vnetmeta = { path = "../../../common/net/vnetmeta" }
 # The tunnel's ChaCha20-Poly1305 (`aead.rs`): CRYPTOGAMS' assembly in the
 # kernel's SIMD sections, what vnetwire seals and opens by in hv.ko.
 crypto = { path = "../../../base/crypto" }
+# Pin the exact vm.toml observed by the allocator, including on the standby.
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 # A guest's disk that is a volume of NBS's (`nbs:<volume>`): NBS's client,
 # driven over ipc.
 nbsdrive = { path = "../../storage/nbsdrive" }

@@ -284,6 +284,7 @@ fn plan(state: &State, taken: &StateHold<'_>, me: &str) -> Result<Plan, String> 
     let oom = || String::from("out of memory");
     let folder = Folder { name: taken.name.clone(), path: taken.folder.clone() };
     let (text, config) = store::load_text(&folder)?;
+    store::unmanaged(&text)?;
     let o = store::options(&folder, &config)?;
     if o.disks.len() != taken.disks.len() || o.disks.iter().zip(&taken.disks).any(|((p, _), q)| p != q) {
         return Err(String::from("its vm.toml names other disks than it runs with -- hv restart it first"));

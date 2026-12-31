@@ -1253,6 +1253,7 @@ impl Drop for Reserved<'_> {
 /// `fill`; `what` says where it came from, for the note.
 pub enum Origin<'a> {
     Boot,
+    Managed(&'a crate::managed::Permit<'a>),
     State { state: &'a vmstate::VmState, fill: &'a mut dyn FnMut(&LinuxGuest) -> Result<(), String>, what: &'a str },
 }
 
@@ -1582,7 +1583,7 @@ impl Vms {
         }
         let refused = {
             let mut table = self.table.lock();
-            if table.drain_ticket != 0 && what != DELETED {
+            if table.drain_ticket != 0 && what != DELETED && what != "released" {
                 return Err(String::from("this host is draining"));
             }
             if table.closing {
@@ -1852,6 +1853,15 @@ impl Vms {
         self.start_forced(machine, cores, forwards, folder, false, expected, out)
     }
 
+    pub fn managed(&self, machine: &Arc<Machine>, cores: &Cores, forwards: &Forwards, folder: Folder,
+                   permit: &crate::managed::Permit, out: &mut dyn Write) -> Result<u32, String> {
+        hv::run::ensure_runnable(machine).map_err(|e| alloc::format!("no guest can run here -- {}", e))?;
+        let config = store::load(&folder)?;
+        let spec = store::options_checked(&folder, &config)?;
+        self.launch(machine, cores, forwards, spec, Some((folder, config.console_log)),
+                    Origin::Managed(permit), Some(permit.uuid), out)
+    }
+
     /// As `start_from`, its volumes of NBS's taken from a writer elsewhere
     /// with `force`.
     fn start_forced(&self, machine: &Arc<Machine>, cores: &Cores, forwards: &Forwards, folder: Folder, force: bool,
@@ -2088,6 +2098,17 @@ impl Vms {
             Some(n) => Some(self.reserve_start(n)?),
             None => None,
         };
+        // Admission is checked after taking the name, including for restores
+        // and for starts which read the old file before it was bound.
+        if let Some((folder, _)) = &stored {
+            let (text, c) = store::load_text(folder)?;
+            if let Origin::Managed(permit) = &origin {
+                spec = store::options_checked(folder, &c)?;
+                permit.authorize(folder, &text, &mut spec, true)?;
+            } else {
+                store::unmanaged(&text)?;
+            }
+        }
         /* A delete and a new create can finish between reading the
          * configuration and reserving the name. Check both snapshots. */
         if let (Some(uuid), Some((folder, _))) = (expected, &stored) {
@@ -2186,6 +2207,11 @@ impl Vms {
                                                        UUID, which its port is vnet's by, is new at each start")),
                     };
                     let a = crate::vnet::attach(&uuid, network, None, None, true).map_err(|why| not_started(&why))?;
+                    if let Some((port, generation)) = spec.managed_port {
+                        if !a.confirmed || a.port != port || a.generation != generation {
+                            return Err(not_started(&"managed port changed"));
+                        }
+                    }
                     let place = self.firewalls.place_cluster(&switch, &a.firewall)
                         .map_err(|why| not_started(&alloc::format!("its firewall: {}", why)))?;
                     let port = switch.claim_vnet(&shared, &a.identity, place).map_err(|why| not_started(&why))?;
@@ -2269,7 +2295,7 @@ impl Vms {
         /* The files are read and the guest's memory filled here, with no lock
          * held: it takes as long as the kernel and the initrd take to read. */
         let (built, restored) = match origin {
-            Origin::Boot => (guest::build(machine, &spec, &runner, shared.doorbells.clone()), None),
+            Origin::Boot | Origin::Managed(_) => (guest::build(machine, &spec, &runner, shared.doorbells.clone()), None),
             Origin::State { state, fill, what } => {
                 (guest::build_restored(machine, &spec, &runner, shared.doorbells.clone(), state, fill), Some(what))
             }
@@ -2283,6 +2309,7 @@ impl Vms {
          * boot attaches plainly, and where another host writes, it fails and
          * says so. */
         spec.force = false;
+        spec.managed_disks.clear();
         self.run_listed(Listing {
             machine, forwards, id, name, stored: &stored, logged, shared, built, spec, runner, placement, disk_cpu,
             has_disks, core_hold, held, hold, attached, restored, out,
