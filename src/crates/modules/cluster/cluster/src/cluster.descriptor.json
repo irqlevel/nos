@@ -20,6 +20,10 @@
       "kind": "read",
       "title": {"en": "Hosts", "ru": "Хосты"}
     },
+    "inventory": {
+      "kind": "read",
+      "title": {"en": "Quorum-confirmed membership", "ru": "Состав кластера, подтверждённый кворумом"}
+    },
     "init": {
       "kind": "action",
       "title": {"en": "Make a cluster", "ru": "Создать кластер"},
@@ -83,6 +87,7 @@
         "ru": "Приглашение будет отозвано: его токен больше ни на что не годится."
       },
       "params": {
+        "id": {"type": "int", "title": {"en": "Expected invitation ID", "ru": "Ожидаемый номер приглашения"}},
         "host": {"type": "string", "required": true, "title": {"en": "Host", "ru": "Хост"}}
       }
     },

@@ -170,6 +170,7 @@ struct CpuStats {
 /// What a VM's tasks and the commands that reach it share.
 pub struct Shared {
     id: u32,
+    uuid: Option<[u8; 16]>,
     /// What the hypervisor's file log calls it: `vm 3 (web)`, or `vm 3` for
     /// one with no name of its own.
     label: String,
@@ -270,7 +271,7 @@ fn why_alone(why: &str) -> &str {
 }
 
 impl Shared {
-    fn new(id: u32, name: &str, log: bool, input: &[u8], cpus: u32, notes: bool) -> Option<Shared> {
+    fn new(id: u32, name: &str, uuid: Option<[u8; 16]>, log: bool, input: &[u8], cpus: u32, notes: bool) -> Option<Shared> {
         let mut label = String::new();
         label.try_reserve(name.len() + LABEL_BYTES).ok()?;
         let _ = write!(label, "vm {}", id);
@@ -290,6 +291,7 @@ impl Shared {
         }
         Some(Shared {
             id,
+            uuid,
             label,
             stop: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -635,6 +637,7 @@ pub struct ConsolePage {
 /// A VM on the list, as the host API reads it (`Vms::listed`).
 pub struct Listed {
     pub id: u32,
+    pub uuid: Option<[u8; 16]>,
     /// Its folder's, when it was started from one.
     pub name: Option<String>,
     /// "running", "stopping", "moving", "saving" or "stopped" (`Shared::running_state`).
@@ -1710,6 +1713,14 @@ impl Vms {
         self.find(word).map(|shared| shared.id)
     }
 
+    /// Resolve a guarded name once to its live instance. A replacement
+    /// between lookup and stop, reset or migration has a different number.
+    pub fn instance(&self, name: &str, uuid: [u8; 16]) -> Option<u32> {
+        let table = self.table.lock();
+        let vm = Self::found(&table, name)?;
+        (vm.shared.uuid == Some(uuid)).then_some(vm.shared.id)
+    }
+
     /// The folder the VM of this name on the list was started from, if one
     /// is: what its vm.toml is read from while it runs -- its path may be
     /// anywhere, not the VMs' folder's.
@@ -1757,10 +1768,10 @@ impl Vms {
                         return;
                     }
                 };
-                self.start_forced(machine, cores, forwards, folder, force, out)
+                self.start_forced(machine, cores, forwards, folder, force, None, out)
             }
             Ok(None) => match guest::parse(args, START_USAGE) {
-                Ok(spec) if spec.secs.is_none() => self.launch(machine, cores, forwards, spec, None, Origin::Boot, out),
+                Ok(spec) if spec.secs.is_none() => self.launch(machine, cores, forwards, spec, None, Origin::Boot, None, out),
                 Ok(_) => Err(String::from("secs= is hv boot's -- a started vm runs until hv stop")),
                 Err(usage) => {
                     out.set_status(2);
@@ -1771,7 +1782,7 @@ impl Vms {
             Err(_) if first == "firmware" => match guest::parse(args, START_USAGE) {
                 /* With no folder of that name, this is the firmware flag with
                  * CloudHv's default image, not a VM called "firmware". */
-                Ok(spec) if spec.secs.is_none() => self.launch(machine, cores, forwards, spec, None, Origin::Boot, out),
+                Ok(spec) if spec.secs.is_none() => self.launch(machine, cores, forwards, spec, None, Origin::Boot, None, out),
                 Ok(_) => Err(String::from("secs= is hv boot's -- a started vm runs until hv stop")),
                 Err(usage) => {
                     out.set_status(2);
@@ -1791,21 +1802,21 @@ impl Vms {
     /// not -- what a start of it by name, from the shell or the host API,
     /// comes to.
     pub fn start_from(&self, machine: &Arc<Machine>, cores: &Cores, forwards: &Forwards, folder: Folder,
-                      out: &mut dyn Write) -> Result<u32, String> {
-        self.start_forced(machine, cores, forwards, folder, false, out)
+                      expected: Option<[u8; 16]>, out: &mut dyn Write) -> Result<u32, String> {
+        self.start_forced(machine, cores, forwards, folder, false, expected, out)
     }
 
     /// As `start_from`, its volumes of NBS's taken from a writer elsewhere
     /// with `force`.
     fn start_forced(&self, machine: &Arc<Machine>, cores: &Cores, forwards: &Forwards, folder: Folder, force: bool,
-                    out: &mut dyn Write) -> Result<u32, String> {
+                    expected: Option<[u8; 16]>, out: &mut dyn Write) -> Result<u32, String> {
         hv::run::ensure_runnable(machine).map_err(|e| alloc::format!("no guest can run here -- {}", e))?;
         let config = store::load(&folder)?;
         let mut spec = store::options_checked(&folder, &config)
             .map_err(|e| alloc::format!("{}/{}: {}", folder.path, store::CONFIG, e))?;
         spec.force = force;
         let log = config.console_log;
-        self.launch(machine, cores, forwards, spec, Some((folder, log)), Origin::Boot, out)
+        self.launch(machine, cores, forwards, spec, Some((folder, log)), Origin::Boot, expected, out)
     }
 
     /// The VM of `folder` started from a state (`origin`): its machine as its
@@ -1818,7 +1829,7 @@ impl Vms {
         let spec = store::options_checked(&folder, &config)
             .map_err(|e| alloc::format!("{}/{}: {}", folder.path, store::CONFIG, e))?;
         let log = config.console_log;
-        self.launch(machine, cores, forwards, spec, Some((folder, log)), origin, out)
+        self.launch(machine, cores, forwards, spec, Some((folder, log)), origin, None, out)
     }
 
     /// The running VM `word` names held for its state to be taken: its guest,
@@ -1876,7 +1887,7 @@ impl Vms {
         core_hold.held_by(Holder::Vm(id));
         spec.name = String::from(name);
         spec.input.clear();
-        let shared = Shared::new(id, name, spec.log, &[], spec.cpus, logged)
+        let shared = Shared::new(id, name, spec.uuid, spec.log, &[], spec.cpus, logged)
             .map(Arc::new)
             .ok_or_else(|| alloc::format!("vm {} not made -- out of memory for its console", id))?;
         let runner = Runner {
@@ -1979,7 +1990,8 @@ impl Vms {
     /// whether to keep its console.log there: its number, or why not, which
     /// the hypervisor's log has too.
     fn launch(&self, machine: &Arc<Machine>, cores: &Cores, forwards: &Forwards, spec: Spec,
-              stored: Option<(Folder, bool)>, origin: Origin<'_>, out: &mut dyn Write) -> Result<u32, String> {
+              stored: Option<(Folder, bool)>, origin: Origin<'_>, expected: Option<[u8; 16]>,
+                  out: &mut dyn Write) -> Result<u32, String> {
         let mut who = String::new();
         let _ = who.try_reserve(spec.kernel.len() + LABEL_BYTES);
         match &stored {
@@ -1990,7 +2002,7 @@ impl Vms {
                 let _ = write!(who, "a vm of {}", spec.kernel);
             }
         }
-        let started = self.launch_one(machine, cores, forwards, spec, stored, origin, out);
+        let started = self.launch_one(machine, cores, forwards, spec, stored, origin, expected, out);
         if let Err(why) = &started {
             kcore::flog_limited!(crate::HV, "{} not started -- {}", who, why_alone(why));
         }
@@ -1998,7 +2010,8 @@ impl Vms {
     }
 
     fn launch_one(&self, machine: &Arc<Machine>, cores: &Cores, forwards: &Forwards, mut spec: Spec,
-                  stored: Option<(Folder, bool)>, origin: Origin<'_>, out: &mut dyn Write) -> Result<u32, String> {
+                  stored: Option<(Folder, bool)>, origin: Origin<'_>, expected: Option<[u8; 16]>,
+                  out: &mut dyn Write) -> Result<u32, String> {
         /* A guest of a state is typed nothing at: what its vm.toml queues is
          * for its boot, long past. */
         if matches!(origin, Origin::State { .. }) {
@@ -2013,6 +2026,13 @@ impl Vms {
             Some(n) => Some(self.reserve_start(n)?),
             None => None,
         };
+        /* A delete and a new create can finish between reading the
+         * configuration and reserving the name. Check both snapshots. */
+        if let (Some(uuid), Some((folder, _))) = (expected, &stored) {
+            if spec.uuid != Some(uuid) || store::load(folder)?.options.uuid != Some(uuid) {
+                return Err(String::from("VM identity changed"));
+            }
+        }
         /* Its place, and its hold on it, before anything is made: two
          * starts at once are given cores apart. The hold is named once the
          * VM has a number, and given back with the task -- or here, on the
@@ -2052,7 +2072,7 @@ impl Vms {
         }
 
         let logged = stored.as_ref().is_some_and(|(_, log)| *log);
-        let shared = Shared::new(id, &spec.name, spec.log, &spec.input, spec.cpus, logged)
+        let shared = Shared::new(id, &spec.name, spec.uuid, spec.log, &spec.input, spec.cpus, logged)
             .map(Arc::new)
             .ok_or_else(|| alloc::format!("vm {} not started -- out of memory for its console", id))?;
         let not_started = |why: &dyn core::fmt::Display| alloc::format!("vm {} not started -- {}", id, why);
@@ -3152,6 +3172,7 @@ impl Vms {
             let (exits, _, _) = s.totals();
             all.push(Listed {
                 id: s.id,
+                uuid: s.uuid,
                 name: v.name,
                 state,
                 cpus: v.cpus,

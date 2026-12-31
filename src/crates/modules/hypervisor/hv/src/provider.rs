@@ -339,6 +339,11 @@ fn vm_json(w: &mut Writer, name: Option<&str>, c: Option<&Result<config::Config,
         w.field_str("error", e);
     }
     let o = options.map(|c| &c.options);
+    w.key("uuid");
+    match l.and_then(|l| l.uuid.as_ref()).or_else(|| o.and_then(|o| o.uuid.as_ref())) {
+        Some(u) => w.str(&config::uuid_text(u)),
+        None => w.null(),
+    }
     let cpus = match (l, o) {
         (Some(l), _) => l.cpus.len() as u64,
         (None, Some(o)) => u64::from(o.cpus.unwrap_or(1)),
@@ -430,18 +435,20 @@ fn judged(state: &State) -> Vec<(usize, String)> {
 
 /// The VMs' folders under the root, by name, and what each one's vm.toml
 /// says -- or why it cannot be read.
-fn folders(state: &State) -> Vec<(String, Result<config::Config, String>)> {
+fn folders(state: &State) -> Option<Vec<(String, Result<config::Config, String>)>> {
     let mut all = Vec::new();
-    let Ok(entries) = kcore::fs::list(&state.vms_root) else { return all };
+    let entries = match kcore::fs::list(&state.vms_root) {
+        Ok(entries) => entries,
+        Err(kcore::error::Error::NotFound) => return Some(all),
+        Err(_) => return None,
+    };
     for entry in entries.iter().filter(|e| e.dir) {
         let Ok(name) = core::str::from_utf8(&entry.name) else { continue };
         let Ok(folder) = store::folder_of(&state.vms_root, name) else { continue };
-        if all.try_reserve(1).is_err() {
-            break;
-        }
+        all.try_reserve(1).ok()?;
         all.push((folder.name.clone(), store::load(&folder)));
     }
-    all
+    Some(all)
 }
 
 fn list(state: &State, p: Params, call: &mut Call) -> Status {
@@ -451,7 +458,9 @@ fn list(state: &State, p: Params, call: &mut Call) -> Status {
     let Some(listed) = state.vms.listed() else {
         return refuse(call, Status::Busy, "no memory for the list of vms", None);
     };
-    let folders = folders(state);
+    let Some(folders) = folders(state) else {
+        return refuse(call, Status::Busy, "cannot enumerate the VM folders", None);
+    };
     let judged = judged(state);
     answer(call, |w| {
         w.begin_object();
@@ -1430,9 +1439,37 @@ fn guarded(state: &State, name: &str, force: bool, call: &mut Call) -> Result<()
     Err(refuse(call, Status::Conflict, &why, Some("force")))
 }
 
+/// Check once when the job runs and again under the folder hold.
+fn identity(state: &State, name: &str, p: &mut Params, call: &mut Call) -> Result<Option<[u8; 16]>, Status> {
+    let want = match p.opt_str("expected_uuid", 36) {
+        Ok(None) => return Ok(None),
+        Ok(Some(want)) => config::uuid(want),
+        Err(e) => return Err(invalid(call, e)),
+    };
+    let f = folder(state, name, call)?;
+    let c = store::load(&f).map_err(|why| failed(call, &why))?;
+    if want.is_some() && c.options.uuid == want {
+        Ok(want)
+    } else {
+        Err(refuse(call, Status::Conflict, "VM identity changed", Some("expected_uuid")))
+    }
+}
+
+/// A guarded operation on a running VM follows its instance even if the
+/// name is reused while the operator's command is in flight.
+fn instance(state: &State, name: &str, p: &mut Params, call: &mut Call) -> Result<String, Status> {
+    let Some(uuid) = identity(state, name, p, call)? else { return Ok(String::from(name)) };
+    state.vms.instance(name, uuid).map(|id| alloc::format!("{}", id))
+        .ok_or_else(|| refuse(call, Status::Conflict, "running VM identity changed", Some("expected_uuid")))
+}
+
 fn start(state: &State, mut p: Params, call: &mut Call) -> Status {
     let name = match name_param(&mut p, "name", call) {
         Ok(n) => n,
+        Err(s) => return s,
+    };
+    let expected = match identity(state, name, &mut p, call) {
+        Ok(v) => v,
         Err(s) => return s,
     };
     if let Err(s) = finish(p, call) {
@@ -1450,7 +1487,7 @@ fn start(state: &State, mut p: Params, call: &mut Call) -> Status {
     }
     let started = {
         let mut job = Job::new(call, &state.unloading);
-        state.vms.start_from(&state.machine, &state.cores, &state.forwards, folder, &mut job)
+        state.vms.start_from(&state.machine, &state.cores, &state.forwards, folder, expected, &mut job)
     };
     match started {
         Ok(id) => answer(call, |w| {
@@ -1475,14 +1512,16 @@ fn stop(state: &State, mut p: Params, call: &mut Call) -> Status {
         Ok(f) => f.unwrap_or(false),
         Err(e) => return invalid(call, e),
     };
+    let word = match instance(state, name, &mut p, call) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
     if let Err(s) = finish(p, call) {
         return s;
     }
     if let Err(s) = guarded(state, name, force, call) {
         return s;
     }
-    /* By its name, which is never a VM's number (`store::reserved`): the
-     * VM `guarded` looked at, and no other. */
     if state.vms.id_of(name).is_err() {
         return refuse(call, Status::NotFound, &alloc::format!("{} is not on the list -- not started", name),
                       Some("name"));
@@ -1493,7 +1532,7 @@ fn stop(state: &State, mut p: Params, call: &mut Call) -> Status {
      * middle of the shutdown the same job had asked it for. */
     let stopped = {
         let job = Job::new(call, &state.unloading);
-        state.vms.stop_vm(name, secs, &state.forwards, &|| job.unloading.load(Ordering::Acquire),
+        state.vms.stop_vm(&word, secs, &state.forwards, &|| job.unloading.load(Ordering::Acquire),
                           &|| job.call.cancelled())
     };
     match stopped {
@@ -1518,6 +1557,10 @@ fn restart(state: &State, mut p: Params, call: &mut Call) -> Status {
         Ok(f) => f.unwrap_or(false),
         Err(e) => return invalid(call, e),
     };
+    let word = match instance(state, name, &mut p, call) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
     if let Err(s) = finish(p, call) {
         return s;
     }
@@ -1532,7 +1575,7 @@ fn restart(state: &State, mut p: Params, call: &mut Call) -> Status {
     }
     let restarted = {
         let job = Job::new(call, &state.unloading);
-        state.vms.restart_vm(name, &|| job.cancelled())
+        state.vms.restart_vm(&word, &|| job.cancelled())
     };
     match restarted {
         Ok(id) => answer(call, |w| {
@@ -1670,7 +1713,10 @@ fn create(state: &State, mut p: Params, call: &mut Call) -> Status {
             return refuse(call, Status::Unsupported, &alloc::format!("no guest can run here -- {}", e), Some("start"));
         }
     }
+    // Keep the new identity across the gap between creating and starting.
+    let uuid = crate::guest::random_uuid();
     let o = Options {
+        uuid: Some(uuid),
         mem_mib: mem,
         cpus: cpus.map(|n| n as u32),
         node: node.map(|n| n as u32),
@@ -1689,7 +1735,7 @@ fn create(state: &State, mut p: Params, call: &mut Call) -> Status {
      * of the name given back by now. */
     let started = match &created {
         Ok(_) if start && !job.cancelled() => Some(store::folder_of(&state.vms_root, name).and_then(|folder| {
-            state.vms.start_from(&state.machine, &state.cores, &state.forwards, folder, &mut job)
+            state.vms.start_from(&state.machine, &state.cores, &state.forwards, folder, Some(uuid), &mut job)
         })),
         _ => None,
     };
@@ -1699,6 +1745,7 @@ fn create(state: &State, mut p: Params, call: &mut Call) -> Status {
         (Ok(c), started) => answer(call, |w| {
             w.begin_object();
             w.field_str("name", name);
+            w.field_str("uuid", &config::uuid_text(&uuid));
             w.field_str("file", &c.file);
             w.field_uint("disk_bytes", c.disk_bytes);
             w.field_uint("keys", c.keys as u64);
@@ -1794,12 +1841,16 @@ fn migrate(state: &State, mut p: Params, call: &mut Call) -> Status {
         (Ok(h), Ok(c)) => (h, c.unwrap_or(false)),
         (Err(e), _) | (_, Err(e)) => return invalid(call, e),
     };
+    let word = match instance(state, name, &mut p, call) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
     if let Err(s) = finish(p, call) {
         return s;
     }
     let moved = {
         let mut job = Job::new(call, &state.unloading);
-        crate::migrate::migrate(state, name, host, cold, &mut job)
+        crate::migrate::migrate(state, &word, host, cold, &mut job)
     };
     match moved {
         Ok(m) => answer(call, |w| {
@@ -1933,6 +1984,10 @@ fn delete(state: &State, mut p: Params, call: &mut Call) -> Status {
         (Ok(k), Ok(f)) => (k.unwrap_or(false), f.unwrap_or(false)),
         (Err(e), _) | (_, Err(e)) => return invalid(call, e),
     };
+    let expected = match identity(state, name, &mut p, call) {
+        Ok(v) => v,
+        Err(s) => return s,
+    };
     if let Err(s) = finish(p, call) {
         return s;
     }
@@ -1948,7 +2003,7 @@ fn delete(state: &State, mut p: Params, call: &mut Call) -> Status {
     }
     let deleted = {
         let mut job = Job::new(call, &state.unloading);
-        let d = store::delete(&state.vms_root, &state.vms, name, keep, force);
+        let d = store::delete(&state.vms_root, &state.vms, name, keep, force, expected);
         if let Ok(d) = &d {
             let _ = writeln!(job, "{} deleted -- {} files and folders taken away", name, d.removed);
             if let Some(Err(why)) = &d.port {

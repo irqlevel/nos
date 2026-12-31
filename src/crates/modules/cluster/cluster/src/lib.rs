@@ -224,10 +224,13 @@ fn op_address(state: &ModState, host: &str, role: AddrRole, ip: u32, port: u16) 
 }
 
 /// The open invitation of `host`, taken back.
-fn op_revoke(state: &ModState, host: &str) -> Result<(), String> {
+fn op_revoke(state: &ModState, host: &str, expected: Option<u64>) -> Result<(), String> {
     let v = member_view(state)?;
     let inv = v.state.invitations().iter().find(|i| i.host == host)
         .ok_or_else(|| alloc::format!("no open invitation of {}", host))?;
+    if expected.is_some_and(|id| id != inv.id) {
+        return Err(String::from("the invitation changed"));
+    }
     done(ask(state, &Command::Revoke { now: now(), invitation: inv.id })?).map(|_| ())
 }
 
@@ -385,7 +388,7 @@ fn run(state: &ModState, args: &str, out: &mut Output) -> Result<(), String> {
             Ok(())
         }
         ["revoke", host] => {
-            op_revoke(state, host)?;
+            op_revoke(state, host, None)?;
             let _ = writeln!(out, "cluster: {}'s invitation taken back", host);
             Ok(())
         }

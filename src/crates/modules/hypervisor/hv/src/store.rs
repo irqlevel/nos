@@ -723,7 +723,7 @@ pub fn delete_command(root: &str, vms: &Vms, args: &str, out: &mut dyn Write) {
             }
         }
     }
-    match delete(root, vms, name, keep, force) {
+    match delete(root, vms, name, keep, force, None) {
         Ok(d) => {
             let _ = writeln!(out, "hv: {} deleted -- {} files and folders taken away", name, d.removed);
             for disk in &d.kept {
@@ -763,8 +763,9 @@ pub fn delete_command(root: &str, vms: &Vms, args: &str, out: &mut dyn Write) {
 /// which may be -- unless `force`. Disks its vm.toml names outside the
 /// folder are not touched, and nothing is followed out of it. What it came
 /// to is the hypervisor's log's too, a shell's or the host API's.
-pub fn delete(root: &str, vms: &Vms, name: &str, keep: bool, force: bool) -> Result<Deleted, String> {
-    let deleted = take_away(root, vms, name, keep, force);
+pub fn delete(root: &str, vms: &Vms, name: &str, keep: bool, force: bool,
+              expected: Option<[u8; 16]>) -> Result<Deleted, String> {
+    let deleted = take_away(root, vms, name, keep, force, expected);
     match &deleted {
         Ok(d) => kcore::flog!(crate::HV, "vm {} deleted -- {} files and folders taken away, {} disk{} kept{}", name,
                               d.removed, d.kept.len(), if d.kept.len() == 1 { "" } else { "s" },
@@ -774,7 +775,8 @@ pub fn delete(root: &str, vms: &Vms, name: &str, keep: bool, force: bool) -> Res
     deleted
 }
 
-fn take_away(root: &str, vms: &Vms, name: &str, keep: bool, force: bool) -> Result<Deleted, String> {
+fn take_away(root: &str, vms: &Vms, name: &str, keep: bool, force: bool,
+              expected: Option<[u8; 16]>) -> Result<Deleted, String> {
     let folder = folder_of(root, name)?;
     /* Held under the changes' lock: a change of its vm.toml made before is
      * done -- what it wrote is in the walk below -- and one after sees the
@@ -787,6 +789,9 @@ fn take_away(root: &str, vms: &Vms, name: &str, keep: bool, force: bool) -> Resu
     let mut cluster = None;
     let (protected, disks) = match load(&folder) {
         Ok(c) => {
+            if expected.is_some() && c.options.uuid != expected {
+                return Err(String::from("VM identity changed"));
+            }
             /* Its port on a network of the cluster's, deleted once its
              * vm.toml is: by its UUID, which is vnet's key for it */
             let network = c.options.network.as_deref().and_then(config::cluster_network);
@@ -795,7 +800,7 @@ fn take_away(root: &str, vms: &Vms, name: &str, keep: bool, force: bool) -> Resu
             }
             (c.protected, options(&folder, &c)?.disks)
         }
-        Err(e) if force && !keep => {
+        Err(e) if force && !keep && expected.is_none() => {
             let _ = e;
             (false, Vec::new())
         }

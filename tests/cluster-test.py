@@ -256,6 +256,16 @@ def main():
         check("b's status through the bus: no member, and what an invitation asks of it -- its name, key and address",
               js is not None and js.get("member") is False and me.get("name") == "b" and me.get("key") == kb
               and me.get("ip") == ip(1) and me.get("port") is None and me.get("serving") is True, js)
+        invitation = json_of(a.run('mgmt call cluster invite {"host":"b","ip":"%s","key":"%s"}' % (ip(1), kb)))
+        ident = (invitation or {}).get("id")
+        need("invite returns the ID of the new invitation", ident is not None, ident)
+        wrong_id = 1 if int(ident) != 1 else 2
+        out = a.run('mgmt call cluster revoke {"host":"b","id":%d}' % wrong_id)
+        check("a stale revoke cannot take back a newer invitation", "invitation changed" in out, out)
+        pending = json_of(a.run("mgmt call cluster inventory")) or {}
+        check("the invitation is still open by ID", [i["id"] for i in pending.get("invitations", [])] == [ident], pending)
+        out = a.run('mgmt call cluster revoke {"host":"b","id":"%s"}' % ident)
+        need("revoke by ID succeeds", (json_of(out) or {}).get("host") == "b", out)
         out = a.run("cluster invite b %s %s" % (ip(1), kb))
         tb = token_of(out)
         need("a invites b and prints a token", tb is not None, out)
@@ -314,6 +324,12 @@ def main():
               re.search(r"^\s+c\s+node 3\s+\w+\s+%s:%d\s" % (re.escape(ip(2)), C_PORT), out, re.M) is not None, out)
 
         # -- the provider: the bus answering as the command does --
+        view = json_of(b.run("mgmt call cluster inventory")) or {}
+        here = json_of(a.run("mgmt call cluster status")) or {}
+        check("a follower confirms the same registry through a Raft read",
+              view.get("confirmed") is True and view.get("applied", 0) > 0 and
+              len(view.get("cluster_id", "")) == 32 and view["cluster_id"] == here.get("cluster_id") and
+              sorted(h["name"] for h in view["hosts"]) == ["a", "b", "c"], view)
         out = a.run("mgmt call cluster hosts")
         m = re.search(r"(\{.*\})", out, re.S)
         try:

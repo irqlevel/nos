@@ -4,7 +4,8 @@
 //!
 //! - reads: `status` (this host's member, and this host as ipcnet has it:
 //!   its name, key and address, which another host's `invite` asks for),
-//!   `hosts` (every host, the invitations open, how many were removed);
+//!   `hosts` (every host, the invitations open, how many were removed),
+//!   `inventory` (the same after a quorum-confirmed read);
 //! - actions: `init` (a cluster of this host alone), `invite` (the token
 //!   answered, once, and kept nowhere), `revoke`, `remove`, `maintenance`,
 //!   `address`, `rekey` (this host's);
@@ -27,9 +28,10 @@ use crate::{files, op_address, op_init, op_invite, op_join, op_maintenance, op_r
 
 const DESCRIPTOR: &str = include_str!("cluster.descriptor.json");
 
-const METHODS: [Method; 10] = [
+const METHODS: [Method; 11] = [
     Method { name: "status", kind: Kind::Read },
     Method { name: "hosts", kind: Kind::Read },
+    Method { name: "inventory", kind: Kind::Read },
     Method { name: "init", kind: Kind::Action },
     Method { name: "join", kind: Kind::Job },
     Method { name: "invite", kind: Kind::Action },
@@ -96,7 +98,7 @@ fn provide(state: &ModState, method: &str, params: &[u8], call: &mut Call) -> St
     };
     match method {
         "status" => status(state, p, call),
-        "hosts" => hosts(state, p, call),
+        "hosts" | "inventory" => hosts(state, p, call, method == "inventory"),
         "init" => init(state, p, call),
         "join" => join(state, p, call),
         "invite" => invite(state, p, call),
@@ -209,6 +211,9 @@ fn status(state: &ModState, p: Params<'_>, call: &mut Call) -> Status {
             Some(c) => w.str(&c.name),
             None => w.null(),
         }
+        if let Some(c) = v.state.cluster() {
+            w.field_str("cluster_id", &files::hex(&c.id));
+        }
         w.field_uint("node", v.node);
         w.field_str("role", role_name(v.role));
         w.field_uint("term", v.term);
@@ -231,15 +236,34 @@ fn status(state: &ModState, p: Params<'_>, call: &mut Call) -> Status {
     })
 }
 
-fn hosts(state: &ModState, p: Params<'_>, call: &mut Call) -> Status {
+fn hosts(state: &ModState, p: Params<'_>, call: &mut Call, confirm: bool) -> Status {
     if let Err(e) = p.finish() {
         return invalid(call, e);
     }
-    let Some(v) = view(state) else {
-        return failed(call, "this host is no member -- `cluster init`, or a join");
+    /* The panel can still inspect a local view during loss of quorum.
+       Inventory must never present that view as confirmed membership. */
+    let floor = if confirm {
+        const READ_WAIT_MS: u64 = 3000;
+        match raftmember::read(&state.runner.shared, &state.runner.no_member(crate::NO_MEMBER), READ_WAIT_MS) {
+            Ok(index) => index,
+            Err(why) => return failed(call, &why),
+        }
+    } else {
+        0
     };
+    let Some(v) = view(state) else {
+        return failed(call, crate::NO_MEMBER);
+    };
+    if confirm && (v.stopped.is_some() || v.applied < floor || v.state.cluster().is_none()) {
+        return failed(call, "no confirmed registry view");
+    }
     answer(call, |w| {
         w.begin_object();
+        if let Some(c) = v.state.cluster() {
+            w.field_str("cluster_id", &files::hex(&c.id));
+        }
+        w.field_uint("applied", v.applied);
+        w.field_bool("confirmed", confirm);
         w.key("hosts");
         w.begin_list();
         for h in v.state.hosts() {
@@ -281,6 +305,7 @@ fn hosts(state: &ModState, p: Params<'_>, call: &mut Call) -> Status {
         w.begin_list();
         for i in v.state.invitations() {
             w.begin_object();
+            w.field_uint("id", i.id);
             w.field_str("host", &i.host);
             w.key("ip");
             ip_or_null(w, Some(i.ip));
@@ -377,8 +402,9 @@ fn invite(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status {
         return invalid(call, e);
     }
     match op_invite(state, host, ip, port, key) {
-        Ok((_, token)) => answer(call, |w| {
+        Ok((id, token)) => answer(call, |w| {
             w.begin_object();
+            w.field_uint("id", id);
             w.field_str("host", host);
             w.field_str("token", &token);
             w.field_uint("expires_s", kcore::time::wall_clock_secs() + INVITE_SECS);
@@ -393,10 +419,14 @@ fn revoke(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status {
         Ok(h) => h,
         Err(s) => return s,
     };
+    let id = match p.opt_uint("id", 1, u64::MAX) {
+        Ok(id) => id,
+        Err(e) => return invalid(call, e),
+    };
     if let Err(e) = p.finish() {
         return invalid(call, e);
     }
-    match op_revoke(state, host) {
+    match op_revoke(state, host, id) {
         Ok(()) => answer(call, |w| {
             w.begin_object();
             w.field_str("host", host);

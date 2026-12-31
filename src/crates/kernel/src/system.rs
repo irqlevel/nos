@@ -140,6 +140,20 @@ fn finish(p: Params, call: &mut Call) -> Result<(), Status> {
     p.finish().map_err(|e| call.invalid(e))
 }
 
+/// Lives in the image so restarting an API listener keeps the boot ID.
+/// Delay sampling until the RNG is ready. Never substitute wall time.
+fn boot_id() -> Option<u64> {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static ID: AtomicU64 = AtomicU64::new(0);
+    let id = ID.load(Relaxed);
+    if id != 0 {
+        return Some(id);
+    }
+    let fresh = kcore::random::random_u64().filter(|&n| n != 0)?;
+    Some(ID.compare_exchange(0, fresh, Relaxed, Relaxed).err().unwrap_or(fresh))
+}
+
 fn info(call: &mut Call) -> Status {
     let mut version = [0u8; 64];
     let version_len = system::version(&mut version);
@@ -153,12 +167,16 @@ fn info(call: &mut Call) -> Status {
     let uptime_ns = kcore::time::boot_time_ns();
     let wall = kcore::time::wall_clock_secs();
     let level = system::log_level();
+    let boot = boot_id();
 
     call.answer(|w| {
         w.begin_object();
         w.field_str_lossy("version", &version[..version_len]);
         w.field_str_lossy("revision", &revision[..revision_len]);
         w.field_str("arch", ARCH);
+        if let Some(id) = boot {
+            w.field_str("boot_id", &alloc::format!("{:016x}", id));
+        }
         w.field_str_lossy("cpu_model", &model[..model_len]);
         w.field_uint("cpus", u64::from(cpus));
         w.field_uint("uptime_ms", uptime_ns / NS_PER_MS);
