@@ -386,6 +386,14 @@
             "ru": "Ожидаемая ревизия ключа"
           }
         },
+        "observer_epoch": {
+          "type": "int",
+          "required": false,
+          "title": {
+            "en": "Operation observer lease epoch",
+            "ru": "Эпоха аренды наблюдателя операций"
+          }
+        },
         "controller_epoch": {
           "type": "int",
           "required": false,

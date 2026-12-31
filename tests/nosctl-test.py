@@ -226,11 +226,11 @@ class Handler(BaseHTTPRequestHandler):
             WRITES.append((n.name, p, m, body))
             self.send(dict(id=456), 202)
         elif (p, m) == ("rdb", "lease"):
-            assert body["group_id"] == CONTROL and body["lease"] == "nosctl-controller"
+            assert body["group_id"] == CONTROL and body["lease"] in ("nosctl-controller", "nosctl-observer")
             if body["action"] == "grant":
                 if LEASE:
                     return self.send(dict(error="busy"), 409)
-                LEASE.update(owner=body["owner"], epoch=len(CHECKPOINTS) + 1)
+                LEASE.update(owner=body["owner"], epoch=len(CHECKPOINTS) + 1, name=body["lease"])
             else:
                 assert LEASE["owner"] == body["owner"] and body["expected"] == LEASE["epoch"]
             self.send(dict(matched=True, revision=LEASE["epoch"], epoch=LEASE["epoch"]))
@@ -276,6 +276,8 @@ class Handler(BaseHTTPRequestHandler):
                 key = "operations/" + str(body["operation"])
                 if "controller_epoch" in body:
                     assert LEASE["epoch"] == body["controller_epoch"]
+                if "observer_epoch" in body:
+                    assert LEASE["name"] == "nosctl-observer" and LEASE["epoch"] == body["observer_epoch"]
                 if body["expected"] != JOURNAL.get(key, {}).get("modified", 0):
                     return self.send(dict(error="conflict"), 409)
                 CHECKPOINTS.append(body["value"])
@@ -567,6 +569,8 @@ def power_checks(d, b, c, second):
     b.vms.append(dict(name="ha", uuid=vmid, state="off", folder=True, protected=False))
     c.api_down = True
     args = ["controller", "run", "--once"]
+    assert json.loads(cli(*args, "--operations-only", env=second))["placements_checked"] == 0
+    cli(*args, "--operations-only", "--fence-agent", "/bin/false", code=2)
     cli(*args, code=2, env=second)
     agent = d / "fence.py"
     source = """#!/usr/bin/env python3
@@ -830,7 +834,7 @@ def operations(d, a, b, c):
     saved_boot = b.boot
     b.boot = "different-boot"
     b.job = ("vm", "delete")  # the old job is gone, its durable outcome remains
-    observed = json.loads(cli("controller", "run", "--once", env=second))
+    observed = json.loads(cli("controller", "run", "--operations-only", "--once", env=second))
     assert observed["completed"] == 1 and not observed["pending"]
     assert json.loads(cli("controller", "run", "--once"))["completed"] == 0
     assert json.loads(cli("operation", "get", str(tracked["operation"])))["outcome"] == "ok"

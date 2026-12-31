@@ -1357,9 +1357,10 @@ def placement_checks(tmp, k, pin):
         print("RDB shard load: %d transfers in %.2fs, %.2f/s, p50 %.2fms p95 %.2fms p99 %.2fms" %
               (rounds, sum(samples), rounds / sum(samples), percentile(50), percentile(95), percentile(99)))
 
-    command = ["vm", "create", "allocated", "--file", "/images/raw.img", "--memory", "64MiB"]
+    command = ["vm", "create", "allocated", "--file", "/images/raw.img", "--memory", "64MiB", "--cpus", "1"]
     preview = json.loads(run(*command, "--dry-run"))
-    pt.check("native placement dry-run chose the verified member", preview.get("node") == "compute"
+    pt.check("IPC placement dry-run chose the verified member", preview.get("node") == "compute"
+             and preview.get("computeTransport") == "ipc"
              and preview["computeProbes"] == preview["detailedChecks"] == 1, preview)
     created = json.loads(run(*command))
     rows = json.loads(run("vm", "list", "-o", "json"))
@@ -1377,6 +1378,14 @@ def placement_checks(tmp, k, pin):
              preview["uuid"] == placement["placement"]["uuid"] == created["result"]["uuid"] and
              placement == replay and decision["decision"]["value"] == "stopped" and
              account["reserved_cpus"] == preview["cpus"] and account["reserved_mib"] == 64, (account, decision))
+    manifest = os.path.join(tmp, "power.toml")
+    with open(manifest, "w") as f:
+        f.write('apiVersion = "nos/v1alpha1"\nkind = "ManagedVM"\n[metadata]\nname = "allocated"\n'
+                'uuid = "' + preview["uuid"] + '"\n[spec]\npower = "stopped"\n')
+    applied = json.loads(run("apply", "-f", manifest, "--wait"))
+    pt.check("unchanged managed manifest verifies the sealed owner without a new revision",
+             applied["ready"] and not applied["applied"] and applied["observed"] == "off" and
+             applied["revision"] == placement["revision"], applied)
     start = json.loads(run("vm", "start", "allocated"))
     wanted = json.loads(run("vm", "desired", "allocated"))["decision"]
     # The boot disk contains no OS. The VM can already have halted by the
@@ -1420,11 +1429,29 @@ def placement_checks(tmp, k, pin):
              str(resumed["id"]) == str(deferred["id"]), resumed)
     run("vm", "delete", "allocated", "--node", "compute", "--confirm", "allocated")
     unattended = json.loads(run(*command, "--no-wait"))
-    for _ in range(10):
-        report = json.loads(run("controller", "run", "--once"))
-        if report["completed"]:
+    run("controller", "enable", "--node", "compute")
+    try:
+        for _ in range(40):
+            leases = json.loads(run("db", "scan", "control", "--prefix", "leases/"))["entries"]
+            if leases:
+                break
+            time.sleep(0.25)
+        pt.check("native power worker holds the lease", [e["key"] for e in leases] == ["leases/nosctl-controller"], leases)
+        for _ in range(10):
+            report = json.loads(run("controller", "run", "--operations-only", "--once"))
+            if report["completed"]:
+                break
+            time.sleep(0.3)
+        after = json.loads(run("db", "scan", "control", "--prefix", "leases/"))["entries"]
+        pt.check("journal recovery preserves native power authority", len(after) == len(leases) == 1 and
+                 after[0]["key"] == leases[0]["key"] and after[0]["created"] == leases[0]["created"]
+                 and report["placements_checked"] == 0, after)
+    finally:
+        run("controller", "disable", "--node", "compute")
+    for _ in range(40):
+        if not json.loads(run("db", "scan", "control", "--prefix", "leases/"))["entries"]:
             break
-        time.sleep(0.3)
+        time.sleep(0.25)
     receipt = json.loads(run("operation", "get", str(unattended["operation"])))
     pt.check("a controller finishes the original accepted job and relinquishes its lease",
              report["completed"] == 1 and receipt["outcome"] == "ok" and receipt["complete"] and
@@ -1499,6 +1526,13 @@ def placement_checks(tmp, k, pin):
                 control_group=c["group_id"], operation_id=number, claim_rev=rev["revision"],
                 owner_boot=record["sent-run"]["boot"])), "--node", "compute"]
 
+    stale = {"id": 77000, "cluster": receipt["cluster"], "plan": dict(kind="job", provider="vm",
+             method="create", host="compute", resource="stale", dispatch="receipt-v1"), "sent-run": receipt["sent-run"]}
+    body = dict(group_id=c["group_id"], name="control", operation=77000, expected=0, value=json.dumps(stale), observer_epoch=1)
+    result = subprocess.run([binary, "--config", config, "call", "rdb", "checkpoint", json.dumps(body),
+                             "--node", "compute"], env=env, timeout=60, capture_output=True, text=True)
+    pt.check("expired observer cannot create an operation", result.returncode != 0 and
+             not json.loads(run("db", "scan", "control", "--prefix", "operations/77000"))["entries"], result.stderr)
     unsent = prepare(77001, "unsent")
     closed = json.loads(run("operation", "resume", "77001"))
     late = subprocess.run([binary, "--config", config, *unsent], env=env, timeout=60, capture_output=True, text=True)

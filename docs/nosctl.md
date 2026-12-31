@@ -547,11 +547,14 @@ a local RDB replica. `vmctl.control` checks its route against registry,
 group and member identities. Only discovery fans out. Lost write
 responses require inspection.
 
-The on-node worker handles local power. Use the external worker below
-for the full operation journal, shard recovery and external fencing.
-Both contend for the same lease. Disable native candidates before
-starting the external worker. Disabling reconciliation leaves guests
-and reservations intact.
+The on-node worker handles local power. Run
+`nosctl controller run --operations-only` alongside native candidates
+to finish accepted operations and recover shard transactions. This worker
+claims `nosctl-observer` and cannot issue power or fencing requests.
+Its checkpoint writes compare that lease epoch. The full external worker
+uses the same power lease as native candidates. Disable native candidates
+before switching to the full worker with external fencing. Disabling
+reconciliation leaves guests and reservations intact.
 
 ### Background observation
 

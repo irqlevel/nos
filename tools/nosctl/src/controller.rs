@@ -13,6 +13,7 @@ const TTL: u64 = 30;
 const WORK: usize = 16;
 
 struct Claim {
+    operations_only: bool,
     owner: String,
     epoch: u64,
     modified: u64,
@@ -25,7 +26,14 @@ impl Claim {
         bounded.timeout = bounded.timeout.min(Duration::from_secs(TTL / 3));
         let mut api = database::control(&bounded)?;
         let mut p = database::params(ctx);
-        p.put("lease", string("nosctl-controller"))?;
+        p.put(
+            "lease",
+            string(if self.operations_only {
+                "nosctl-observer"
+            } else {
+                "nosctl-controller"
+            }),
+        )?;
         p.put("owner", string(&self.owner))?;
         p.put("action", string(action))?;
         if action != "grant" {
@@ -53,6 +61,7 @@ impl Claim {
 // Only this thread renews and revokes. The executor checks the local
 // deadline between items. RDB still fences every conditional effect.
 struct Election {
+    operations_only: bool,
     epoch: u64,
     valid_until: Mutex<Instant>,
 }
@@ -72,6 +81,7 @@ fn run_elected(
     claim: &mut Claim,
 ) -> Result<()> {
     let election = Election {
+        operations_only: claim.operations_only,
         epoch: claim.epoch,
         valid_until: Mutex::new(claim.renew + Duration::from_secs(2 * TTL / 3)),
     };
@@ -185,7 +195,7 @@ impl Queue {
         }
         for (_, id) in due {
             claim.check()?;
-            match operations::observe(ctx, o, id, claim.epoch) {
+            match operations::observe(ctx, o, id, claim.epoch, claim.operations_only) {
                 Ok(Observation::Pending) => {}
                 Ok(state) => {
                     self.pending.remove(&id);
@@ -236,31 +246,32 @@ fn lead(
                     eprintln!("transaction recovery deferred ({})", e.1);
                 }
             }
-            drop(db);
-            let mut db = database::control(ctx)?;
-            let rows = match database::scan(&mut db, &database::params(ctx), "resources/vm/") {
-                Ok(v) => v,
-                Err(e) => {
-                    report.blocked += 1;
-                    eprintln!("placement scan failed ({})", e.1);
-                    Vec::new()
-                }
-            };
-            for _ in 0..rows.len().min(if once { usize::MAX } else { WORK }) {
-                claim.check()?;
-                report.checked += 1;
-                if cursor >= rows.len() {
-                    cursor = 0;
-                }
-                let row = &rows[cursor];
-                cursor += 1;
-                db.io.get_mut().sock.until = o.deadline();
-                if let Err(e) = managed::reconcile(ctx, &mut db, row, claim.epoch, agent) {
-                    eprintln!("{} blocked ({})", row.text("key"), e.1);
-                    report.blocked += 1;
+            if !claim.operations_only {
+                drop(db);
+                let mut db = database::control(ctx)?;
+                let rows = match database::scan(&mut db, &database::params(ctx), "resources/vm/") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        report.blocked += 1;
+                        eprintln!("placement scan failed ({})", e.1);
+                        Vec::new()
+                    }
+                };
+                for _ in 0..rows.len().min(if once { usize::MAX } else { WORK }) {
+                    claim.check()?;
+                    report.checked += 1;
+                    if cursor >= rows.len() {
+                        cursor = 0;
+                    }
+                    let row = &rows[cursor];
+                    cursor += 1;
+                    db.io.get_mut().sock.until = o.deadline();
+                    if let Err(e) = managed::reconcile(ctx, &mut db, row, claim.epoch, agent) {
+                        eprintln!("{} blocked ({})", row.text("key"), e.1);
+                        report.blocked += 1;
+                    }
                 }
             }
-
             power_due = Instant::now() + Duration::from_secs(5);
         }
         let errors = report.errors + report.shard_errors + report.blocked;
@@ -342,10 +353,14 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         return native(ctx, o, a);
     }
     if a.pop()? != "run" || o.dry || o.wait.is_some() || o.node.is_some() || o.via.is_some() {
-        return Err("expected controller run [--once]".into());
+        return Err("expected controller run [--once] [--operations-only]".into());
     }
     let once = a.flag("--once");
+    let operations_only = a.flag("--operations-only");
     let agent = a.opt("--fence-agent")?.map(std::path::PathBuf::from);
+    if operations_only && agent.is_some() {
+        return Err("an operations worker cannot run a fence agent".into());
+    }
     if agent
         .as_ref()
         .is_some_and(|p| !p.is_absolute() || !p.is_file())
@@ -354,6 +369,7 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     }
     a.done()?;
     let mut claim = Claim {
+        operations_only,
         owner: format!("worker-{}", operations::ticket()?),
         modified: 0,
         epoch: 0,

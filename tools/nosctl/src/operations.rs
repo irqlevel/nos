@@ -46,12 +46,12 @@ enum Journal {
 pub struct Record {
     pub data: V,
     journal: Journal,
-    controller_epoch: Option<u64>,
+    checkpoint_guard: Option<(&'static str, u64)>,
 }
 
 impl Record {
     pub fn observing(&self) -> bool {
-        self.controller_epoch.is_some()
+        self.checkpoint_guard.is_some()
     }
 
     fn open(ctx: &Context, id: u64, plan: Option<V>) -> Result<Self> {
@@ -95,7 +95,7 @@ impl Record {
         Ok(Self {
             data,
             journal,
-            controller_epoch: None,
+            checkpoint_guard: None,
         })
     }
     pub fn new(ctx: &Context, plan: V) -> Result<Self> {
@@ -122,8 +122,8 @@ impl Record {
                 params.put("operation", self.data.at("id").clone())?;
                 params.put("expected", V::Int((*revision).into()))?;
                 params.put("value", string(&json))?;
-                if let Some(epoch) = self.controller_epoch {
-                    params.put("controller_epoch", V::Int(epoch.into()))?;
+                if let Some((field, epoch)) = self.checkpoint_guard {
+                    params.put(field, V::Int(epoch.into()))?;
                 }
                 let result = match api.call("rdb", "checkpoint", &params, "action") {
                     Ok(v) => v,
@@ -220,7 +220,7 @@ impl Record {
                 )
             })?
         } else {
-            if self.controller_epoch.is_some() {
+            if self.checkpoint_guard.is_some() {
                 return Err("unattended submission refused".into());
             }
             commands::ready(api, "vm", method, "job")?;
@@ -255,7 +255,7 @@ impl Record {
                 obj!("operation"=>self.data.at("id").clone(),"handle"=>string(handle),"id"=>V::Int(id.into())),
             );
         }
-        api.follow_checked(id, Some(("vm", method)), self.controller_epoch.is_some())
+        api.follow_checked(id, Some(("vm", method)), self.checkpoint_guard.is_some())
     }
 }
 /// Track a regular VM job using only its name, owner and boot-scoped
@@ -445,12 +445,25 @@ pub enum Observation {
 
 /// Resume observations only. No path may submit a new external effect.
 /// A stale lease cannot write the checkpoint even if it finished reading.
-pub fn observe(ctx: &Context, o: &Options, id: u64, epoch: u64) -> Result<Observation> {
+pub fn observe(
+    ctx: &Context,
+    o: &Options,
+    id: u64,
+    epoch: u64,
+    operations_only: bool,
+) -> Result<Observation> {
     let mut r = Record::open(ctx, id, None)?;
     if r.data.get("complete").is_some() {
         return Ok(Observation::AlreadyComplete);
     }
-    r.controller_epoch = Some(epoch);
+    r.checkpoint_guard = Some((
+        if operations_only {
+            "observer_epoch"
+        } else {
+            "controller_epoch"
+        },
+        epoch,
+    ));
     let p = r.data.at("plan").clone();
     let result = match p.field("kind")? {
         "job"

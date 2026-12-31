@@ -18,7 +18,9 @@ The [module client](../src/crates/modules/cluster/rdbclient/src/lib.rs) uses
 pinned local or remote replicas. [control.ko](../src/crates/modules/cluster/control/src/lib.rs)
 provides the native lease candidate, local execution agent and capacity
 scheduler. The external worker still handles cross-host fencing and
-multi-step workflows. Bound provisioning reserves aliases in control.
+multi-step workflows. With `controller run --operations-only` its separate
+observer lease guards journal checkpoints while native agents retain
+power authority. Bound provisioning reserves aliases in control.
 [Portable application snapshots](../docs/nosctl.md#application-snapshots)
 restore to a fresh group. Shard receipt cleanup requires an explicit epoch
 change. The design below also includes future work, particularly coordinated

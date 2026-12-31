@@ -434,6 +434,8 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
                                 p.any("value", rdb::VALUE_MAX)?)?;
         if let Some(epoch) = p.opt_uint("controller_epoch", 1, u64::MAX)? {
             tx.compare.push(Compare::Created(b"leases/nosctl-controller".to_vec(), epoch));
+        } else if let Some(epoch) = p.opt_uint("observer_epoch", 1, u64::MAX)? {
+            tx.compare.push(Compare::Created(b"leases/nosctl-observer".to_vec(), epoch));
         }
         tx
     } else {
