@@ -464,6 +464,30 @@ groups. The catalog serializes writers per map and keeps receipts until
 explicit future compaction. Online rebalancing, fine-grained locks and
 automatic splitting still require separate capacity and failure tests.
 
+### End-to-end transfer cost
+
+A 2026-12-31 run on macOS ARM64 used the universal release build of
+`nosctl` and one x86-64 NOS guest under QEMU 10.2.0 TCG. The
+`control` and `extra` groups each had one voter on that guest with
+their own persistent logs. The test transferred one unit between the
+same two keys, reversing direction each time. All 40 transfers committed
+in 45.50 seconds (0.88 transfers/s). The median was 1,134.57 ms, p95
+1,188.59 ms and the slowest sample 1,205.10 ms. Replaying the final ID
+left both balances unchanged.
+
+Reproduce after building the x86-64 image and client. Set
+`NOSCTL_BIN` to the release binary.
+
+```sh
+NOSCTL_SHARD_ROUNDS=40 python3 tests/api-test.py --arch x86_64 --tcg
+```
+
+The [timing interval](../docs/testing.md#native-nosctl) includes repeated
+process launches, TLS setup and the complete seven-write protocol.
+This measures one sequential administrative client on an emulator.
+Measure a persistent client and multi-host quorums separately before
+using the result for production capacity planning.
+
 ## Implementation sequence
 
 | Stage | Deliverable and exit test |

@@ -948,6 +948,16 @@ checks real CPU, memory, image and disk refusals, admission during a slow
 download and release after cancellation. With `NOSCTL_BIN` it also boots
 ipcnet and the registry, enrolls the guest, and runs an automatic dry run,
 create, inventory and cleanup against the real guest API.
+The same gate exercises adoption, guarded power, release and a transfer
+between two independent single-voter RDB groups on one x86-64 guest.
+It checks both balances and the transaction sequence again after reboot.
+For optional end-to-end timing use a release binary and set
+`NOSCTL_SHARD_ROUNDS=40`. Each sample starts a new process,
+writes the transaction file and includes the TLS connections, Raft read
+barriers and seven durable writes. A replay of the final request and
+a scan check the result outside the timed interval. The TLS fixture in
+`tests/nosctl-test.py` separately interrupts all seven phases
+and races four clients against the same revision.
 The `place` model independently
 checks the reported CPU capacity for both core policies.
 Run `tests/nosctl-release-test.py` with Python after

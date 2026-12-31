@@ -5,7 +5,8 @@ nos boots under QEMU with api.ko, modtest.ko and sshd.ko on its root, an
 api.toml that listens on eth0 (on x86-64, on hv0 at the same time), and two
 clients' keys in /etc/api/clients. An independent OpenSSL fixture also
 makes a third key, a stranger's. Set NOSCTL_BIN to test the native client
-against the guest as well. The wire fixture checks
+against the guest as well. On x86-64, also set NOSCTL_SHARD_ROUNDS to
+time that many transfers across two local Raft groups. The wire fixture checks
 
   - the host's key, made on the first start, is the one `api status` and
     `api cert` print, and the one the connection shows: pinned, a host with
@@ -1284,6 +1285,35 @@ def placement_checks(tmp, k, pin):
              first["committed"] and replayed["replayed"] and done["committed"] and not refused["committed"] and
              {r["shard"]: r["value"] for r in got} == {"control": "65", "extra": "135"}, got)
 
+    # Optional end-to-end timing includes process startup, the TLS
+    # connections, confirmed reads and all seven durable writes.
+    rounds = int(os.environ.get("NOSCTL_SHARD_ROUNDS", "0"))
+    if rounds:
+        if not 1 <= rounds <= 10000:
+            raise ValueError("NOSCTL_SHARD_ROUNDS must be 0..10000")
+        samples = []
+        balances = [65, 135]
+        for i in range(rounds):
+            delta = -1 if i % 2 == 0 else 1
+            ops = [dict(op="add", key=k, delta=d, min=0, max=200) for k, d in zip(keys, [delta, -delta])]
+            start = time.monotonic()
+            result = transact("load-%d" % i, ops)
+            samples.append(time.monotonic() - start)
+            if not result["committed"] or result["replayed"]:
+                raise RuntimeError("load transfer failed: %s" % result)
+            balances[0] += delta
+            balances[1] -= delta
+        last = transact("load-%d" % (rounds - 1), ops)
+        rows = json.loads(run("db", "shard", "scan", "cells"))["entries"]
+        pt.check("shard load conserves the sum and replays the last transfer once",
+                 last["committed"] and last["replayed"] and
+                 {r["key"]: int(r["value"]) for r in rows} == dict(zip(keys, balances)), rows)
+        samples.sort()
+        def percentile(p):
+            return samples[(rounds * p - 1) // 100] * 1000
+        print("RDB shard load: %d transfers in %.2fs, %.2f/s, p50 %.2fms p95 %.2fms p99 %.2fms" %
+              (rounds, sum(samples), rounds / sum(samples), percentile(50), percentile(95), percentile(99)))
+
     command = ["vm", "create", "allocated", "--file", "/images/raw.img", "--memory", "64MiB"]
     preview = json.loads(run(*command, "--dry-run"))
     pt.check("native placement dry-run chose the verified member", preview.get("node") == "compute"
@@ -1502,6 +1532,13 @@ def x86(args, tmp, k):
                     entry = subprocess.check_output([binary, "--config", os.path.join(tmp, "nosctl.toml"),
                         "--timeout", "60", "db", "get", name, "user/test"], timeout=70, text=True)
                     pt.check("RDB restores " + name + " from its own log after reboot", json.loads(entry)["value"] == name, entry)
+                result = json.loads(subprocess.check_output([binary, "--config", os.path.join(tmp, "nosctl.toml"),
+                    "--timeout", "60", "db", "shard", "scan", "cells"], timeout=70, text=True))
+                rounds = int(os.environ.get("NOSCTL_SHARD_ROUNDS", "0"))
+                expected = {"control": 65 - rounds % 2, "extra": 135 + rounds % 2}
+                pt.check("both shard balances and the decision sequence survive reboot",
+                         result["sequence"] == 3 + rounds and len(result["entries"]) == 2 and
+                         {r["shard"]: int(r["value"]) for r in result["entries"]} == expected, result)
             a.request("POST", "/v1/call/system/power_off")
             a.close()
             try:
