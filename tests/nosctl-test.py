@@ -361,6 +361,23 @@ class Handler(BaseHTTPRequestHandler):
             WRITES.append((n.name, p, m, body))
             VOLUMES.pop()
             self.send(body)
+        elif (p, m) == ("fw", "inspect"):
+            assert n.name == "b" and body["name"] == "edge"
+            self.send(n.local_policy)
+        elif (p, m) == ("fw", "replace"):
+            assert n.name == "b" and body["name"] == "edge"
+            assert body["file_sha256"] == n.local_policy["file_sha256"]
+            assert body["rule_count"] == len(body["rules"])
+            WRITES.append((n.name, p, m, body))
+            written = n.local_policy["rules"] != body["rules"]
+            if written:
+                n.local_policy.update(rules=body["rules"], file_sha256="27" * 32, installed=False)
+                # The file made it to disk but the worker lost the reply
+                # before the switch picked up the replacement.
+                self.close_connection = True
+                return
+            n.local_policy["installed"] = True
+            self.send(dict(written=False, cut=2))
         elif (p, m) == ("vnet", "firewall"):
             assert body == dict(name="edge", confirmed=True)
             rules = [dict(n=i+1, rule=s) for i, s in enumerate(POLICY["rules"])]
@@ -791,6 +808,29 @@ def policy_checks(d, a, b):
     assert json.loads(cli(*cmd, "--wait"))["firewall"]["rules"] == []
     assert len(POLICY_WRITES) == 2 and POLICY["revision"] == 3
     assert json.loads(cli("wait", "vnetfirewall", "edge", "--for", "ready"))["ready"]
+
+    b.local_policy = {"name": "edge", "file_sha256": "18" * 32, "cached": True, "installed": True,
+                      "in": "deny", "out": "allow", "ports": [3], "rules": []}
+    header = ('apiVersion = "nos/v1alpha1"\nkind = "HostFirewall"\n[metadata]\nname = "edge"\n'
+              'host = "b"\nhost_id = "' + b.identity + '"\nfile_sha256 = "' + b.local_policy["file_sha256"] +
+              '"\n[spec]\ninbound = "deny"\noutbound = "allow"\n')
+    for invalid in [header.replace(b.identity, "replacement"), header.replace("18" * 32, "99" * 32)]:
+        file.write_text(invalid + rules)
+        cli(*cmd, code=2)
+    assert not WRITES
+    file.write_text(header + rules)
+    assert json.loads(cli("diff", "-f", file))["rewrite_file"]
+    cli(*cmd, code=4)
+    job = str(json.loads(CHECKPOINTS[-1])["id"])
+    diff = json.loads(cli("apply", "-f", file, "--dry-run"))
+    assert diff["repair_installation"] and not diff["rewrite_file"] and len(WRITES) == 1
+    assert not json.loads(cli("status", "hostfirewall", "edge", "--node", "b"))["ready"]
+    final = json.loads(cli("operation", "resume", job, "--wait"))
+    assert final["ready"] and not final["effect"]["written"] and final["effect"]["cut"] == 2
+    assert json.loads(cli(*cmd))["ready"]
+    assert json.loads(cli("wait", "hostfirewall", "edge", "--node", "b", "--for", "ready"))["installed"]
+    assert len(WRITES) == 2 and WRITES[1][3]["file_sha256"] == "27" * 32
+    WRITES.clear()
 
 
 def operations(d, a, b, c):

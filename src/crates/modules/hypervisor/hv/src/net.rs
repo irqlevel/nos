@@ -3454,6 +3454,13 @@ impl Switch {
         Ok(self.recheck(place))
     }
 
+    /// Compare only the live prefix. Deleting a rule may leave unused
+    /// storage beyond it. Do not copy the multi-kilobyte Rules to the stack.
+    pub fn policy_matches(&self, place: usize, rules: &Rules) -> bool {
+        self.ports.firewalls.lock().get(place).is_some_and(|f| f.rules.inbound == rules.inbound
+            && f.rules.outbound == rules.outbound && f.rules.rules() == rules.rules())
+    }
+
     /// Place `place` emptied, if no port is judged by it: whether it was.
     pub fn uninstall(&self, place: usize) -> bool {
         if self.in_use(place) {

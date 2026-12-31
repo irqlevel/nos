@@ -425,6 +425,24 @@ def phase_v0b(args, tmp):
         pt.check("an echo does not get through p's firewall", not hub.world_call(PUBLIC, "icmp", 4))
         sh.run("hv fw pub add allow in icmp")
         pt.check("until the firewall lets ICMP in", hub.world_call(PUBLIC, "icmp", 10))
+        # Compare actual switch installation with the file while a port
+        # and a flow are live. A stale writer must not reopen that flow.
+        inspect = 'mgmt call fw inspect {"name":"pub"}'
+        before = json_of(sh.run(inspect)) or {}
+        pt.check("saved policy installed on the probe", before.get("installed") and before.get("cached")
+                 and len(before.get("ports", [])) == 1, before)
+        body = {"name": "pub", "in": "deny", "out": "allow", "file_sha256": before.get("file_sha256"),
+                "rules": ["allow in udp 7"], "rule_count": 1}
+        replace = "mgmt call fw replace "
+        result = json_of(sh.run(replace + json.dumps(body, separators=(",", ":")))) or {}
+        after = json_of(sh.run(inspect)) or {}
+        pt.check("replacement reached the active switch", result.get("written") and after.get("installed")
+                 and after.get("rules") == body["rules"] and after.get("file_sha256") != body["file_sha256"], (result, after))
+        stale = dict(body, rules=["allow in icmp"])
+        sh.run(replace + json.dumps(stale, separators=(",", ":")))
+        pt.check("the old file version cannot re-open ICMP", json_of(sh.run(inspect)) == after
+                 and not hub.world_call(PUBLIC, "icmp", 4))
+        pt.check("the remaining UDP rule still works", hub.world_call(PUBLIC, "udp", 10))
         counts = sh.run("nat")
         m = re.search(r"one to one: out (\d+)  in (\d+)", counts)
         pt.check("nat counts what went one to one, both ways", m is not None and int(m.group(1)) >= 5

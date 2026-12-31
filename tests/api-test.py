@@ -993,6 +993,20 @@ def fw_checks(k, pin):
              and [x.get("rule") for x in got.get("rules", [])] == ["allow in tcp 22 from 10.0.100.0/24"]
              and got.get("firewall", {}).get("vms") == [], (s, got))
 
+    s, _, original = r.request("POST", "/v1/call/fw/inspect", {"name": "t-fw"})
+    pt.check("reviewed file has a content version", s == 200 and len(original.get("file_sha256", "")) == 64, original)
+    new = {"name": "t-fw", "in": "deny", "out": "allow", "file_sha256": original["file_sha256"],
+           "rule_count": 1, "rules": ["allow in udp 53"]}
+    for bad in [dict(new, rule_count=2), dict(new, rules=["invalid"]), dict(new, rules=None)]:
+        s, _, result = a.request("POST", "/v1/call/fw/replace", bad)
+        pt.check("invalid replacement is refused", s == 400, result)
+    s, _, result = a.request("POST", "/v1/call/fw/replace", new)
+    pt.check("replace exactly the reviewed file", s == 200 and result.get("written"), result)
+    s, _, result = a.request("POST", "/v1/call/fw/replace", dict(new, rules=[], rule_count=0))
+    pt.check("a stale file version cannot clear a policy", s == 409, result)
+    s, _, saved = a.request("POST", "/v1/call/fw/inspect", {"name": "t-fw"})
+    pt.check("no partial edit survived", saved.get("rules") == new["rules"] and saved["file_sha256"] != new["file_sha256"], saved)
+
     s, _, body = a.request("POST", "/v1/call/fw/assign", {"vm": "t1", "firewall": "t-fw"})
     pt.check("t1, with no NIC, put on no firewall: a conflict, saying why", s == 409
              and "no NIC" in body.get("error", {}).get("message", ""), (s, body))
@@ -1516,6 +1530,18 @@ def placement_checks(tmp, k, pin):
         pt.check("reject " + reason, failed.returncode != 0, failed.stderr)
     stable = json.loads(run("wait", "vnetfirewall", "default", "--for", "ready"))
     pt.check("refused changes leave the installed firewall intact", stable["firewall"] == changed["firewall"], stable)
+    run("call", "fw", "create", '{"name":"host-edge"}', "--node", "compute")
+    local = json.loads(run("status", "hostfirewall", "host-edge", "--node", "compute"))
+    with open(manifest, "w") as f:
+        f.write('apiVersion = "nos/v1alpha1"\nkind = "HostFirewall"\n[metadata]\nname = "host-edge"\n'
+                'host = "compute"\nhost_id = "{host_id}"\nfile_sha256 = "{file_sha256}"\n'.format(**local) +
+                '[spec]\ninbound = "deny"\noutbound = "allow"\nrules = ["allow in tcp 443"]\n')
+    preview = json.loads(run("diff", "-f", manifest))
+    applied = json.loads(run("apply", "-f", manifest, "--wait"))
+    same = json.loads(run("apply", "-f", manifest))
+    pt.check("local firewall update is idempotent on a pinned host", preview["change"] and applied["ready"] and
+             applied["effect"]["written"] and same["file_sha256"] == applied["file_sha256"] and
+             same["rules"] == ["allow in tcp 443"] and "effect" not in same, (applied, same))
     run("nbs", "init", "storage", "--via", "compute")
     images = json.loads(run("image", "list", "-o", "json"))
     pt.check("confirmed image inventory on a new NBS group", images["images"] == [], images)

@@ -108,6 +108,23 @@ pub(super) fn status(
     observe(ctx, view, api, &policy, wait, end)
 }
 
+pub(super) fn validated(input: Option<Vec<String>>, max: usize) -> Result<Vec<V>> {
+    input
+        .ok_or("provide every rule in order")?
+        .into_iter()
+        .map(|s| {
+            if s.len() > max || s.chars().any(char::is_control) {
+                return Err("invalid rule text".into());
+            }
+            let rule = firewall::Rule::parse(&s)?.to_string();
+            if rule.len() > max {
+                return Err("rule too long".into());
+            }
+            Ok(string(rule))
+        })
+        .collect()
+}
+
 pub(super) fn command(
     ctx: &Context,
     o: &Options,
@@ -117,21 +134,7 @@ pub(super) fn command(
 ) -> Result<()> {
     let gid = m.group_id.ok_or("missing group_id")?;
     config::check_hex(&gid, 32)?;
-    let rules = m
-        .rules
-        .ok_or("provide every rule in order")?
-        .into_iter()
-        .map(|s| {
-            if s.len() > 256 || s.chars().any(char::is_control) {
-                return Err("invalid rule text".into());
-            }
-            let rule = firewall::Rule::parse(&s)?.to_string();
-            if rule.len() > 256 {
-                return Err("rule too long".into());
-            }
-            Ok(string(rule))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let rules = validated(m.rules, 256)?;
     let end = o.deadline();
     let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
     let g = groups::read(&mut api, "vnet", Some(&gid))?;

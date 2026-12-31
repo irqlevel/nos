@@ -866,6 +866,45 @@ name = "b"
 log_level = 2
 ```
 
+## Declarative host firewall
+
+Use `nosctl status hostfirewall edge --node b` to review the saved
+policy, API host ID, file SHA-256, affected local ports and whether the
+cache and virtual switch match the file. For an unused firewall the
+switch has no work to perform. The implicit `default` uses `absent`
+before a file exists. Other firewalls must already exist.
+
+```toml
+apiVersion = "nos/v1alpha1"
+kind = "HostFirewall"
+[metadata]
+name = "edge"
+host = "b"
+host_id = "00000000-0000-4000-8000-000000000001"
+file_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+[spec]
+inbound = "deny"
+outbound = "allow"
+rules = ["allow in tcp 443"]
+```
+
+Replace both example identifiers with the values from `status`.
+
+```sh
+nosctl diff -f host-edge.toml --exit-code
+nosctl apply -f host-edge.toml --wait
+nosctl wait hostfirewall edge --node b --for ready
+```
+
+Apply validates the whole list and checks the file under the same lock
+as `hv fw`. A policy change replaces the file in canonical format,
+including its header, and the switch rechecks established flows.
+Avoid concurrent edits outside hv. A changed file blocks a conflicting
+write. If the file already matches but installation failed, apply can
+finish installation without rewriting the file. A lost reply can also
+be resolved with `nosctl operation resume ID`. After a successful
+edit, refresh `file_sha256` before changing the policy again.
+
 ## Declarative cluster firewall
 
 Inspect an existing policy with `nosctl status vnetfirewall edge --via a`.

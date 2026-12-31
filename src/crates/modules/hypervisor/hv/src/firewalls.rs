@@ -163,6 +163,15 @@ pub struct Said {
     pub rules: Vec<String>,
 }
 
+/// A coherent snapshot of the saved policy and its local installation.
+pub struct Policy {
+    pub version: String,
+    pub rules: Said,
+    pub place: Option<usize>,
+    pub cached: bool,
+    pub installed: bool,
+}
+
 /// A VM put on a firewall (`assign`).
 pub struct Assigned {
     /// Its number, where it runs.
@@ -260,6 +269,10 @@ fn path(name: &str) -> Result<String, String> {
 /// Firewall `name`'s rules, from its file -- None where it has none -- or
 /// why not: a file that is not one.
 fn read(name: &str) -> Result<Option<Held>, String> {
+    load(name, None)
+}
+
+fn load(name: &str, digest: Option<&mut String>) -> Result<Option<Held>, String> {
     let file = path(name)?;
     let bytes = match kcore::fs::read(&file, MAX_BYTES) {
         Ok(bytes) => bytes,
@@ -269,6 +282,10 @@ fn read(name: &str) -> Result<Option<Held>, String> {
         }
         Err(e) => return Err(alloc::format!("{}: {}", file, e)),
     };
+    if let Some(version) = digest {
+        use sha2::{Digest, Sha256};
+        *version = codec::hex(&Sha256::digest(&bytes));
+    }
     let text = core::str::from_utf8(&bytes).map_err(|_| alloc::format!("{} is not UTF-8 text", file))?;
     parse(text).map(Some).map_err(|e| alloc::format!("{}: {}", file, e))
 }
@@ -345,6 +362,10 @@ fn placed(known: &mut [Known], i: usize, switch: &Switch) -> Result<usize, Refus
     switch.install(place, known[i].rules.get()).map_err(|why| Refused::Failed(String::from(why)))?;
     known[i].place = Some(place);
     Ok(place)
+}
+
+fn equivalent(a: &Rules, b: &Rules) -> bool {
+    a.inbound == b.inbound && a.outbound == b.outbound && a.rules() == b.rules()
 }
 
 fn plural(n: usize) -> &'static str {
@@ -527,6 +548,58 @@ impl Firewalls {
             let _ = write!(said, " -- not written into its vm.toml ({}): again at its next start", e);
         }
         (name, said)
+    }
+
+    /// Always read the file, even when a cached copy exists. A read of
+    /// the implicit default must not materialize a file.
+    pub fn inspect(&self, switch: Option<&Switch>, name: &str) -> Result<Policy, Refused> {
+        let known = self.known.lock();
+        let mut version = String::from("absent");
+        let saved = match load(name, Some(&mut version))? {
+            Some(rules) => rules,
+            None if name == DEFAULT => Held::of(&Rules::DEFAULT)?,
+            None => return Err(none_called(name)),
+        };
+        let row = known.iter().find(|k| k.name == name);
+        let place = row.and_then(|k| k.place);
+        let rules = saved.get();
+        let cached = row.is_none_or(|k| equivalent(k.rules.get(), rules));
+        let installed = place.is_none_or(|i| switch.is_some_and(|s| s.policy_matches(i, rules)));
+        let rules = said(rules).ok_or_else(|| String::from("out of memory"))?;
+        Ok(Policy { version, rules, place, cached, installed })
+    }
+
+    /// The same mutex serializes all hv fw edits, assignments and
+    /// switch slot reuse. Only replace a reviewed file. A retry can
+    /// repair the cache or installation without rewriting a matching file.
+    pub fn replace(&self, switch: Option<&Switch>, name: &str, expected: &str,
+                   inbound: Action, outbound: Action, rules: &[Rule]) -> Result<(bool, usize), Refused> {
+        let mut next = Held::of(&Rules::DEFAULT)?;
+        next.get_mut().inbound = inbound;
+        next.get_mut().outbound = outbound;
+        for rule in rules {
+            next.get_mut().insert(None, *rule).map_err(|why| Refused::invalid(String::from(why), "rules"))?;
+        }
+        let mut known = self.known.lock();
+        let mut version = String::from("absent");
+        let saved = load(name, Some(&mut version))?;
+        if saved.is_none() && name != DEFAULT { return Err(none_called(name)); }
+        if version != expected { return Err(Refused::Conflict(String::from("firewall file changed"))); }
+        let current = saved.as_ref().map_or(&Rules::DEFAULT, Held::get);
+        let changed = !equivalent(current, next.get());
+        if changed { write(name, next.get(), saved.is_none())?; }
+        let mut cut = 0;
+        if let Some(row) = known.iter_mut().find(|k| k.name == name) {
+            row.rules = next;
+            if let Some(i) = row.place {
+                let s = switch.ok_or_else(|| Refused::Failed(String::from("policy saved, switch unavailable")))?;
+                if !s.policy_matches(i, row.rules.get()) {
+                    cut = s.install(i, row.rules.get()).map_err(|why|
+                        Refused::Failed(alloc::format!("policy saved, installation pending ({})", why)))?;
+                }
+            }
+        }
+        Ok((changed, cut))
     }
 
     /// Firewall `name` changed by `change` -- written to its file whole

@@ -34,10 +34,12 @@ use crate::State;
 
 const DESCRIPTOR: &str = include_str!("fw.descriptor.json");
 
-const METHODS: [Method; 10] = [
+const METHODS: [Method; 12] = [
     Method { name: "list", kind: Kind::Read },
     Method { name: "rules", kind: Kind::Read },
     Method { name: "get", kind: Kind::Read },
+    Method { name: "inspect", kind: Kind::Read },
+    Method { name: "replace", kind: Kind::Action },
     Method { name: "create", kind: Kind::Action },
     Method { name: "delete", kind: Kind::Action },
     Method { name: "policy", kind: Kind::Action },
@@ -70,6 +72,10 @@ fn provide(state: &State, method: &str, params: &[u8], call: &mut Call) -> Statu
         "list" => list(state, p, call),
         "rules" => rules(state, p, call),
         "get" => get(state, p, call),
+        "inspect" => inspect(state, p, call),
+        "replace" if value.get("rules").and_then(mgmtwire::Value::as_list).is_none() =>
+            refuse(call, Status::Invalid, "provide the complete ordered rule list", Some("rules")),
+        "replace" => replace(state, p, call).unwrap_or_else(|s| s),
         "create" => create(state, p, call),
         "delete" => delete(state, p, call),
         "policy" => policy(state, p, call),
@@ -270,6 +276,67 @@ fn get(state: &State, mut p: Params, call: &mut Call) -> Status {
         w.end_list();
         w.end_object();
     })
+}
+
+fn inspect(state: &State, mut p: Params, call: &mut Call) -> Status {
+    let name = match name_param(&mut p, "name", call) {
+        Ok(n) => n,
+        Err(s) => return s,
+    };
+    if let Err(s) = finish(p, call) { return s; }
+    let switch = switch(state);
+    let snap = match state.vms.firewalls.inspect(switch.as_deref(), name) {
+        Ok(snap) => snap,
+        Err(e) => return refused(call, e),
+    };
+    let ports = switch.as_ref().zip(snap.place).map(|(s, i)| s.ports_on(i)).unwrap_or_default();
+    answer(call, |w| {
+        w.begin_object();
+        w.field_str("name", name);
+        w.field_str("file_sha256", &snap.version);
+        w.field_bool("cached", snap.cached);
+        w.field_bool("installed", snap.installed);
+        w.field_str("in", snap.rules.inbound.name());
+        w.field_str("out", snap.rules.outbound.name());
+        w.key("rules");
+        w.begin_list();
+        for r in &snap.rules.rules { w.str(r); }
+        w.end_list();
+        w.key("ports");
+        w.begin_list();
+        for port in &ports { w.uint(*port as u64); }
+        w.end_list();
+        w.end_object();
+    })
+}
+
+fn replace(state: &State, mut p: Params, call: &mut Call) -> Result<Status, Status> {
+    let name = name_param(&mut p, "name", call)?;
+    let expected = p.str("file_sha256", 64).map_err(|e| invalid(call, e))?;
+    let [(_, inbound), (_, outbound)] = policies_param(&mut p, call)?[..] else {
+        return Err(refuse(call, Status::Invalid, "provide both policies", Some("in")));
+    };
+    let list = p.list("rules", RULES_MAX).map_err(|e| invalid(call, e))?;
+    let count = p.uint("rule_count", 0, RULES_MAX as u64).map_err(|e| invalid(call, e))?;
+    if list.len() as u64 != count {
+        return Err(refuse(call, Status::Invalid, "incomplete rule list", Some("rules")));
+    }
+    finish(p, call)?;
+    let mut rules = Vec::new();
+    rules.try_reserve_exact(list.len()).map_err(|_| refuse(call, Status::Busy, "out of memory", None))?;
+    for item in list {
+        let line = item.as_str().filter(|s| s.len() <= RULE_MAX && !s.chars().any(char::is_control))
+            .ok_or_else(|| refuse(call, Status::Invalid, "invalid rule text", Some("rules")))?;
+        rules.push(Rule::parse(line).map_err(|why| refuse(call, Status::Invalid, why, Some("rules")))?);
+    }
+    let (written, cut) = state.vms.firewalls.replace(switch(state).as_deref(), name, expected, inbound, outbound, &rules)
+        .map_err(|e| refused(call, e))?;
+    Ok(answer(call, |w| {
+        w.begin_object();
+        w.field_bool("written", written);
+        w.field_uint("cut", cut as u64);
+        w.end_object();
+    }))
 }
 
 fn create(state: &State, mut p: Params, call: &mut Call) -> Status {

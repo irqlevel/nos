@@ -9,6 +9,17 @@
     "rules": {"kind": "read", "title": {"en": "Rules", "ru": "Правила"}},
     "get": {"kind": "read", "title": {"en": "Firewall", "ru": "Фаервол"}, "result": "firewall",
       "params": {"name": {"type": "string", "required": true, "title": {"en": "Name", "ru": "Имя"}}}},
+    "inspect": {"kind":"read","title":{"en":"Saved and installed policy","ru":"Сохранённые и установленные правила"},
+      "params":{"name":{"type":"string","required":true,"title":{"en":"Firewall","ru":"Фаервол"}}}},
+    "replace": {"kind":"action","title":{"en":"Replace local policy","ru":"Заменить локальные правила"},
+      "params":{
+        "name": {"type":"string","required":true,"title":{"en":"Firewall","ru":"Фаервол"}},
+        "in": {"type":"string","required":true,"title":{"en":"Inbound policy","ru":"Входящие"}},
+        "out": {"type":"string","required":true,"title":{"en":"Outbound policy","ru":"Исходящие"}},
+        "rule_count": {"type":"int","required":true,"title":{"en":"Rule count","ru":"Количество правил"}},
+        "rules": {"type":"list","of":"string","required":true,"title":{"en":"Ordered rules","ru":"Правила по порядку"}},
+        "file_sha256": {"type":"string","title":{"en":"Reviewed file SHA-256","ru":"SHA-256 проверенного файла"},"required":true}
+      }},
     "create": {"kind": "action", "title": {"en": "New firewall", "ru": "Новый фаервол"},
       "help": {"en": "A firewall with no rule: its VMs reached by nothing and reaching everything, unless its policies say otherwise.", "ru": "Фаервол без правил: к его машинам не попасть ни откуда, сами они ходят куда угодно, если политики не говорят иного."},
       "params": {"name": {"type": "string", "required": true, "title": {"en": "Name", "ru": "Имя"},

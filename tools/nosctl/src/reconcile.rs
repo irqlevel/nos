@@ -6,6 +6,7 @@ use inventory::{parallel, registry, target};
 use operations::Record;
 use std::net::Ipv4Addr;
 
+pub(crate) mod local;
 pub(crate) mod policy;
 
 #[derive(Default)]
@@ -28,6 +29,9 @@ struct Manifest {
     inbound: Option<String>,
     outbound: Option<String>,
     rules: Option<Vec<String>>,
+    host: Option<String>,
+    host_id: Option<String>,
+    file_sha256: Option<String>,
 }
 impl conf::Keys for Manifest {
     fn table(&mut self, line: usize, name: &str, _: usize) -> std::result::Result<(), String> {
@@ -40,7 +44,11 @@ impl conf::Keys for Manifest {
     fn known(&mut self, line: usize, key: &str) -> std::result::Result<(), String> {
         match (self.section.as_str(), key) {
             ("", "apiVersion" | "kind")
-            | ("metadata", "name" | "manager" | "uuid" | "group_id" | "id" | "revision")
+            | (
+                "metadata",
+                "name" | "manager" | "uuid" | "group_id" | "id" | "revision" | "host" | "host_id"
+                | "file_sha256",
+            )
             | (
                 "spec",
                 "subnet" | "mtu" | "out" | "encrypt" | "power" | "log_level" | "inbound"
@@ -61,6 +69,9 @@ impl conf::Keys for Manifest {
             ("kind", Str(v)) => self.kind = v,
             ("name", Str(v)) => self.name = v,
             ("manager", Str(v)) => self.manager = Some(v),
+            ("host", Str(v)) => self.host = Some(v),
+            ("host_id", Str(v)) => self.host_id = Some(v),
+            ("file_sha256", Str(v)) => self.file_sha256 = Some(v),
             ("group_id", Str(v)) => self.group_id = Some(v),
             ("id", Int(v @ 1..=4294967295)) => self.id = Some(v),
             ("revision", Int(v)) if v > 0 && v < u64::MAX => self.revision = Some(v),
@@ -107,14 +118,39 @@ fn manifest(text: &str) -> Result<Manifest> {
         || m.out.is_some()
         || m.mtu.is_some()
         || m.encrypt.is_some();
-    let policy = m.group_id.is_some()
-        || m.id.is_some()
-        || m.revision.is_some()
+    let cluster_fields = m.group_id.is_some() || m.id.is_some() || m.revision.is_some();
+    let local_fields = m.host.is_some() || m.host_id.is_some() || m.file_sha256.is_some();
+    if cluster_fields
+        || local_fields
         || m.inbound.is_some()
         || m.outbound.is_some()
-        || m.rules.is_some();
-    if policy && m.kind != "VNetFirewall" {
-        return Err("unexpected firewall fields".into());
+        || m.rules.is_some()
+    {
+        if network
+            || m.log_level.is_some()
+            || m.uuid.is_some()
+            || m.power.is_some()
+            || !firewall::valid_name(&m.name)
+            || m.inbound.is_none()
+            || m.outbound.is_none()
+            || m.rules.is_none()
+        {
+            return Err("firewall needs a name, both policies and a complete list of rules".into());
+        }
+        match m.kind.as_str() {
+            "VNetFirewall"
+                if !local_fields
+                    && m.group_id.is_some()
+                    && m.id.is_some()
+                    && m.revision.is_some() => {}
+            "HostFirewall"
+                if !cluster_fields
+                    && m.host.is_some()
+                    && m.host_id.is_some()
+                    && m.file_sha256.is_some() => {}
+            _ => return Err("incorrect or incomplete firewall identity".into()),
+        }
+        return Ok(m);
     }
     match m.kind.as_str() {
         "VNet"
@@ -122,27 +158,11 @@ fn manifest(text: &str) -> Result<Manifest> {
                 && m.uuid.is_none()
                 && m.power.is_none()
                 && m.log_level.is_none() => {}
-        "VNetFirewall"
-            if !network
-                && m.uuid.is_none()
-                && m.power.is_none()
-                && m.log_level.is_none()
-                && firewall::valid_name(&m.name)
-                && m.group_id.is_some()
-                && m.id.is_some()
-                && m.revision.is_some()
-                && m.inbound.is_some()
-                && m.outbound.is_some()
-                && m.rules.is_some() => {}
         "ManagedVM"
             if !network && m.uuid.is_some() && m.power.is_some() && m.log_level.is_none() => {}
         "NodeSettings"
             if !network && m.uuid.is_none() && m.power.is_none() && m.log_level.is_some() => {}
-        _ => {
-            return Err(
-                "invalid or mixed fields for VNet, VNetFirewall, ManagedVM or NodeSettings".into(),
-            )
-        }
+        _ => return Err("invalid resource kind or incomplete manifest".into()),
     }
     if let Some(s) = &m.subnet {
         subnet(s)?;
@@ -355,20 +375,29 @@ pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
     Ok(result)
 }
 pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()> {
-    if ctx.direct || o.node.is_some() {
+    let local_read =
+        matches!(cmd, "status" | "wait") && a.0.first().is_some_and(|s| s == "hostfirewall");
+    if ctx.direct || (o.node.is_some() && !local_read) {
         return Err("choose a bound context and optionally --via MEMBER".into());
     }
     let end = o.deadline();
     if matches!(cmd, "status" | "wait") {
         let kind = a.pop()?;
-        if !matches!(kind.as_str(), "vnet" | "vm" | "vnetfirewall") || o.dry {
-            return Err("expected vnet, vnetfirewall or vm followed by NAME".into());
+        if !matches!(
+            kind.as_str(),
+            "vnet" | "vm" | "vnetfirewall" | "hostfirewall"
+        ) || o.dry
+        {
+            return Err("expected vnet, vnetfirewall, hostfirewall or vm followed by NAME".into());
         }
         let name = a.pop()?;
         if cmd == "wait" && a.need("--for")? != "ready" {
             return Err("expected --for ready".into());
         }
         a.done()?;
+        if local_read {
+            return local::status(ctx, o, &name, cmd == "wait");
+        }
         if kind == "vm" {
             return managed::power_manifest(ctx, o, cmd, &name, None, false);
         }
@@ -402,6 +431,9 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
     let m = manifest(&std::fs::read_to_string(file)?)?;
     if adopt && m.kind != "VNet" {
         return Err("--adopt is only for VNet".into());
+    }
+    if m.kind == "HostFirewall" {
+        return local::command(ctx, o, cmd, m, exit);
     }
     if m.kind == "VNetFirewall" {
         return policy::command(ctx, o, cmd, m, exit);
