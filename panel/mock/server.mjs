@@ -200,6 +200,7 @@ vm('db', { memory_mib: 4096, network: 'back' });
 if (!FRESH) {
   /* On volumes of NBS's: one with a replica down, one with a chunk unreachable */
   const seed = { file: 'seed.iso', size_bytes: 65536, read_only: true };
+  vm('ledger', {});
   vm('store', { disks: [{ file: 'nbs:deg-vol', size_bytes: null, read_only: false }, seed] });
   vm('broken', { disks: [{ file: 'nbs:lost-vol', size_bytes: null, read_only: false }, seed] });
 }
@@ -549,6 +550,14 @@ const clusterID = crypto.randomBytes(16).toString('hex');
 const controlID = crypto.randomBytes(16).toString('hex');
 const operations = new Map();
 let controlRevision = 0;
+const ledgerID = '10213243-5465-4768-899a-abbccddeeff0';
+const ledgerConfig = 'e7'.repeat(32);
+const placements = new Map([
+  ['resources/vm/ledger', { key: 'resources/vm/ledger', created: 1, modified: 1,
+    value: JSON.stringify({ name: 'ledger', uuid: ledgerID, cluster: clusterID, host: me.name, node: 1, config_sha256: ledgerConfig, restart: 'never' }) }],
+  ['desired/ledger', { key: 'desired/ledger', created: 1, modified: 1, value: 'stopped' }],
+]);
+controlRevision = 1;
 const controlCheck = (p) => {
   if (p.name !== 'control' || p.group_id !== controlID) throw new Refused('conflict', 'database changed');
 };
@@ -560,6 +569,7 @@ const reads = {
                          member: 1, hosts: [{ host: me.name, member: 1 }] }),
   'rdb.get': (p) => {
     controlCheck(p);
+    if (placements.has(p.key)) return { entries: [placements.get(p.key)], revision: controlRevision, more: false };
     return { entries: operations.has(p.key) ? [operations.get(p.key)] : [], more: false, revision: controlRevision };
   },
   'rdb.watch': (p) => {
@@ -624,7 +634,8 @@ const reads = {
   'vm.get': (p) => {
     const v = vmNamed(p);
     return {
-      vm: vmJson(v),
+      ...(v.name === 'ledger' ? { control_group: controlID, config_sha256: ledgerConfig } : {}),
+      vm: v.name === 'ledger' ? { ...vmJson(v), uuid: ledgerID } : vmJson(v),
       config: { kernel: v.kernel, initrd: null, cmdline: null, forward: v.forwards, restart: true, console_log: true,
         uuid: '7c1e5f3a-0000-4000-8000-' + String(v.name).padEnd(12, '0').slice(0, 12).replace(/[^0-9a-f]/g, '0') },
       disks: v.disks.map((d) => ({ device: false, device_name: null, ...d, path: diskPath(v, d), vm: v.name })),
@@ -816,6 +827,14 @@ const reads = {
 };
 
 const actions = {
+  'rdb.placement': (p) => {
+    controlCheck(p);
+    const d = placements.get('desired/' + p.vm);
+    if (!d || d.modified !== p.expected || p.action !== 'power') throw new Refused('conflict', 'decision changed');
+    d.modified = ++controlRevision;
+    d.value = p.power;
+    return { matched: true, revision: controlRevision };
+  },
   'rdb.checkpoint': (p) => {
     controlCheck(p);
     const key = 'operations/' + p.operation;

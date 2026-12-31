@@ -8,7 +8,7 @@ import { json, refused } from './route';
 
 type Data = Record<string, unknown>;
 type Binding = { cluster: string; database: string };
-type Control = Binding & { member: HostLink; node: string };
+type Control = Binding & { member: HostLink; node: string; incarnation: string };
 
 function object(v: unknown): Data {
   if (!v || typeof v !== 'object' || Array.isArray(v)) throw Error('Invalid RDB response');
@@ -67,7 +67,7 @@ async function connection(h: HostLink): Promise<Control | null> {
       local.prepare('INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)').run(pin, cluster);
       const read = local.prepare('SELECT value FROM settings WHERE key=?');
       if (read.get(key)?.value !== database || read.get(pin)?.value !== cluster) throw Error('Control identity changed');
-      return { member, cluster, node, database };
+      return { member, cluster, node, database, incarnation: String(status.node) };
     } catch {
       configured = true;
     }
@@ -195,6 +195,59 @@ export async function operations(hostId: string, verify?: string, after?: string
       cursor = { after: last, revision };
     } while (true);
     return json(200, { configured: true, database: c.database, revision, items });
+  } catch (e) {
+    return refused(503, 'control', String(e));
+  }
+}
+
+/** Bind each power change to the actual folder, registry, placement and
+ * decision the operator saw. The controller performs the host action. */
+export async function managedPower(hostId: string, name: string, body?: unknown): Promise<Response> {
+  const row = host(hostId);
+  if (!row) return refused(404, 'not_found', 'No such host');
+  try {
+    const h = link(row);
+    const c = await connection(h);
+    if (!c) throw Error('Control database unavailable');
+    async function read(c: Control, key: string) {
+      const r = await request(c.member, 'call/rdb/get', { ...params(c), key });
+      if (!Array.isArray(r.entries) || r.entries.length !== 1 || r.entries[0].key !== key) {
+        throw Error('Missing placement record');
+      }
+      return object(r.entries[0]);
+    }
+    const observed = await request(h, 'call/vm/get', { name });
+    const spec = await read(c, 'resources/vm/' + name);
+    const plan = object(JSON.parse(text(spec.value)));
+    const decision = await read(c, 'desired/' + name);
+    const value = text(decision.value);
+    const standby = value.startsWith('standby-');
+    const owner = text(standby ? plan.standby : plan.host);
+    const vm = object(observed.vm);
+    const id = plan.host === c.node ? plan.node : plan.standby === c.node ? plan.standby_id : null;
+    if (!id || String(id) !== c.incarnation || text(observed.config_sha256) !== text(plan.config_sha256)) {
+      throw Error('VM configuration or member identity changed');
+    }
+    if (observed.control_group !== c.database || plan.cluster !== c.cluster || plan.name !== name ||
+        text(vm.uuid) !== text(plan.uuid) || spec.created !== decision.created || !spec.created ||
+        !decision.modified || !/^(?:standby-)?(?:running|stopped)$|^fencing$/.test(value)) {
+      throw Error('Placement identity changed');
+    }
+    const local = owner === c.node && value !== 'fencing';
+    if (body === undefined) {
+      return json(200, { owner, local, revision: String(decision.modified),
+        power: value.replace(/^standby-/, ''), policy: plan.restart });
+    }
+    const { power, revision, uuid } = object(body);
+    if (!local || uuid !== plan.uuid || revision !== String(decision.modified) ||
+        (power !== 'running' && power !== 'stopped')) {
+      return refused(409, 'conflict', 'Reload the VM placement');
+    }
+    const reply = await request(c.member, 'call/rdb/placement', {
+      ...params(c), vm: name, action: 'power', power, expected: decision.modified,
+    });
+    if (!reply.matched) throw Error('Placement changed');
+    return json(200, { committed: true, power });
   } catch (e) {
     return refused(503, 'control', String(e));
   }

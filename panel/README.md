@@ -93,6 +93,12 @@ client credentials, download URLs and logs. Standalone hosts continue
 to use the ordinary host jobs API. The panel retains its access credentials,
 login state, enrolled endpoints and metric history locally.
 
+The VM page shows the current owner and desired power of a
+[managed VM](../docs/nosctl.md#managed-vms). A power request checks the
+folder UUID, control UUID and the last observed decision revision.
+The page displays actual power separately until the controller converges.
+Use `nosctl` for adoption, release and fencing configuration.
+
 ## More hosts
 
 The panel manages every host added on its Hosts page by its API's address

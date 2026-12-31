@@ -1361,3 +1361,25 @@ test('RDB operations track a VM job without its request body', async ({ page }) 
   }, { base, key: 'operations/' + job.operation });
   expect(saved.entries[0].value).not.toContain('private=redact');
 });
+
+test('a managed VM requests power through its pinned decision and rejects stale updates', async ({ page }) => {
+  const id = await login(page);
+  await page.goto('/en/h/' + id + '/vms/ledger');
+  const box = page.getByTestId('managed-power');
+  await expect(box).toContainText('Stopped');
+  const url = '/api/h/' + id + '/placement/ledger';
+  const before = await (await page.request.get(url)).json();
+  await box.getByRole('button').click();
+  await expect(box).toContainText('Waiting for the controller');
+  await expect(page.getByTestId('vm-state')).toContainText('off');
+  const stale = await page.evaluate(async ({ url, rev }) => (await fetch(url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ revision: rev, uuid: '10213243-5465-4768-899a-abbccddeeff0', power: 'stopped' }),
+  })).status, { url, rev: before.revision });
+  expect(stale).toBe(409);
+  expect((await (await page.request.get(url)).json()).power).toBe('running');
+  await box.getByRole('button').click();
+  await expect(box.getByRole('button')).toContainText('Running');
+  await page.getByRole('tab', { name: 'Configuration' }).click();
+  await expect(page.getByTestId('config')).toHaveAttribute('readonly', '');
+});

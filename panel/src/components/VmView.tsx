@@ -59,7 +59,8 @@ export function VmView({ host, name, d, nbs = null, fw = null, hosts = [], local
   const vm = (got?.vm ?? {}) as Record<string, unknown>;
   const fields = d.resources?.vms?.fields ?? {};
   const label: Record<Tab, string> = { overview: w.overview, console: w.console, config: w.config, disks: w.disks, forwards: w.forwards };
-  const actions = ['start', 'stop', 'restart', 'snapshot', 'clone', 'migrate', 'delete'].filter((m) => d.methods[m]);
+  const managed = Boolean(got?.control_group);
+  const actions = ['start', 'stop', 'restart', 'snapshot', 'clone', 'migrate', 'delete'].filter((m) => d.methods[m] && (!managed || m === 'snapshot'));
   /* The panel's id of the host it moved to, where the panel has one of that name */
   const there = moved === null ? undefined : hosts.find((h) => h.name === moved)?.id;
   /* Its disks that are volumes of NBS's: what has snapshots */
@@ -92,6 +93,8 @@ export function VmView({ host, name, d, nbs = null, fw = null, hosts = [], local
 
       {(tab === 'overview' || moved !== null) && (
         <div className="space-y-4">
+          {managed && moved === null && <ManagedPower key={String(vm.uuid)} host={host} name={name} uuid={String(vm.uuid)}
+            actual={String(vm.state)} w={w} />}
           {moved === null && <dl className="grid gap-x-6 gap-y-2 rounded-xl border border-line bg-card p-4 text-sm md:grid-cols-2">
             {['state', 'cpus', 'memory_mib', 'node', 'node_memory_pct', 'ip', 'public', 'firewall', 'uptime_ms', 'restarts', 'exits']
               /* A NUMA node only where it has one: a host of nodes, or a vm.toml that asks for one */
@@ -110,20 +113,20 @@ export function VmView({ host, name, d, nbs = null, fw = null, hosts = [], local
                 {text(d.methods[m]!.title, locale)}
               </button>
             ))}
-            {fw?.methods[ASSIGN] && (
+            {!managed && fw?.methods[ASSIGN] && (
               <button type="button" onClick={() => setAction(action === ASSIGN ? null : ASSIGN)} data-testid="vm-firewall"
                 className={`rounded-lg border px-3 py-1.5 text-sm ${action === ASSIGN ? 'border-accent text-fg' : 'border-line text-fg-soft hover:border-accent'}`}>
                 {text(fw.methods[ASSIGN].title, locale)}
               </button>
             )}
           </div>}
-          {action === ASSIGN && fw?.methods[ASSIGN] && (
+          {!managed && action === ASSIGN && fw?.methods[ASSIGN] && (
             <div className="rounded-xl border border-line bg-card p-4">
               <MethodForm key={ASSIGN} host={host} provider="fw" name={ASSIGN} method={fw.methods[ASSIGN]} fixed={{ vm: name }}
                 locale={locale} w={w} onDone={() => void load()} />
             </div>
           )}
-          {action && action !== ASSIGN && d.methods[action] && (
+          {action && actions.includes(action) && action !== ASSIGN && d.methods[action] && (
             <div className="rounded-xl border border-line bg-card p-4">
               <MethodForm key={action} host={host} provider="vm" name={action} method={d.methods[action]!} fixed={{ name }}
                 locale={locale} w={w}
@@ -151,13 +154,13 @@ export function VmView({ host, name, d, nbs = null, fw = null, hosts = [], local
 
       {moved === null && tab === 'console' && <Terminal host={host} vm={name} w={w} />}
 
-      {moved === null && tab === 'config' && <ConfigEditor host={host} name={name} d={d} locale={locale} w={w} />}
+      {moved === null && tab === 'config' && <ConfigEditor locked={managed || !got} host={host} name={name} d={d} locale={locale} w={w} />}
 
       {moved === null && tab === 'disks' && (
         <div className="space-y-4">
           {d.methods.disk_io && <DiskIo host={host} name={name} nbs={nbs} locale={locale} w={w} />}
           <DiskList host={host} name={name} locale={locale} d={d} w={w} />
-          {(['disk_add', 'disk_attach', 'disk_detach'] as const).map((m) => d.methods[m] && (
+          {!managed && (['disk_add', 'disk_attach', 'disk_detach'] as const).map((m) => d.methods[m] && (
             <div key={m} className="rounded-xl border border-line bg-card p-4">
               <h2 className="mb-2 text-sm font-medium text-fg">{text(d.methods[m]!.title, locale)}</h2>
               <MethodForm host={host} provider="vm" name={m} method={d.methods[m]!} fixed={{ name }} locale={locale} w={w} />
@@ -168,8 +171,8 @@ export function VmView({ host, name, d, nbs = null, fw = null, hosts = [], local
 
       {moved === null && tab === 'forwards' && (
         <div className="space-y-4">
-          {d.resources?.forwards && <ResourceTable host={host} d={d} id="forwards" r={d.resources.forwards} locale={locale} w={w} />}
-          {d.methods.forward_add && (
+          {d.resources?.forwards && <ResourceTable host={host} d={d} id="forwards" r={managed ? { ...d.resources.forwards, actions: [] } : d.resources.forwards} locale={locale} w={w} />}
+          {!managed && d.methods.forward_add && (
             <div className="rounded-xl border border-line bg-card p-4">
               <h2 className="mb-2 text-sm font-medium text-fg">{text(d.methods.forward_add.title, locale)}</h2>
               <MethodForm host={host} provider="vm" name="forward_add" method={d.methods.forward_add} fixed={{ name }} locale={locale} w={w} />
@@ -250,7 +253,7 @@ function DiskList({ host, name, d, locale, w }: { host: string; name: string; d:
   );
 }
 
-function ConfigEditor({ host, name, d, locale, w }: { host: string; name: string; d: Descriptor; locale: Locale; w: Words }) {
+function ConfigEditor({ host, name, d, locale, w, locked }: { locked: boolean; host: string; name: string; d: Descriptor; locale: Locale; w: Words }) {
   const [was, setWas] = useState('');
   const [now, setNow] = useState('');
   const [said, setSaid] = useState('');
@@ -271,10 +274,10 @@ function ConfigEditor({ host, name, d, locale, w }: { host: string; name: string
   const changed = was.split('\n').filter((l, i) => now.split('\n')[i] !== l).length;
   return (
     <div className="space-y-2">
-      <textarea value={now} onChange={(e) => setNow(e.target.value)} rows={18} spellCheck={false} data-testid="config"
+      <textarea readOnly={locked} value={now} onChange={(e) => setNow(e.target.value)} rows={18} spellCheck={false} data-testid="config"
         className="w-full rounded-xl border border-line bg-card p-3 font-mono text-xs text-fg" />
       <div className="flex items-center gap-3">
-        <button type="button" onClick={() => void save()} disabled={now === was}
+        <button type="button" onClick={() => void save()} disabled={locked || now === was}
           className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-bg hover:bg-accent-strong disabled:opacity-50">
           {text(d.methods.config_set?.title, locale) || w.save}
         </button>
@@ -283,4 +286,62 @@ function ConfigEditor({ host, name, d, locale, w }: { host: string; name: string
       </div>
     </div>
   );
+}
+
+interface Decision { owner: string; power: string; local: boolean; revision: string }
+
+function ManagedPower({ host, name, uuid, actual, w }: {
+  host: string; name: string; uuid: string; actual: string; w: Words;
+}) {
+  const [decision, setDecision] = useState<Decision>();
+  const [problem, setProblem] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [reload, setReload] = useState(0);
+  const url = '/api/h/' + host + '/placement/' + encodeURIComponent(name);
+  useEffect(() => {
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const res = await fetch(url, { signal: abort.signal, cache: 'no-store' });
+        const body = await res.json();
+        if (!res.ok) throw Error(body.error?.message ?? w.failed);
+        if (!abort.signal.aborted) { setDecision(body); setProblem(''); }
+      } catch (e) {
+        if (!abort.signal.aborted) { setDecision(undefined); setProblem(String(e)); }
+      }
+      if (!abort.signal.aborted) timer = setTimeout(refresh, 4000);
+    }
+    void refresh();
+    return () => { abort.abort(); clearTimeout(timer); };
+  }, [url, reload, w.failed]);
+  async function change() {
+    if (!decision?.local) return;
+    setBusy(true);
+    try {
+      const power = decision.power === 'running' ? 'stopped' : 'running';
+      const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ power, uuid, revision: decision.revision }) });
+      if (!res.ok) throw Error((await res.json()).error?.message ?? w.failed);
+      setDecision(undefined);
+      setReload(n => n + 1);
+    } catch (e) { setProblem(String(e)); }
+    finally { setBusy(false); }
+  }
+  return <section className="space-y-2 rounded-xl border border-line bg-card p-4 text-sm" data-testid="managed-power">
+    {problem && <p role="alert" className="text-bad">{problem}</p>}
+    {decision && <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>{w.desiredPower} <strong>{decision.power === 'fencing' ? w.fencePending :
+          decision.power === 'running' ? w.powerOn : w.powerOff}</strong></div>
+        <div>{w.vmOwner} <span className="font-mono">{decision.owner}</span></div>
+        {decision.local && <button className="rounded-lg border border-line px-3 py-1.5 hover:border-accent"
+          type="button" disabled={busy} onClick={() => void change()}>
+          {w.powerApply} · {decision.power === 'running' ? w.powerOff : w.powerOn}
+        </button>}
+      </div>
+      {decision.local && actual !== (decision.power === 'running' ? 'running' : 'off') &&
+        <p className="text-muted">{w.powerWait}</p>}
+    </>}
+  </section>;
 }
