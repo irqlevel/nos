@@ -8,9 +8,9 @@ name: Panel
 on:
   push:
     branches: [master]
-    paths: ['panel/**', 'src/crates/**/*.descriptor.json', 'scripts/panel-bundle.py', 'tests/panel-appliance-test.py', '.github/workflows/panel.yml']
+    paths: ['panel/**', 'scripts/start-next.mjs', 'src/crates/**/*.descriptor.json', 'scripts/panel-bundle.py', 'tests/panel-appliance-test.py', '.github/workflows/panel.yml']
   pull_request:
-    paths: ['panel/**', 'src/crates/**/*.descriptor.json', 'scripts/panel-bundle.py', 'tests/panel-appliance-test.py', '.github/workflows/panel.yml']
+    paths: ['panel/**', 'scripts/start-next.mjs', 'src/crates/**/*.descriptor.json', 'scripts/panel-bundle.py', 'tests/panel-appliance-test.py', '.github/workflows/panel.yml']
 
 jobs:
   panel:

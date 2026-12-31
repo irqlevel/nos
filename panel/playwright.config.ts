@@ -62,7 +62,7 @@ export default defineConfig({
     {
       command: `rm -rf test-results/panel-data && node mock/seed.mjs ${STATE} ${MOCK} ${PASSWORD} > test-results/seed.json`
         + ` && PANEL_SEED=test-results/seed.json PANEL_DATA=test-results/panel-data PANEL_VERSION=${PANEL_VERSION}`
-        + ` npx next start -p ${PANEL}`,
+        + ` npm start -- -p ${PANEL}`,
       port: PANEL,
       reuseExistingServer: false,
       timeout: 120_000,
