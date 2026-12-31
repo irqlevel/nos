@@ -1237,6 +1237,31 @@ def placement_checks(tmp, k, pin):
     pt.check("one CAS wins and the retry changes no keys",
              [r["changed"] for r in commits] == [2, 0] and commits[0]["revision"] == commits[1]["revision"], commits)
 
+    events = json.loads(run("db", "watch", "control", "--after", str(c["revision"]), "--once",
+                            "--group-id", c["group_id"]))
+    pt.check("watch reports two changed commits and keeps the two-key transaction intact",
+             [len(b["changes"]) for b in events["batches"]] == [1, 2] and
+             events["revision"] == commits[0]["revision"] and not events["more"], events)
+    lease = json.loads(run("db", "lease", "grant", "extra", "worker", "--owner", "test", "--ttl", "30"))
+    renewed = json.loads(run("db", "lease", "renew", "extra", "worker", "--owner", "test",
+                             "--expected", str(lease["revision"]), "--ttl", "3"))
+    pt.check("a renewal keeps the epoch and changes the revision",
+             renewed["epoch"] == lease["epoch"] and renewed["revision"] > lease["revision"], renewed)
+    with open(program, "w") as f:
+        json.dump(dict(compare=[dict(op="lease", lease="worker", epoch=lease["epoch"])],
+                       success=[dict(op="put", key="user/protected", value="claimed")], failure=[]), f)
+    approved = json.loads(run("db", "txn", "extra", "-f", program))
+    for _ in range(24):
+        expired = json.loads(run("db", "watch", "extra", "--prefix", "leases/", "--once",
+                                 "--after", str(renewed["revision"])))
+        if expired["batches"]:
+            break
+        time.sleep(0.25)
+    late = json.loads(run("db", "txn", "extra", "-f", program))
+    pt.check("the leader expires a lease and a stale writer loses its predicate",
+             approved["matched"] and not late["matched"] and expired["batches"] and
+             expired["batches"][-1]["changes"] == [dict(key="leases/worker", deleted=True)], (expired, late))
+
     command = ["vm", "create", "allocated", "--file", "/images/raw.img", "--memory", "64MiB"]
     preview = json.loads(run(*command, "--dry-run"))
     pt.check("native placement dry-run chose the verified member", preview.get("node") == "compute"
@@ -1259,6 +1284,44 @@ def placement_checks(tmp, k, pin):
                             "resume", str(deferred["operation"])], env=env, text=True, timeout=70))
     pt.check("second workstation observes the original job", resumed["status"] == "ok" and
              str(resumed["id"]) == str(deferred["id"]), resumed)
+    run("vm", "delete", "allocated", "--node", "compute", "--confirm", "allocated")
+    unattended = json.loads(run(*command, "--no-wait"))
+    for _ in range(10):
+        report = json.loads(run("controller", "run", "--once"))
+        if report["completed"]:
+            break
+        time.sleep(0.3)
+    receipt = json.loads(run("operation", "get", str(unattended["operation"])))
+    pt.check("a controller finishes the original accepted job and relinquishes its lease",
+             report["completed"] == 1 and receipt["outcome"] == "ok" and receipt["complete"] and
+             receipt["job-run"] == unattended["id"] and
+             not json.loads(run("db", "scan", "control", "--prefix", "leases/"))["entries"], (report, receipt))
+    run("vm", "delete", "allocated", "--node", "compute", "--confirm", "allocated")
+    worker = subprocess.Popen([binary, "--config", other, "controller", "run"], env=env)
+    try:
+        for _ in range(25):
+            leases = json.loads(run("db", "scan", "control", "--prefix", "leases/"))["entries"]
+            if leases:
+                break
+            time.sleep(0.25)
+        pt.check("the background worker claims the controller lease",
+                 [e["key"] for e in leases] == ["leases/nosctl-controller"], leases)
+        second = subprocess.run([binary, "--config", config, "controller", "run", "--once"],
+                                env=env, timeout=40, capture_output=True, text=True)
+        pt.check("a second worker cannot acquire an outstanding claim",
+                 second.returncode != 0 and "lease already held" in second.stderr, second.stderr)
+        watched = json.loads(run(*command, "--no-wait"))
+        for _ in range(30):
+            receipt = json.loads(run("operation", "get", str(watched["operation"])))
+            if receipt.get("complete"):
+                break
+            time.sleep(0.45)
+        pt.check("a running controller sees a new job after its scan and records exactly its handle",
+                 worker.poll() is None and receipt.get("complete") and receipt.get("outcome") == "ok" and
+                 receipt.get("job-run") == watched["id"], receipt)
+    finally:
+        worker.terminate()
+        worker.wait(timeout=10)
     run("vm", "delete", "allocated", "--node", "compute", "--confirm", "allocated")
     run("vnet", "init", "fabric", "--via", "compute")
     manifest = os.path.join(tmp, "app.toml")

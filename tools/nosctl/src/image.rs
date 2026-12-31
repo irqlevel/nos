@@ -159,7 +159,7 @@ fn import(api: &mut Api, r: &mut Record, plan: &V, body: &V, wait: bool) -> Resu
     if reply.at("result").at("volume") != v.at("volume") {
         return Err(Error(4, "image ID does not match the import job".into()));
     }
-    r.mark("volume", v.at("volume").clone())?;
+    r.data.put("volume", v.at("volume").clone())?;
     r.finish()?;
     Ok(v)
 }
@@ -194,6 +194,9 @@ pub fn resume(ctx: &Context, o: &Options, r: &mut Record, plan: &V) -> Result<V>
     {
         r.finish()?;
         return Ok(r.data.clone());
+    }
+    if r.observing() {
+        return Err(Error(5, "image deletion is not confirmed".into()));
     }
     groups::compatible(ctx, &view, &group, "nbs", "image_delete", end)?;
     delete(&mut api, r, plan)

@@ -26,6 +26,10 @@ pub fn status(api: &mut Api, name: &str, expected: Option<&str>) -> Result<V> {
 pub fn control(ctx: &Context) -> Result<Api> {
     let end = Instant::now() + ctx.timeout;
     let (_, view) = registry(ctx, None, end)?;
+    Ok(control_member(ctx, &view, end)?.0)
+}
+
+fn control_member(ctx: &Context, view: &V, end: Instant) -> Result<(Api, V)> {
     let mut why = String::new();
     for h in ctx
         .hosts
@@ -38,12 +42,12 @@ pub fn control(ctx: &Context) -> Result<Api> {
         )
     {
         let until = end.min(Instant::now() + Duration::from_secs(5));
-        match target(ctx, &h.name, &view, until).and_then(|mut api| {
-            status(&mut api, "control", Some(&ctx.control))?;
+        match target(ctx, &h.name, view, until).and_then(|mut api| {
+            let state = status(&mut api, "control", Some(&ctx.control))?;
             api.io.get_mut().sock.until = end;
-            Ok(api)
+            Ok((api, state))
         }) {
-            Ok(api) => return Ok(api),
+            Ok(pair) => return Ok(pair),
             Err(e) => why = e.1,
         }
     }
@@ -55,6 +59,10 @@ pub fn params(ctx: &Context) -> V {
 }
 
 pub fn scan(api: &mut Api, base: &V, prefix: &str) -> Result<Vec<V>> {
+    Ok(scan_at(api, base, prefix)?.0)
+}
+
+pub fn scan_at(api: &mut Api, base: &V, prefix: &str) -> Result<(Vec<V>, u64)> {
     let mut out = vec![];
     let mut revision = None;
     let mut after = String::new();
@@ -88,7 +96,7 @@ pub fn scan(api: &mut Api, base: &V, prefix: &str) -> Result<Vec<V>> {
             out.push(entry.clone());
         }
         match page.at("more").as_bool() {
-            Some(false) => return Ok(out),
+            Some(false) => return Ok((out, current as u64)),
             Some(true) if !rows.is_empty() => {}
             _ => return Err("invalid RDB cursor".into()),
         }
@@ -216,6 +224,40 @@ fn provision(ctx: &Context, o: &Options, name: &str, nodes: &str, end: Instant) 
     commands::show(status(&mut owner, name, Some(&id))?)
 }
 
+/// A single confirmed page. The cursor is advanced only after the entire
+/// page has passed validation and been delivered to the consumer.
+pub fn watch(api: &mut Api, base: &V, prefix: &str, after: u64) -> Result<(V, u64, bool)> {
+    let mut p = base.clone();
+    if !prefix.is_empty() {
+        p.put("prefix", string(prefix))?;
+    }
+    p.put("after", V::Int(after.into()))?;
+    let page = api.call("rdb", "watch", &p, "read")?;
+    let next = groups::uint(&page, "revision")?;
+    let more = page
+        .at("more")
+        .as_bool()
+        .ok_or("missing watch continuation")?;
+    let mut last = after;
+    for batch in page.list("batches")? {
+        let rev = groups::uint(batch, "revision")?;
+        if rev <= last || rev > next || batch.list("changes")?.is_empty() {
+            return Err("invalid watch batch".into());
+        }
+        for change in batch.list("changes")? {
+            if !change.field("key")?.starts_with(prefix) || change.at("deleted").as_bool().is_none()
+            {
+                return Err("invalid watch change".into());
+            }
+        }
+        last = rev;
+    }
+    if next < after || (more && last == after) {
+        return Err("invalid watch cursor".into());
+    }
+    Ok((page, next, more))
+}
+
 pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     if ctx.direct || o.node.is_some() {
         return Err("use a cluster context and --via MEMBER".into());
@@ -239,6 +281,11 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     } else {
         verb
     };
+    let lease = if verb == "lease" {
+        Some(a.pop()?)
+    } else {
+        None
+    };
     let name = a.pop()?;
     label(&name)?;
     let mut p = obj!("name"=>string(&name));
@@ -255,7 +302,17 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         return commands::show(result);
     }
     let expected = (name == "control" && !ctx.control.is_empty()).then_some(ctx.control.as_str());
-    let state = status(&mut api, &name, expected)?;
+    let bound = expected.is_some() && o.via.is_none();
+    let state = if bound {
+        // A registry seed need not serve control. Prefer the pinned seed
+        // and fail over only to another member of the same database.
+        drop(api);
+        let (member, state) = control_member(ctx, &view, end)?;
+        api = member;
+        state
+    } else {
+        status(&mut api, &name, expected)?
+    };
     p.put("group_id", state.at("group_id").clone())?;
     if verb == "status" {
         a.done()?;
@@ -264,10 +321,70 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     if verb == "scan" || verb == "list-keys" {
         let prefix = a.opt("--prefix")?.unwrap_or_else(|| "user/".into());
         a.done()?;
-        let entries = scan(&mut api, &p, &prefix)?;
-        return commands::show(obj!("entries"=>V::List(entries)));
+        let (entries, revision) = scan_at(&mut api, &p, &prefix)?;
+        return commands::show(
+            obj!("entries"=>V::List(entries),"revision"=>V::Int(revision.into()),
+            "group_id"=>p.at("group_id").clone()),
+        );
+    }
+    if verb == "watch" {
+        let prefix = a.opt("--prefix")?.unwrap_or_else(|| "user/".into());
+        let once = a.flag("--once");
+        let mut after = match a.opt("--after")? {
+            Some(s) => number(&s)?,
+            None => groups::uint(&state, "revision")?,
+        };
+        if let Some(pin) = a.opt("--group-id")? {
+            if pin != p.field("group_id")? {
+                return Err("database UUID changed".into());
+            }
+        }
+        a.done()?;
+        loop {
+            let (mut page, next, more) = match watch(&mut api, &p, &prefix, after) {
+                Err(e) if !once && e.0 != 1 => {
+                    // Retry a disconnected reader once at the last delivered
+                    // cursor, keeping the original group ID in every request.
+                    drop(api);
+                    api = if bound {
+                        control(ctx)?
+                    } else {
+                        registry(ctx, o.via.as_deref(), o.deadline())?.0
+                    };
+                    watch(&mut api, &p, &prefix, after)?
+                }
+                page => page?,
+            };
+            if once || after != next {
+                page.put("group_id", p.at("group_id").clone())?;
+                commands::show(page)?;
+            }
+            if once {
+                return Ok(());
+            }
+            after = next;
+            if !more {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            api.io.get_mut().sock.until = o.deadline();
+        }
     }
     match verb.as_str() {
+        "lease" => {
+            let action = lease.ok_or("missing lease action")?;
+            if !matches!(action.as_str(), "grant" | "renew" | "revoke") {
+                return Err("expected grant, renew or revoke".into());
+            }
+            p.put("lease", string(a.pop()?))?;
+            p.put("owner", string(a.need("--owner")?))?;
+            if action != "grant" {
+                p.put("expected", V::Int(number(&a.need("--expected")?)?.into()))?;
+            }
+            if action != "revoke" {
+                p.put("ttl", V::Int(number(&a.need("--ttl")?)?.into()))?;
+            }
+            p.put("action", string(action))?;
+        }
         "member_add" | "member_remove" => {
             let host = a.pop()?;
             let h = inventory::member(&view, &host)?;

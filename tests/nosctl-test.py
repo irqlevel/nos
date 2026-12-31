@@ -35,6 +35,7 @@ CONTROL = "a1" * 16
 DB_MEMBERS = set()
 JOURNAL = {}
 CHECKPOINTS = []
+LEASE = {}
 RETIRED = []
 PORT = dict(id=29, vni=11, generation=4, node=3, vm="uuid-c")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("NOSCTL_")}
@@ -74,7 +75,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/v1/providers/"):
             self.send(DESCRIPTORS[self.path.split("/")[-1]])
         elif self.path.startswith("/v1/jobs/"):
-            self.send(dict(state="done", status="ok", result=dict(volume=8), notes=[dict(seq=0, text="done")], notes_next=2))
+            provider, method = getattr(node, "job", ("vm", "unknown"))
+            self.send(dict(id=self.path.split("/")[3].split("?")[0], provider=provider, method=method,
+                           state="done", status="ok", result=dict(volume=8), notes=[dict(seq=0, text="done")], notes_next=2))
         elif self.path.startswith("/v1/stream"):
             key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
             self.send_response(101)
@@ -97,6 +100,8 @@ class Handler(BaseHTTPRequestHandler):
         route, p, m = self.path.split("/")[2:]
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         n = self.server
+        if route == "jobs":
+            n.job = (p, m)
         if (p, m) == ("cluster", "status"):
             self.send(dict(cluster_id=n.cluster, member=n.member, node=n.index, stopped=None,
                            this_host=dict(name=n.name, serving=True, key=n.ipc, ip="192.0.2.1", port=None)))
@@ -131,10 +136,23 @@ class Handler(BaseHTTPRequestHandler):
                 assert body["member"] == NODES[body["host"]].index
                 DB_MEMBERS.remove(body["host"])
                 self.send(dict(member=body["member"]))
+        elif (p, m) == ("rdb", "lease"):
+            assert body["group_id"] == CONTROL and body["lease"] == "nosctl-controller"
+            if body["action"] == "grant":
+                if LEASE:
+                    return self.send(dict(error="busy"), 409)
+                LEASE.update(owner=body["owner"], epoch=len(CHECKPOINTS) + 1)
+            else:
+                assert LEASE["owner"] == body["owner"] and body["expected"] == LEASE["epoch"]
+            self.send(dict(matched=True, revision=LEASE["epoch"], epoch=LEASE["epoch"]))
+            if body["action"] == "revoke":
+                LEASE.clear()
         elif p == "rdb" and m in ("get", "scan", "checkpoint"):
             assert body["group_id"] == CONTROL and n.name in DB_MEMBERS
             if m == "checkpoint":
                 key = "operations/" + str(body["operation"])
+                if "controller_epoch" in body:
+                    assert LEASE["epoch"] == body["controller_epoch"]
                 if body["expected"] != JOURNAL.get(key, {}).get("modified", 0):
                     return self.send(dict(error="conflict"), 409)
                 CHECKPOINTS.append(body["value"])
@@ -153,6 +171,10 @@ class Handler(BaseHTTPRequestHandler):
                 assert all(victim.name in g["removed"] for g in GROUPS.values())
                 victim.member = False
                 RETIRED.append(dict(host=victim.name, node=victim.index))
+                if getattr(n, "lost_final", False):
+                    n.lost_final = False
+                    self.close_connection = True
+                    return
             else:
                 victim.ticket, victim.maintenance = body["ticket"], True
             self.send(dict(node=victim.index))
@@ -426,6 +448,9 @@ def operations(d, a, b, c):
     a.control = b.control = "00" * 16
     cli("operation", "list", code=2)  # cannot revert to the pre-binding journal
     b.control = CONTROL
+    # The primary registry seed serves a different control group.
+    assert json.loads(cli("db", "status", "control"))["group_id"] == CONTROL
+    cli("db", "status", "control", "--via", "a", code=2)
     job = json.loads(cli("vm", "create", "shared-test", "--node", "b", "--url", url, "--no-wait"))
     assert [w[2] for w in WRITES] == ["create"] and all(url not in v for v in CHECKPOINTS)
     WRITES.clear()
@@ -435,6 +460,22 @@ def operations(d, a, b, c):
     second = dict(ENV, NOSCTL_CONFIG=str(config))
     cli("operation", "resume", str(job["operation"]), env=second)
     assert not WRITES
+    tracked = json.loads(cli("vm", "create", "recovered", "--node", "b", "--url", url, "--no-wait"))
+    assert [w[2] for w in WRITES] == ["create"]
+    WRITES.clear()
+    saved_boot = b.boot
+    b.boot = "different-boot"
+    cli("controller", "run", "--once", code=2, env=second)
+    b.boot = saved_boot
+    b.job = ("vm", "delete")
+    cli("controller", "run", "--once", code=2, env=second)
+    b.job = ("vm", "create")
+    assert not json.loads(cli("operation", "get", str(tracked["operation"]))).get("complete")
+    observed = json.loads(cli("controller", "run", "--once", env=second))
+    assert observed["completed"] == 1 and not observed["pending"]
+    assert json.loads(cli("controller", "run", "--once"))["completed"] == 0
+    assert json.loads(cli("operation", "get", str(tracked["operation"])))["outcome"] == "ok"
+    assert not WRITES and not LEASE and all(url not in v for v in CHECKPOINTS)
     a.control = CONTROL
     c.vms[0].update(folder=True, protected=False, state="running")
     cli("node", "drain", "c", "--to", "a", "--dry-run")
@@ -448,6 +489,15 @@ def operations(d, a, b, c):
     cli("node", "remove", "c", "--confirm", "c", code=4)
     entries = json.loads(cli("operation", "list"))["operations"]
     op, = [str(x["id"]) for x in entries if x["kind"] == "remove" and not x["complete"]]
+    before = len(WRITES)
+    recovered = json.loads(cli("controller", "run", "--once", env=second))
+    # Only VNet acknowledged. No permission to infer that retirement is done.
+    assert recovered["pending"] == 1 and not recovered["completed"] and len(WRITES) == before
+    a.lost_final = True
+    cli("operation", "resume", op, env=second, code=4)
+    before = len(WRITES)
+    recovered = json.loads(cli("controller", "run", "--once", env=second))
+    assert recovered["completed"] == 1 and len(WRITES) == before
     cli("operation", "resume", op, env=second)
     cli("operation", "resume", op)
     assert [p for _, p, _, _ in WRITES] == ["vnet", "nbs", "rdb", "cluster"]

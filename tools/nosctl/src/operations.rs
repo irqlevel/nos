@@ -46,9 +46,14 @@ enum Journal {
 pub struct Record {
     pub data: V,
     journal: Journal,
+    controller_epoch: Option<u64>,
 }
 
 impl Record {
+    pub fn observing(&self) -> bool {
+        self.controller_epoch.is_some()
+    }
+
     fn open(ctx: &Context, id: u64, plan: Option<V>) -> Result<Self> {
         let fresh = plan
             .map(|plan| obj!("id"=>V::Int(id.into()),"cluster"=>string(&ctx.cluster),"plan"=>plan));
@@ -87,7 +92,11 @@ impl Record {
         if data.field("cluster")? != ctx.cluster || groups::uint(&data, "id")? != id {
             return Err("foreign operation".into());
         }
-        Ok(Self { data, journal })
+        Ok(Self {
+            data,
+            journal,
+            controller_epoch: None,
+        })
     }
     pub fn new(ctx: &Context, plan: V) -> Result<Self> {
         let id = ticket()?;
@@ -113,7 +122,25 @@ impl Record {
                 params.put("operation", self.data.at("id").clone())?;
                 params.put("expected", V::Int((*revision).into()))?;
                 params.put("value", string(&json))?;
-                let result = api.call("rdb", "checkpoint", &params, "action")?;
+                if let Some(epoch) = self.controller_epoch {
+                    params.put("controller_epoch", V::Int(epoch.into()))?;
+                }
+                let result = match api.call("rdb", "checkpoint", &params, "action") {
+                    Ok(v) => v,
+                    Err(e) if self.data.at("complete") == &V::Bool(true) => {
+                        // A worker or the panel can observe the same terminal job first.
+                        let id = groups::uint(&self.data, "id")?;
+                        if let Ok((other, _)) = database::checkpoint(ctx, id) {
+                            if self.data.as_object().is_some_and(|fields| {
+                                fields.iter().all(|(k, v)| other.get(k) == Some(v))
+                            }) {
+                                return Ok(());
+                            }
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
                 if result.at("matched") != &V::Bool(true) || groups::uint(&result, "changed")? == 0
                 {
                     return Err("conflicting RDB checkpoint".into());
@@ -168,11 +195,14 @@ impl Record {
                 )
             })?
         } else {
+            if self.controller_epoch.is_some() {
+                return Err("unattended submission refused".into());
+            }
             commands::ready(api, "vm", method, "job")?;
             self.mark(&start, pin)?;
             let submission = match api.call("vm", method, body, "job") {
                 Err(e) if e.0 == 1 && step == "run" && e.1.starts_with("HTTP 4") => {
-                    self.mark("outcome", string("refused"))?;
+                    self.data.put("outcome", string("refused"))?;
                     self.finish()?;
                     return Err(e);
                 }
@@ -188,7 +218,7 @@ impl Record {
                 obj!("operation"=>self.data.at("id").clone(),"handle"=>string(handle),"id"=>V::Int(id.into())),
             );
         }
-        api.follow(id)
+        api.follow_checked(id, Some(("vm", method)), self.controller_epoch.is_some())
     }
 }
 /// Track a regular VM job using only its name, owner and boot-scoped
@@ -208,14 +238,14 @@ fn finish_job(r: &mut Record, result: Result<V>, wait: bool) -> Result<V> {
     match result {
         Ok(mut v) => {
             if wait {
-                r.mark("outcome", string("ok"))?;
+                r.data.put("outcome", string("ok"))?;
                 r.finish()?;
                 v.put("operation", r.data.at("id").clone())?;
             }
             Ok(v)
         }
         Err(e) if e.0 == 1 && r.data.get("job-run").is_some() => {
-            r.mark("outcome", string("failed"))?;
+            r.data.put("outcome", string("failed"))?;
             r.finish()?;
             Err(e)
         }
@@ -237,6 +267,40 @@ fn resume_job(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
     }
     let result = r.job(&mut api, "run", p.field("method")?, &obj!(), true);
     finish_job(r, result, true)
+}
+
+pub enum Observation {
+    Pending,
+    Finished,
+    AlreadyComplete,
+}
+
+/// Resume observations only. No path may submit a new external effect.
+/// A stale lease cannot write the checkpoint even if it finished reading.
+pub fn observe(ctx: &Context, o: &Options, id: u64, epoch: u64) -> Result<Observation> {
+    let mut r = Record::open(ctx, id, None)?;
+    if r.data.get("complete").is_some() {
+        return Ok(Observation::AlreadyComplete);
+    }
+    r.controller_epoch = Some(epoch);
+    let p = r.data.at("plan").clone();
+    let result = match p.field("kind")? {
+        "job" if r.data.get("job-run").is_some() || r.data.get("outcome").is_some() => {
+            resume_job(ctx, o, &mut r, &p)
+        }
+        "image" if r.data.get("job-import").is_some() => image::resume(ctx, o, &mut r, &p),
+        "migrate" if r.data.get("sent-move").is_some() => migration::run(ctx, o, &mut r, &p),
+        "apply" if r.data.get("accepted").is_some() => reconcile::run(ctx, o, &mut r, &p),
+        "image_delete" => image::resume(ctx, o, &mut r, &p),
+        "drain" | "remove" => drain::observe(ctx, o, &mut r, &p),
+        _ => return Ok(Observation::Pending),
+    };
+    match result {
+        Ok(_) => Ok(Observation::Finished),
+        Err(Error(5, _)) => Ok(Observation::Pending),
+        Err(Error(1, _)) if r.data.at("complete") == &V::Bool(true) => Ok(Observation::Finished),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {

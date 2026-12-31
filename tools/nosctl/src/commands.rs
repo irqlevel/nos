@@ -283,6 +283,7 @@ fn node_read(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
 }
 pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()> {
     match cmd {
+        "controller" => return controller::command(ctx, o, a),
         "db" => return database::command(ctx, o, a),
         "image" => return image::command(ctx, o, a),
         "operation" | "op" => return operations::command(ctx, o, a),

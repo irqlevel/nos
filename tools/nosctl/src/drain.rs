@@ -303,13 +303,20 @@ fn empty(ctx: &Context, view: &V, p: &V, end: Instant) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupMode {
+    Observe,
+    Submit,
+    Wait,
+}
+
 fn group_step(
     ctx: &Context,
     view: &V,
     p: &V,
     provider: &str,
     end: Instant,
-    wait: bool,
+    mode: GroupMode,
 ) -> Result<bool> {
     let spec = p.at(provider);
     if spec == &V::Null {
@@ -336,7 +343,7 @@ fn group_step(
         match receipt(&g, p, spec)? {
             None if retire => return Err("evacuation ticket missing".into()),
             Some(h) if h.at("evacuated") != &V::Bool(true) => {
-                if !wait {
+                if mode != GroupMode::Wait {
                     return Ok(false);
                 }
                 pause(end, &format!("waiting for {provider} evacuation"))?;
@@ -344,6 +351,9 @@ fn group_step(
             }
             Some(_) if !retire || current.is_none() => return Ok(true),
             _ => {}
+        }
+        if mode == GroupMode::Observe {
+            return Ok(false);
         }
         commands::ready(&mut api, provider, "drain", "action")?;
         match api.call(provider, "drain", &guard(p, spec, retire), "action") {
@@ -354,6 +364,55 @@ fn group_step(
             Ok(_) => {}
         }
     }
+}
+
+fn retired(view: &V, pin: &V) -> Result<bool> {
+    let name = pin.field("name")?;
+    let node = uint(pin, "node")?;
+    Ok(view
+        .list("retired")?
+        .iter()
+        .any(|h| h.text("host") == name && h.at("node").as_u64() == Some(node)))
+}
+
+/// Lost final replies can be recovered from confirmed retirement or
+/// evacuation receipts. Never manufacture a ticket or remove a member.
+pub fn observe(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
+    let end = o.deadline();
+    let seed = p.at("seed");
+    let view = registry(ctx, Some(seed.field("name")?), end)?.1;
+    verify(&view, seed)?;
+    stable(&view)?;
+    let pin = p.at("owner");
+    if p.text("kind") == "remove" {
+        if !retired(&view, pin)? {
+            return Err(Error(5, "retirement pending".into()));
+        }
+    } else {
+        verify(&view, pin)?;
+        let host = member(&view, pin.field("name")?)?;
+        let ticket = uint(p, "ticket")?;
+        if ticket == 0
+            || uint(host, "drain_ticket")? != ticket
+            || host.at("maintenance") != &V::Bool(true)
+        {
+            return Err(Error(5, "drain not confirmed".into()));
+        }
+        empty(ctx, &view, p, end)?;
+        for (i, m) in p.list("moves")?.iter().enumerate() {
+            if r.data.get(&format!("sent-move{i}")).is_none() {
+                return Err(Error(5, "migration receipt missing".into()));
+            }
+            migration::step(ctx, &view, r, m, &format!("move{i}"), end, true)?;
+        }
+        for provider in GROUPS {
+            if !group_step(ctx, &view, p, provider, end, GroupMode::Observe)? {
+                return Err(Error(5, "evacuation not confirmed".into()));
+            }
+        }
+    }
+    r.finish()?;
+    Ok(r.data.clone())
 }
 
 pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
@@ -367,12 +426,7 @@ pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
     loop {
         let (mut api, view) = registry(ctx, Some(seed), end)?;
         verify(&view, p.at("seed"))?;
-        if retire
-            && view
-                .list("retired")?
-                .iter()
-                .any(|h| h.text("host") == name && h.at("node") == pin.at("node"))
-        {
+        if retire && retired(&view, pin)? {
             if stable(&view).is_err() {
                 pause(end, "waiting for registry membership change")?;
                 continue;
@@ -403,7 +457,12 @@ pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
         }
         empty(ctx, &view, p, end)?;
         for provider in GROUPS {
-            if !group_step(ctx, &view, p, provider, end, o.wait.unwrap_or(true))? {
+            let mode = if o.wait.unwrap_or(true) {
+                GroupMode::Wait
+            } else {
+                GroupMode::Submit
+            };
+            if !group_step(ctx, &view, p, provider, end, mode)? {
                 return Ok(r.data.clone());
             }
             if r.data.get(provider).is_none() {

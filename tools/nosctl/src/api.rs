@@ -359,11 +359,38 @@ impl Api {
         self.request(&format!("/v1/jobs/{id}/cancel"), Some(&obj!()), true)
     }
     pub fn follow(&mut self, id: u64) -> Result<V> {
+        self.follow_checked(id, None, false)
+    }
+
+    pub fn follow_checked(
+        &mut self,
+        id: u64,
+        expected: Option<(&str, &str)>,
+        poll: bool,
+    ) -> Result<V> {
         let mut since = 0;
         loop {
             let rec = self
                 .get(&format!("/v1/jobs/{id}?notes_since={since}"))
                 .map_err(|e| Error(4, format!("inspect {} job {id} ({})", self.name, e.1)))?;
+            if let Some((provider, method)) = expected {
+                if rec.at("id").as_u64() != Some(id)
+                    || rec.text("provider") != provider
+                    || rec.text("method") != method
+                {
+                    return Err(Error(4, "job identity changed".into()));
+                }
+            }
+            if poll {
+                // A background worker never prints job logs or embeds
+                // the result in diagnostics. Both can contain secrets.
+                return match (rec.text("state"), rec.text("status")) {
+                    ("done", "") => Err(Error(4, "missing terminal job status".into())),
+                    ("done", "ok") => Ok(rec),
+                    ("done", _) => Err(Error(1, format!("job {id} failed"))),
+                    _ => Err(Error(5, "job pending".into())),
+                };
+            }
             for note in rec.at("notes").as_list().unwrap_or_default() {
                 let seq = note.at("seq").as_u64().unwrap_or(since);
                 if seq > since {
@@ -374,6 +401,9 @@ impl Api {
             }
             since = rec.at("notes_next").as_u64().unwrap_or(since);
             if rec.text("state") == "done" {
+                if rec.text("status").is_empty() {
+                    return Err(Error(4, "missing terminal job status".into()));
+                }
                 if rec.text("status") != "ok" {
                     return Err(Error(1, rec.json()));
                 }
