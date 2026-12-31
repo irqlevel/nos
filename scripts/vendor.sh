@@ -52,7 +52,10 @@ TARGETS = ["x86_64-unknown-none", "aarch64-unknown-none-softfloat"]
 # in the graph at all).
 # What -Z build-std compiles on top of core and alloc. cargo tree does not
 # cover the sysroot workspace, so these are named outright.
+# nosctl also builds from this directory. Its host targets need libc for
+# OS randomness and terminal control, unlike the bare-metal kernel.
 keep = {"compiler_builtins", "rustc-std-workspace-core"}
+keep.update(name for name in os.listdir("vendor") if name.startswith("libc-"))
 for target in TARGETS:
     out = subprocess.run(
         ["cargo", "tree", "--target", target, "-e", "normal,build",
