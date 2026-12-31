@@ -146,14 +146,55 @@ impl Queue {
     }
 }
 
-fn lead(ctx: &Context, o: &Options, once: bool, claim: &mut Claim) -> Result<()> {
+fn lead(
+    ctx: &Context,
+    o: &Options,
+    once: bool,
+    claim: &mut Claim,
+    agent: Option<&std::path::Path>,
+) -> Result<()> {
     let mut api = database::control(ctx)?;
     let mut queue = Queue::load(&mut api, ctx)?;
+    let mut power_due = Instant::now();
+    let mut cursor = 0;
+
     loop {
         if Instant::now() >= claim.renew {
             claim.update(ctx, "renew")?;
         }
         queue.work(ctx, o, claim, once)?;
+        if Instant::now() >= power_due {
+            let mut db = database::control(ctx)?;
+            let shards = shard::recover(ctx, &mut db);
+            if let Err(e) = &shards {
+                eprintln!("distributed transaction recovery deferred ({})", e.1);
+            }
+            db.io.get_mut().sock.until = o.deadline();
+            let rows = database::scan(&mut db, &database::params(ctx), "resources/vm/")?;
+            let mut failed = false;
+            for _ in 0..rows.len().min(if once { usize::MAX } else { WORK }) {
+                if Instant::now() >= claim.renew {
+                    claim.update(ctx, "renew")?;
+                }
+                if cursor >= rows.len() {
+                    cursor = 0;
+                }
+                let row = &rows[cursor];
+                cursor += 1;
+                db.io.get_mut().sock.until = o.deadline();
+                if let Err(e) = managed::reconcile(ctx, &mut db, row, claim.epoch, agent) {
+                    eprintln!("{} blocked ({})", row.text("key"), e.1);
+                    failed = true;
+                }
+            }
+            if once {
+                shards?;
+            }
+            if once && failed {
+                return Err("some placements are blocked".into());
+            }
+            power_due = Instant::now() + Duration::from_secs(5);
+        }
         if once {
             return Ok(());
         }
@@ -178,6 +219,13 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         return Err("expected controller run [--once]".into());
     }
     let once = a.flag("--once");
+    let agent = a.opt("--fence-agent")?.map(std::path::PathBuf::from);
+    if agent
+        .as_ref()
+        .is_some_and(|p| !p.is_absolute() || !p.is_file())
+    {
+        return Err("pass an absolute path to the trusted fence verifier".into());
+    }
     a.done()?;
     let mut claim = Claim {
         owner: format!("worker-{}", operations::ticket()?),
@@ -187,7 +235,7 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     };
     loop {
         let result = claim.update(ctx, "grant").and_then(|_| {
-            let result = lead(ctx, o, once, &mut claim);
+            let result = lead(ctx, o, once, &mut claim, agent.as_deref());
             let released = claim.update(ctx, "revoke");
             result.and(released)
         });

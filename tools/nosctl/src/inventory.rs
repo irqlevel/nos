@@ -31,13 +31,19 @@ pub fn registry(ctx: &Context, via: Option<&str>, end: Instant) -> Result<(Api, 
         return Err("no cluster ID, run config bind NODE on a trusted member".into());
     }
     let mut failures = Vec::new();
-    let seeds: Vec<_> = ctx
+    // Keep a routing hint for long-lived controllers. Every connection
+    // still checks the certificate, registry UUID and member identity.
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut seeds: Vec<_> = ctx
         .hosts
         .values()
         .filter(|h| via.map_or(h.seed, |s| s == h.name))
         .collect();
     if seeds.is_empty() {
         return Err("no seed, enroll with --seed or choose --via".into());
+    }
+    if let Ok(last) = LAST.lock() {
+        seeds.sort_by_key(|h| last.as_ref() != Some(&h.name));
     }
     for (i, h) in seeds.iter().enumerate() {
         let until = Instant::now()
@@ -62,7 +68,14 @@ pub fn registry(ctx: &Context, via: Option<&str>, end: Instant) -> Result<(Api, 
             Ok((api, view))
         };
         match attempt() {
-            Ok(v) => return Ok(v),
+            Ok(v) => {
+                if via.is_none() {
+                    if let Ok(mut last) = LAST.lock() {
+                        *last = Some(h.name.clone());
+                    }
+                }
+                return Ok(v);
+            }
             Err(e) => failures.push(format!("{} ({})", h.name, e.1)),
         }
     }

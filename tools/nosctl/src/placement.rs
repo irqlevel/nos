@@ -84,15 +84,20 @@ fn remaining(free: u64, wanted: u64, total: u64, what: &str) -> Result<u64> {
     Ok((((free - wanted) as u128 * 1_000_000) / u128::from(total)) as u64)
 }
 
-fn score(v: &V, detailed: bool) -> Result<Score> {
+fn score(v: &V, detailed: bool, held: Option<&V>) -> Result<Score> {
     let cpus = count(v, "cpus")?;
     let assigned = count(v, "assigned_vcpus")?;
     let wanted = count(v, "required_cpus")?;
-    let cpu = remaining(count(v, "available_cpus")?, wanted, cpus, "vCPUs")?;
+    let held_cpu = held.map_or(Ok(0), |e| count(e, "reserved_cpus"))?;
+    let held_ram = held
+        .map_or(Ok(0), |e| count(e, "reserved_mib"))?
+        .saturating_mul(1024 * 1024);
+    let available = count(v, "available_cpus")?.min(cpus.saturating_sub(held_cpu));
+    let cpu = remaining(available, wanted, cpus, "vCPUs")?;
     let idle = cpus.saturating_sub(assigned).saturating_sub(wanted);
     let cpu = cpu.min(((u128::from(idle) * 1_000_000) / u128::from(cpus)) as u64);
     let ram = remaining(
-        count(v, "free_bytes")?,
+        count(v, "free_bytes")?.min(count(v, "memory_bytes")?.saturating_sub(held_ram)),
         count(v, "required_bytes")?,
         count(v, "memory_bytes")?,
         "RAM",
@@ -175,11 +180,12 @@ fn detail(
     name: &str,
     params: &V,
     end: Instant,
+    held: Option<&V>,
 ) -> Result<(Api, Score, V)> {
     let mut api = target(ctx, name, view, end)?;
     commands::ready(&mut api, "vm", "create", "job")?;
     let v = api.call("vm", "capacity", params, "read")?;
-    let score = score(&v, true)?;
+    let score = score(&v, true, held)?;
     let mounts = api.call("fs", "mounts", &obj!(), "read")?;
     writable(&mounts, v.field("folder")?)?;
     Ok((api, score, v))
@@ -211,6 +217,23 @@ pub fn select(
         let mut api = database::control(ctx)?;
         database::scan(&mut api, &database::params(ctx), "reservations/")?
     };
+    let mut budgets = std::collections::BTreeMap::new();
+    if !ctx.control.is_empty() {
+        let mut db = database::control(ctx)?;
+        let base = database::params(ctx);
+        if database::current(
+            &mut db,
+            &base,
+            &format!("resources/vm/{}", body.field("name")?),
+        )?
+        .is_some()
+        {
+            return Err("name belongs to a managed VM".into());
+        }
+        for row in database::scan(&mut db, &base, "capacity/")? {
+            budgets.insert(row.field("key")?["capacity/".len()..].to_owned(), row);
+        }
+    }
     let vm_key = format!("reservations/vm/{}", body.field("name")?);
     if reservations.iter().any(|entry| entry.text("key") == vm_key) {
         return Err("VM creation in progress".into());
@@ -246,7 +269,7 @@ pub fn select(
             return Err("no VM backend for this architecture".into());
         }
         let v = api.call("vm", "capacity", &quick, "read")?;
-        score(&v, false)
+        score(&v, false, budgets.get(*name))
     });
     let probes = hosts.len();
     let mut ranked = Vec::new();
@@ -261,7 +284,9 @@ pub fn select(
     let mut checked = 0;
     for batch in ranked.chunks(SHORTLIST) {
         let until = Instant::now() + end.saturating_duration_since(Instant::now()) / 2;
-        let results = parallel(batch, |(name, _)| detail(ctx, &view, name, &full, until));
+        let results = parallel(batch, |(name, _)| {
+            detail(ctx, &view, name, &full, until, budgets.get(*name))
+        });
         let mut fits = Vec::new();
         checked += batch.len();
         for ((name, _), result) in batch.iter().zip(results) {
@@ -291,6 +316,7 @@ pub fn select(
             "policy"=>string(policy), "revision"=>now.at("applied").clone(),
             "computeProbes"=>V::Int(probes as i128), "computeFits"=>V::Int(ranked.len() as i128),
             "detailedChecks"=>V::Int(checked as i128),
+            "capacity_revision"=>budgets.get(&owner.name).map_or(V::Int(0),|r|r.at("modified").clone()),
             "capacity"=>capacity, "rejected"=>V::List(rejected)
         );
         return Ok((owner, plan));

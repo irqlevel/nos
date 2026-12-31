@@ -31,23 +31,27 @@ pub fn control(ctx: &Context) -> Result<Api> {
 
 fn control_member(ctx: &Context, view: &V, end: Instant) -> Result<(Api, V)> {
     let mut why = String::new();
-    for h in ctx
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut hosts: Vec<_> = ctx
         .hosts
         .values()
-        .filter(|h| h.name == ctx.control_seed)
-        .chain(
-            ctx.hosts
-                .values()
-                .filter(|h| h.name != ctx.control_seed && h.seed),
-        )
-    {
+        .filter(|h| h.name == ctx.control_seed || h.seed)
+        .collect();
+    let last = LAST.lock().ok().and_then(|v| v.clone());
+    hosts.sort_by_key(|h| (last.as_ref() != Some(&h.name), h.name != ctx.control_seed));
+    for h in hosts {
         let until = end.min(Instant::now() + Duration::from_secs(5));
         match target(ctx, &h.name, view, until).and_then(|mut api| {
             let state = status(&mut api, "control", Some(&ctx.control))?;
             api.io.get_mut().sock.until = end;
             Ok((api, state))
         }) {
-            Ok(pair) => return Ok(pair),
+            Ok(pair) => {
+                if let Ok(mut last) = LAST.lock() {
+                    *last = Some(h.name.clone());
+                }
+                return Ok(pair);
+            }
             Err(e) => why = e.1,
         }
     }
@@ -264,6 +268,9 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     }
     let end = o.deadline();
     let verb = a.pop()?;
+    if verb == "shard" {
+        return shard::command(ctx, o, a);
+    }
     if verb == "create" {
         if let Some(nodes) = a.opt("--nodes")? {
             let name = a.pop()?;

@@ -224,11 +224,25 @@ impl Record {
 /// Track a regular VM job using only its name, owner and boot-scoped
 /// handle. Job bodies can contain credentials and never enter RDB.
 pub fn submit(ctx: &Context, api: &mut Api, method: &str, body: &V, wait: bool) -> Result<V> {
+    submit_reserved(ctx, api, method, body, wait, None)
+}
+
+pub fn submit_reserved(
+    ctx: &Context,
+    api: &mut Api,
+    method: &str,
+    body: &V,
+    wait: bool,
+    budget: Option<&V>,
+) -> Result<V> {
     if ctx.control.is_empty() {
         return commands::job(api, "vm", method, body, wait, ctx.direct);
     }
-    let plan = obj!("kind"=>string("job"),"provider"=>string("vm"),"method"=>string(method),
+    let mut plan = obj!("kind"=>string("job"),"provider"=>string("vm"),"method"=>string(method),
         "host"=>string(&api.name),"resource"=>string(body.text("name")));
+    if let Some(rev) = budget {
+        plan.put("capacity_revision", rev.clone())?;
+    }
     let mut r = Record::new(ctx, plan)?;
     let result = r.job(api, "run", method, body, wait);
     finish_job(&mut r, result, wait)

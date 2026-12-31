@@ -1,0 +1,602 @@
+//! Opt-in power reconciliation. Ordinary jobs remain observation-only.
+//! Cross-host restart requires an independently verified, persistent power
+//! fence and a prepared standby. No management outage proves isolation.
+use super::*;
+use api::Api;
+use config::Context;
+use groups::uint;
+use inventory::{member, registry, target};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const PREFIX: &str = "resources/vm/";
+
+fn request(ctx: &Context, name: &str, action: &str, revision: u64) -> Result<V> {
+    let mut p = database::params(ctx);
+    p.put("action", string(action))?;
+    p.put("vm", string(label(name)?))?;
+    p.put("expected", V::Int(revision.into()))?;
+    Ok(p)
+}
+
+fn update(db: &mut Api, body: &V) -> Result<u64> {
+    let r = db.call("rdb", "placement", body, "action")?;
+    if r.at("matched") != &V::Bool(true) {
+        return Err("placement conflict".into());
+    }
+    uint(&r, "revision")
+}
+
+fn read(db: &mut Api, ctx: &Context, key: &str) -> Result<Option<V>> {
+    database::current(db, &database::params(ctx), key)
+}
+
+fn desired(db: &mut Api, ctx: &Context, name: &str, row: &V) -> Result<V> {
+    let d = read(db, ctx, &format!("desired/{name}"))?.ok_or("missing desired state")?;
+    if uint(&d, "created")? != uint(row, "created")? {
+        return Err("placement changed".into());
+    }
+    Ok(d)
+}
+
+fn document(ctx: &Context, row: &V) -> Result<V> {
+    let doc = parse(row.field("value")?.as_bytes(), &Limits::PARAMS)?;
+    if doc.field("cluster")? != ctx.cluster
+        || row.field("key")? != format!("{PREFIX}{}", label(doc.field("name")?)?)
+    {
+        return Err("foreign placement".into());
+    }
+    Ok(doc)
+}
+
+fn endpoint<'a>(view: &'a V, spec: &V, spare: bool) -> Result<&'a V> {
+    let h = member(view, spec.field(if spare { "standby" } else { "host" })?)?;
+    if uint(h, "node")? != uint(spec, if spare { "standby_id" } else { "node" })?
+        || h.at("moving_to") != &V::Null
+    {
+        return Err("owner identity changed".into());
+    }
+    Ok(h)
+}
+
+fn definition(api: &mut Api, name: &str) -> Result<V> {
+    api.call("vm", "get", &obj!("name"=>string(name)), "read")
+}
+
+fn limit(api: &mut Api, vm: &V) -> Result<V> {
+    let ask = obj!("cpus"=>vm.at("cpus").clone(),"memory_mib"=>vm.at("memory_mib").clone());
+    let c = api.call("vm", "capacity", &ask, "read")?;
+    if uint(&c, "available_cpus")? < uint(vm, "cpus")?
+        || uint(&c, "free_bytes")? < uint(&c, "required_bytes")?
+    {
+        return Err("host does not fit the VM".into());
+    }
+    Ok(
+        obj!("cpus"=>c.at("cpus").clone(),"memory_mib"=>V::Int((uint(&c,"memory_bytes")? >> 20).into())),
+    )
+}
+
+fn stopped(v: &V, uuid: &str) -> Result<()> {
+    let vm = v.at("vm");
+    if vm.field("uuid")? != uuid
+        || vm.text("state") != "off"
+        || vm.at("folder") != &V::Bool(true)
+        || vm.at("protected") != &V::Bool(false)
+    {
+        return Err("need an unprotected, powered-off VM with a stable UUID".into());
+    }
+    Ok(())
+}
+
+// Only the digest enters RDB. The host checks it again under the
+// configuration lock before acknowledging a durable binding.
+fn digest<'a>(row: &'a V, ctx: &Context) -> Result<&'a str> {
+    if row.get("control_group").is_some() && row.text("control_group") != ctx.control {
+        return Err("VM belongs to another control group".into());
+    }
+    let digest = row.field("config_sha256")?;
+    codec::unhex::<32>(digest).ok_or("invalid VM configuration digest")?;
+    Ok(digest)
+}
+
+fn portable(
+    ctx: &Context,
+    view: &V,
+    doc: &mut V,
+    src: &mut Api,
+    dst: &mut Api,
+    row: &V,
+) -> Result<()> {
+    let name = doc.field("name")?.to_owned();
+    let other = definition(dst, &name)?;
+    stopped(&other, doc.field("uuid")?)?;
+    if row.at("config").at("has_pci") != &V::Bool(false) {
+        return Err("standby cannot use PCI passthrough".into());
+    }
+    if digest(&other, ctx)? != doc.field("config_sha256")? {
+        return Err("standby vm.toml differs".into());
+    }
+    doc.put("standby_limit", limit(dst, other.at("vm"))?)?;
+    let nbs = groups::read(src, "nbs", None)?;
+    groups::read(dst, "nbs", Some(nbs.field("group_id")?))?;
+    let mut volumes = vec![];
+    for d in row.list("disks")? {
+        let key = d
+            .field("path")?
+            .strip_prefix("nbs:")
+            .ok_or("standby requires NBS storage")?;
+        let vol = groups::volume(src, key)?;
+        if d.at("read_only") != &V::Bool(false)
+            || vol.text("health") != "ok"
+            || vol.get("writer") != Some(&V::Null)
+            || !vol.list("readers")?.is_empty()
+        {
+            return Err("standby requires healthy idle writable NBS volumes".into());
+        }
+        volumes.push(obj!("name"=>string(key),"volume"=>vol.at("volume").clone()));
+    }
+    if volumes.is_empty() {
+        return Err("missing portable storage".into());
+    }
+    doc.put("volumes", V::List(volumes))?;
+    doc.put("nbs", nbs.at("group_id").clone())?;
+    if row.at("vm").at("net") == &V::Bool(true) {
+        if !row.at("vm").text("network").starts_with("vnet:") {
+            return Err("standby requires VNet".into());
+        }
+        let net = groups::read(src, "vnet", None)?;
+        groups::read(dst, "vnet", Some(net.field("group_id")?))?;
+        groups::compatible(
+            ctx,
+            view,
+            &net,
+            "vnet",
+            "port_take",
+            Instant::now() + ctx.timeout,
+        )?;
+        let ports = net
+            .list("ports")?
+            .iter()
+            .filter(|p| p.at("vm") == doc.at("uuid"))
+            .collect::<Vec<_>>();
+        let [port] = ports.as_slice() else {
+            return Err("need exactly one VNet port".into());
+        };
+        if uint(port, "node")? != uint(doc, "node")? {
+            return Err("foreign VNet binding".into());
+        }
+        doc.put(
+            "port",
+            obj!("id"=>port.at("id").clone(),"vni"=>port.at("vni").clone(),
+                            "generation"=>port.at("generation").clone()),
+        )?;
+        doc.put("vnet", net.at("group_id").clone())?;
+    }
+    Ok(())
+}
+
+fn binding(ctx: &Context, spec: &V) -> V {
+    obj!("name"=>spec.at("name").clone(),"uuid"=>spec.at("uuid").clone(),"group_id"=>string(&ctx.control))
+}
+
+fn adopt(
+    ctx: &Context,
+    o: &Options,
+    mut a: Args,
+    name: &str,
+    db: &mut Api,
+    old: Option<&V>,
+) -> Result<()> {
+    let host = o.node.as_deref().ok_or("select the VM owner with --node")?;
+    let policy = a.opt("--restart")?.unwrap_or_else(|| "never".into());
+    let peer = a.opt("--standby")?;
+    let power = a.opt("--power")?.unwrap_or_else(|| "stopped".into());
+    a.done()?;
+    if !matches!(power.as_str(), "running" | "stopped")
+        || !matches!(policy.as_str(), "here" | "never" | "anywhere")
+        || (policy == "anywhere") != peer.is_some()
+        || peer.as_deref() == Some(host)
+    {
+        return Err("use --restart never|here, or --restart anywhere --standby OTHER".into());
+    }
+    let end = o.deadline();
+    let (_, view) = registry(ctx, None, end)?;
+    let mut src = target(ctx, host, &view, end)?;
+    let mut dst = peer
+        .as_deref()
+        .map(|h| target(ctx, h, &view, end))
+        .transpose()?;
+    for api in std::iter::once(&mut src).chain(dst.iter_mut()) {
+        database::status(api, "control", Some(&ctx.control))?;
+        commands::ready(api, "vmctl", "bind", "action")?;
+        commands::ready(api, "vmctl", "power", "job")?;
+        if member(&view, &api.name)?.at("maintenance") != &V::Bool(false) {
+            return Err("member in maintenance".into());
+        }
+    }
+    let row = definition(&mut src, name)?;
+    let vm = row.at("vm");
+    let uuid = vm.field("uuid")?;
+    stopped(&row, uuid)?;
+    let mut doc = obj!("name"=>string(name),"uuid"=>string(uuid),"cluster"=>string(&ctx.cluster),
+        "host"=>string(host),"node"=>member(&view,host)?.at("node").clone(),"restart"=>string(&policy),
+        "config_sha256"=>string(digest(&row, ctx)?),
+        "cpus"=>vm.at("cpus").clone(),"memory_mib"=>vm.at("memory_mib").clone(),"limit"=>limit(&mut src, vm)?);
+    if let Some(api) = dst.as_mut() {
+        doc.put("standby", string(&api.name))?;
+        doc.put("standby_id", member(&view, &api.name)?.at("node").clone())?;
+        if old.is_none() {
+            portable(ctx, &view, &mut doc, &mut src, api, &row)?;
+        }
+    }
+    let revision = if let Some(row) = old {
+        let saved = document(ctx, row)?;
+        for k in [
+            "name",
+            "uuid",
+            "cluster",
+            "host",
+            "node",
+            "restart",
+            "config_sha256",
+            "cpus",
+            "memory_mib",
+            "standby",
+            "standby_id",
+        ] {
+            if saved.at(k) != doc.at(k) {
+                return Err("existing placement differs".into());
+            }
+        }
+        doc = saved;
+        uint(&desired(db, ctx, name, row)?, "modified")?
+    } else {
+        if o.dry {
+            return commands::show(doc);
+        }
+        let mut p = request(ctx, name, "adopt", 0)?;
+        p.put("value", string(doc.json()))?;
+        p.put("power", string(power))?;
+        update(db, &p)?
+    };
+    if o.dry {
+        return commands::show(doc);
+    }
+    // A client killed here leaves an inert decision. Repeating manage
+    // binds any missing copy. Running requires all durable acknowledgements.
+    let mut p = binding(ctx, &doc);
+    p.put("expected", V::Int(revision.into()))?;
+    for api in dst.iter_mut().chain(std::iter::once(&mut src)) {
+        api.call("vmctl", "bind", &p, "action")?;
+    }
+    commands::show(obj!("placement"=>doc,"revision"=>V::Int(revision.into())))
+}
+
+pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
+    if ctx.control.is_empty() || ctx.direct {
+        return Err("bind the control database first".into());
+    }
+    let verb = a.pop()?;
+    let mut db = database::control(ctx)?;
+    if verb == "managed" {
+        a.done()?;
+        let mut list = Vec::new();
+        for row in database::scan(&mut db, &database::params(ctx), PREFIX)? {
+            let doc = document(ctx, &row)?;
+            let d = desired(&mut db, ctx, doc.field("name")?, &row)?;
+            list.push(obj!("placement"=>doc,"power"=>d.at("value").clone(),"revision"=>d.at("modified").clone()));
+        }
+        return commands::show(obj!("items"=>V::List(list)));
+    }
+    let name = a.pop()?;
+    let key = format!("{PREFIX}{}", label(&name)?);
+    let row = read(&mut db, ctx, &key)?;
+    if verb == "manage" {
+        return adopt(ctx, o, a, &name, &mut db, row.as_ref());
+    }
+    if verb == "unmanage" && row.is_none() {
+        if !o.dry && a.need("--confirm")? != name {
+            return Err("confirm the VM name".into());
+        }
+        a.done()?;
+        let receipt = read(&mut db, ctx, &format!("released/{name}"))?.ok_or("unmanaged VM")?;
+        let doc = parse(receipt.field("value")?.as_bytes(), &Limits::PARAMS)?;
+        if doc.text("cluster") != ctx.cluster || doc.text("name") != name {
+            return Err("wrong release receipt".into());
+        }
+        let (_, view) = registry(ctx, None, o.deadline())?;
+        let host = endpoint(&view, &doc, false)?.field("name")?;
+        if !o.dry {
+            target(ctx, host, &view, o.deadline())?.call(
+                "vmctl",
+                "unbind",
+                &binding(ctx, &doc),
+                "action",
+            )?;
+        }
+        return commands::show(
+            obj!("released"=>string(name),"host"=>string(host),"replay"=>V::Bool(true)),
+        );
+    }
+    let row = row.ok_or("unmanaged VM")?;
+    let doc = document(ctx, &row)?;
+    let d = desired(&mut db, ctx, &name, &row)?;
+    let rev = uint(&d, "modified")?;
+    if verb == "desired" {
+        if a.0.is_empty() {
+            return commands::show(obj!("placement"=>doc,"decision"=>d));
+        }
+        let value = a.pop()?;
+        a.done()?;
+        return set(ctx, o, &mut db, &name, rev, &value);
+    }
+    if !o.dry && a.need("--confirm")? != name {
+        return Err("confirm the VM name".into());
+    }
+    a.done()?;
+    if !d.text("value").ends_with("stopped") {
+        return Err("set desired stopped first".into());
+    }
+    let (_, view) = registry(ctx, None, o.deadline())?;
+    let spare = d.text("value").starts_with("standby-");
+    for s in [false, true] {
+        if s && doc.get("standby").is_none() {
+            break;
+        }
+        let host = endpoint(&view, &doc, s)?.field("name")?;
+        let mut api = target(ctx, host, &view, o.deadline())?;
+        stopped(&definition(&mut api, &name)?, doc.field("uuid")?)?;
+        if !o.dry {
+            let mut proof = binding(ctx, &doc);
+            proof.put("expected", V::Int(rev.into()))?;
+            api.call("vmctl", "quiesce", &proof, "action")?;
+        }
+    }
+    let p = request(ctx, &name, "release", rev)?;
+    if o.dry {
+        return commands::show(p);
+    }
+    update(&mut db, &p)?;
+    // A duplicate cold copy remains sealed. Only the last owner is freed.
+    let host = endpoint(&view, &doc, spare)?.field("name")?;
+    target(ctx, host, &view, o.deadline())?.call(
+        "vmctl",
+        "unbind",
+        &binding(ctx, &doc),
+        "action",
+    )?;
+    commands::show(obj!("released"=>string(name),"host"=>string(host)))
+}
+
+fn set(ctx: &Context, o: &Options, db: &mut Api, name: &str, rev: u64, value: &str) -> Result<()> {
+    if !matches!(value, "running" | "stopped") {
+        return Err("expected running or stopped".into());
+    }
+    let mut p = request(ctx, name, "power", rev)?;
+    p.put("power", string(value))?;
+    if o.dry {
+        return commands::show(p);
+    }
+    update(db, &p)?;
+    commands::show(obj!("committed"=>V::Bool(true),"power"=>string(value)))
+}
+
+pub fn manual(
+    ctx: &Context,
+    o: &Options,
+    verb: &str,
+    name: &str,
+    node: Option<&str>,
+) -> Result<bool> {
+    if ctx.control.is_empty()
+        || !matches!(verb, "start" | "stop" | "restart" | "delete" | "migrate")
+    {
+        return Ok(false);
+    }
+    let mut db = database::control(ctx)?;
+    let Some(row) = read(&mut db, ctx, &format!("{PREFIX}{name}"))? else {
+        return Ok(false);
+    };
+    let spec = document(ctx, &row)?;
+    let d = desired(&mut db, ctx, name, &row)?;
+    let owner = if d.text("value").starts_with("standby-") {
+        "standby"
+    } else {
+        "host"
+    };
+    if node.is_some_and(|n| n != spec.text(owner)) {
+        return Err("managed owner differs".into());
+    }
+    let power = match verb {
+        "start" => "running",
+        "stop" => "stopped",
+        _ => return Err("release managed VM first".into()),
+    };
+    set(ctx, o, &mut db, name, uint(&d, "modified")?, power)?;
+    Ok(true)
+}
+
+/// An operator-installed adapter verifies a persistent external power
+/// interlock. It must attest the exact host incarnation and challenge.
+/// No program path, command line or environment comes from RDB.
+fn proof(agent: &Path, spec: &V, rev: u64) -> Result<String> {
+    let host = label(spec.field("host")?)?;
+    let challenge = obj!("cluster"=>spec.at("cluster").clone(), "host"=>string(host),
+        "node"=>spec.at("node").clone(),"uuid"=>spec.at("uuid").clone(),
+        "revision"=>V::Int(rev.into()),"nonce"=>V::Int(operations::ticket()?.into()));
+    let (mut reader, writer) = std::os::unix::net::UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    let mut child = Command::new(agent)
+        .arg("verify-off")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(std::os::fd::OwnedFd::from(writer)))
+        .stderr(Stdio::null())
+        .spawn()?;
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut read = || -> Result<Vec<u8>> {
+        child
+            .stdin
+            .take()
+            .ok_or("no fence input")?
+            .write_all(challenge.json().as_bytes())?;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    return Err("power isolation unconfirmed".into());
+                }
+                break;
+            }
+            if Instant::now() >= end {
+                return Err("power verification timed out".into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let mut bytes = Vec::new();
+        let mut block = [0; 1024];
+        while bytes.len() <= 4096 {
+            if Instant::now() >= end {
+                return Err("fence output timed out".into());
+            }
+            match reader.read(&mut block) {
+                Ok(0) => break,
+                Ok(n) => bytes.extend_from_slice(&block[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(bytes)
+    };
+    let bytes = match read() {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    if bytes.len() > 4096 {
+        return Err("oversized power receipt".into());
+    }
+    let v = parse(&bytes, &Limits::PARAMS)?;
+    if v.at("powered_off") != &V::Bool(true)
+        || v.at("held") != &V::Bool(true)
+        || v.at("challenge").as_object().is_none_or(|fields| {
+            fields.len() != 6 || fields.iter().any(|(k, x)| challenge.get(k) != Some(x))
+        })
+    {
+        return Err("external fence did not attest this host and decision".into());
+    }
+    Ok(label(v.field("receipt")?)?.to_owned())
+}
+
+fn failover(
+    ctx: &Context,
+    db: &mut Api,
+    spec: &V,
+    decision: &V,
+    epoch: u64,
+    agent: Option<&Path>,
+) -> Result<()> {
+    let agent = agent.ok_or("owner unreachable, no external power verifier")?;
+    let name = spec.field("name")?;
+    let mut rev = uint(decision, "modified")?;
+    if decision.text("value") == "running" {
+        proof(agent, spec, rev)?;
+        let mut p = request(ctx, name, "freeze", rev)?;
+        p.put("controller_epoch", V::Int(epoch.into()))?;
+        rev = update(db, &p)?;
+    }
+    let receipt = proof(agent, spec, rev)?;
+    let mut p = request(ctx, name, "transfer", rev)?;
+    p.put("controller_epoch", V::Int(epoch.into()))?;
+    p.put("proof", string(receipt))?;
+    update(db, &p)?;
+    eprintln!("{name}: standby selected after verified power fencing");
+    Ok(())
+}
+
+pub fn reconcile(
+    ctx: &Context,
+    db: &mut Api,
+    row: &V,
+    epoch: u64,
+    agent: Option<&Path>,
+) -> Result<()> {
+    let spec = document(ctx, row)?;
+    let name = spec.field("name")?;
+    let d = desired(db, ctx, name, row)?;
+    let state = d.field("value")?;
+    let standby = state.starts_with("standby-");
+    let end = Instant::now() + ctx.timeout;
+    let (_, view) = registry(ctx, None, end)?;
+    let h = endpoint(&view, &spec, standby)?;
+    if state == "fencing" {
+        return failover(ctx, db, &spec, &d, epoch, agent);
+    }
+    let start = state.ends_with("running");
+    if start && h.at("maintenance") != &V::Bool(false) {
+        return Err("owner in maintenance".into());
+    }
+    let host = h.field("name")?;
+    let until = if agent.is_some() && spec.text("restart") == "anywhere" {
+        end.min(Instant::now() + Duration::from_secs(4))
+    } else {
+        end
+    };
+    let mut api = match target(ctx, host, &view, until) {
+        Ok(api) => api,
+        Err(e) if state == "running" && spec.text("restart") == "anywhere" => {
+            if agent.is_none() {
+                return Err(e);
+            }
+            let peer = endpoint(&view, &spec, true)?.field("name")?;
+            let mut other = target(ctx, peer, &view, end)?;
+            database::status(&mut other, "control", Some(&ctx.control))?;
+            stopped(&definition(&mut other, name)?, spec.field("uuid")?)?;
+            return failover(ctx, db, &spec, &d, epoch, agent);
+        }
+        Err(e) => return Err(e),
+    };
+    api.io.get_mut().sock.until = end;
+    let live = definition(&mut api, name)?;
+    let vm = live.at("vm");
+    if vm.field("uuid")? != spec.field("uuid")? {
+        return Err("VM UUID changed".into());
+    }
+    match (start, vm.field("state")?) {
+        (true, "running") | (false, "off") => return Ok(()),
+        (true, "off" | "stopped") | (false, "running" | "stopped") => {}
+        _ => return Err("power transition in progress".into()),
+    }
+    let attempt = read(db, ctx, &format!("attempts/{name}"))?;
+    let expected = attempt.as_ref().map_or(Ok(0), |e| uint(e, "modified"))?;
+    let rev = uint(&d, "modified")?;
+    let max = if start && spec.text("restart") == "never" {
+        1
+    } else {
+        5
+    };
+    if let Some(e) = attempt.as_ref().filter(|_| expected > rev) {
+        if number(e.field("value")?)? >= max {
+            return Err("attempt budget exhausted".into());
+        }
+    }
+    let mut p = binding(ctx, &spec);
+    p.put("expected", V::Int(rev.into()))?;
+    p.put("start", V::Bool(start))?;
+    p.put("attempt", V::Int(expected.into()))?;
+    p.put("controller_epoch", V::Int(epoch.into()))?;
+    let id = commands::job_id(&api.call("vmctl", "power", &p, "job")?)?;
+    api.follow_checked(id, Some(("vmctl", "power")), false)?;
+    let now = definition(&mut api, name)?;
+    if now.at("vm").at("uuid") != spec.at("uuid")
+        || now.at("vm").field("state")? != if start { "running" } else { "off" }
+    {
+        return Err("desired state remains unconfirmed".into());
+    }
+    eprintln!("{name}: verified {state} on {host} at revision {rev}");
+    Ok(())
+}

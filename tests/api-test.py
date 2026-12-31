@@ -1262,6 +1262,28 @@ def placement_checks(tmp, k, pin):
              approved["matched"] and not late["matched"] and expired["batches"] and
              expired["batches"][-1]["changes"] == [dict(key="leases/worker", deleted=True)], (expired, late))
 
+    import hashlib
+    run("db", "shard", "create", "cells", "--shards", "control@compute,extra@compute")
+    keys = [next("acct%d" % k for k in range(64)
+                 if hashlib.sha256(("acct%d" % k).encode()).digest()[7] % 2 == i) for i in range(2)]
+
+    def transact(token, ops):
+        with open(program, "w") as f:
+            json.dump(ops, f)
+        return json.loads(run("db", "shard", "txn", "cells", "--id", token, "-f", program))
+
+    setup = [dict(op="put", key=k, value="100", expected=0) for k in keys]
+    first = transact("init", setup)
+    replayed = transact("init", setup)
+    move = [dict(op="add", key=k, delta=d, min=0, max=200) for k, d in zip(keys, (-35, 35))]
+    done = transact("transfer", move)
+    move[1]["max"] = 140
+    refused = transact("insufficient", move)
+    got = json.loads(run("db", "shard", "get", "cells", *keys))["entries"]
+    pt.check("two groups commit together, replay once and roll back a failed second prepare",
+             first["committed"] and replayed["replayed"] and done["committed"] and not refused["committed"] and
+             {r["shard"]: r["value"] for r in got} == {"control": "65", "extra": "135"}, got)
+
     command = ["vm", "create", "allocated", "--file", "/images/raw.img", "--memory", "64MiB"]
     preview = json.loads(run(*command, "--dry-run"))
     pt.check("native placement dry-run chose the verified member", preview.get("node") == "compute"
@@ -1272,6 +1294,45 @@ def placement_checks(tmp, k, pin):
              created.get("status") == "ok" and created.get("node") == "compute" and
              [(r["owner"], r["uuid"]) for r in rows["items"] if r["name"] == "allocated"] ==
              [("compute", created["result"]["uuid"])], (created, rows))
+    adoption = ["vm", "manage", "allocated", "--node", "compute", "--restart", "here"]
+    preview = json.loads(run(*adoption, "--dry-run"))
+    placement = json.loads(run(*adoption))
+    replay = json.loads(run(*adoption))
+    decision = json.loads(run("vm", "desired", "allocated"))
+    account = json.loads(run("db", "get", "control", "capacity/compute"))
+    pt.check("explicit adoption reserves the VM once and preserves its UUID",
+             preview["uuid"] == placement["placement"]["uuid"] == created["result"]["uuid"] and
+             placement == replay and decision["decision"]["value"] == "stopped" and
+             account["reserved_cpus"] == preview["cpus"] and account["reserved_mib"] == 64, (account, decision))
+    start = json.loads(run("vm", "start", "allocated"))
+    wanted = json.loads(run("vm", "desired", "allocated"))["decision"]
+    # The boot disk contains no OS. The VM can already have halted by the
+    # time power is observed. Its start must consume exactly one permit.
+    power = subprocess.run([binary, "--config", config, "--timeout", "60", "controller", "run", "--once"],
+                           env=env, text=True, capture_output=True, timeout=70)
+    attempt = json.loads(run("db", "get", "control", "attempts/allocated"))
+    run("vm", "desired", "allocated", "running")
+    same = json.loads(run("vm", "desired", "allocated"))["decision"]
+    pt.check("repeating desired power cannot renew an attempt budget",
+             same == wanted and json.loads(run("db", "get", "control", "attempts/allocated")) == attempt, same)
+    pt.check("managed power consumes a guarded permit",
+             attempt["value"] == "1" and attempt["modified"] > wanted["modified"] and
+             (power.returncode == 0 or "desired state remains unconfirmed" in power.stderr),
+             (attempt, power.stdout, power.stderr))
+
+    run("vm", "stop", "allocated")
+    stopped = json.loads(run("vm", "desired", "allocated"))["decision"]
+    pt.check("manual power changes advance durable desired state before execution",
+             start.get("committed") and wanted["value"] == "running" and stopped["value"] == "stopped" and
+             stopped["modified"] > wanted["modified"] > placement["revision"], (start, wanted, stopped))
+    run("controller", "run", "--once")
+    run("vm", "unmanage", "allocated", "--confirm", "allocated")
+    replay = json.loads(run("vm", "unmanage", "allocated", "--confirm", "allocated"))
+    pt.check("a lost release reply is retried only for the last owner", replay.get("replay") and
+             replay["host"] == "compute", replay)
+    pt.check("releasing an idle VM restores its capacity without deleting the folder",
+             not json.loads(run("db", "scan", "control", "--prefix", "capacity/"))["entries"] and
+             not json.loads(run("vm", "managed"))["items"])
     run("vm", "delete", "allocated", "--node", "compute", "--confirm", "allocated")
     deferred = json.loads(run(*command, "--no-wait"))
     held = json.loads(run("db", "scan", "control", "--prefix", "reservations/"))

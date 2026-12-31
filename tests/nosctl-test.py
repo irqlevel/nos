@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the native binary against up to ten pinned TLS servers with independent identities."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -36,6 +37,13 @@ DB_MEMBERS = set()
 JOURNAL = {}
 CHECKPOINTS = []
 LEASE = {}
+SHARD_IDS = {"east": "b1" * 16, "west": "c1" * 16}
+PARTITIONS = {"control": JOURNAL, "east": {}, "west": {}}
+SHARD_STEPS = []
+SHARD_LOSS = []
+SHARD_LOCK = threading.Lock()
+SHARD_RACE = {}
+
 RETIRED = []
 PORT = dict(id=29, vni=11, generation=4, node=3, vm="uuid-c")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("NOSCTL_")}
@@ -64,6 +72,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         node = self.server
         node.requests += 1
+        if getattr(node, "api_down", False):
+            self.close_connection = True
+            return
         if self.path == "/v1/host":
             self.send(dict(api=node.version, key=node.pin, id=node.identity, arch="x86_64", version="test",
                            client=dict(name="operator", role=node.role)))
@@ -116,6 +127,9 @@ class Handler(BaseHTTPRequestHandler):
         elif (p, m) == ("rdb", "list"):
             self.send(dict(databases=[dict(name="control", member=n.name in DB_MEMBERS, stopped=False,
                                            group_id=CONTROL if n.name in DB_MEMBERS else None)]))
+        elif (p, m) == ("rdb", "status") and body["name"] in SHARD_IDS:
+            self.send(dict(name=body["name"], group_id=SHARD_IDS[body["name"]], confirmed=True, stable=True,
+                           member=n.index, hosts=[dict(host=n.name, vote="voter", member=n.index)]))
         elif (p, m) == ("rdb", "status"):
             if n.name not in DB_MEMBERS:
                 return self.send(dict(error="not a member"), 409)
@@ -136,6 +150,28 @@ class Handler(BaseHTTPRequestHandler):
                 assert body["member"] == NODES[body["host"]].index
                 DB_MEMBERS.remove(body["host"])
                 self.send(dict(member=body["member"]))
+        elif (p, m) == ("rdb", "placement"):
+            decision = JOURNAL["desired/ha"]
+            assert body["expected"] == decision["modified"]
+            assert body["controller_epoch"] == LEASE["epoch"]
+            if body["action"] == "freeze":
+                assert decision["value"] == "running"
+                decision["value"] = "fencing"
+            else:
+                assert decision["value"] == "fencing" and body["action"] == "transfer"
+                assert body["proof"] == "independent-power-off"
+                decision["value"] = "standby-running"
+            decision["modified"] += 1
+            self.send(dict(revision=decision["modified"], matched=True, changed=1))
+        elif (p, m) == ("vmctl", "power"):
+            assert n.name == "b" and body["controller_epoch"] == LEASE["epoch"] and body["start"]
+            assert body["expected"] == JOURNAL["desired/ha"]["modified"]
+            assert JOURNAL["desired/ha"]["value"] == "standby-running"
+            vm = next(x for x in n.vms if x["name"] == "ha")
+            assert vm["state"] == "off"
+            vm["state"] = "running"
+            WRITES.append((n.name, p, m, body))
+            self.send(dict(id=456), 202)
         elif (p, m) == ("rdb", "lease"):
             assert body["group_id"] == CONTROL and body["lease"] == "nosctl-controller"
             if body["action"] == "grant":
@@ -147,6 +183,38 @@ class Handler(BaseHTTPRequestHandler):
             self.send(dict(matched=True, revision=LEASE["epoch"], epoch=LEASE["epoch"]))
             if body["action"] == "revoke":
                 LEASE.clear()
+        elif (p, m) == ("rdb", "shard_txn"):
+            group = body["name"]
+            assert body["group_id"] == SHARD_IDS.get(group, CONTROL)
+            store = PARTITIONS[group]
+            changes = json.loads(body["program"])["changes"]
+            if group == "control" and changes[0]["key"] == "shards/maps/bank":
+                barrier = SHARD_RACE.get(changes[0]["revision"])
+                if barrier:
+                    barrier.wait()
+            with SHARD_LOCK:
+                if not all(c["revision"] == store.get(c["key"], {}).get("modified", 0) for c in changes):
+                    return self.send(dict(error="conflict"), 409)
+                SHARD_STEPS.append((group, changes))
+                revision = len(SHARD_STEPS)
+                for c in changes:
+                    k = c["key"]
+                    assert k.startswith("shards/")
+                    if c["op"] == "put":
+                        store[k] = dict(key=k, modified=revision, value=c["value"])
+                    elif c["op"] == "delete":
+                        store.pop(k, None)
+                if SHARD_LOSS and SHARD_LOSS[0] == revision:
+                    SHARD_LOSS.clear()
+                    self.close_connection = True
+                    return
+            self.send(dict(matched=True, revision=revision, changed=len(changes)))
+        elif p == "rdb" and m in ("get", "scan") and body["name"] in SHARD_IDS:
+            store = PARTITIONS[body["name"]]
+            assert SHARD_IDS[body["name"]] == body["group_id"]
+            rows = [store[k] for k in sorted(store) if
+                    (k == body["key"] if m == "get" else k.startswith(body.get("prefix", "")) and k > body.get("after", ""))]
+            self.send(dict(entries=rows, revision=len(SHARD_STEPS), more=False))
         elif p == "rdb" and m in ("get", "scan", "checkpoint"):
             assert body["group_id"] == CONTROL and n.name in DB_MEMBERS
             if m == "checkpoint":
@@ -409,6 +477,109 @@ def placement(d, a, b, c):
     PROBES.clear()
 
 
+def power_checks(d, b, c, second):
+    # A missing management endpoint alone never moves a guest. Treat an
+    # adapter response from a different host incarnation as no proof.
+    vmid = "14000000-0000-4000-8000-0123456789ab"
+    spec = dict(name="ha", cluster=CLUSTER, host="c", node=c.index, standby="b", standby_id=b.index,
+                restart="anywhere", uuid=vmid)
+    JOURNAL["resources/vm/ha"] = dict(key="resources/vm/ha", created=10, modified=10, value=json.dumps(spec))
+    JOURNAL["desired/ha"] = dict(key="desired/ha", created=10, modified=10, value="running")
+    b.vms.append(dict(name="ha", uuid=vmid, state="off", folder=True, protected=False))
+    c.api_down = True
+    args = ["controller", "run", "--once"]
+    cli(*args, code=2, env=second)
+    agent = d / "fence.py"
+    source = """#!/usr/bin/env python3
+import json, sys
+assert sys.argv[1:] == ['verify-off']
+q = json.load(sys.stdin)
+assert q['host'] == 'c' and q['node'] == 3 and q['uuid'] == '%s'
+if False:
+    q['nonce'] += 1
+print(json.dumps(dict(challenge=q, powered_off=True, held=True, receipt='independent-power-off')))
+""" % vmid
+    agent.write_text(source.replace("if False:", "if True:"))
+    agent.chmod(0o700)
+    cli(*args, "--fence-agent", agent, code=2, env=second)
+    assert JOURNAL["desired/ha"]["value"] == "running" and not WRITES
+    agent.write_text(source.replace("if False:", "if q['revision'] > 10:"))
+    result = subprocess.run([BIN, *args, "--fence-agent", agent], env=second, timeout=15, capture_output=True, text=True)
+    assert result.returncode == 2 and JOURNAL["desired/ha"]["value"] == "fencing" and not WRITES, (
+        JOURNAL["desired/ha"], result.stdout, result.stderr)
+    agent.write_text(source)
+    cli(*args, "--fence-agent", agent, env=second)
+    assert JOURNAL["desired/ha"]["value"] == "standby-running" and not WRITES
+    for _ in range(2):
+        cli(*args, env=second)
+    assert [(h, p, m) for h, p, m, _ in WRITES] == [("b", "vmctl", "power")]
+    c.api_down = False
+    b.vms.pop()
+    del JOURNAL["resources/vm/ha"], JOURNAL["desired/ha"]
+    WRITES.clear()
+
+
+def shard_checks(d, second):
+    # Lose the client after every durable phase in turn, including after
+    # one participant publishes. No read can escape a non-idle revision.
+    shard = ["db", "shard"]
+    cli(*shard, "create", "bank", "--shards", "east@a,west@b")
+    file = d / "transfer.json"
+    keys = [next("account%d" % k for k in range(128)
+                 if hashlib.sha256(("account%d" % k).encode()).digest()[7] % 2 == i) for i in range(2)]
+    def txn(token, code=0):
+        return cli(*shard, "txn", "bank", "-f", file, "--id", token, code=code)
+    file.write_text(json.dumps([dict(op="put", key=k, value="50", expected=0) for k in keys]))
+    assert json.loads(txn("seed"))["committed"]
+    file.write_text(json.dumps([dict(op="add", key=k, delta=delta, min=0, max=100)
+                                for k, delta in zip(keys, [-1, 1])]))
+    for step in range(1, 8):
+        token = "tx%d" % step
+        SHARD_LOSS.append(len(SHARD_STEPS) + step)
+        txn(token, code=4)
+        assert not SHARD_LOSS
+        if step != 7:
+            cli(*shard, "scan", "bank", code=2)
+            if step == 5:
+                cli("controller", "run", "--once", env=second)
+            else:
+                cli(*shard, "recover", "bank", env=second)
+        result = json.loads(txn(token))
+        assert result["replayed"] and result["committed"]
+        rows = json.loads(cli(*shard, "get", "bank", *keys))["entries"]
+        assert {e["key"]: int(e["value"]) for e in rows} == dict(zip(keys, [50-step, 50+step]))
+    file.write_text(json.dumps([dict(op="delete", key=k) for k in keys]))
+    txn("tx7", code=2)
+    assert not any("/prepared/" in k for store in PARTITIONS.values() for k in store)
+    print("distributed transaction recovered after all seven writes", flush=True)
+
+    # Make four independent clients read the exact same idle revision,
+    # then submit different transfers against the same observed balances.
+    versions = {r["key"]: r["modified"] for r in rows}
+    file.write_text(json.dumps([dict(op="add", key=k, delta=delta, min=0, max=100, expected=versions[k])
+                                for k, delta in zip(keys, [-3, 3])]))
+    tokens = ["race%d" % i for i in range(4)]
+    revision = JOURNAL["shards/maps/bank"]["modified"]
+    SHARD_RACE[revision] = threading.Barrier(len(tokens), timeout=10)
+    def race(token):
+        return subprocess.run([BIN, *shard, "txn", "bank", "-f", file, "--id", token],
+                              env=second if token in tokens[::2] else ENV,
+                              timeout=20, capture_output=True, text=True)
+    with ThreadPoolExecutor(max_workers=len(tokens)) as pool:
+        results = list(pool.map(race, tokens))
+    del SHARD_RACE[revision]
+    winners = [json.loads(r.stdout)["id"] for r in results if r.returncode == 0]
+    assert len(winners) == 1, results
+    assert all(r.returncode == 0 or "conflict" in r.stderr for r in results), results
+    for token in tokens:
+        result = json.loads(txn(token))
+        assert result["committed"] == result["replayed"] == (token in winners), result
+    rows = json.loads(cli(*shard, "scan", "bank"))["entries"]
+    assert {e["key"]: int(e["value"]) for e in rows} == dict(zip(keys, [40, 60]))
+    assert not any("/prepared/" in k for store in PARTITIONS.values() for k in store)
+    print("one of four concurrent two-group transfers committed", flush=True)
+
+
 def operations(d, a, b, c):
     manifest = d / "app.toml"
     manifest.write_text('apiVersion = "nos/v1alpha1"\nkind = "VNet"\n[metadata]\nname = "app"\n'
@@ -477,6 +648,8 @@ def operations(d, a, b, c):
     assert json.loads(cli("operation", "get", str(tracked["operation"])))["outcome"] == "ok"
     assert not WRITES and not LEASE and all(url not in v for v in CHECKPOINTS)
     a.control = CONTROL
+    shard_checks(d, second)
+    power_checks(d, b, c, second)
     c.vms[0].update(folder=True, protected=False, state="running")
     cli("node", "drain", "c", "--to", "a", "--dry-run")
     assert not WRITES

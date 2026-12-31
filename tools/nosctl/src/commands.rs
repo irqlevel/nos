@@ -316,6 +316,9 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         a.pop()?;
         return list(ctx, o, cmd == "vm", a);
     }
+    if cmd == "vm" && matches!(verb, Some("manage" | "managed" | "desired" | "unmanage")) {
+        return managed::command(ctx, o, a);
+    }
     if cmd == "node" {
         match verb {
             Some("join") => {
@@ -339,6 +342,13 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
     };
     let mut r = Request::parse(cmd, a, o, ctx.direct)?;
     let (p, m) = (r.provider, r.method.as_str());
+    if p == "vm"
+        && !ctx.direct
+        && r.body.get("name").is_some()
+        && managed::manual(ctx, o, m, r.body.field("name")?, r.node.as_deref())?
+    {
+        return Ok(());
+    }
     if p == "vm" && m == "migrate" {
         return migration::command(ctx, o, r.node.as_deref().ok_or("choose --from")?, r.body);
     }
@@ -352,7 +362,14 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         // possibly successful request to a second host.
         r.body.put("check_capacity", V::Bool(true))?;
         eprintln!("selected {}", owner.name);
-        let mut reply = operations::submit(ctx, &mut owner, m, &r.body, o.wait.unwrap_or(true))?;
+        let mut reply = operations::submit_reserved(
+            ctx,
+            &mut owner,
+            m,
+            &r.body,
+            o.wait.unwrap_or(true),
+            plan.get("capacity_revision"),
+        )?;
         reply.put("node", string(owner.name))?;
         return show(reply);
     }

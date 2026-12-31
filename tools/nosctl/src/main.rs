@@ -19,12 +19,14 @@ mod drain;
 mod groups;
 mod image;
 mod inventory;
+mod managed;
 mod migration;
 mod node;
 mod operations;
 mod placement;
 mod reconcile;
 mod request;
+mod shard;
 mod stream;
 
 type Result<T> = std::result::Result<T, Error>;
