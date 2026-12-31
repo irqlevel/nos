@@ -3,9 +3,9 @@
 
 nos boots under QEMU with api.ko, modtest.ko and sshd.ko on its root, an
 api.toml that listens on eth0 (on x86-64, on hv0 at the same time), and two
-clients' keys in /etc/api/clients -- an admin's and a reader's, made by
-`nosctl keygen` -- and a third key, a stranger's, that is in no file. Then,
-through nosctl's own client:
+clients' keys in /etc/api/clients. An independent OpenSSL fixture also
+makes a third key, a stranger's. Set NOSCTL_BIN to test the native client
+against the guest as well. The wire fixture checks
 
   - the host's key, made on the first start, is the one `api status` and
     `api cert` print, and the one the connection shows: pinned, a host with
@@ -105,7 +105,7 @@ def load(name, path):
 
 
 pt = load("pt", os.path.join(HERE, "parttest.py"))
-nc = load("nosctl", os.path.join(ROOT, "scripts", "nosctl"))
+nc = load("nosctl", os.path.join(ROOT, "tests", "nosctl_fixture.py"))
 
 PORT = 39234
 SSH_HOST_PORT = 2222
@@ -247,6 +247,24 @@ def common(k, pin, arch, sh=None):
              suite == "TLS_CHACHA20_POLY1305_SHA256", suite)
     a.close()
 
+    binary = os.environ.get("NOSCTL_BIN")
+    if binary:
+        cli = [binary, "--cert", k["admin"][0], "--key", k["admin"][1], "--pin", pin]
+        got = subprocess.check_output(cli + ["host"], timeout=35)
+        pt.check("native nosctl with a pre-existing client identity", json.loads(got)["id"] == host["id"], got)
+        get = lambda: json.loads(subprocess.check_output(cli + ["call", "system", "info"], timeout=35))
+        info = get()
+        pt.check("system.info has a stable boot ID", len(info.get("boot_id", "")) == 16 and
+                 get()["boot_id"] == info["boot_id"], info)
+        got = json.loads(subprocess.check_output(cli + ["start", "modtest", "nap"], timeout=35))
+        end = json.loads(subprocess.check_output(cli + ["wait", str(got["id"])], timeout=35))
+        pt.check("native nosctl starts and follows a real job", end.get("status") == "ok", end)
+        before = status(k, pin)
+        wrong = subprocess.run(cli[:-1] + ["00" * 32, "host"], capture_output=True, timeout=35)
+        after = status(k, pin)
+        pt.check("native nosctl refuses a bad pin before HTTP", wrong.returncode == 2 and
+                 after["requests"] == before["requests"] + 1, wrong.stderr)
+
     # Refused before HTTP: the request count moves by the status calls alone
     before = status(k, pin)
     why = tls_refused(k["stranger"][0], k["stranger"][1])
@@ -267,7 +285,7 @@ def common(k, pin, arch, sh=None):
     except ssl.SSLError:
         pinned = True
     bad.close()
-    pt.check("a host showing a key other than the pinned one is refused by nosctl", pinned)
+    pt.check("a host showing a key other than the pinned one is refused by the test client", pinned)
 
     r = client(k, "reader", pin)
     s, _, _ = r.request("POST", "/v1/call/system/memory")
@@ -770,7 +788,9 @@ def vm_checks(k, pin, port):
     a.say_goodbye()
     a.close()
 
-    started, rec = vm_job(a, "stop", {"name": "t1"})
+    t1_uuid = (stopped or {}).get("vm", {}).get("uuid")
+    pt.check("the live instance has its SMBIOS UUID", bool(t1_uuid), t1_uuid)
+    started, rec = vm_job(a, "stop", {"name": "t1", "expected_uuid": t1_uuid})
     pt.check("t1 stopped -- taken off the list -- as a job", rec is not None and rec.get("status") == "ok", (started, rec))
     s, got = vm_get(a, "t1")
     pt.check("and off", s == 200 and got.get("vm", {}).get("state") == "off", got)
@@ -791,7 +811,13 @@ def vm_checks(k, pin, port):
              and rec["result"].get("seed") is True and len(copied) == 1
              and copied[0].get("size_bytes") == RAW_SIZE and copied[0].get("written_bytes") <= RAW_SIZE,
              (started, rec))
-    started, rec = vm_job(a, "delete", {"name": "c2"})
+    s, _, rows = a.request("POST", "/v1/call/vm/list")
+    uuid = next(v.get("uuid") for v in rows["vms"] if v["name"] == "c2")
+    check_uuid = vm_get(a, "c2")[1].get("config", {}).get("uuid")
+    pt.check("list and get agree on the clone identity", uuid == check_uuid, rows)
+    started, rec = vm_job(a, "delete", {"name": "c2", "expected_uuid": "different"})
+    pt.check("a stale delete cannot remove the VM", (rec or {}).get("status") == "conflict", rec)
+    started, rec = vm_job(a, "delete", {"name": "c2", **({"expected_uuid": uuid} if uuid else {})})
     pt.check("c2 deleted", rec is not None and rec.get("status") == "ok", (started, rec))
     s, got = vm_get(a, "c2")
     pt.check("and gone", s == 404, (s, got))
@@ -805,6 +831,19 @@ def vm_checks(k, pin, port):
     started, rec = vm_job(a, "delete", {"name": "c1", "force": True})
     pt.check("and done with it", rec is not None and rec.get("status") == "ok", (started, rec))
 
+    if binary := os.environ.get("NOSCTL_BIN"):
+        cli = [binary, "--cert", k["admin"][0], "--key", k["admin"][1], "--pin", pin,
+               "--timeout", "90", "vm"]
+        create = cli + ["create", "cli1", "--file", "/images/raw.img", "--memory", "64MiB"]
+        created = json.loads(subprocess.check_output(create, timeout=100))
+        before = vm_get(a, "cli1")[1].get("vm", {}).get("uuid")
+        duplicate = subprocess.run(create, timeout=100, capture_output=True)
+        rows = json.loads(subprocess.check_output(cli + ["list", "-o", "json"], timeout=100))
+        after = [v.get("uuid") for v in rows["vms"] if v["name"] == "cli1"]
+        pt.check("native create and inventory, duplicate leaves the same VM", created["status"] == "ok" and
+                 duplicate.returncode == 1 and created["result"]["uuid"] == before and after == [before], (created, duplicate, after))
+        deleted = json.loads(subprocess.check_output(cli + ["delete", "cli1"], timeout=100))
+        pt.check("native delete of the temporary VM", deleted["status"] == "ok", deleted)
     started, rec = vm_job(a, "create", {"name": "local1", "file": "/images/raw.img", "memory_mib": 64})
     pt.check("a VM made of a file in the local image library, without a download",
              rec is not None and rec.get("status") == "ok" and rec.get("result", {}).get("disk_bytes") == RAW_SIZE

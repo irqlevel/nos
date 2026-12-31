@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "nosctl"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+publish = false
+
+[dependencies]
+codec = { path = "../../src/crates/common/codec" }
+conf = { path = "../../src/crates/common/text/conf" }
+mgmtwire = { path = "../../src/crates/common/ipc/mgmtwire" }
+web = { path = "../../src/crates/common/net/web" }
+rustls = { version = "0.23", default-features = false, features = ["std", "custom-provider"] }
+rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["alloc", "tls12"] }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
+libc = "0.2"
+getrandom = "0.2"
+base64ct = { version = "1", features = ["alloc"] }
+zeroize = { version = "1", features = ["alloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+overflow-checks = true

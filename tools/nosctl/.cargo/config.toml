@@ -1,0 +1,21 @@
+[build]
+target-dir = "../../out/nosctl"
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "../../src/crates/vendor"
+
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Use the same portable backend as NOS, including on x86 hosts. The
+# vendored build does not carry the optional SIMD derive macros.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ['--cfg', 'curve25519_dalek_backend="serial"']
