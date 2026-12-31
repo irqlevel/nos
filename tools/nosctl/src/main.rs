@@ -13,9 +13,16 @@ macro_rules! obj {
 mod api;
 mod commands;
 mod config;
+mod database;
+mod drain;
+mod groups;
+mod image;
 mod inventory;
+mod migration;
 mod node;
+mod operations;
 mod placement;
+mod reconcile;
 mod request;
 mod stream;
 
@@ -224,7 +231,8 @@ fn run() -> Result<()> {
         }
         _ => {}
     }
-    let seconds = number(&args.opt("--timeout")?.unwrap_or_else(|| "30".into()))?;
+    let timeout = args.opt("--timeout")?.unwrap_or_else(|| "30".into());
+    let seconds = number(timeout.strip_suffix('s').unwrap_or(&timeout))?;
     if !(1..=86400).contains(&seconds) {
         return Err("timeout must be 1..86400 seconds".into());
     }
@@ -238,7 +246,8 @@ fn run() -> Result<()> {
             args.0.first().map(String::as_str),
             Some("create" | "clone" | "address")
         );
-    let context = config.select(&mut args, resource_port)?;
+    let mut context = config.select(&mut args, resource_port)?;
+    context.timeout = timeout;
     let opts = Options {
         node: args.opt("--node")?,
         via: args.opt("--via")?,

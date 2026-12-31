@@ -1,0 +1,459 @@
+//! Planned retirement. Keep the registry reachable until the other groups
+//! have acknowledged removal. Each retry starts from confirmed membership.
+use super::*;
+use config::Context;
+use groups::{identity, uint, verify};
+use inventory::{member, parallel, registry, target};
+use operations::Record;
+
+const GROUPS: [&str; 2] = ["vnet", "nbs"];
+fn pause(end: Instant, why: &str) -> Result<()> {
+    if Instant::now() + Duration::from_millis(500) >= end {
+        return Err(Error(4, why.into()));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    Ok(())
+}
+fn stable(v: &V) -> Result<()> {
+    if v.at("stable") != &V::Bool(true)
+        || v.list("hosts")?.iter().any(|h| h.text("vote") == "joining")
+    {
+        return Err("Raft configuration still changing".into());
+    }
+    Ok(())
+}
+fn check_registry(ctx: &Context, view: &V, name: &str, end: Instant) -> Result<()> {
+    stable(view)?;
+    if !view
+        .list("hosts")?
+        .iter()
+        .any(|h| h.text("vote") == "voter" && h.text("name") != name)
+    {
+        return Err("cannot remove the last voter".into());
+    }
+    for res in parallel(view.list("hosts")?, |h| {
+        let mut api = target(ctx, h.field("name")?, view, end)?;
+        commands::ready(&mut api, "cluster", "drain", "action")
+    }) {
+        res?
+    }
+    Ok(())
+}
+fn guard(plan: &V, group: &V, retire: bool) -> V {
+    let pin = plan.at("owner");
+    obj!("host"=>pin.at("name").clone(),"node"=>pin.at("node").clone(),"ticket"=>plan.at("ticket").clone(),
+        "group_id"=>group.at("group_id").clone(),"member"=>group.at("member").clone(),"retire"=>V::Bool(retire))
+}
+fn receipt<'a>(g: &'a V, p: &V, spec: &V) -> Result<Option<&'a V>> {
+    let expected = guard(p, spec, false);
+    let hold = g
+        .list("holds")?
+        .iter()
+        .find(|h| h.at("host") == expected.at("host"));
+    if hold.is_some_and(|h| {
+        ["ticket", "node", "member"]
+            .iter()
+            .any(|k| h.at(k).as_u64() != expected.at(k).as_u64())
+    }) {
+        return Err("different evacuation ticket or member incarnation".into());
+    }
+    Ok(hold)
+}
+fn discover(ctx: &Context, view: &V, p: &V, provider: &str, end: Instant) -> Result<V> {
+    let name = p.at("owner").field("name")?;
+    let node = uint(p.at("owner"), "node")?;
+    let remove = p.text("kind") == "remove";
+    let mut group = None;
+    // Uninitialized groups are optional only if every node attests to absence.
+    for res in parallel(view.list("hosts")?, |h| {
+        let mut api = target(ctx, h.field("name")?, view, end)?;
+        let s = api.call(provider, "status", &obj!(), "read")?;
+        if s.get("stopped") != Some(&V::Null) {
+            return Err(format!("{} {provider} stopped", api.name).into());
+        }
+        match s.at("member").as_bool() {
+            Some(false) => Ok(None),
+            Some(true) => Ok(Some(groups::read(&mut api, provider, None)?)),
+            None => Err("unknown group membership".into()),
+        }
+    }) {
+        if let Some(g) = res? {
+            if group.as_ref().is_some_and(|prev: &V| {
+                prev.at("group_id") != g.at("group_id") || prev.at("hosts") != g.at("hosts")
+            }) {
+                return Err(format!("inconsistent {provider} membership").into());
+            }
+            group = Some(g)
+        }
+    }
+    let Some(g) = group else { return Ok(V::Null) };
+    stable(&g)?;
+    groups::compatible(ctx, view, &g, provider, "drain", end)?;
+    let hosts = g.list("hosts")?;
+    let via = hosts
+        .iter()
+        .find(|h| h.text("host") != name && h.text("vote") == "voter")
+        .ok_or("no surviving group voter")?;
+    let old = g.list("holds")?.iter().find(|h| h.text("host") == name);
+    let member = hosts
+        .iter()
+        .find(|h| h.text("host") == name)
+        .or(old)
+        .map_or(Ok(0), |h| uint(h, "member"))?;
+    let spec = obj!("group_id"=>g.at("group_id").clone(),"member"=>V::Int(member.into()),"via"=>identity(view,via.field("host")?)?);
+    if remove && !receipt(&g, p, &spec)?.is_some_and(|h| h.at("evacuated") == &V::Bool(true)) {
+        return Err(format!("{provider} evacuation is not confirmed").into());
+    }
+    if provider == "vnet" {
+        if g.list("gateways")?.iter().any(|v| v.as_u64() == Some(node)) {
+            return Err("move public gateways and verify upstream routing before draining".into());
+        }
+        for port in g
+            .list("ports")?
+            .iter()
+            .filter(|v| v.at("node").as_u64() == Some(node))
+        {
+            if !p
+                .list("moves")?
+                .iter()
+                .any(|m| m.at("port").at("id") == port.at("id"))
+            {
+                return Err("VNet port without a matching VM migration".into());
+            }
+        }
+    } else {
+        let storage = g.list("storage")?;
+        if storage
+            .iter()
+            .any(|c| c.text("host") == name && c.at("reserved").as_u64() != Some(0))
+            && storage
+                .iter()
+                .filter(|c| c.text("host") != name && c.at("available") == &V::Bool(true))
+                .count()
+                < 3
+        {
+            return Err("NBS needs three remaining storage hosts with space".into());
+        }
+    }
+    Ok(spec)
+}
+/// Pin every local RDB incarnation and a surviving voter before sealing
+/// the host. A stopped slot cannot prove absence and blocks retirement.
+fn databases(ctx: &Context, view: &V, name: &str, end: Instant) -> Result<Vec<V>> {
+    let mut api = target(ctx, name, view, end)?;
+    let mut result = Vec::new();
+    for slot in api
+        .call("rdb", "list", &obj!(), "read")?
+        .list("databases")?
+    {
+        if slot.at("stopped") != &V::Bool(false) {
+            return Err("unavailable RDB slot".into());
+        }
+        if slot.at("member") == &V::Bool(false) {
+            continue;
+        }
+        let alias = slot.field("name")?;
+        let gid = slot.field("group_id")?;
+        let g = database::status(&mut api, alias, Some(gid))?;
+        stable(&g)?;
+        let via = g
+            .list("hosts")?
+            .iter()
+            .find(|h| h.text("host") != name && h.text("vote") == "voter")
+            .ok_or_else(|| format!("add another voter to RDB {alias} before retirement"))?
+            .field("host")?;
+        let mut survivor = target(ctx, via, view, end)?;
+        let other = database::status(&mut survivor, alias, Some(gid))?;
+        stable(&other)?;
+        if other.at("hosts") != g.at("hosts") {
+            return Err("RDB membership is changing".into());
+        }
+        if gid == ctx.control
+            && !g.list("hosts")?.iter().any(|h| {
+                let host = h.text("host");
+                host != name
+                    && ctx
+                        .host(host)
+                        .is_ok_and(|e| e.seed || host == ctx.control_seed)
+            })
+        {
+            return Err("enroll a surviving control voter as a seed before removal".into());
+        }
+        result.push(
+            obj!("name"=>string(alias),"group_id"=>string(gid),"member"=>g.at("member").clone(),
+            "via"=>identity(view,via)?),
+        )
+    }
+    Ok(result)
+}
+
+fn retire_databases(ctx: &Context, view: &V, p: &V, end: Instant) -> Result<()> {
+    let owner = p.at("owner").field("name")?;
+    for db in p.list("databases")? {
+        let via = db.at("via");
+        verify(view, via)?;
+        loop {
+            let mut api = target(ctx, via.field("name")?, view, end)?;
+            let g = database::status(&mut api, db.field("name")?, Some(db.field("group_id")?))?;
+            if stable(&g).is_err() {
+                pause(end, "waiting for RDB membership")?;
+                continue;
+            }
+            let Some(current) = g.list("hosts")?.iter().find(|h| h.text("host") == owner) else {
+                break;
+            };
+            if current.at("member") != db.at("member") {
+                return Err("RDB member changed".into());
+            }
+            let params = obj!("name"=>db.at("name").clone(),"group_id"=>db.at("group_id").clone(),
+                "member"=>db.at("member").clone(),"host"=>string(owner));
+            commands::ready(&mut api, "rdb", "member_remove", "action")?;
+            match api.call("rdb", "member_remove", &params, "action") {
+                Err(e) if e.1.contains("leader transfer requested") => {
+                    pause(end, "RDB leadership transfer")?
+                }
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inspect(ctx: &Context, o: &Options, name: &str, kind: &str, to: Option<&str>) -> Result<V> {
+    let end = o.deadline();
+    let (seed, view) = registry(ctx, o.via.as_deref(), end)?;
+    check_registry(ctx, &view, name, end)?;
+    let via = if seed.name != name {
+        seed.name
+    } else {
+        view.list("hosts")?
+            .iter()
+            .find(|h| h.text("name") != name && h.text("vote") == "voter")
+            .ok_or("no surviving voter")?
+            .field("name")?
+            .into()
+    };
+    let owner = identity(&view, name)?;
+    let mut api = target(ctx, name, &view, end)?;
+    commands::ready(&mut api, "vm", "drain", "action")?;
+    let status = api.call("vm", "host", &obj!(), "read")?;
+    let previous = uint(member(&view, name)?, "drain_ticket")?;
+    let ticket = if previous == 0 {
+        operations::ticket()?
+    } else {
+        previous
+    };
+    let local = uint(&status, "drain_ticket")?;
+    let remove = kind == "remove";
+    if remove && (previous == 0 || local != ticket) {
+        return Err("run node drain first".into());
+    }
+    if (local != 0 && local != ticket) || uint(&status, "pending")? != 0 {
+        return Err("conflicting seal or pending VM operation".into());
+    }
+    if !api
+        .call("vm", "forwards", &obj!(), "read")?
+        .list("forwards")?
+        .is_empty()
+    {
+        return Err("host forwards still present".into());
+    }
+    let mut moves = Vec::new();
+    for vm in api.call("vm", "list", &obj!(), "read")?.list("vms")? {
+        if remove
+            || vm.at("folder") != &V::Bool(true)
+            || vm.text("state") != "running"
+            || vm.at("protected") != &V::Bool(false)
+        {
+            return Err(
+                format!("resolve VM or folder {} before retirement", vm.text("name")).into(),
+            );
+        }
+        let params = obj!("name"=>string(vm.field("name")?),"expected_uuid"=>string(vm.field("uuid")?),
+            "host"=>string(to.ok_or("choose --to for VM evacuation")?));
+        moves.push(migration::plan(ctx, &view, name, params, end)?)
+    }
+    let mut p = obj!("kind"=>string(kind),"owner"=>owner,"seed"=>identity(&view,&via)?,
+        "ticket"=>V::Int(ticket.into()),"moves"=>V::List(moves),"safeToRemove"=>V::Bool(remove),"blockers"=>V::List(vec![]));
+    p.put("databases", V::List(databases(ctx, &view, name, end)?))?;
+    for provider in GROUPS {
+        let group = discover(ctx, &view, &p, provider, end)?;
+        p.put(provider, group)?
+    }
+    Ok(p)
+}
+fn empty(ctx: &Context, view: &V, p: &V, end: Instant) -> Result<()> {
+    let name = p.at("owner").field("name")?;
+    let mut api = target(ctx, name, view, end)?;
+    let h = api.call("vm", "host", &obj!(), "read")?;
+    if uint(&h, "drain_ticket")? != uint(p, "ticket")?
+        || uint(&h, "pending")? != 0
+        || !api
+            .call("vm", "list", &obj!(), "read")?
+            .list("vms")?
+            .is_empty()
+        || !api
+            .call("vm", "forwards", &obj!(), "read")?
+            .list("forwards")?
+            .is_empty()
+    {
+        return Err("VM admission or evacuation not confirmed".into());
+    }
+    Ok(())
+}
+
+fn group_step(
+    ctx: &Context,
+    view: &V,
+    p: &V,
+    provider: &str,
+    end: Instant,
+    wait: bool,
+) -> Result<bool> {
+    let spec = p.at(provider);
+    if spec == &V::Null {
+        if discover(ctx, view, p, provider, end)? != V::Null {
+            return Err("group appeared during drain".into());
+        }
+        return Ok(true);
+    }
+    verify(view, spec.at("via"))?;
+    let via = spec.at("via").field("name")?;
+    let name = p.at("owner").field("name")?;
+    let retire = p.text("kind") == "remove";
+    loop {
+        let mut api = target(ctx, via, view, end)?;
+        let g = groups::read(&mut api, provider, Some(spec.field("group_id")?))?;
+        if stable(&g).is_err() {
+            pause(end, "waiting for membership change")?;
+            continue;
+        }
+        let current = g.list("hosts")?.iter().find(|h| h.text("host") == name);
+        if current.is_some_and(|h| h.at("member").as_u64() != spec.at("member").as_u64()) {
+            return Err("member was replaced".into());
+        }
+        match receipt(&g, p, spec)? {
+            None if retire => return Err("evacuation ticket missing".into()),
+            Some(h) if h.at("evacuated") != &V::Bool(true) => {
+                if !wait {
+                    return Ok(false);
+                }
+                pause(end, &format!("waiting for {provider} evacuation"))?;
+                continue;
+            }
+            Some(_) if !retire || current.is_none() => return Ok(true),
+            _ => {}
+        }
+        commands::ready(&mut api, provider, "drain", "action")?;
+        match api.call(provider, "drain", &guard(p, spec, retire), "action") {
+            Err(e) if e.1.contains("leader transfer requested") => {
+                pause(end, "leadership transfer")?
+            }
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+    }
+}
+
+pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
+    let end = o.deadline();
+    let seed = p.at("seed").field("name")?;
+    let pin = p.at("owner");
+    let name = pin.field("name")?;
+    let retire = p.text("kind") == "remove";
+    let body = obj!("cluster_id"=>string(&ctx.cluster),"host"=>string(name),"key"=>pin.at("key").clone(),
+        "node"=>pin.at("node").clone(),"ticket"=>p.at("ticket").clone(),"retire"=>V::Bool(retire));
+    loop {
+        let (mut api, view) = registry(ctx, Some(seed), end)?;
+        verify(&view, p.at("seed"))?;
+        if retire
+            && view
+                .list("retired")?
+                .iter()
+                .any(|h| h.text("host") == name && h.at("node") == pin.at("node"))
+        {
+            if stable(&view).is_err() {
+                pause(end, "waiting for registry membership change")?;
+                continue;
+            }
+            break;
+        }
+        verify(&view, pin)?;
+        check_registry(ctx, &view, name, end)?;
+        let ticket = uint(member(&view, name)?, "drain_ticket")?;
+        if ticket == 0 && !retire {
+            api.call("cluster", "drain", &body, "action")?;
+            continue;
+        }
+        if ticket != uint(p, "ticket")? {
+            return Err("registry ticket changed".into());
+        }
+        if !retire {
+            let mut owner = target(ctx, name, &view, end)?;
+            owner.call(
+                "vm",
+                "drain",
+                &obj!("ticket"=>p.at("ticket").clone()),
+                "action",
+            )?;
+            for (i, m) in p.list("moves")?.iter().enumerate() {
+                migration::step(ctx, &view, r, m, &format!("move{i}"), end, true)?;
+            }
+        }
+        empty(ctx, &view, p, end)?;
+        for provider in GROUPS {
+            if !group_step(ctx, &view, p, provider, end, o.wait.unwrap_or(true))? {
+                return Ok(r.data.clone());
+            }
+            if r.data.get(provider).is_none() {
+                r.mark(provider, V::Bool(true))?
+            }
+        }
+        if !retire {
+            break;
+        }
+        empty(ctx, &view, p, end)?;
+        retire_databases(ctx, &view, p, end)?;
+        match api.call("cluster", "drain", &body, "action") {
+            Err(e) if e.1.contains("lead is handed") || e.1.contains("lead could not") => {
+                pause(end, "leadership transfer")?
+            }
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+    }
+    r.finish()?;
+    Ok(r.data.clone())
+}
+pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
+    let kind = a.pop()?;
+    let name = a.pop()?;
+    if ctx.direct || o.node.is_some() {
+        return Err("use a bound context and node name".into());
+    }
+    let to = if kind == "drain" {
+        a.opt("--to")?
+    } else {
+        if !o.dry && a.need("--confirm")? != name {
+            return Err("confirmation must match the node".into());
+        }
+        None
+    };
+    a.done()?;
+    let p = match inspect(ctx, o, &name, &kind, to.as_deref()) {
+        Ok(v) => v,
+        Err(e) if o.dry => {
+            commands::show(
+                obj!("node"=>string(name),"safeToRemove"=>V::Bool(false),"blockers"=>V::List(vec![string(&e.1)])),
+            )?;
+            return Err(Error(1, e.1));
+        }
+        Err(e) => return Err(e),
+    };
+    if o.dry {
+        return commands::show(p);
+    }
+    let mut r = Record::new(ctx, p.clone())?;
+    commands::show(run(ctx, o, &mut r, &p)?)
+}

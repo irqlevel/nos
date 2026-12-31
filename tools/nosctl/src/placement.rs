@@ -205,8 +205,26 @@ pub fn select(
     let (_, view) = registry(ctx, opts.via.as_deref(), end)?;
     let mut hosts = Vec::new();
     let mut rejected = Vec::new();
+    let reservations = if ctx.control.is_empty() {
+        vec![]
+    } else {
+        let mut api = database::control(ctx)?;
+        database::scan(&mut api, &database::params(ctx), "reservations/")?
+    };
+    let vm_key = format!("reservations/vm/{}", body.field("name")?);
+    if reservations.iter().any(|entry| entry.text("key") == vm_key) {
+        return Err("VM creation in progress".into());
+    }
+
     for h in view.list("hosts")? {
         let name = h.field("name")?;
+        if reservations
+            .iter()
+            .any(|entry| entry.text("key").strip_prefix("reservations/node/") == Some(name))
+        {
+            rejected.push(reject(name, "control", "VM creation in progress".into()));
+            continue;
+        }
         match eligible(h).and_then(|_| ctx.host(name)) {
             Ok(_) => hosts.push(name),
             Err(e) => rejected.push(reject(name, "registry", e)),

@@ -16,7 +16,22 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl cluster init CLUSTER --node NAME | cluster status | cluster hosts
   nosctl node join NAME --via MEMBER | node maintenance NAME on|off
   nosctl node config get NAME | node config diff|apply NAME -f settings.toml
-  nosctl node drain|remove NAME --dry-run   inspect blockers only
+  nosctl node drain NAME [--to DESTINATION] [--dry-run] [--wait]
+  nosctl node remove NAME (--dry-run | --confirm NAME)
+  nosctl config bind-db MEMBER
+  nosctl db list | db status NAME | db init NAME --via MEMBER
+  nosctl db create NAME --nodes a,b,c
+  nosctl db member add|remove NAME HOST [--confirm HOST] --via MEMBER
+  nosctl db get NAME KEY | db scan NAME [--prefix user/]
+  nosctl db put NAME user/KEY VALUE [--expected REVISION]
+  nosctl db delete NAME user/KEY --confirm user/KEY
+  nosctl db txn NAME -f program.json
+  nosctl operation list | operation get|resume ID
+  nosctl diff -f app.toml [--exit-code] | apply -f app.toml [--adopt] [--dry-run] [--wait]
+  nosctl status vnet NAME | wait vnet NAME --for ready
+  nosctl image local --node HOST | image list [--via MEMBER]
+  nosctl image create|import NAME --from URL_OR_HOST_PATH --node HOST
+  nosctl image get|describe NAME | image delete NAME (--dry-run | --confirm NAME)
   nosctl cluster revoke NAME INVITATION_ID
 
   nosctl vm list [--node NAME] [--selector state=running] [--watch] [-o table|wide|json]
@@ -49,6 +64,6 @@ for requests and waits (default 30), --context NAME and --config PATH for trust.
 Direct mode uses --host HOST --port PORT --cert FILE --key FILE --pin HEX
 or NOSCTL_HOST, NOSCTL_PORT, NOSCTL_CERT, NOSCTL_KEY, NOSCTL_PIN. Ctrl-] detaches.
 Omit --node in a context for automatic placement. --dry-run shows the choice,
-host capacity and rejections without starting a job. Other dry runs check the client side.
-Exit 3 means partial, 4 means uncertain.
+host capacity and rejections without starting a job. Migration probes both hosts.
+Exit 3 means partial, 4 uncertain, 5 changes pending with diff --exit-code.
 See docs/nosctl.md for the supported operations and their limits.

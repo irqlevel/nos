@@ -8,6 +8,7 @@ rust-version = "1.91"
 publish = false
 
 [dependencies]
+vnetmeta = { path = "../../src/crates/common/net/vnetmeta" }
 codec = { path = "../../src/crates/common/codec" }
 conf = { path = "../../src/crates/common/text/conf" }
 mgmtwire = { path = "../../src/crates/common/ipc/mgmtwire" }

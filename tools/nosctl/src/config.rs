@@ -58,6 +58,10 @@ pub fn check_hex(s: &str, n: usize) -> Result<()> {
 }
 #[derive(Default, Clone)]
 pub struct Context {
+    pub operations: PathBuf,
+    pub control: String,
+    pub control_seed: String,
+    pub timeout: Duration,
     pub direct: bool,
     pub cert: String,
     pub key: String,
@@ -121,7 +125,9 @@ impl conf::Keys for Tables {
     fn known(&mut self, line: usize, key: &str) -> std::result::Result<(), String> {
         let fields: &[&str] = match self.0.last().map(|t| t.0.as_str()) {
             None | Some("") => &["current"],
-            Some(s) if s.starts_with("context.") => &["cert", "key", "cluster_id"],
+            Some(s) if s.starts_with("context.") => {
+                &["cert", "key", "cluster_id", "control_id", "control_seed"]
+            }
             _ => &["endpoint", "pin", "id", "seed"],
         };
         if !fields.contains(&key) {
@@ -180,6 +186,13 @@ impl Config {
                     return Err("absolute cert and key paths required".into());
                 }
                 let id = field("cluster_id");
+                ctx.control = field("control_id");
+                ctx.control_seed = field("control_seed");
+                if !ctx.control.is_empty() {
+                    check_hex(&ctx.control, 32)?;
+                    bare(&ctx.control_seed)?;
+                    check_hex(&id, 32)?;
+                }
                 if !id.is_empty() {
                     ctx.bind(&id)?
                 }
@@ -210,6 +223,10 @@ impl Config {
             conf::put(&mut s, "cert", &ctx.cert);
             conf::put(&mut s, "key", &ctx.key);
             conf::put(&mut s, "cluster_id", &ctx.cluster);
+            if !ctx.control.is_empty() {
+                conf::put(&mut s, "control_id", &ctx.control);
+                conf::put(&mut s, "control_seed", &ctx.control_seed);
+            }
             for (host, h) in &ctx.hosts {
                 s.push_str(&format!("\n[{name}.{host}]\n"));
                 conf::put(&mut s, "endpoint", &h.endpoint);
@@ -296,6 +313,10 @@ impl Location {
         let mut cfg = self.read()?;
         cfg.contexts
             .remove(self.selected.as_ref().unwrap_or(&cfg.current))
+            .map(|mut ctx| {
+                ctx.operations = self.path.with_extension("operations");
+                ctx
+            })
             .ok_or_else(|| "select a context or provide --cert --key --pin".into())
     }
     pub fn edit(&self, mut args: Args, timeout: Duration) -> Result<()> {
@@ -396,6 +417,19 @@ impl Location {
                 }
                 c.bind(view.field("cluster_id")?)?;
                 inventory::verify(&mut api, &view)?;
+            }
+            "bind-db" => {
+                let node = args.pop()?;
+                let c = cfg.contexts.get_mut(&selected).ok_or("select a context")?;
+                let (mut api, _) = inventory::registry(c, Some(&node), Instant::now() + timeout)?;
+                let status = database::status(
+                    &mut api,
+                    "control",
+                    (!c.control.is_empty()).then_some(c.control.as_str()),
+                )?;
+                c.control = status.field("group_id")?.into();
+                c.control_seed = node;
+                eprintln!("using control database {}", c.control);
             }
             "remove-host" => {
                 let name = args.pop()?;

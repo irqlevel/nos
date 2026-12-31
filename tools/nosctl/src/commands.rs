@@ -5,16 +5,16 @@ use config::Context;
 use inventory::{member, method, registry, scan, target};
 use request::Request;
 
-fn show(v: V) -> Result<()> {
+pub fn show(v: V) -> Result<()> {
     println!("{}", v.json());
     Ok(())
 }
-fn job_id(v: &V) -> Result<u64> {
+pub fn job_id(v: &V) -> Result<u64> {
     v.at("id")
         .as_u64()
         .ok_or_else(|| Error(4, "missing job ID, check jobs before retrying".into()))
 }
-fn boot(api: &mut Api) -> Result<String> {
+pub fn boot(api: &mut Api) -> Result<String> {
     Ok(api
         .call("system", "info", &obj!(), "read")?
         .field("boot_id")?
@@ -29,7 +29,7 @@ pub fn ready(api: &mut Api, p: &str, m: &str, kind: &str) -> Result<()> {
     }
     Ok(())
 }
-fn job(api: &mut Api, p: &str, m: &str, params: &V, wait: bool, direct: bool) -> Result<V> {
+pub fn job(api: &mut Api, p: &str, m: &str, params: &V, wait: bool, direct: bool) -> Result<V> {
     let epoch = if direct { None } else { Some(boot(api)?) };
     let mut reply = api.call(p, m, params, "job")?;
     let id = job_id(&reply)?;
@@ -282,6 +282,16 @@ fn node_read(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     show(api.call(p, &m, &obj!(), "read")?)
 }
 pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()> {
+    match cmd {
+        "db" => return database::command(ctx, o, a),
+        "image" => return image::command(ctx, o, a),
+        "operation" | "op" => return operations::command(ctx, o, a),
+        "diff" | "apply" | "status" => return reconcile::command(ctx, o, cmd, a),
+        "wait" if a.0.first().is_some_and(|s| s == "vnet") => {
+            return reconcile::command(ctx, o, cmd, a)
+        }
+        _ => {}
+    }
     if matches!(
         cmd,
         "host"
@@ -311,7 +321,7 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
                 a.pop()?;
                 return join(ctx, o, a);
             }
-            Some("remove" | "drain") => return node::inspect(ctx, o, a),
+            Some("remove" | "drain") => return drain::command(ctx, o, a),
             Some("config") => {
                 a.pop()?;
                 return node::settings(ctx, o, a);
@@ -328,6 +338,9 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
     };
     let mut r = Request::parse(cmd, a, o, ctx.direct)?;
     let (p, m) = (r.provider, r.method.as_str());
+    if p == "vm" && m == "migrate" {
+        return migration::command(ctx, o, r.node.as_deref().ok_or("choose --from")?, r.body);
+    }
     let end = o.deadline();
     if automatic {
         let (mut owner, plan) = placement::select(ctx, o, &r.body, policy.as_deref(), end)?;
@@ -338,12 +351,12 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         // possibly successful request to a second host.
         r.body.put("check_capacity", V::Bool(true))?;
         eprintln!("selected {}", owner.name);
-        let mut reply = job(&mut owner, p, m, &r.body, o.wait.unwrap_or(true), false)?;
+        let mut reply = operations::submit(ctx, &mut owner, m, &r.body, o.wait.unwrap_or(true))?;
         reply.put("node", string(owner.name))?;
         return show(reply);
     }
     let mut expected = None;
-    let mut view = V::Null;
+    let view;
     let mut api = if ctx.direct {
         ctx.one(None, end)?
     } else if p == "cluster" && m == "init" {
@@ -421,7 +434,6 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
             None,
         );
     }
-    let mut moved = None;
     if p == "vm"
         && !ctx.direct
         && r.kind != "read"
@@ -434,7 +446,7 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         if expected.is_some_and(|v| v.as_str() != Some(&uuid)) {
             return Err("VM identity changed during lookup".into());
         }
-        if matches!(m, "start" | "stop" | "restart" | "delete" | "migrate") {
+        if matches!(m, "start" | "stop" | "restart" | "delete") {
             let descriptor = api.get("/v1/providers/vm")?;
             if descriptor
                 .at("methods")
@@ -446,28 +458,6 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
                 return Err("owner lacks UUID check".into());
             }
             r.body.put("expected_uuid", string(&uuid))?;
-        }
-        if m == "migrate" {
-            let to = r.body.field("host")?;
-            if member(&view, to)?.at("maintenance") == &V::Bool(true) {
-                return Err("destination in maintenance".into());
-            }
-            let mut dest = target(ctx, to, &view, end)?;
-            if before.at("vm").text("state") != "running" {
-                return Err("migration needs a running VM, including --cold".into());
-            }
-            if dest.host.field("arch")? != api.host.field("arch")? {
-                return Err("incompatible host architectures".into());
-            }
-            let rows = dest.call("vm", "list", &obj!(), "read")?;
-            if rows
-                .list("vms")?
-                .iter()
-                .any(|v| v.text("name") == name || v.text("uuid") == uuid)
-            {
-                return Err("VM already present on destination".into());
-            }
-            moved = Some((to.to_string(), uuid));
         }
     }
     if o.dry {
@@ -483,29 +473,15 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         );
     }
     let wait = o.wait.unwrap_or(true);
-    let response = if r.kind == "job" {
+    let response = if p == "vm" && r.kind == "job" {
+        operations::submit(ctx, &mut api, m, &r.body, wait)?
+    } else if r.kind == "job" {
         job(&mut api, p, m, &r.body, wait, ctx.direct)?
     } else {
         api.call(p, m, &r.body, &r.kind)?
     };
     if p == "cluster" && m == "init" && !ctx.direct {
         eprintln!("bind this registry with nosctl config bind {}", api.name)
-    }
-    if let Some((dest, uuid)) = moved.filter(|_| wait) {
-        let after = target(ctx, &dest, &view, end).and_then(|mut d| {
-            d.call(
-                "vm",
-                "get",
-                &obj!("name"=>r.body.at("name").clone()),
-                "read",
-            )
-        });
-        if !after.is_ok_and(|v| v.at("vm").text("uuid") == uuid) {
-            return Err(Error(
-                4,
-                "move reported success, destination UUID unconfirmed".into(),
-            ));
-        }
     }
     show(response)
 }

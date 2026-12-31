@@ -1,0 +1,353 @@
+//! One finite reconciliation of a VNet. No prune, implicit adoption or VM restarts.
+use super::*;
+use config::Context;
+use groups::{identity, uint, verify};
+use inventory::{parallel, registry, target};
+use operations::Record;
+use std::net::Ipv4Addr;
+
+#[derive(Default)]
+struct Manifest {
+    section: String,
+    api: String,
+    kind: String,
+    name: String,
+    manager: Option<String>,
+    subnet: Option<String>,
+    mtu: Option<u16>,
+    out: Option<bool>,
+    encrypt: Option<bool>,
+}
+impl conf::Keys for Manifest {
+    fn table(&mut self, line: usize, name: &str, _: usize) -> std::result::Result<(), String> {
+        if !matches!(name, "metadata" | "spec") {
+            return Err(conf::error(line, "unknown table"));
+        }
+        self.section = name.into();
+        Ok(())
+    }
+    fn known(&mut self, line: usize, key: &str) -> std::result::Result<(), String> {
+        match (self.section.as_str(), key) {
+            ("", "apiVersion" | "kind")
+            | ("metadata", "name" | "manager")
+            | ("spec", "subnet" | "mtu" | "out" | "encrypt") => Ok(()),
+            _ => Err(conf::error(line, "unknown manifest field")),
+        }
+    }
+    fn assign(
+        &mut self,
+        line: usize,
+        key: &str,
+        value: conf::Value,
+    ) -> std::result::Result<(), String> {
+        use conf::Value::*;
+        match (key, value) {
+            ("apiVersion", Str(v)) => self.api = v,
+            ("kind", Str(v)) => self.kind = v,
+            ("name", Str(v)) => self.name = v,
+            ("manager", Str(v)) => self.manager = Some(v),
+            ("subnet", Str(v)) => self.subnet = Some(v),
+            ("mtu", Int(v @ 576..=1440)) => self.mtu = Some(v as u16),
+            ("out", Bool(v)) => self.out = Some(v),
+            ("encrypt", Bool(true)) => self.encrypt = Some(true),
+            _ => {
+                return Err(conf::error(
+                    line,
+                    "wrong type or value, encryption must be enabled",
+                ))
+            }
+        }
+        Ok(())
+    }
+}
+fn subnet(s: &str) -> Result<(u32, u8)> {
+    let (a, b) = s.split_once('/').ok_or("expected IPv4 subnet")?;
+    let net = u32::from(a.parse::<Ipv4Addr>().map_err(|_| "invalid subnet")?);
+    let prefix = b.parse().map_err(|_| "invalid prefix")?;
+    if !vnetmeta::valid_subnet(net, prefix) {
+        return Err("invalid VNet subnet".into());
+    }
+    Ok((net, prefix))
+}
+fn manifest(text: &str) -> Result<Manifest> {
+    if text.len() > 16384 {
+        return Err("manifest too large".into());
+    }
+    let mut m = Manifest::default();
+    conf::parse_tables(text, "VNet manifest", &mut m)?;
+    if m.api != "nos/v1alpha1" || m.kind != "VNet" || !vnetmeta::valid_network_name(&m.name) {
+        return Err("expected nos/v1alpha1 VNet with a valid name".into());
+    }
+    if let Some(s) = &m.subnet {
+        subnet(s)?;
+    }
+    Ok(m)
+}
+fn network<'a>(g: &'a V, name: &str) -> Result<Option<&'a V>> {
+    Ok(g.list("networks")?.iter().find(|n| n.text("name") == name))
+}
+fn plan(g: &V, m: Manifest, adopt: bool) -> Result<V> {
+    let old = network(g, &m.name)?.unwrap_or(&V::Null);
+    let manager = m.manager.unwrap_or_else(|| "nosctl".into());
+    if manager.is_empty()
+        || manager.len() > 63
+        || !manager
+            .bytes()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase() || c == b'-')
+    {
+        return Err("invalid manager".into());
+    }
+    let cidr = m.subnet.as_deref().unwrap_or(old.text("subnet"));
+    let (net, prefix) = subnet(cidr)?;
+    for n in g
+        .list("networks")?
+        .iter()
+        .filter(|n| n.text("name") != m.name)
+    {
+        if vnetmeta::overlap((net, prefix), subnet(n.field("subnet")?)?) {
+            return Err(format!("overlaps {}", n.text("name")).into());
+        }
+    }
+    let create = *old == V::Null;
+    let mtu = m.mtu.map(u64::from).unwrap_or(
+        old.at("mtu")
+            .as_u64()
+            .unwrap_or(vnetmeta::MTU_DEFAULT.into()),
+    );
+    let out = m.out.unwrap_or(old.at("out").as_bool().unwrap_or(true));
+    let vni = if create { 0 } else { uint(old, "vni")? };
+    let own = old.text("manager");
+    let action = if create {
+        if adopt {
+            return Err("nothing to adopt".into());
+        }
+        "create"
+    } else if cidr != old.field("subnet")?
+        || uint(old, "mtu")? != mtu
+        || old.at("out") != &V::Bool(out)
+    {
+        "requiresReplacement"
+    } else if !own.is_empty() && own != manager {
+        "conflict"
+    } else if own.is_empty() && !adopt {
+        "unmanaged"
+    } else if old.at("encrypt") != &V::Bool(true) && !(adopt && m.encrypt == Some(true)) {
+        "conflict"
+    } else if own.is_empty() || old.at("encrypt") != &V::Bool(true) {
+        "adopt"
+    } else {
+        "unchanged"
+    };
+    let body = obj!("group_id"=>g.at("group_id").clone(),"revision"=>g.at("revision").clone(),
+        "vni"=>V::Int(vni.into()),"manager"=>string(manager),"name"=>string(m.name),"subnet"=>string(cidr),
+        "mtu"=>V::Int(mtu.into()),"out"=>V::Bool(out),"adopt"=>V::Bool(adopt));
+    Ok(obj!("kind"=>string("apply"),"action"=>string(action),"current"=>old.clone(),"params"=>body))
+}
+fn matches_spec(n: &V, b: &V) -> bool {
+    ["name", "manager", "subnet", "mtu", "out"]
+        .iter()
+        .all(|k| n.at(k) == b.at(k))
+        && n.at("encrypt") == &V::Bool(true)
+        && (b.at("vni").as_u64() == Some(0) || n.at("vni") == b.at("vni"))
+}
+fn status(ctx: &Context, view: &V, g: &V, net: &V, end: Instant) -> Result<V> {
+    let mut ready = true;
+    let mut rows = vec![];
+    let hosts = g.list("hosts")?;
+    let results = parallel(hosts, |h| {
+        let name = h.field("host")?;
+        let mut api = target(ctx, name, view, end)?;
+        let local = groups::read(&mut api, "vnet", Some(g.field("group_id")?))?;
+        let node = uint(inventory::member(view, name)?, "node")?;
+        let required = g
+            .list("ports")?
+            .iter()
+            .any(|p| p.at("node").as_u64() == Some(node) && p.at("vni") == net.at("vni"))
+            || g.list("gateways")?.iter().any(|v| v.as_u64() == Some(node));
+        let hv = api.call("vm", "host", &obj!(), "read")?;
+        if uint(&local, "revision")? != uint(g, "revision")?
+            || uint(&local, "hosts_digest")? != uint(g, "hosts_digest")?
+            || uint(&local, "member")? != uint(h, "member")?
+        {
+            return Ok("pending");
+        }
+        if !required && hv.at("vnet_active") == &V::Bool(false) {
+            return Ok("idle");
+        }
+        Ok(
+            if ["instance", "revision", "hosts_digest"].iter().all(|k| {
+                local.at(k).as_u64().is_some() && local.at(k).as_u64() == hv.at(k).as_u64()
+            }) {
+                "installed"
+            } else {
+                "pending"
+            },
+        )
+    });
+    for (h, observed) in hosts.iter().zip(results) {
+        let s = observed.unwrap_or("unknown");
+        ready &= matches!(s, "idle" | "installed");
+        rows.push(obj!("host"=>h.at("host").clone(),"status"=>string(s)))
+    }
+    Ok(
+        obj!("network"=>net.clone(),"revision"=>g.at("revision").clone(),"ready"=>V::Bool(ready),"hosts"=>V::List(rows)),
+    )
+}
+fn observe(
+    ctx: &Context,
+    view: &V,
+    via: &str,
+    g: &V,
+    name: &str,
+    wait: bool,
+    end: Instant,
+) -> Result<V> {
+    let old = network(g, name)?.ok_or("network not found")?;
+    loop {
+        let mut api = target(ctx, via, view, end)?;
+        let now = groups::read(&mut api, "vnet", Some(g.field("group_id")?))?;
+        let n = network(&now, name)?.ok_or("network disappeared")?;
+        if n.at("vni") != old.at("vni") || n.at("version") != old.at("version") {
+            return Err("network changed while waiting".into());
+        }
+        let result = status(ctx, view, &now, n, end)?;
+        if !wait || result.at("ready") == &V::Bool(true) {
+            return Ok(result);
+        }
+        if Instant::now() + Duration::from_millis(500) >= end {
+            return Err(Error(4, result.json()));
+        }
+        std::thread::sleep(Duration::from_millis(500))
+    }
+}
+pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
+    let end = o.deadline();
+    let (mut api, view) = registry(ctx, Some(p.at("via").field("name")?), end)?;
+    verify(&view, p.at("via"))?;
+    let b = p.at("params");
+    let name = b.field("name")?;
+    let gid = b.field("group_id")?;
+    let mut g = groups::read(&mut api, "vnet", Some(gid))?;
+    if let Some(id) = r.data.get("accepted") {
+        if network(&g, name)?.is_none_or(|n| n.at("vni") != id) {
+            return Err("accepted VNI changed".into());
+        }
+    } else if !network(&g, name)?.is_some_and(|n| matches_spec(n, b)) {
+        if g.at("revision") != b.at("revision") {
+            return Err("concurrent VNet change, run diff again".into());
+        }
+        groups::compatible(ctx, &view, &g, "vnet", "reconcile", end)?;
+        commands::ready(&mut api, "vnet", "reconcile", "action")?;
+        let result = api.call("vnet", "reconcile", b, "action")?;
+        r.mark("accepted", V::Int(uint(&result, "vni")?.into()))?;
+        g = groups::read(&mut api, "vnet", Some(gid))?;
+    }
+    let n = network(&g, name)?.ok_or("network missing after apply")?;
+    if !matches_spec(n, b) || r.data.get("accepted").is_some_and(|id| n.at("vni") != id) {
+        return Err("applied object changed".into());
+    }
+    if r.data.get("accepted").is_none() {
+        r.mark("accepted", n.at("vni").clone())?;
+    }
+    let result = observe(
+        ctx,
+        &view,
+        &api.name,
+        &g,
+        name,
+        o.wait.unwrap_or(false),
+        end,
+    )?;
+    r.finish()?;
+    Ok(result)
+}
+pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()> {
+    if ctx.direct || o.node.is_some() {
+        return Err("choose a bound context and optionally --via MEMBER".into());
+    }
+    let end = o.deadline();
+    let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
+    let g = groups::read(&mut api, "vnet", None)?;
+    if matches!(cmd, "status" | "wait") {
+        if a.pop()? != "vnet" || o.dry {
+            return Err("expected vnet NAME".into());
+        }
+        let name = a.pop()?;
+        if cmd == "wait" && a.need("--for")? != "ready" {
+            return Err("expected --for ready".into());
+        }
+        a.done()?;
+        return commands::show(observe(
+            ctx,
+            &view,
+            &api.name,
+            &g,
+            &name,
+            cmd == "wait",
+            end,
+        )?);
+    }
+    let file = a.need("-f")?;
+    let adopt = a.flag("--adopt");
+    let exit = cmd == "diff" && a.flag("--exit-code");
+    a.done()?;
+    let mut p = plan(&g, manifest(&std::fs::read_to_string(file)?)?, adopt)?;
+    p.put("via", identity(&view, &api.name)?)?;
+    let action = p.field("action")?.to_owned();
+    let mut record_existing = false;
+    if !ctx.control.is_empty() {
+        let mut store = database::control(ctx)?;
+        let params = p.at("params");
+        let key = format!(
+            "resources/vnet/{}/{}",
+            params.field("group_id")?,
+            params.field("name")?
+        );
+        let prior = database::current(&mut store, &database::params(ctx), &key)?;
+        if let Some(row) = &prior {
+            let record = parse(row.field("value")?.as_bytes(), &Limits::PARAMS)?;
+            if record.text("cluster") != ctx.cluster
+                || record.at("accepted") != p.at("current").at("vni")
+            {
+                return Err(Error(
+                    1,
+                    "managed VNI missing or replaced, review its control record".into(),
+                ));
+            }
+            p.put("control_version", row.at("modified").clone())?;
+        } else {
+            record_existing = action == "unchanged";
+            p.put("control_version", V::Int(0))?;
+        }
+        p.put("record_existing", V::Bool(record_existing))?;
+    }
+    let changed = action != "unchanged" || record_existing;
+    if !matches!(action.as_str(), "create" | "unchanged" | "adopt") {
+        commands::show(p)?;
+        return Err(Error(1, format!("apply blocked ({action})")));
+    }
+    if cmd == "diff" || o.dry {
+        if p.at("current") != &V::Null {
+            let s = status(ctx, &view, &g, p.at("current"), end)?;
+            p.put("observed", s)?
+        }
+        commands::show(p)?;
+        if exit && changed {
+            return Err(Error(5, "changes pending".into()));
+        }
+        return Ok(());
+    }
+    if !changed {
+        return commands::show(observe(
+            ctx,
+            &view,
+            &api.name,
+            &g,
+            p.at("params").field("name")?,
+            o.wait.unwrap_or(false),
+            end,
+        )?);
+    }
+    let mut r = Record::new(ctx, p.clone())?;
+    commands::show(run(ctx, o, &mut r, &p)?)
+}

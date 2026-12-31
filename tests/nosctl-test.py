@@ -27,6 +27,16 @@ for path in (ROOT / "src/crates").rglob("*.descriptor.json"):
 WRITES = []
 PROBES = []
 NODES = {}
+GROUPS = {p: dict(holds=[], removed=set()) for p in ("nbs", "vnet")}
+VOLUMES = [dict(name="root", volume=1, kind="volume", health="ok", generation=3, writer="c", readers=[], size=64),
+           dict(name="snap", volume=2, kind="snapshot", readers=[], size=64)]
+NETWORKS = []
+CONTROL = "a1" * 16
+DB_MEMBERS = set()
+JOURNAL = {}
+CHECKPOINTS = []
+RETIRED = []
+PORT = dict(id=29, vni=11, generation=4, node=3, vm="uuid-c")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("NOSCTL_")}
 
 
@@ -64,7 +74,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/v1/providers/"):
             self.send(DESCRIPTORS[self.path.split("/")[-1]])
         elif self.path.startswith("/v1/jobs/"):
-            self.send(dict(state="done", status="ok", notes=[dict(seq=0, text="done")], notes_next=2))
+            self.send(dict(state="done", status="ok", result=dict(volume=8), notes=[dict(seq=0, text="done")], notes_next=2))
         elif self.path.startswith("/v1/stream"):
             key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
             self.send_response(101)
@@ -94,9 +104,116 @@ class Handler(BaseHTTPRequestHandler):
             if not n.quorum:
                 self.send(dict(error="no quorum"), 503)
                 return
-            self.send(dict(cluster_id=n.cluster, applied=3, confirmed=True, invitations=[], hosts=[
-                dict(name=x.name, node=x.index, vote="voter", leader=x.index == 1, maintenance=x.maintenance, key=x.ipc)
+            self.send(dict(cluster_id=n.cluster, applied=3, confirmed=True, stable=True, retired=RETIRED, invitations=[], hosts=[
+                dict(name=x.name, node=x.index, vote="voter", leader=x.index == 1, maintenance=x.maintenance, key=x.ipc,
+                     drain_ticket=x.ticket)
                 for x in NODES.values() if x.member]))
+        elif (p, m) == ("rdb", "list"):
+            self.send(dict(databases=[dict(name="control", member=n.name in DB_MEMBERS, stopped=False,
+                                           group_id=CONTROL if n.name in DB_MEMBERS else None)]))
+        elif (p, m) == ("rdb", "status"):
+            if n.name not in DB_MEMBERS:
+                return self.send(dict(error="not a member"), 409)
+            self.send(dict(name="control", group_id=n.control, confirmed=True, stable=True, member=n.index,
+                           hosts=[dict(host=h, vote="voter", member=NODES[h].index) for h in sorted(DB_MEMBERS)]))
+        elif (p, m) == ("rdb", "init"):
+            assert n.name not in DB_MEMBERS
+            DB_MEMBERS.add(n.name)
+            WRITES.append((n.name, p, m, body))
+            self.send(dict(group_id=CONTROL))
+        elif p == "rdb" and m in ("member_add", "member_remove"):
+            assert body["group_id"] == CONTROL
+            WRITES.append((n.name, p, m, body))
+            if m == "member_add":
+                DB_MEMBERS.add(body["host"])
+                self.send(dict(id=23), 202)
+            else:
+                assert body["member"] == NODES[body["host"]].index
+                DB_MEMBERS.remove(body["host"])
+                self.send(dict(member=body["member"]))
+        elif p == "rdb" and m in ("get", "scan", "checkpoint"):
+            assert body["group_id"] == CONTROL and n.name in DB_MEMBERS
+            if m == "checkpoint":
+                key = "operations/" + str(body["operation"])
+                if body["expected"] != JOURNAL.get(key, {}).get("modified", 0):
+                    return self.send(dict(error="conflict"), 409)
+                CHECKPOINTS.append(body["value"])
+                JOURNAL[key] = dict(key=key, modified=len(CHECKPOINTS), value=body["value"])
+                self.send(dict(revision=len(CHECKPOINTS), matched=True, changed=1))
+            else:
+                rows = [JOURNAL[k] for k in sorted(JOURNAL) if
+                        (k == body["key"] if m == "get" else k.startswith(body.get("prefix", "")) and k > body.get("after", ""))]
+                self.send(dict(entries=rows[:2], revision=len(CHECKPOINTS), more=len(rows) > 2))
+        elif (p, m) == ("cluster", "drain"):
+            WRITES.append((n.name, p, m, body))
+            victim = NODES[body["host"]]
+            assert victim.index == body["node"] and victim.ipc == body["key"] and body["cluster_id"] == CLUSTER
+            if body["retire"]:
+                assert victim.ticket == victim.seal == body["ticket"] and not victim.vms
+                assert all(victim.name in g["removed"] for g in GROUPS.values())
+                victim.member = False
+                RETIRED.append(dict(host=victim.name, node=victim.index))
+            else:
+                victim.ticket, victim.maintenance = body["ticket"], True
+            self.send(dict(node=victim.index))
+        elif (p, m) == ("vm", "host"):
+            self.send(dict(drain_ticket=n.seal, pending=0, vnet_active=True, instance=n.index, hosts_digest=5,
+                           revision=0 if n.stale else 1 + len(NETWORKS)))
+        elif (p, m) == ("vm", "drain"):
+            WRITES.append((n.name, p, m, body))
+            n.seal = body["ticket"]
+            self.send(body)
+        elif (p, m) == ("vm", "migrate_check"):
+            self.send(dict(network=True, volumes=["root"]))
+        elif (p, m) == ("vm", "migrate"):
+            WRITES.append((n.name, p, m, body))
+            dest = NODES[body["host"]]
+            dest.vms.append(n.vms.pop())
+            VOLUMES[0].update(writer=dest.name, generation=4)
+            PORT.update(node=dest.index, generation=5)
+            self.send(dict(id=42), 202)
+        elif (p, m) == ("vm", "image"):
+            WRITES.append((n.name, p, m, body))
+            VOLUMES.append(dict(name=body["name"], volume=8, kind="image", health="ok", readers=[], size=4096))
+            self.send(dict(id=43), 202)
+        elif p in GROUPS and m == "inventory":
+            g = GROUPS[p]
+            self.send(dict(confirmed=True, applied=32, stable=True, group_id=p, member=n.index + 10, holds=g["holds"],
+                           networks=NETWORKS, revision=1 + len(NETWORKS), instance=n.index, hosts_digest=5,
+                           storage=[], gateways=[], ports=[PORT], hosts=[
+                               dict(host=x.name, member=x.index + 10, vote="voter", leader=x.name == "a")
+                               for x in NODES.values() if x.member and x.name not in g["removed"]]))
+        elif p in GROUPS and m == "drain":
+            WRITES.append((n.name, p, m, body))
+            g = GROUPS[p]
+            if body["retire"]:
+                assert body["host"] not in g["removed"]
+                g["removed"].add(body["host"])
+                if n.drop_retire:
+                    n.drop_retire = False
+                    self.close_connection = True
+                    return
+            else:
+                assert not g["holds"]
+                g["holds"].append(dict(**body, evacuated=True))
+            self.send(body)
+        elif (p, m) == ("nbs", "volumes"):
+            assert body["confirmed"]
+            page = [v for v in VOLUMES if v["volume"] >= body["from"]]
+            self.send(dict(volumes=page[:1], next=page[1]["volume"] if len(page) > 1 else None))
+        elif (p, m) == ("nbs", "volume"):
+            assert body["confirmed"]
+            self.send(next(v for v in VOLUMES if v["name"] == body["name"]))
+        elif (p, m) == ("nbs", "image_delete"):
+            assert body == dict(group_id="nbs", name="base", volume=8)
+            WRITES.append((n.name, p, m, body))
+            VOLUMES.pop()
+            self.send(body)
+        elif (p, m) == ("vnet", "reconcile"):
+            assert body["vni"] == 0 and not NETWORKS
+            WRITES.append((n.name, p, m, body))
+            NETWORKS.append(dict(body, vni=11, encrypt=True, version=9, generation=9))
+            self.send(dict(vni=11))
         elif (p, m) == ("system", "info"):
             self.send(dict(boot_id=n.boot, cpus=4, log_level=n.level))
         elif (p, m) == ("system", "set_log_level"):
@@ -165,6 +282,9 @@ def start(dirpath, name, index):
     s.identity, s.boot = "host-" + name, "boot-" + name
     s.role, s.requests, s.member, s.quorum = "admin", 0, index != 3, True
     s.level = s.version = 1
+    s.ticket = s.seal = 0
+    s.control = CONTROL
+    s.drop_retire = s.stale = False
     s.room, s.ram, s.disk = 8, 8192, 128
     s.maintenance = s.maintenance_on_check = s.missing_image = s.readonly = False
     s.compute, s.drop, s.bad_frame = True, False, False
@@ -265,6 +385,74 @@ def placement(d, a, b, c):
     WRITES.clear()
     a.drop = False
     PROBES.clear()
+
+
+def operations(d, a, b, c):
+    manifest = d / "app.toml"
+    manifest.write_text('apiVersion = "nos/v1alpha1"\nkind = "VNet"\n[metadata]\nname = "app"\n'
+                        '[spec]\nsubnet = "10.20.0.0/24"\nmtu = 1400\nencrypt = true\n')
+    cli("diff", "-f", manifest, "--exit-code", code=5)
+    cli("apply", "-f", manifest, "--dry-run")
+    assert not WRITES
+    applied = json.loads(cli("apply", "-f", manifest, "--wait"))
+    assert applied["ready"] and WRITES.pop()[2] == "reconcile"
+    cli("apply", "-f", manifest)
+    b.stale = True
+    assert not json.loads(cli("status", "vnet", "app"))["ready"]
+    b.stale = False
+    cli("wait", "vnet", "app", "--for", "ready", "--timeout", "5s")
+    assert not WRITES
+    url = "https://example.org/source?private=redact"
+    created = json.loads(cli("image", "create", "base", "--node", "a", "--from", url, "--no-wait"))
+    cli("operation", "resume", str(created["operation"]))
+    assert len(WRITES) == 1 and WRITES.pop()[2] == "image"
+    assert all(url not in f.read_text() and f.stat().st_mode & 0o077 == 0 for f in d.rglob("*.json"))
+    rows = json.loads(cli("image", "list", "-o", "json"))
+    assert [v["name"] for v in rows["images"]] == ["base"]
+    cli("image", "delete", "snap", "--confirm", "snap", code=1)
+    cli("image", "delete", "root", "--confirm", "root", code=1)
+    cli("image", "delete", "base", "--confirm", "other", code=2)
+    cli("image", "delete", "base", "--dry-run")
+    assert not WRITES
+    cli("image", "delete", "base", "--confirm", "base")
+    assert WRITES.pop()[2] == "image_delete"
+    cli("db", "create", "control", "--nodes", "a,b,c", "--dry-run")
+    assert not WRITES
+    for _ in range(2):
+        cli("db", "create", "control", "--nodes", "a,b,c")
+    assert [w[2] for w in WRITES] == ["init", "member_add", "member_add"]
+    WRITES.clear()
+    cli("config", "bind-db", "a")
+    a.control = b.control = "00" * 16
+    cli("operation", "list", code=2)  # cannot revert to the pre-binding journal
+    b.control = CONTROL
+    job = json.loads(cli("vm", "create", "shared-test", "--node", "b", "--url", url, "--no-wait"))
+    assert [w[2] for w in WRITES] == ["create"] and all(url not in v for v in CHECKPOINTS)
+    WRITES.clear()
+    config = d / "second.toml"
+    config.write_text((d / "config.toml").read_text())
+    config.chmod(0o600)
+    second = dict(ENV, NOSCTL_CONFIG=str(config))
+    cli("operation", "resume", str(job["operation"]), env=second)
+    assert not WRITES
+    a.control = CONTROL
+    c.vms[0].update(folder=True, protected=False, state="running")
+    cli("node", "drain", "c", "--to", "a", "--dry-run")
+    assert not WRITES
+    cli("node", "drain", "c", "--to", "a", "--wait")
+    assert [(p, m) for _, p, m, _ in WRITES] == [
+        ("cluster", "drain"), ("vm", "drain"), ("vm", "migrate"), ("vnet", "drain"), ("nbs", "drain")]
+    WRITES.clear()
+    assert json.loads(cli("node", "remove", "c", "--dry-run"))["safeToRemove"]
+    a.drop_retire = True
+    cli("node", "remove", "c", "--confirm", "c", code=4)
+    entries = json.loads(cli("operation", "list"))["operations"]
+    op, = [str(x["id"]) for x in entries if x["kind"] == "remove" and not x["complete"]]
+    cli("operation", "resume", op, env=second)
+    cli("operation", "resume", op)
+    assert [p for _, p, _, _ in WRITES] == ["vnet", "nbs", "rdb", "cluster"]
+    assert not c.member
+    WRITES.clear()
 
 
 def test(d):
@@ -370,6 +558,11 @@ def test(d):
     cli("vm", "stop", "shared", "--node", "a", code=4)
     assert len(WRITES) == 1
     WRITES.clear()
+    a.drop = False
+    operations(d, a, b, c)
+    # Restore the independent partial-inventory fixture.
+    c.member = True
+    c.vms.append(a.vms.pop())
     b.shutdown()
     b.server_close()
     partial = json.loads(cli("vm", "list", "-o", "json", code=3))

@@ -347,6 +347,41 @@ after four leader snapshots. All earlier rows measure the state machine
 directly. These figures exclude durable I/O, network, TLS and host API
 cost. Measure those separately before sizing a deployment.
 
+## Integration and virtual-disk results
+
+The branch also implements [rdb.ko](../src/crates/modules/cluster/rdb/src/lib.rs)
+and a [management API](../src/crates/modules/cluster/rdb/src/provider.rs).
+See the [operator guide](../docs/nosctl.md#rdb-deployment) for commands.
+R0 is implemented. R1–R4 are partially implemented. Runtime mailboxes use
+a configured slot name for offers, then validate the group UUID in Raft
+traffic. Each host configures its slots before module load. There is no
+registry alias allocator yet. User transactions write the `user/` namespace.
+Typed checkpoints use `operations/`, `resources/vnet/` and `reservations/`.
+The initial scheduler serializes in-flight managed creates per host and
+name. Numeric capacity budgeting above describes the subsequent policy.
+
+On x86-64 QEMU TCG, `python3 tests/nbs-test.py --phase retire --arch x86_64`
+ran four NOS guests including three voting RDB members. Each voter received
+one request per round over the test shell and management bus. All three
+attempted the same compare-on-absence with different values. In 40 rounds
+120 attempts took 2.53 seconds, 47.5 attempts/s. Median latency was 62.70 ms,
+p95 64.60 ms and p99 85.79 ms. Exactly 40 commits succeeded and 80 requests
+conflicted. All three members returned the same winners over paged reads.
+The original leader was removed, with existing keys and versions preserved.
+A second run under concurrent test load took 3.23 seconds for 120 attempts
+(37.2/s, p50 64.64 ms, p95 108.45 ms, p99 130.53 ms) with one winner
+per round and no lost writes.
+This closed-loop test includes UDP shell polling, virtual disks, IPC and
+consensus. It measures the complete test path under emulation.
+
+The native API gate initializes two databases through pinned HTTPS, verifies
+independent keys and CAS, reads operations from a second client, checks
+VM admission release and VNet intent, and reboots the original disk.
+The browser test checks tracking a VM job and excludes its URL from RDB.
+Authentication, enrollment and metrics remain local to the panel. Current
+recovery is explicit. Watches, lease expiration, unattended controllers,
+automatic partitioning and cross-group transactions remain design work.
+
 ## Implementation sequence
 
 | Stage | Deliverable and exit test |

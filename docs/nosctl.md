@@ -259,6 +259,7 @@ Check the job and resource before submitting anything again.
 | 2 | Invalid input, identity or connection failure before submission |
 | 3 | Incomplete inventory |
 | 4 | Uncertain outcome or lost job observation |
+| 5 | Changes pending with `diff --exit-code` |
 
 ## Other resources and limits
 
@@ -289,13 +290,201 @@ not establish group identity, writer generation or revision. Group
 operations currently have the existing providers' concurrency semantics.
 The client has no device initialization or wipe command.
 
-A migration needs an eligible running VM and destination. `--cold`
-pauses it for the whole copy. Migration dry runs check routing, identity and
-visible prerequisites only. Resource reservations and the hypervisor's
-storage, network and CPU checks happen at execution. After a successful
-wait the client checks the destination UUID. After an interrupted move
-inspect both hosts and the NBS writer before taking further action.
+A migration needs an eligible running VM, including with `--cold`, which
+pauses it for the whole copy. Dry runs use the migration protocol to check
+both hosts, including the CPU model, TSC, disk, network and destination
+limits. The check reserves nothing. On completion verify the UUID on the
+destination, absence on the source, changed writer generations and, when
+applicable, the VNet port generation.
 
-`node drain` and `node remove` only inspect with `--dry-run` and return
-a blocked result. Safe retirement needs durable admission holds and
-evacuation evidence from all groups. See the [remaining work](../plans/nosctl.md#delivery-order-and-acceptance).
+## RDB deployment
+
+The cluster setup recipe and new `--nbs` installations load the RDB
+module. On existing nodes start ipcnet and load the registry, then load
+`/lib/modules/rdb.ko`. The module listens for offers and reopens existing
+members. The default database slot is `control`. To provision several
+independent slots on the same host, load it with
+`insmod /lib/modules/rdb.ko db=control db=extra`. Keep the same slot names
+in `/etc/rc` after reboot. Use up to eight names of 1–32 lower-case
+letters, digits or hyphens. Each slot has a mailbox `rdb.<name>`, a
+separate member file and Raft log in `/etc/rdb/<name>`. Plan disk space
+and snapshot memory per instance. Loading a module never initializes a
+database. Install matching versions on **all** participants before the
+first write. A rolling downgrade across new Raft commands is unsafe.
+
+Here `a`, `b` and `c` are already in the same registry and enrolled as
+trusted endpoints. Keep at least two of the control voters as context
+seeds so that recovery can proceed if a seed is lost.
+
+```sh
+nosctl db list --via a
+nosctl db create control --nodes a,b,c --timeout 120s
+nosctl config bind-db a
+nosctl db status control --via b
+nosctl db member add control d --via a
+nosctl db member remove control d --confirm d --via b
+```
+
+`db create --nodes` checks every slot, bootstraps the first member and
+waits for stable membership before adding the next. After a lost reply,
+inspect `db status` and rerun with the original first member and order.
+Do not start a second group with the same alias. There is no global alias
+directory. `db init NAME --via NODE` initializes a single member.
+The client and the panel pin the control UUID. A cluster with a matching
+name and another UUID cannot take over an operation journal.
+
+The user key space is `user/`. System prefixes have separate writers.
+`--expected 0` means create only. Omitting `--expected` reads the current
+key first and guards against intervening edits. Prefix listings are
+ordered and revision-pinned. A stale cursor requires restarting the scan.
+
+```sh
+nosctl db put control user/site rack-1 --expected 0
+nosctl db get control user/site
+nosctl db scan control --prefix user/
+nosctl db delete control user/site --confirm user/site
+nosctl db txn control -f reserve.json
+```
+
+A transaction file can create two counters and a placement atomically.
+
+```json
+{
+  "compare": [{"op":"modified","key":"user/owner","revision":0}],
+  "success": [
+    {"op":"counter","key":"user/cpu","value":8},
+    {"op":"counter","key":"user/ram","value":16384},
+    {"op":"put","key":"user/owner","value":"b"}
+  ],
+  "failure": []
+}
+```
+
+The result includes `matched`, `changed` and `revision`. A later
+`{"op":"add","key":"user/cpu","delta":-4,"min":0,"max":8}` inside
+`success` consumes capacity or aborts the whole branch. Use `value`,
+`created`, `modified`, `empty` and `revision` comparisons. `empty` takes
+a key prefix in `key`. See the [transaction rules and measurements](../plans/rdb.md).
+The text API accepts up to 16 KiB of transaction JSON, subject to wire
+limits. Values are up to 8 KiB. Eight-byte values have an additional
+`as_u64` interpretation. No raw KV changes are allowed outside `user/`.
+
+## Shared operations and recovery
+
+`config bind-db NODE` enables shared operations for this context. Run
+it on another workstation with independent credentials and the same
+verified registry to see the same records. The CLI will stop if the
+pinned database cannot be reached. Unbound contexts retain private local
+journals beside the config file. Existing local records stay local.
+Keep a copy of the old context to finish pre-binding operations first.
+
+```sh
+nosctl operation list
+nosctl operation get 12345
+nosctl operation resume 12345 --timeout 600s
+nosctl db scan control --prefix reservations/
+nosctl db scan control --prefix resources/vnet/
+```
+
+The control database stores VM job handles, image imports and deletions,
+VNet applies, migrations, drain and retirement plans. The panel's Jobs
+page reads the same records. Panel VM jobs are checkpointed when a
+control member is available. The binding is retained on the appliance.
+Request bodies, secrets, signed URLs and job results stay out of these
+records. Local authentication data, enrollment, metrics and history stay
+in the appliance's SQLite database. A record is limited to 8 KiB. Split
+large evacuations by moving VMs separately first.
+
+A create takes a claim on the VM name and selected node in the same
+transaction as the submission marker. One managed create per node is
+admitted while pending. This is a conservative temporary admission guard.
+The hypervisor still checks CPU, memory, disk and network at execution.
+An observed terminal job releases both claims. For `--no-wait`, follow up
+with `operation resume` to record completion. A closing browser, a lost
+response or a workstation crash cannot cancel an accepted host job.
+Resume checks the API identity and boot before using a job ID. If the
+submission marker exists without a receipt, inspect the host jobs, VM,
+volumes and ports. The client refuses to guess or to repeat an ambiguous
+job. There is no automatic garbage collection or background retry worker.
+
+## Images
+
+```sh
+nosctl image local --node a
+nosctl image create debian --from /images/debian.raw --node a --timeout 900
+nosctl image import test --from https://example.org/disk.qcow2 --node a
+nosctl image list --via b -o json
+nosctl image describe debian --via a
+nosctl image delete test --dry-run --via a
+nosctl image delete test --confirm test --via a
+```
+
+Paths refer to files on the selected NOS host. `create` and `import`
+download or read the source, acquire a fresh NBS volume exclusively,
+write it and freeze it. `list` pages through NBS and returns frozen
+images only. `get` aliases `describe`. Deletion checks the database group,
+the volume number and the image kind in the same NBS commit. A mutable
+volume, a snapshot or a new image under an old name fails that check.
+
+## Declarative VNet
+
+Save one document in `app.toml`.
+
+```toml
+apiVersion = "nos/v1alpha1"
+kind = "VNet"
+[metadata]
+name = "app"
+manager = "platform"
+[spec]
+subnet = "10.20.0.0/24"
+mtu = 1400
+out = true
+encrypt = true
+```
+
+```sh
+nosctl diff -f app.toml --exit-code --via a
+nosctl apply -f app.toml --dry-run --via a
+nosctl apply -f app.toml --wait --timeout 90s --via a
+nosctl status vnet app --via a
+nosctl wait vnet app --for ready --via a
+```
+
+The VNet command checks group, revision, owner and VNI. Review a matching
+unmanaged network before `--adopt`. A different manager or a replacement
+subnet, MTU or outbound policy blocks the update. Omitted values on existing
+networks survive. Encryption can be enabled explicitly during adoption.
+With a bound control database, the accepted VNI, owner and desired state
+are recorded alongside the completion receipt. Reapplying an identical
+managed document skips writes. A changed VNI requires review. Readiness
+compares each active keeper's instance, table revision and hosts digest
+with its local VNet member. An idle switch without consumers needs no
+installation. Unknown observations remain pending.
+
+## Planned retirement
+
+```sh
+nosctl node drain a --to b --via c --dry-run
+nosctl node drain a --to b --via c --wait --timeout 1800
+nosctl node remove a --via c --dry-run
+nosctl node remove a --confirm a --via c --timeout 180
+```
+
+Drain is for **permanent retirement**. Use `node maintenance a on` for
+temporary maintenance. Drain installs a registry ticket and seals new VM
+admission in `/etc/hv/drain`. It moves eligible running VMs serially, then
+seals VNet and NBS admissions and waits for storage copies. Move public
+gateways and adjust upstream routing separately. Resolve stopped,
+protected or folderless guests and host forwards explicitly. No disk or
+VM folder is deleted as a shortcut. Three surviving storage hosts need
+room for the remaining replicas.
+
+Retirement requires reachable and verifiable members, including matching
+cluster, hv, vnet, nbs-mds and rdb providers. An uninitialized data group
+must be confirmed absent. The command retires VNet, NBS and each local
+RDB member through surviving voters before removing the registry member.
+A partial failure leaves maintenance in force. Reuse the operation ID
+to finish after resolving the blocker. Verify `nosctl nodes`, remove the
+retired mapping with `config remove-host`, then separately decommission
+the server and its credentials. There is no force removal of a lost host.

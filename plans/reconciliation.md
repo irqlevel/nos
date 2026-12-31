@@ -5,6 +5,12 @@
 N3, N4, N6 and N7. The interfaces below are proposals. The first end-to-end
 test should work on one VNet across three nodes before we generalize.
 
+**Implementation status, 2026-12-31.** The [RDB branch](rdb.md) connects
+the CLI and panel to a common operation journal, guarded VM creation
+claims and accepted VNet manifests. The [operator guide](../docs/nosctl.md)
+covers the executable subset. Scope below includes future work. Current
+recovery is explicit and the planner covers one VNet per document.
+
 ## What to build first
 
 A command can succeed before all hosts use the change. Suppose the

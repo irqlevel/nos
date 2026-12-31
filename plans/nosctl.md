@@ -19,10 +19,11 @@ inventory and guarded VM lifecycle are implemented. The boot ID is in
 the current client with updated kernel, cluster and hv modules. Fresh
 clusters need `config bind` after init. Group commands select an endpoint
 with `--via`. Join, conditional invitation revocation and runtime log
-level diff/apply work. Group identity and revision guards, provider-side
-migration preflight, durable multi-step recovery, drain and retirement,
-and declarative resource management remain open. No tag has been
-published as part of this implementation.
+level diff/apply work. The operations branch adds [RDB](rdb.md) instances, a
+shared operation journal for bound contexts, temporary VM admission
+claims, NBS image commands, preflight on both hosts, guarded retirement
+and a first VNet manifest. Resume is operator-driven. Continuous control
+loops, automatic claim resolution and HA remain future work.
 
 ## What an operator does
 

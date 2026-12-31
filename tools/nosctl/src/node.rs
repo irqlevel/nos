@@ -1,7 +1,7 @@
-//! Runtime configuration and retirement inspection share the same verified node lookup.
+//! Runtime configuration on a verified node.
 use super::*;
 use config::Context;
-use inventory::{member, registry, target};
+use inventory::{registry, target};
 
 #[derive(Default)]
 struct Settings {
@@ -87,57 +87,4 @@ pub fn settings(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     println!("{}",obj!("node"=>string(name),"field"=>string("log_level"),"scope"=>string("runtime"),
         "current"=>V::Int(current.into()),"desired"=>V::Int(next.into()),"change"=>V::Bool(change),"applied"=>V::Bool(apply)).json());
     Ok(())
-}
-
-pub fn inspect(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
-    let verb = a.pop()?;
-    let name = a.pop()?;
-    a.done()?;
-    if ctx.direct || o.node.is_some() || !o.dry || o.wait.is_some() {
-        return Err(format!("only node {verb} NAME --dry-run is supported until the server can hold admissions and prove evacuation").into());
-    }
-    let end = o.deadline();
-    let (_, view) = registry(ctx, o.via.as_deref(), end)?;
-    let row = member(&view, &name)?;
-    let mut api = target(ctx, &name, &view, end)?;
-    let voters = view
-        .list("hosts")?
-        .iter()
-        .filter(|h| h.text("vote") == "voter")
-        .count();
-    let mut blockers = vec![];
-    if row.text("vote") == "voter" && voters <= 1 {
-        blockers.push(string("last voter"))
-    }
-    if row.at("maintenance") != &V::Bool(true) {
-        blockers.push(string("not in maintenance"))
-    }
-    let mut evidence = obj!();
-    for (provider, method) in [
-        ("vm", "list"),
-        ("vm", "forwards"),
-        ("vnet", "status"),
-        ("nbs", "status"),
-    ] {
-        let key = format!("{provider}.{method}");
-        match api.call(provider, method, &obj!(), "read") {
-            Ok(data) => {
-                if provider == "vm" && method == "list" && !data.list("vms")?.is_empty() {
-                    blockers.push(string("VMs or folders still present"))
-                }
-                if data.at("member") == &V::Bool(true) {
-                    blockers.push(string(format!("still a {provider} member")))
-                }
-                evidence.put(&key, data)?;
-            }
-            Err(e) => blockers.push(string(format!("{key} unknown ({})", e.1))),
-        }
-    }
-    blockers.push(string(
-        "no durable admission hold or group evacuation receipts",
-    ));
-    let report = obj!("operation"=>string(verb),"member"=>row.clone(),"hostId"=>api.host.at("id").clone(),
-        "revision"=>view.at("applied").clone(),"evidence"=>evidence,"blockers"=>V::List(blockers),"safeToRemove"=>V::Bool(false));
-    println!("{}", report.json());
-    Err(Error(1, "retirement blocked".into()))
 }

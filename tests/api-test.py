@@ -160,12 +160,12 @@ def rootfs(tmp, arch, k, rc, panel=None):
     registry = ""
     if arch == "x86_64" and os.environ.get("NOSCTL_BIN"):
         # A real one-member registry for the native placement path.
-        for m in ("ipcnet", "cluster"):
+        for m in ("ipcnet", "cluster", "vnet", "nbs-mds", "rdb"):
             shutil.copy(pt.module_path(arch, m), rootdir)
         os.makedirs(os.path.join(rootdir, "etc", "ipc"))
         with open(os.path.join(rootdir, "etc", "ipc", "hosts.toml"), "w") as f:
             f.write('name = "compute"\ncluster = "%s"\npeers = []\n' % os.urandom(16).hex())
-        registry = "insmod /ipcnet.ko\nipcnet start\ninsmod /cluster.ko\n"
+        registry = "insmod /ipcnet.ko\nipcnet start\ninsmod /cluster.ko\ninsmod /vnet.ko\ninsmod /nbs-mds.ko\ninsmod /rdb.ko db=control db=extra\n"
     if arch == "x86_64":
         shutil.copy(pt.module_path(arch, "hv"), rootdir)
         os.makedirs(os.path.join(rootdir, "lib"))
@@ -1215,6 +1215,28 @@ def placement_checks(tmp, k, pin):
     run("config", "add-host", "compute", "--endpoint", "https://127.0.0.1:%d" % PORT, "--pin", pin, "--seed")
     run("cluster", "init", "lab", "--node", "compute")
     run("config", "bind", "compute")
+    run("db", "init", "control", "--via", "compute")
+    first = json.loads(run("db", "create", "extra", "--nodes", "compute"))
+    again = json.loads(run("db", "create", "extra", "--nodes", "compute"))
+    pt.check("repeat database provisioning finds the original UUID",
+             first["group_id"] == again["group_id"], (first, again))
+    run("config", "bind-db", "compute")
+    c = json.loads(run("db", "status", "control"))
+    x = json.loads(run("db", "status", "extra"))
+    pt.check("independent RDB instances have distinct UUIDs", c["group_id"] != x["group_id"], (c, x))
+    run("db", "put", "control", "user/test", "control", "--expected", "0")
+    run("db", "put", "extra", "user/test", "extra", "--expected", "0")
+    rows = [json.loads(run("db", "get", name, "user/test"))["value"] for name in ("control", "extra")]
+    pt.check("two independent databases keep the same key", rows == ["control", "extra"], rows)
+    program = os.path.join(tmp, "reserve.json")
+    with open(program, "w") as f:
+        json.dump(dict(compare=[dict(op="modified", key="user/owner", revision=0)],
+                       success=[dict(op="put", key="user/owner", value="compute"),
+                                dict(op="counter", key="user/slots", value=5)], failure=[]), f)
+    commits = [json.loads(run("db", "txn", "control", "-f", program)) for _ in range(2)]
+    pt.check("one CAS wins and the retry changes no keys",
+             [r["changed"] for r in commits] == [2, 0] and commits[0]["revision"] == commits[1]["revision"], commits)
+
     command = ["vm", "create", "allocated", "--file", "/images/raw.img", "--memory", "64MiB"]
     preview = json.loads(run(*command, "--dry-run"))
     pt.check("native placement dry-run chose the verified member", preview.get("node") == "compute"
@@ -1226,6 +1248,47 @@ def placement_checks(tmp, k, pin):
              [(r["owner"], r["uuid"]) for r in rows["items"] if r["name"] == "allocated"] ==
              [("compute", created["result"]["uuid"])], (created, rows))
     run("vm", "delete", "allocated", "--node", "compute", "--confirm", "allocated")
+    deferred = json.loads(run(*command, "--no-wait"))
+    held = json.loads(run("db", "scan", "control", "--prefix", "reservations/"))
+    pt.check("unobserved VM creation keeps both claims",
+             sorted(r["key"] for r in held["entries"]) == ["reservations/node/compute", "reservations/vm/allocated"], held)
+    other = os.path.join(tmp, "second.toml")
+    shutil.copyfile(config, other)
+    os.chmod(other, 0o600)
+    resumed = json.loads(subprocess.check_output([binary, "--config", other, "--timeout", "60", "operation",
+                            "resume", str(deferred["operation"])], env=env, text=True, timeout=70))
+    pt.check("second workstation observes the original job", resumed["status"] == "ok" and
+             str(resumed["id"]) == str(deferred["id"]), resumed)
+    run("vm", "delete", "allocated", "--node", "compute", "--confirm", "allocated")
+    run("vnet", "init", "fabric", "--via", "compute")
+    manifest = os.path.join(tmp, "app.toml")
+    with open(manifest, "w") as f:
+        f.write('apiVersion = "nos/v1alpha1"\nkind = "VNet"\n[metadata]\nname = "app"\n'
+                '[spec]\nsubnet = "10.20.0.0/24"\nmtu = 1400\nencrypt = true\n')
+    diff = json.loads(run("apply", "-f", manifest, "--dry-run"))
+    net = json.loads(run("apply", "-f", manifest, "--wait"))
+    again = json.loads(run("diff", "-f", manifest, "--exit-code"))
+    pt.check("VNet apply reaches the keeper, then diff is empty", diff["action"] == "create" and
+             net["ready"] and again["action"] == "unchanged", (diff, net, again))
+    run("nbs", "init", "storage", "--via", "compute")
+    images = json.loads(run("image", "list", "-o", "json"))
+    pt.check("confirmed image inventory on a new NBS group", images["images"] == [], images)
+    local = json.loads(run("image", "local"))
+    records = json.loads(run("operation", "list"))["operations"]
+    reservations = json.loads(run("db", "scan", "control", "--prefix", "reservations/"))
+    pt.check("finished VM jobs release reservations", reservations["entries"] == [], reservations)
+    desired = json.loads(run("db", "scan", "control", "--prefix", "resources/vnet/"))
+    pt.check("VNet intent persisted under its group ID", len(desired["entries"]) == 1 and
+             desired["entries"][0]["key"].endswith("/app"), desired)
+
+    pt.check("VNet apply checkpointed to RDB", any(r["kind"] == "apply" and r["complete"] for r in records), records)
+    other = os.path.join(tmp, "other.toml")
+    shutil.copyfile(config, other)
+    os.chmod(other, 0o600)
+    found = json.loads(subprocess.check_output([binary, "--config", other, "operation", "get",
+                                                str(records[0]["id"])], env=env, timeout=60, text=True))
+    pt.check("a second client without a local journal reads the committed checkpoint", found["complete"], found)
+    pt.check("local image source listed separately", "raw.img" in json.dumps(local), local)
 
 
 def x86(args, tmp, k):
@@ -1310,6 +1373,11 @@ def x86(args, tmp, k):
                 time.sleep(1)
             pt.check("which starts it: a vm start that ends ok", rec is not None and rec.get("method") == "start"
                      and rec.get("status") == "ok", rec)
+            if binary := os.environ.get("NOSCTL_BIN"):
+                for name in ("control", "extra"):
+                    entry = subprocess.check_output([binary, "--config", os.path.join(tmp, "nosctl.toml"),
+                        "--timeout", "60", "db", "get", name, "user/test"], timeout=70, text=True)
+                    pt.check("RDB restores " + name + " from its own log after reboot", json.loads(entry)["value"] == name, entry)
             a.request("POST", "/v1/call/system/power_off")
             a.close()
             try:
@@ -1331,7 +1399,7 @@ def main():
     if args.arch == "x86_64":
         modules.append("hv")
         if os.environ.get("NOSCTL_BIN"):
-            modules.extend(["ipcnet", "cluster"])
+            modules.extend(["ipcnet", "cluster", "rdb", "vnet", "nbs-mds"])
     for m in modules:
         if not os.path.exists(pt.module_path(args.arch, m)):
             sys.exit("no %s -- make modules%s first" % (pt.module_path(args.arch, m),

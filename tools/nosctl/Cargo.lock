@@ -143,6 +143,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc"
+version = "0.1.0"
+
+[[package]]
 name = "crypto-bigint"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -305,6 +309,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e0f1c7c3a72c66fd80abe965175f7523475c0489a87d3ff9d6e8c87d87a9d2d"
 
 [[package]]
+name = "firewall"
+version = "0.1.0"
+dependencies = [
+ "netwire",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -375,6 +386,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipc-buffer"
+version = "0.1.0"
+
+[[package]]
+name = "ipcwire"
+version = "0.1.0"
+dependencies = [
+ "ipc-buffer",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -396,7 +418,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "members"
+version = "0.1.0"
+dependencies = [
+ "ipcwire",
+]
+
+[[package]]
 name = "mgmtwire"
+version = "0.1.0"
+
+[[package]]
+name = "netwire"
 version = "0.1.0"
 
 [[package]]
@@ -412,6 +445,7 @@ dependencies = [
  "rustls",
  "rustls-rustcrypto",
  "rustls-webpki 0.103.15",
+ "vnetmeta",
  "web",
  "zeroize",
 ]
@@ -604,6 +638,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "raft"
+version = "0.1.0"
+dependencies = [
+ "crc",
+]
+
+[[package]]
 name = "rand"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -675,6 +716,15 @@ dependencies = [
  "spki",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "rsmkit"
+version = "0.1.0"
+dependencies = [
+ "codec",
+ "raft",
+ "sha2",
 ]
 
 [[package]]
@@ -919,6 +969,17 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vnetmeta"
+version = "0.1.0"
+dependencies = [
+ "codec",
+ "firewall",
+ "members",
+ "raft",
+ "rsmkit",
+]
 
 [[package]]
 name = "wasi"
