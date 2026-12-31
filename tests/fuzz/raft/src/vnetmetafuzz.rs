@@ -247,7 +247,8 @@ impl Model {
             return Err(Refusal::NotInitialized);
         }
         match cmd {
-            Command::PortTake { .. } | Command::Drain { .. } | Command::Reconcile { .. } => unreachable!("covered by lifecycle test"),
+            Command::FirewallReplace { .. } | Command::PortTake { .. } | Command::Drain { .. }
+            | Command::Reconcile { .. } => unreachable!("covered by lifecycle test"),
             Command::NetworkCreate { name, net, prefix, mtu, out } => {
                 if !m_net_name(name) {
                     return Err(Refusal::BadName);
@@ -734,7 +735,7 @@ fn fits(cmd: &Command) -> bool {
         Command::PortCreate { network, firewall, .. } => network.len() <= 26 && firewall.len() <= 32,
         Command::PortFirewall { firewall, .. } => firewall.len() <= 32,
         Command::FirewallCreate { name } | Command::FirewallDelete { name } => name.len() <= 32,
-        Command::FirewallSet { name, rules, .. } => name.len() <= 32 && rules.len() <= 64,
+        Command::FirewallSet { name, rules, .. } | Command::FirewallReplace { name, rules, .. } => name.len() <= 32 && rules.len() <= 64,
         _ => true,
     }
 }
@@ -1098,6 +1099,47 @@ fn vnetmeta_firewalls() -> Result<(), String> {
     Ok(())
 }
 
+fn vnetmeta_firewall_replace() -> Result<(), String> {
+    let mut s = made();
+    let create = Command::FirewallCreate { name: "edge".into() };
+    s.apply_command(2, &create);
+    let id = s.firewall("edge").unwrap().id;
+    let rules = vec![Rule::parse("deny in tcp 22").unwrap(), Rule::parse("allow in tcp 22,443").unwrap()];
+    let change = |group, table, id, revision, rules| Command::FirewallReplace {
+        group, table, id, revision, name: "edge".into(), inbound: Action::Deny, outbound: Action::Allow, rules };
+    let table = s.revision();
+    let cmd = change([9;16], table, id, 1, rules.clone());
+    let bytes = cmd.encode();
+    assert_eq!(Command::decode(&bytes), Some(cmd.clone()));
+    assert!(Command::decode(&bytes[..bytes.len()-1]).is_none());
+    for (i, bad) in [
+        change([8;16], table, id, 1, rules.clone()),
+        change([9;16], table + 1, id, 1, rules.clone()),
+        change([9;16], table, id + 1, 1, rules.clone()),
+        change([9;16], table, id, 2, rules.clone()),
+    ].iter().enumerate() {
+        expect("wrong firewall guard", s.apply_command(3 + i as u64, bad), Answer::Refused(Refusal::Stale))?;
+        assert_eq!(s.revision(), table);
+    }
+    expect("replace ordered policy", s.apply_command(7, &cmd), Answer::Done(2))?;
+    assert_eq!(s.firewall("edge").unwrap().rules.as_slice(), rules.as_slice());
+    let same = change([9;16], s.revision(), id, 2, rules.clone());
+    expect("unchanged", s.apply_command(8, &same), Answer::Done(2))?;
+    assert_eq!(s.revision(), table + 1);
+    let mut swapped = rules.clone();
+    swapped.reverse();
+    let reordered = change([9;16], s.revision(), id, 2, swapped.clone());
+    expect("reorder", s.apply_command(9, &reordered), Answer::Done(3))?;
+    expect("stale edit", s.apply_command(10, &same), Answer::Refused(Refusal::Stale))?;
+    assert_eq!(s.firewall("edge").unwrap().rules.as_slice(), swapped.as_slice());
+    s.apply_command(11, &Command::FirewallDelete { name: "edge".into() });
+    s.apply_command(12, &create);
+    let reuse = change([9;16], s.revision(), id, 1, rules);
+    expect("same name after deletion", s.apply_command(13, &reuse), Answer::Refused(Refusal::Stale))?;
+    assert!(s.firewall("edge").unwrap().rules.is_empty());
+    Ok(())
+}
+
 /// An attach: the port bound here answered with its network and public
 /// address; one bound elsewhere, the node it is on; none, none.
 fn vnetmeta_attach() -> Result<(), String> {
@@ -1295,6 +1337,7 @@ pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("vnetmeta_addresses", vnetmeta_addresses),
     ("vnetmeta_public", vnetmeta_public),
     ("vnetmeta_firewalls", vnetmeta_firewalls),
+    ("vnetmeta_firewall_replace", vnetmeta_firewall_replace),
     ("vnetmeta_attach", vnetmeta_attach),
     ("vnetmeta_managed", vnetmeta_managed),
     ("vnetmeta_snapshot_rules", vnetmeta_snapshot_rules),

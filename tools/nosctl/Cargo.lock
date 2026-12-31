@@ -439,6 +439,7 @@ dependencies = [
  "base64ct",
  "codec",
  "conf",
+ "firewall",
  "getrandom",
  "libc",
  "mgmtwire",

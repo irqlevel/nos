@@ -291,7 +291,7 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         "wait"
             if a.0
                 .first()
-                .is_some_and(|s| matches!(s.as_str(), "vnet" | "vm")) =>
+                .is_some_and(|s| matches!(s.as_str(), "vnet" | "vm" | "vnetfirewall")) =>
         {
             return reconcile::command(ctx, o, cmd, a)
         }

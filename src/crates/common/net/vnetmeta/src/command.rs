@@ -55,6 +55,10 @@ pub enum Command {
     /// A firewall's policies and rules, whole, where its revision is
     /// `revision` still.
     FirewallSet { name: String, revision: u64, inbound: Action, outbound: Action, rules: Vec<Rule> },
+    /// Replace an existing policy only at the reviewed group, identity,
+    /// port table and policy revision. Keep FirewallSet for old log entries.
+    FirewallReplace { group: [u8; 16], table: u64, id: u32, name: String, revision: u64,
+                      inbound: Action, outbound: Action, rules: Vec<Rule> },
     FirewallDelete { name: String },
 }
 
@@ -236,6 +240,7 @@ const PUBLIC_SET: u8 = 32;
 const FIREWALL_CREATE: u8 = 40;
 const FIREWALL_SET: u8 = 41;
 const FIREWALL_DELETE: u8 = 42;
+const FIREWALL_REPLACE: u8 = 43;
 
 const DONE: u8 = 1;
 const PORT: u8 = 2;
@@ -415,8 +420,16 @@ impl Command {
                 w.u8(FIREWALL_CREATE);
                 w.str(name);
             }
-            Command::FirewallSet { name, revision, inbound, outbound, rules } => {
-                w.u8(FIREWALL_SET);
+            Command::FirewallSet { name, revision, inbound, outbound, rules }
+            | Command::FirewallReplace { name, revision, inbound, outbound, rules, .. } => {
+                if let Command::FirewallReplace { group, table, id, .. } = self {
+                    w.u8(FIREWALL_REPLACE);
+                    w.fixed(group);
+                    w.u64(*table);
+                    w.u32(*id);
+                } else {
+                    w.u8(FIREWALL_SET);
+                }
                 w.str(name);
                 w.u64(*revision);
                 w.u8(action_code(*inbound));
@@ -489,7 +502,10 @@ impl Command {
             PUBLIC_SET => Command::PublicSet { address: r.u32()?, gateway: r.u64()?, port: r.u64()?,
                                                expect_gateway: r.u64()?, expect_port: r.u64()? },
             FIREWALL_CREATE => Command::FirewallCreate { name: name(&mut r, firewall::NAME_MAX)? },
-            FIREWALL_SET => {
+            tag @ (FIREWALL_SET | FIREWALL_REPLACE) => {
+                let guard = if tag == FIREWALL_REPLACE {
+                    Some((r.fixed()?, r.u64()?, r.u32()?))
+                } else { None };
                 let name = name(&mut r, firewall::NAME_MAX)?;
                 let revision = r.u64()?;
                 let inbound = action_of(r.u8()?)?;
@@ -502,7 +518,10 @@ impl Command {
                 for _ in 0..n {
                     rules.push(read_rule(r.str(RULE_TEXT_MAX)?)?);
                 }
-                Command::FirewallSet { name, revision, inbound, outbound, rules }
+                match guard {
+                    Some((group, table, id)) => Command::FirewallReplace { group, table, id, name, revision, inbound, outbound, rules },
+                    None => Command::FirewallSet { name, revision, inbound, outbound, rules },
+                }
             }
             FIREWALL_DELETE => Command::FirewallDelete { name: name(&mut r, firewall::NAME_MAX)? },
             _ => return None,

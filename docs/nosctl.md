@@ -866,6 +866,47 @@ name = "b"
 log_level = 2
 ```
 
+## Declarative cluster firewall
+
+Inspect an existing policy with `nosctl status vnetfirewall edge --via a`.
+Use the `firewall` object's `group_id`, `id` and `revision` in the
+manifest. The top-level revision tracks the entire VNet table. Upgrade
+all members before replacing a policy, including learners.
+
+```toml
+apiVersion = "nos/v1alpha1"
+kind = "VNetFirewall"
+[metadata]
+name = "edge"
+group_id = "0123456789abcdef0123456789abcdef"
+id = 7
+revision = 1
+[spec]
+inbound = "deny"
+outbound = "allow"
+rules = ["allow in tcp 443", "deny out tcp 25"]
+```
+
+```sh
+nosctl diff -f edge.toml --exit-code --via a
+nosctl apply -f edge.toml --wait --via a
+nosctl wait vnetfirewall edge --for ready --via a
+```
+
+Both policies and the full ordered list of up to 64 rules are required.
+The first matching rule wins. Use `rules = []` to clear all exceptions.
+Review the affected ports before applying. Installation closes existing
+flows the new policy denies. Each apply reads a fresh table. One Raft
+entry compares that table revision, group, firewall ID and reviewed
+policy revision before replacing the rules. Refresh the manifest revision
+before the next edit. Reapplying an identical policy leaves it unchanged.
+
+The operation journal stores the exact parameters for resuming a lost
+response. Bound contexts require the plan to fit the 8 KiB journal entry.
+`--wait` checks the table installed on the hypervisors. An unreachable
+member leaves readiness unconfirmed. Create and delete remain explicit
+`nosctl vnet firewall` commands.
+
 ## Declarative VNet
 
 Save one document in `app.toml`.

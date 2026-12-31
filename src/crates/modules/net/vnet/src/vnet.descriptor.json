@@ -72,6 +72,7 @@
    },
    "result": "firewall",
    "params": {
+    "confirmed": {"type":"bool","title":{"en":"Confirm with quorum","ru":"Подтвердить кворумом"}},
     "name": {
      "type": "string",
      "title": {
@@ -354,238 +355,85 @@
   },
   "firewall_create": {
    "kind": "action",
-   "title": {
-    "en": "New firewall",
-    "ru": "Новый фаервол"
-   },
+   "title": {"en":"New firewall","ru":"Новый фаервол"},
    "help": {
     "en": "A firewall of the cluster's with no rule: its VMs reached by nothing and reaching everything, unless its policies say otherwise.",
     "ru": "Фаервол кластера без правил: к его машинам не попасть ни откуда, сами они ходят куда угодно, если политики не говорят иного."
    },
    "params": {
-    "name": {
-     "type": "string",
-     "title": {
-      "en": "Name",
-      "ru": "Имя"
-     },
-     "required": true
-    },
-    "in": {
-     "type": "enum",
-     "default": "deny",
-     "title": {
-      "en": "What comes in",
-      "ru": "Входящее"
-     },
-     "values": {
-      "allow": {
-       "en": "allowed",
-       "ru": "разрешено"
-      },
-      "deny": {
-       "en": "denied",
-       "ru": "запрещено"
-      }
-     }
-    },
-    "out": {
-     "type": "enum",
-     "default": "allow",
-     "title": {
-      "en": "What goes out",
-      "ru": "Исходящее"
-     },
-     "values": {
-      "allow": {
-       "en": "allowed",
-       "ru": "разрешено"
-      },
-      "deny": {
-       "en": "denied",
-       "ru": "запрещено"
-      }
-     }
-    }
+    "name": {"type":"string","title":{"en":"Name","ru":"Имя"},"required":true},
+    "in": {"type":"enum","default":"deny","title":{"en":"What comes in","ru":"Входящее"},"values":{"allow":{"en":"allowed","ru":"разрешено"},"deny":{"en":"denied","ru":"запрещено"}}},
+    "out": {"type":"enum","default":"allow","title":{"en":"What goes out","ru":"Исходящее"},"values":{"allow":{"en":"allowed","ru":"разрешено"},"deny":{"en":"denied","ru":"запрещено"}}}
    }
   },
   "firewall_delete": {
    "kind": "action",
-   "title": {
-    "en": "Delete",
-    "ru": "Удалить"
-   },
+   "title": {"en":"Delete","ru":"Удалить"},
    "confirm": {
     "en": "Delete this firewall? Only one no port has can be; default never.",
     "ru": "Удалить фаервол? Удаляется только тот, что не стоит ни на одном порту; default -- никогда."
    },
    "params": {
-    "name": {
-     "type": "string",
-     "title": {
-      "en": "Name",
-      "ru": "Имя"
-     },
-     "required": true
-    }
+    "name": {"type":"string","title":{"en":"Name","ru":"Имя"},"required":true}
+   }
+  },
+  "firewall_apply": {
+   "kind": "action",
+   "title": {"en":"Replace firewall rules","ru":"Заменить правила фаервола"},
+   "params": {
+    "name": {"type":"string","required":true,"title":{"en":"Firewall","ru":"Фаервол"}},
+    "id": {"type":"int","required":true,"title":{"en":"Firewall ID","ru":"ID фаервола"}},
+    "group_id": {"type":"string","required":true,"title":{"en":"Group UUID","ru":"UUID группы"}},
+    "table_revision": {"type":"int","required":true,"title":{"en":"Table revision","ru":"Ревизия таблицы"}},
+    "revision": {"type":"int","required":true,"title":{"en":"Policy revision","ru":"Ревизия правил"}},
+    "in": {"type":"string","required":true,"title":{"en":"Inbound policy","ru":"Входящие"}},
+    "out": {"type":"string","required":true,"title":{"en":"Outbound policy","ru":"Исходящие"}},
+    "rule_count": {"type":"int","required":true,"title":{"en":"Rule count","ru":"Количество правил"}},
+    "rules": {"type":"list","of":"string","required":true,"title":{"en":"Ordered rules","ru":"Правила по порядку"}}
    }
   },
   "firewall_policy": {
    "kind": "action",
-   "title": {
-    "en": "Policies",
-    "ru": "Политики"
-   },
+   "title": {"en":"Policies","ru":"Политики"},
    "help": {"en": "What a packet no rule matches meets, each way: a firewall's rules are its exceptions, these its defaults. Every host judges its ports by them within a second; their open flows the new ones deny are cut.", "ru": "Что ждёт пакет, не подошедший ни под одно правило, в каждую сторону: правила фаервола -- исключения, политики -- то, что по умолчанию. Каждый хост судит ими свои порты в течение секунды; открытые потоки, которые новые политики запрещают, обрываются."},
    "params": {
-    "name": {
-     "type": "string",
-     "title": {
-      "en": "Name",
-      "ru": "Имя"
-     },
-     "required": true
-    },
-    "in": {
-     "type": "enum",
-     "title": {
-      "en": "What comes in",
-      "ru": "Входящее"
-     },
-     "values": {
-      "allow": {
-       "en": "allowed",
-       "ru": "разрешено"
-      },
-      "deny": {
-       "en": "denied",
-       "ru": "запрещено"
-      }
-     }
-    },
-    "out": {
-     "type": "enum",
-     "title": {
-      "en": "What goes out",
-      "ru": "Исходящее"
-     },
-     "values": {
-      "allow": {
-       "en": "allowed",
-       "ru": "разрешено"
-      },
-      "deny": {
-       "en": "denied",
-       "ru": "запрещено"
-      }
-     }
-    }
+    "name": {"type":"string","title":{"en":"Name","ru":"Имя"},"required":true},
+    "in": {"type":"enum","title":{"en":"What comes in","ru":"Входящее"},"values":{"allow":{"en":"allowed","ru":"разрешено"},"deny":{"en":"denied","ru":"запрещено"}}},
+    "out": {"type":"enum","title":{"en":"What goes out","ru":"Исходящее"},"values":{"allow":{"en":"allowed","ru":"разрешено"},"deny":{"en":"denied","ru":"запрещено"}}}
    }
   },
   "firewall_add": {
    "kind": "action",
-   "title": {
-    "en": "Add a rule",
-    "ru": "Добавить правило"
-   },
+   "title": {"en":"Add a rule","ru":"Добавить правило"},
    "help": {
     "en": "An exception to the policies, the first rule that matches a packet deciding it: allow or deny, in or out, then what it is about -- tcp, udp or icmp, ports (22, 80,443, 8000-8100) -- and from or to whom: any, net (the VM's own network) or addresses (203.0.113.0/24,198.51.100.7). allow in tcp 22 from 203.0.113.0/24; allow in from net.",
     "ru": "Исключение из политик; пакет решает первое подошедшее правило: allow или deny, in или out, затем о чём оно -- tcp, udp или icmp, порты (22, 80,443, 8000-8100) -- и откуда или куда: any, net (своя сеть машины) или адреса (203.0.113.0/24,198.51.100.7). allow in tcp 22 from 203.0.113.0/24; allow in from net."
    },
    "params": {
-    "name": {
-     "type": "string",
-     "title": {
-      "en": "Firewall",
-      "ru": "Фаервол"
-     },
-     "required": true
-    },
-    "rule": {
-     "type": "string",
-     "title": {
-      "en": "Rule",
-      "ru": "Правило"
-     },
-     "required": true
-    },
-    "at": {
-     "type": "int",
-     "title": {
-      "en": "At place",
-      "ru": "На место"
-     },
-     "min": 1,
-     "max": 64
-    }
+    "name": {"type":"string","title":{"en":"Firewall","ru":"Фаервол"},"required":true},
+    "rule": {"type":"string","title":{"en":"Rule","ru":"Правило"},"required":true},
+    "at": {"type":"int","title":{"en":"At place","ru":"На место"},"min":1,"max":64}
    }
   },
   "firewall_remove": {
    "kind": "action",
-   "title": {
-    "en": "Take out",
-    "ru": "Убрать"
-   },
+   "title": {"en":"Take out","ru":"Убрать"},
    "confirm": {
     "en": "Take this rule out? The flows it let through and nothing else lets are cut, on every host.",
     "ru": "Убрать правило? Потоки, пропущенные им и не пропускаемые ничем другим, оборвутся на каждом хосте."
    },
    "params": {
-    "name": {
-     "type": "string",
-     "title": {
-      "en": "Firewall",
-      "ru": "Фаервол"
-     },
-     "required": true
-    },
-    "n": {
-     "type": "int",
-     "title": {
-      "en": "Rule",
-      "ru": "Правило"
-     },
-     "min": 1,
-     "max": 64,
-     "required": true
-    }
+    "name": {"type":"string","title":{"en":"Firewall","ru":"Фаервол"},"required":true},
+    "n": {"type":"int","title":{"en":"Rule","ru":"Правило"},"min":1,"max":64,"required":true}
    }
   },
   "firewall_move": {
    "kind": "action",
-   "title": {
-    "en": "Move",
-    "ru": "Переместить"
-   },
+   "title": {"en":"Move","ru":"Переместить"},
    "params": {
-    "name": {
-     "type": "string",
-     "title": {
-      "en": "Firewall",
-      "ru": "Фаервол"
-     },
-     "required": true
-    },
-    "n": {
-     "type": "int",
-     "title": {
-      "en": "Rule",
-      "ru": "Правило"
-     },
-     "min": 1,
-     "max": 64,
-     "required": true
-    },
-    "to": {
-     "type": "int",
-     "title": {
-      "en": "To place",
-      "ru": "На место"
-     },
-     "min": 1,
-     "max": 64,
-     "required": true
-    }
+    "name": {"type":"string","title":{"en":"Firewall","ru":"Фаервол"},"required":true},
+    "n": {"type":"int","title":{"en":"Rule","ru":"Правило"},"min":1,"max":64,"required":true},
+    "to": {"type":"int","title":{"en":"To place","ru":"На место"},"min":1,"max":64,"required":true}
    }
   },
   "attach": {

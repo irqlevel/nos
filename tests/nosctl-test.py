@@ -32,6 +32,9 @@ GROUPS = {p: dict(holds=[], removed=set()) for p in ("nbs", "vnet")}
 VOLUMES = [dict(name="root", volume=1, kind="volume", health="ok", generation=3, writer="c", readers=[], size=64),
            dict(name="snap", volume=2, kind="snapshot", readers=[], size=64)]
 NETWORKS = []
+FABRIC = "f1" * 16
+POLICY = {"id": 7, "name": "edge", "in": "deny", "out": "allow", "revision": 1, "rules": []}
+POLICY_WRITES = []
 CONTROL = "a1" * 16
 DB_MEMBERS = set()
 JOURNAL = {}
@@ -305,7 +308,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(dict(node=victim.index))
         elif (p, m) == ("vm", "host"):
             self.send(dict(drain_ticket=n.seal, pending=0, vnet_active=True, instance=n.index, hosts_digest=5,
-                           revision=0 if n.stale else 1 + len(NETWORKS)))
+                           revision=0 if n.stale else POLICY["revision"] + len(NETWORKS)))
         elif (p, m) == ("vm", "drain"):
             WRITES.append((n.name, p, m, body))
             n.seal = body["ticket"]
@@ -327,9 +330,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send(dict(id=43), 202)
         elif p in GROUPS and m == "inventory":
             g = GROUPS[p]
-            self.send(dict(confirmed=True, applied=32, stable=True, group_id=p, member=n.index + 10, holds=g["holds"],
-                           networks=NETWORKS, revision=1 + len(NETWORKS), instance=n.index, hosts_digest=5,
-                           storage=[], gateways=[], ports=[PORT], hosts=[
+            self.send(dict(confirmed=True, applied=32, stable=True, group_id=FABRIC if p == "vnet" else p, member=n.index + 10, holds=g["holds"],
+                           networks=NETWORKS, revision=POLICY["revision"] + len(NETWORKS), instance=n.index, hosts_digest=5,
+                           storage=[], gateways=[], ports=[dict(PORT, firewall_id=7)], hosts=[
                                dict(host=x.name, member=x.index + 10, vote="voter", leader=x.name == "a")
                                for x in NODES.values() if x.member and x.name not in g["removed"]]))
         elif p in GROUPS and m == "drain":
@@ -358,6 +361,22 @@ class Handler(BaseHTTPRequestHandler):
             WRITES.append((n.name, p, m, body))
             VOLUMES.pop()
             self.send(body)
+        elif (p, m) == ("vnet", "firewall"):
+            assert body == dict(name="edge", confirmed=True)
+            rules = [dict(n=i+1, rule=s) for i, s in enumerate(POLICY["rules"])]
+            self.send(dict(POLICY, rules=rules, confirmed=True, group_id=FABRIC,
+                           table_revision=POLICY["revision"] + len(NETWORKS)))
+        elif (p, m) == ("vnet", "firewall_apply"):
+            assert body["id"] == POLICY["id"] and body["revision"] == POLICY["revision"]
+            assert body["rule_count"] == len(body["rules"]) and body["group_id"] == FABRIC
+            assert body["table_revision"] == POLICY["revision"] + len(NETWORKS)
+            POLICY_WRITES.append(body)
+            POLICY.update({k: body[k] for k in ("in", "out", "rules")})
+            POLICY["revision"] += 1
+            if getattr(n, "lose_policy", False):
+                self.close_connection = True
+                return
+            self.send(dict(id=POLICY["id"], revision=POLICY["revision"]))
         elif (p, m) == ("vnet", "reconcile"):
             assert body["vni"] == 0 and not NETWORKS
             WRITES.append((n.name, p, m, body))
@@ -742,6 +761,38 @@ def shard_checks(d, second):
     print("wide deltas, replacement member and independent recovery", flush=True)
 
 
+def policy_checks(d, a, b):
+    file = d / "edge.toml"
+    header = ('apiVersion = "nos/v1alpha1"\nkind = "VNetFirewall"\n[metadata]\nname = "edge"\n'
+              'id = 7\ngroup_id = "' + FABRIC + '"\nrevision = 1\n[spec]\ninbound = "deny"\noutbound = "allow"\n')
+    rules = 'rules = ["deny in tcp 22", "allow in tcp 22,443"]\n'
+    cmd = ["apply", "-f", file, "--via", "a"]
+    for bad in [header, header + 'rules = ["bad rule"]', (header + rules).replace("id = 7", "id = 9"),
+                (header + rules).replace(FABRIC, "ff" * 16)]:
+        file.write_text(bad)
+        cli(*cmd, code=2)
+    file.write_text(header + rules)
+    preview = json.loads(cli("diff", "-f", file, "--exit-code", code=5))
+    assert preview["change"] and preview["ports"][0]["id"] == PORT["id"] and not POLICY_WRITES
+    a.lose_policy = True
+    cli(*cmd, code=4)
+    a.lose_policy = False
+    operation = str(json.loads(CHECKPOINTS[-1])["id"])
+    assert len(POLICY_WRITES) == 1
+    assert json.loads(cli("operation", "resume", operation, "--wait"))["ready"]
+    cli(*cmd)
+    cli("diff", "-f", file, "--exit-code")
+    b.stale = True
+    assert not json.loads(cli("status", "vnetfirewall", "edge"))["ready"]
+    b.stale = False
+    file.write_text(header + 'rules = []\n')
+    cli(*cmd, code=2)  # A newer policy has already been accepted.
+    file.write_text(header.replace("revision = 1", "revision = 2") + 'rules = []\n')
+    assert json.loads(cli(*cmd, "--wait"))["firewall"]["rules"] == []
+    assert len(POLICY_WRITES) == 2 and POLICY["revision"] == 3
+    assert json.loads(cli("wait", "vnetfirewall", "edge", "--for", "ready"))["ready"]
+
+
 def operations(d, a, b, c):
     manifest = d / "app.toml"
     manifest.write_text('apiVersion = "nos/v1alpha1"\nkind = "VNet"\n[metadata]\nname = "app"\n'
@@ -795,6 +846,7 @@ def operations(d, a, b, c):
     cli("operation", "resume", apply_id, "--wait", "--timeout", "2", code=4)
     b.stale = False
     assert json.loads(cli("operation", "resume", apply_id, "--wait"))["ready"]
+    policy_checks(d, a, b)
     a.control = b.control = "00" * 16
     cli("operation", "list", code=2)  # cannot revert to the pre-binding journal
     b.control = CONTROL

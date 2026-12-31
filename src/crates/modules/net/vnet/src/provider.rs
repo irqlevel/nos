@@ -42,7 +42,7 @@ use crate::{ModState, NO_MEMBER};
 
 const DESCRIPTOR: &str = include_str!("vnet.descriptor.json");
 
-const METHODS: [Method; 36] = [
+const METHODS: [Method; 37] = [
     Method { name: "inventory", kind: Kind::Read },
     Method { name: "drain", kind: Kind::Action },
     Method { name: "reconcile", kind: Kind::Action },
@@ -73,6 +73,7 @@ const METHODS: [Method; 36] = [
     Method { name: "firewall_create", kind: Kind::Action },
     Method { name: "firewall_delete", kind: Kind::Action },
     Method { name: "firewall_policy", kind: Kind::Action },
+    Method { name: "firewall_apply", kind: Kind::Action },
     Method { name: "firewall_add", kind: Kind::Action },
     Method { name: "firewall_remove", kind: Kind::Action },
     Method { name: "firewall_move", kind: Kind::Action },
@@ -173,6 +174,11 @@ fn provide(state: &Arc<ModState>, method: &str, params: &[u8], call: &mut Call) 
         "public_remove" => public_remove(state, p, call),
         "firewall_create" => firewall_create(state, p, call),
         "firewall_delete" => firewall_delete(state, p, call),
+        // Params::list treats omission as empty. Clearing a policy
+        // requires an explicit empty array.
+        "firewall_apply" if value.get("rules").and_then(Value::as_list).is_none() =>
+            Err(Refused::invalid(String::from("provide the complete ordered rule list"), "rules")),
+        "firewall_apply" => firewall_apply(state, p, call),
         "firewall_policy" => firewall_policy(state, p, call),
         "firewall_add" => firewall_add(state, p, call),
         "firewall_remove" => firewall_remove(state, p, call),
@@ -348,6 +354,7 @@ fn inventory(state: &ModState, p: Params, call: &mut Call) -> Result<Status, Ref
             w.field_uint("node", port.node);
             w.field_uint("vni", u64::from(port.vni));
             w.field_str("vm", &ops::uuid_text(&port.uuid));
+            w.field_uint("firewall_id", u64::from(port.firewall));
             w.field_uint("generation", port.generation);
             w.end_object();
         }
@@ -485,11 +492,16 @@ fn firewalls(state: &ModState, p: Params<'_>, call: &mut Call) -> Result<Status,
 
 fn firewall(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Result<Status, Refused> {
     let name = text(&mut p, "name", NAME_MAX)?;
+    let confirmed = p.opt_bool("confirmed").map_err(|e| Refused::invalid(String::from(e.why), e.field))?.unwrap_or(false);
     finish(p)?;
-    let v = ops::member_view(state)?;
+    let v = if confirmed { state.group.confirmed(NO_MEMBER)? } else { ops::member_view(state)? };
     let f = v.state.firewall(name).ok_or_else(|| Refused::NotFound(alloc::format!("no firewall {}", name)))?;
     Ok(answer(call, |w| {
         w.begin_object();
+        w.field_bool("confirmed", confirmed);
+        if let Some(g) = v.state.group() { w.field_str("group_id", &codec::hex(&g.id)); }
+        w.field_uint("id", u64::from(f.id));
+        w.field_uint("table_revision", v.state.revision());
         w.field_str("name", &f.name);
         w.field_str("in", f.inbound.name());
         w.field_str("out", f.outbound.name());
@@ -798,6 +810,45 @@ fn firewall_delete(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Resu
 fn firewall_change(state: &ModState, call: &mut Call, name: &str, e: Edit) -> Result<Status, Refused> {
     let done = ops::firewall_edit(state, name, &e)?;
     Ok(said(call, "done", &done))
+}
+
+/// Apply a complete reviewed policy. Never merge against a new read
+/// after a conflict. The replicated comparison includes the port table.
+fn firewall_apply(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Result<Status, Refused> {
+    let name = String::from(fw_name(&mut p)?);
+    let group = codec::unhex(text(&mut p, "group_id", 32)?)
+        .ok_or_else(|| Refused::invalid(String::from("invalid group id"), "group_id"))?;
+    let table = number(&mut p, "table_revision", 1, u64::MAX - 1)?;
+    let id = number(&mut p, "id", 1, u64::from(u32::MAX))? as u32;
+    let revision = number(&mut p, "revision", 1, u64::MAX - 1)?;
+    let [(_, inbound), (_, outbound)] = policies(&mut p)?[..] else {
+        return Err(Refused::invalid(String::from("provide both policies"), "in"));
+    };
+    let list = p.list("rules", RULES_MAX).map_err(|e| Refused::invalid(String::from(e.why), e.field))?;
+    let count = number(&mut p, "rule_count", 0, RULES_MAX as u64)?;
+    if list.len() as u64 != count {
+        return Err(Refused::invalid(String::from("incomplete rule list"), "rules"));
+    }
+    finish(p)?;
+    let mut rules = Vec::new();
+    rules.try_reserve_exact(list.len()).map_err(|_| Refused::Failed(String::from("no memory for rules")))?;
+    for item in list {
+        let line = item.as_str().filter(|s| s.len() <= RULE_MAX && !s.chars().any(char::is_control))
+            .ok_or_else(|| Refused::invalid(String::from("invalid rule text"), "rules"))?;
+        let rule = Rule::parse(line).map_err(|why| Refused::invalid(String::from(why), "rules"))?;
+        if alloc::format!("{}", rule).len() > RULE_MAX {
+            return Err(Refused::invalid(String::from("rule too long"), "rules"));
+        }
+        rules.push(rule);
+    }
+    let cmd = vnetmeta::Command::FirewallReplace { group, table, id, name, revision, inbound, outbound, rules };
+    let revision = ops::done(ops::ask(state, &cmd)?, "revision")?;
+    Ok(answer(call, |w| {
+        w.begin_object();
+        w.field_uint("id", u64::from(id));
+        w.field_uint("revision", revision);
+        w.end_object();
+    }))
 }
 
 fn firewall_policy(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Result<Status, Refused> {

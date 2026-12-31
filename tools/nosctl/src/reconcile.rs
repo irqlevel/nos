@@ -6,6 +6,8 @@ use inventory::{parallel, registry, target};
 use operations::Record;
 use std::net::Ipv4Addr;
 
+pub(crate) mod policy;
+
 #[derive(Default)]
 struct Manifest {
     section: String,
@@ -20,6 +22,12 @@ struct Manifest {
     uuid: Option<String>,
     power: Option<String>,
     log_level: Option<u64>,
+    group_id: Option<String>,
+    id: Option<u64>,
+    revision: Option<u64>,
+    inbound: Option<String>,
+    outbound: Option<String>,
+    rules: Option<Vec<String>>,
 }
 impl conf::Keys for Manifest {
     fn table(&mut self, line: usize, name: &str, _: usize) -> std::result::Result<(), String> {
@@ -32,8 +40,12 @@ impl conf::Keys for Manifest {
     fn known(&mut self, line: usize, key: &str) -> std::result::Result<(), String> {
         match (self.section.as_str(), key) {
             ("", "apiVersion" | "kind")
-            | ("metadata", "name" | "manager" | "uuid")
-            | ("spec", "subnet" | "mtu" | "out" | "encrypt" | "power" | "log_level") => Ok(()),
+            | ("metadata", "name" | "manager" | "uuid" | "group_id" | "id" | "revision")
+            | (
+                "spec",
+                "subnet" | "mtu" | "out" | "encrypt" | "power" | "log_level" | "inbound"
+                | "outbound" | "rules",
+            ) => Ok(()),
             _ => Err(conf::error(line, "unknown manifest field")),
         }
     }
@@ -49,6 +61,14 @@ impl conf::Keys for Manifest {
             ("kind", Str(v)) => self.kind = v,
             ("name", Str(v)) => self.name = v,
             ("manager", Str(v)) => self.manager = Some(v),
+            ("group_id", Str(v)) => self.group_id = Some(v),
+            ("id", Int(v @ 1..=4294967295)) => self.id = Some(v),
+            ("revision", Int(v)) if v > 0 && v < u64::MAX => self.revision = Some(v),
+            ("inbound", Str(v)) if firewall::Action::parse(&v).is_some() => self.inbound = Some(v),
+            ("outbound", Str(v)) if firewall::Action::parse(&v).is_some() => {
+                self.outbound = Some(v)
+            }
+            ("rules", List(v)) if v.len() <= firewall::RULES_MAX => self.rules = Some(v),
             ("uuid", Str(v)) => self.uuid = Some(v),
             ("power", Str(v)) if matches!(v.as_str(), "running" | "stopped") => {
                 self.power = Some(v)
@@ -87,17 +107,42 @@ fn manifest(text: &str) -> Result<Manifest> {
         || m.out.is_some()
         || m.mtu.is_some()
         || m.encrypt.is_some();
+    let policy = m.group_id.is_some()
+        || m.id.is_some()
+        || m.revision.is_some()
+        || m.inbound.is_some()
+        || m.outbound.is_some()
+        || m.rules.is_some();
+    if policy && m.kind != "VNetFirewall" {
+        return Err("unexpected firewall fields".into());
+    }
     match m.kind.as_str() {
         "VNet"
             if vnetmeta::valid_network_name(&m.name)
                 && m.uuid.is_none()
                 && m.power.is_none()
                 && m.log_level.is_none() => {}
+        "VNetFirewall"
+            if !network
+                && m.uuid.is_none()
+                && m.power.is_none()
+                && m.log_level.is_none()
+                && firewall::valid_name(&m.name)
+                && m.group_id.is_some()
+                && m.id.is_some()
+                && m.revision.is_some()
+                && m.inbound.is_some()
+                && m.outbound.is_some()
+                && m.rules.is_some() => {}
         "ManagedVM"
             if !network && m.uuid.is_some() && m.power.is_some() && m.log_level.is_none() => {}
         "NodeSettings"
             if !network && m.uuid.is_none() && m.power.is_none() && m.log_level.is_some() => {}
-        _ => return Err("invalid or mixed fields for VNet, ManagedVM or NodeSettings".into()),
+        _ => {
+            return Err(
+                "invalid or mixed fields for VNet, VNetFirewall, ManagedVM or NodeSettings".into(),
+            )
+        }
     }
     if let Some(s) = &m.subnet {
         subnet(s)?;
@@ -171,7 +216,13 @@ fn matches_spec(n: &V, b: &V) -> bool {
         && n.at("encrypt") == &V::Bool(true)
         && (b.at("vni").as_u64() == Some(0) || n.at("vni") == b.at("vni"))
 }
-fn status(ctx: &Context, view: &V, g: &V, net: &V, end: Instant) -> Result<V> {
+fn installation(
+    ctx: &Context,
+    view: &V,
+    g: &V,
+    end: Instant,
+    required: impl Fn(u64) -> bool + Sync,
+) -> Result<V> {
     let mut ready = true;
     let mut rows = vec![];
     let hosts = g.list("hosts")?;
@@ -180,11 +231,7 @@ fn status(ctx: &Context, view: &V, g: &V, net: &V, end: Instant) -> Result<V> {
         let mut api = target(ctx, name, view, end)?;
         let local = groups::read(&mut api, "vnet", Some(g.field("group_id")?))?;
         let node = uint(inventory::member(view, name)?, "node")?;
-        let required = g
-            .list("ports")?
-            .iter()
-            .any(|p| p.at("node").as_u64() == Some(node) && p.at("vni") == net.at("vni"))
-            || g.list("gateways")?.iter().any(|v| v.as_u64() == Some(node));
+        let required = required(node);
         let hv = api.call("vm", "host", &obj!(), "read")?;
         if uint(&local, "revision")? != uint(g, "revision")?
             || uint(&local, "hosts_digest")? != uint(g, "hosts_digest")?
@@ -210,9 +257,19 @@ fn status(ctx: &Context, view: &V, g: &V, net: &V, end: Instant) -> Result<V> {
         ready &= matches!(s, "idle" | "installed");
         rows.push(obj!("host"=>h.at("host").clone(),"status"=>string(s)))
     }
-    Ok(
-        obj!("network"=>net.clone(),"revision"=>g.at("revision").clone(),"ready"=>V::Bool(ready),"hosts"=>V::List(rows)),
-    )
+    Ok(obj!("revision"=>g.at("revision").clone(),"ready"=>V::Bool(ready),"hosts"=>V::List(rows)))
+}
+fn status(ctx: &Context, view: &V, g: &V, net: &V, end: Instant) -> Result<V> {
+    let ports = g.list("ports")?;
+    let gateways = g.list("gateways")?;
+    let mut result = installation(ctx, view, g, end, |node| {
+        ports
+            .iter()
+            .any(|p| p.at("node").as_u64() == Some(node) && p.at("vni") == net.at("vni"))
+            || gateways.iter().any(|v| v.as_u64() == Some(node))
+    })?;
+    result.put("network", net.clone())?;
+    Ok(result)
 }
 fn observe(
     ctx: &Context,
@@ -304,8 +361,8 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
     let end = o.deadline();
     if matches!(cmd, "status" | "wait") {
         let kind = a.pop()?;
-        if !matches!(kind.as_str(), "vnet" | "vm") || o.dry {
-            return Err("expected vnet NAME or vm NAME".into());
+        if !matches!(kind.as_str(), "vnet" | "vm" | "vnetfirewall") || o.dry {
+            return Err("expected vnet, vnetfirewall or vm followed by NAME".into());
         }
         let name = a.pop()?;
         if cmd == "wait" && a.need("--for")? != "ready" {
@@ -317,6 +374,17 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         }
         let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
         let g = groups::read(&mut api, "vnet", None)?;
+        if kind == "vnetfirewall" {
+            return commands::show(policy::status(
+                ctx,
+                &view,
+                &mut api,
+                &g,
+                &name,
+                cmd == "wait",
+                end,
+            )?);
+        }
         return commands::show(observe(
             ctx,
             &view,
@@ -334,6 +402,9 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
     let m = manifest(&std::fs::read_to_string(file)?)?;
     if adopt && m.kind != "VNet" {
         return Err("--adopt is only for VNet".into());
+    }
+    if m.kind == "VNetFirewall" {
+        return policy::command(ctx, o, cmd, m, exit);
     }
     if m.kind == "ManagedVM" {
         return managed::power_manifest(

@@ -476,6 +476,9 @@ pub fn observe(
         "image" if r.data.get("job-import").is_some() => image::resume(ctx, o, &mut r, &p),
         "migrate" if r.data.get("sent-move").is_some() => migration::run(ctx, o, &mut r, &p),
         "apply" if r.data.get("accepted").is_some() => reconcile::run(ctx, o, &mut r, &p),
+        "firewall_apply" if r.data.get("accepted").is_some() => {
+            reconcile::policy::run(ctx, o, &mut r, &p)
+        }
         "image_delete" => image::resume(ctx, o, &mut r, &p),
         "drain" | "remove" => drain::observe(ctx, o, &mut r, &p),
         _ => return Ok(Observation::Pending),
@@ -533,6 +536,9 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     }
     let plan = r.data.at("plan").clone();
     if r.data.get("complete").is_some() {
+        if o.wait == Some(true) && plan.text("kind") == "firewall_apply" {
+            return commands::show(reconcile::policy::run(ctx, o, &mut r, &plan)?);
+        }
         if o.wait == Some(true) && plan.text("kind") == "apply" {
             return commands::show(reconcile::run(ctx, o, &mut r, &plan)?);
         }
@@ -543,6 +549,7 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         "migrate" => migration::run(ctx, o, &mut r, &plan)?,
         "drain" | "remove" => drain::run(ctx, o, &mut r, &plan)?,
         "apply" => reconcile::run(ctx, o, &mut r, &plan)?,
+        "firewall_apply" => reconcile::policy::run(ctx, o, &mut r, &plan)?,
         "image" | "image_delete" => image::resume(ctx, o, &mut r, &plan)?,
         _ => return Err("unknown operation".into()),
     };

@@ -1494,6 +1494,28 @@ def placement_checks(tmp, k, pin):
     again = json.loads(run("diff", "-f", manifest, "--exit-code"))
     pt.check("VNet apply reaches the keeper, then diff is empty", diff["action"] == "create" and
              net["ready"] and again["action"] == "unchanged", (diff, net, again))
+    policy = json.loads(run("status", "vnetfirewall", "default"))["firewall"]
+    with open(manifest, "w") as f:
+        f.write('apiVersion = "nos/v1alpha1"\nkind = "VNetFirewall"\n[metadata]\nname = "default"\n'
+                'group_id = "{group_id}"\nid = {id}\nrevision = {revision}\n'.format(**policy) +
+                '[spec]\ninbound = "deny"\noutbound = "allow"\nrules = ["deny in tcp 22", "allow in tcp 22,443"]\n')
+    diff = json.loads(run("apply", "-f", manifest, "--dry-run"))
+    changed = json.loads(run("apply", "-f", manifest, "--wait"))
+    again = json.loads(run("diff", "-f", manifest, "--exit-code"))
+    pt.check("firewall policy committed once in order and installed",
+             changed["ready"] and diff["change"] and not again["change"] and
+             changed["firewall"]["revision"] == policy["revision"] + 1 and
+             changed["firewall"]["rules"] == diff["desired"]["rules"], changed)
+    for reason, data in [("stale revision", diff["desired"]),
+                         ("omitted list", dict(changed["firewall"], rule_count=0)),
+                         ("partial list", dict(changed["firewall"], rules=["allow in tcp 443"], rule_count=2))]:
+        if reason == "omitted list":
+            del data["rules"]
+        failed = subprocess.run([binary, "--config", config, "call", "vnet", "firewall_apply",
+                                 json.dumps(data), "--node", "compute"], env=env, timeout=60, capture_output=True, text=True)
+        pt.check("reject " + reason, failed.returncode != 0, failed.stderr)
+    stable = json.loads(run("wait", "vnetfirewall", "default", "--for", "ready"))
+    pt.check("refused changes leave the installed firewall intact", stable["firewall"] == changed["firewall"], stable)
     run("nbs", "init", "storage", "--via", "compute")
     images = json.loads(run("image", "list", "-o", "json"))
     pt.check("confirmed image inventory on a new NBS group", images["images"] == [], images)
@@ -1506,6 +1528,7 @@ def placement_checks(tmp, k, pin):
              desired["entries"][0]["key"].endswith("/app"), desired)
 
     pt.check("VNet apply checkpointed to RDB", any(r["kind"] == "apply" and r["complete"] for r in records), records)
+    pt.check("firewall apply checkpointed to RDB", any(r["kind"] == "firewall_apply" and r["complete"] for r in records), records)
     other = os.path.join(tmp, "other.toml")
     shutil.copyfile(config, other)
     os.chmod(other, 0o600)

@@ -11,7 +11,9 @@ claims and accepted VNet manifests. The [operator guide](../docs/nosctl.md)
 covers the executable subset. An optional controller follows RDB changes
 and records verified outcomes under a lease. Explicitly adopted VMs have
 [managed power and optional external fencing](vmctl.md#implemented-ownership-protocol).
-The planner accepts one VNet, ManagedVM or NodeSettings per document.
+The planner accepts one VNet, VNetFirewall, ManagedVM or NodeSettings
+per document. [VNetFirewall](../docs/nosctl.md#declarative-cluster-firewall)
+replaces an existing policy using a replicated identity and revision check.
 ManagedVM controls desired power with a UUID pin. NodeSettings covers
 runtime log level with a boot ID and old-value check. Scope below
 includes future work.

@@ -75,6 +75,18 @@ impl State {
                 self.public_set(*address, *gateway, *port, *expect_gateway, *expect_port)
             }
             Command::FirewallCreate { name } => self.firewall_create(name),
+            Command::FirewallReplace { group, table, id, name, revision, inbound, outbound, rules } => {
+                if self.group().is_none_or(|g| g.id != *group) || self.revision != *table
+                    || self.firewall(name).is_none_or(|f| f.id != *id || f.revision != *revision)
+                    || *revision == u64::MAX || *table == u64::MAX {
+                    return Err(Refusal::Stale);
+                }
+                let f = self.firewall_of(*id).ok_or(Refusal::Stale)?;
+                if f.inbound == *inbound && f.outbound == *outbound && f.rules.as_slice() == rules.as_slice() {
+                    return Ok(Answer::Done(*revision));
+                }
+                self.firewall_set(name, *revision, *inbound, *outbound, rules)
+            }
             Command::FirewallSet { name, revision, inbound, outbound, rules } => {
                 self.firewall_set(name, *revision, *inbound, *outbound, rules)
             }
