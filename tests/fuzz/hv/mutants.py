@@ -204,7 +204,7 @@ MUTANTS = [
      ['onetoone']),
     ('one_arp', "ARP answered for a public address on the uplink alone",
      NAT,
-     '    if ONES.load(Ordering::Acquire) == 0 || dev.handle() != OUTER.load(Ordering::Acquire) {',
+     '    if ONES.load(Ordering::Acquire) == 0 || !matches!(side(dev), Some(Side::Outer)) {',
      '    if ONES.load(Ordering::Acquire) == 0 {',
      ['onetoone']),
     ('one_taken', "an address mapped twice refused",
