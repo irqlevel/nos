@@ -114,7 +114,13 @@ impl<'a> Params<'a> {
         Ok(Some(n))
     }
 
-    /// A whole number from `min` to `max`, below 0 as well: a nice.
+    /// An exact signed integer, including decimal strings outside the safe JSON range.
+    pub fn signed_decimal(&mut self, key: &'a str) -> Result<i64, Invalid<'a>> {
+        self.take(key).and_then(Value::signed_decimal)
+            .ok_or(Invalid { field: key, why: "is a signed decimal integer" })
+    }
+
+    /// A whole number in the supplied inclusive range.
     pub fn int(&mut self, key: &'a str, min: i64, max: i64) -> Result<i64, Invalid<'a>> {
         let v = self.take(key).ok_or(Invalid { field: key, why: "is needed" })?;
         let n = v.as_i64().ok_or(Invalid { field: key, why: "is a whole number" })?;

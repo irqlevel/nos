@@ -81,6 +81,8 @@ mod probe;
 #[cfg(target_arch = "x86_64")]
 mod managed;
 #[cfg(target_arch = "x86_64")]
+mod receipt;
+#[cfg(target_arch = "x86_64")]
 mod provider;
 #[cfg(target_arch = "x86_64")]
 mod relay;
@@ -260,6 +262,8 @@ struct State {
     machine: Arc<Machine>,
     #[cfg(target_arch = "x86_64")]
     vms: vms::Vms,
+    #[cfg(target_arch = "x86_64")]
+    receipts: Mutex<()>,
     /// Which guests hold which host CPUs, and whether a guest's cores are
     /// its own: what every Linux guest is placed by.
     #[cfg(target_arch = "x86_64")]
@@ -481,6 +485,8 @@ fn init(given: &kmod::Params, out: &mut Output) -> kcore::error::Result<Box<dyn 
         machine: machine.clone(),
         #[cfg(target_arch = "x86_64")]
         vms: vms::Vms::new(rekey_s, keylife_s).ok_or(kcore::error::Error::NoMemory)?,
+        #[cfg(target_arch = "x86_64")]
+        receipts: Mutex::new(()).ok_or(kcore::error::Error::NoMemory)?,
         #[cfg(target_arch = "x86_64")]
         cores: cores::Cores::new().ok_or(kcore::error::Error::NoMemory)?,
         #[cfg(target_arch = "x86_64")]

@@ -300,6 +300,7 @@ pub struct View<A: App> {
     pub term: u64,
     pub applied: u64,
     pub membership: ConfState,
+    pub snapshots_given_up: u64,
     /// Why it stopped, once it has.
     pub stopped: Option<String>,
     /// Messages refused: not from the host their node is, of another group,
@@ -317,6 +318,7 @@ impl<A: App> Clone for View<A> {
             term: self.term,
             applied: self.applied,
             membership: self.membership.clone(),
+            snapshots_given_up: self.snapshots_given_up,
             stopped: self.stopped.clone(),
             refused: self.refused,
         }
@@ -583,6 +585,7 @@ impl<A: App> Core<A> {
             term: node.term(),
             applied: self.rsm.applied(),
             membership: node.membership(),
+            snapshots_given_up: self.rsm.stats().snapshots_given_up,
             stopped,
             refused: self.refused,
         }

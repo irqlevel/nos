@@ -247,18 +247,33 @@ pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
         return Err("applied object changed".into());
     }
     if r.data.get("accepted").is_none() {
-        r.mark("accepted", n.at("vni").clone())?;
+        r.data.put("accepted", n.at("vni").clone())?;
     }
+    if r.data.get("accepted_version").is_none() && r.data.get("complete").is_none() {
+        r.mark("accepted_version", n.at("version").clone())?;
+    }
+    if r.data
+        .get("accepted_version")
+        .is_some_and(|version| version != n.at("version"))
+    {
+        return Err("accepted network version changed".into());
+    }
+    let require_ready = o.wait == Some(true) || p.at("wait_ready") == &V::Bool(true);
     let result = observe(
         ctx,
         &view,
         &api.name,
         &g,
         name,
-        o.wait.unwrap_or(false),
+        require_ready && !r.observing(),
         end,
     )?;
-    r.finish()?;
+    if require_ready && result.at("ready") != &V::Bool(true) {
+        return Err(Error(5, "waiting for VNet installation".into()));
+    }
+    if r.data.get("complete").is_none() {
+        r.finish()?;
+    }
     Ok(result)
 }
 pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()> {
@@ -348,6 +363,7 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
             end,
         )?);
     }
+    p.put("wait_ready", V::Bool(o.wait == Some(true)))?;
     let mut r = Record::new(ctx, p.clone())?;
     commands::show(run(ctx, o, &mut r, &p)?)
 }

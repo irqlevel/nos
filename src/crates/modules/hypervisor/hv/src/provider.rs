@@ -278,6 +278,7 @@ fn provide(state: &State, method: &str, params: &[u8], call: &mut Call) -> Statu
         "restart" => restart(state, p, call),
         "capacity" if value.get("name").is_none() => compute(state, p, call),
         "capacity" => create(state, p, call, true),
+        "create" if value.get("operation_id").is_some() => crate::receipt::execute(state, p, &value, params, call),
         "create" => create(state, p, call, false),
         "clone" => clone(state, p, call),
         "delete" => delete(state, p, call),
@@ -1672,7 +1673,17 @@ fn dimensions(p: &mut Params, call: &mut Call) -> Result<(bool, Options), Status
     Ok((windows, fields.map_err(|e| invalid(call, e))?))
 }
 
+fn budget<'a>(p: &mut Params<'a>) -> Result<capacity::Budget, Invalid<'a>> {
+    let group = p.opt_str("budget_group", 32)?;
+    let Some(id) = group else { return Ok(capacity::Budget::default()) };
+    let group = codec::unhex(id).ok_or(Invalid { field: "budget_group", why: "invalid group" })?;
+    let cpus = p.opt_uint("reserved_cpus", 0, u64::MAX)?;
+    let mib = p.opt_uint("reserved_mib", 0, u64::MAX)?;
+    Ok(capacity::Budget { group: Some(group), cpus: cpus.unwrap_or(0), mib: mib.unwrap_or(0) })
+}
+
 fn compute(state: &State, mut p: Params, call: &mut Call) -> Status {
+    let budget = match budget(&mut p) { Ok(v) => v, Err(e) => return invalid(call, e) };
     let (windows, o) = match dimensions(&mut p, call) {
         Ok(v) => v,
         Err(s) => return s,
@@ -1683,7 +1694,7 @@ fn compute(state: &State, mut p: Params, call: &mut Call) -> Status {
     if capacity::Admission::busy() {
         return refuse(call, Status::Busy, "automatic creation in progress", None);
     }
-    match capacity::compute(state, o, windows) {
+    match capacity::compute(state, o, windows, budget) {
         Ok(info) => answer(call, |w| {
             w.begin_object();
             info.write(w);
@@ -1693,7 +1704,8 @@ fn compute(state: &State, mut p: Params, call: &mut Call) -> Status {
     }
 }
 
-fn create(state: &State, mut p: Params, call: &mut Call, inspect: bool) -> Status {
+pub(crate) fn create(state: &State, mut p: Params, call: &mut Call, inspect: bool) -> Status {
+    let budget = match budget(&mut p) { Ok(v) => v, Err(e) => return invalid(call, e) };
     let name = match name_param(&mut p, "name", call) {
         Ok(n) => n,
         Err(s) => return s,
@@ -1829,7 +1841,10 @@ fn create(state: &State, mut p: Params, call: &mut Call, inspect: bool) -> Statu
                                  protected };
     // The guard covers the final check, image creation and optional
     // start, including all early exits. Probes take no reservation.
-    let _admission = if automatic && !inspect {
+    // Explicit destinations may use a raw device outside the allocator's
+    // disk policy. A bound start must still respect its compute budget.
+    let check_compute = automatic || (start && budget.group.is_some());
+    let _admission = if check_compute && !inspect {
         let Some(guard) = capacity::Admission::begin() else {
             return refuse(call, Status::Busy, "automatic creation in progress", None);
         };
@@ -1837,11 +1852,16 @@ fn create(state: &State, mut p: Params, call: &mut Call, inspect: bool) -> Statu
     } else {
         None
     };
+    if check_compute && !automatic && !inspect {
+        if let Err(why) = capacity::compute(state, o.clone(), windows, budget) {
+            return refuse(call, Status::Conflict, &why, None);
+        }
+    }
     if automatic || inspect {
         if inspect && capacity::Admission::busy() {
             return refuse(call, Status::Busy, "automatic creation in progress", None);
         }
-        let info = match capacity::compute(state, o.clone(), windows) {
+        let info = match capacity::compute(state, o.clone(), windows, budget) {
             Ok(info) => info,
             Err(why) => return refuse(call, Status::Conflict, &why, None),
         };
@@ -1862,11 +1882,13 @@ fn create(state: &State, mut p: Params, call: &mut Call, inspect: bool) -> Statu
     let uuid = crate::guest::random_uuid();
     o.uuid = Some(uuid);
     let mut job = Job::new(call, &state.unloading);
+    let recheck = (check_compute && start).then(|| o.clone());
     let created = cloud::create(&state.vms_root, &state.vms, name, &recipe, o, &mut job);
     /* Started once it is made, when asked: by the same job, its reservation
      * of the name given back by now. */
     let started = match &created {
         Ok(_) if start && !job.cancelled() => Some(store::folder_of(&state.vms_root, name).and_then(|folder| {
+            if let Some(options) = recheck { capacity::compute(state, options, windows, budget)?; }
             state.vms.start_from(&state.machine, &state.cores, &state.forwards, folder, Some(uuid), &mut job)
         })),
         _ => None,

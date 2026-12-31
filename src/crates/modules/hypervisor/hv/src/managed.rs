@@ -8,14 +8,16 @@ use kcore::mgmt::{Call, Kind, Method, Provider, Status, Writer};
 use mgmtwire::{Limits, Params, Value};
 use crate::{config, guest::Spec, provider, store::{self, Folder}, State};
 
-const METHODS: [Method; 4] = [
+const METHODS: [Method; 6] = [
+    Method { name: "submit", kind: Kind::Action },
+    Method { name: "receipt", kind: Kind::Action },
     Method { name: "bind", kind: Kind::Action },
     Method { name: "quiesce", kind: Kind::Action },
     Method { name: "unbind", kind: Kind::Action },
     Method { name: "power", kind: Kind::Job },
 ];
 
-fn request(provider: &str, method: &str, write: impl FnOnce(&mut Writer)) -> Result<Value, String> {
+pub(crate) fn request(provider: &str, method: &str, write: impl FnOnce(&mut Writer)) -> Result<Value, String> {
     let mut body = Vec::new();
     let mut sink = |v: &[u8]| { body.extend_from_slice(v); true };
     let mut w = Writer::new(&mut sink);
@@ -95,6 +97,7 @@ impl Permit<'_> {
         // Cloud images default to reboot-on-reset. The controller owns
         // the restart policy for as long as this definition is managed.
         spec.restart = false;
+        spec.managed_group = codec::unhex(self.group);
         let spare = text(&doc, "host")? != me;
         let local = request("cluster", "status", |_| {})?;
         let node = num(&doc, if spare { "standby_id" } else { "node" })?;
@@ -104,10 +107,34 @@ impl Permit<'_> {
         }
         // Slow replica recovery is not a failed boot. Inspect the resource
         // identities before spending a permit. No ownership changes yet.
+        let mut proof = Vec::new();
         let moving = if start && text(&doc, "restart")? == "anywhere" {
-            portable(&doc, spec, &uuid, node, spare)?
+            let prior = record(self.group, "writers", &folder.name)?;
+            let info = request("system", "info", |_| {})?;
+            let boot = text(&info, "boot_id")?;
+            let mut session = Sessions { owner: &me, boot, prior: prior.as_ref(), proofs: Vec::new() };
+            let moving = portable(&doc, spec, &uuid, node, spare, &mut session)?;
+            let mut sink = |b: &[u8]| { proof.extend_from_slice(b); true };
+            let mut w = Writer::new(&mut sink);
+            w.begin_object();
+            w.field_str("uuid", &uuid);
+            w.key("disks");
+            w.begin_list();
+            for (fresh, previous) in session.proofs {
+                w.begin_list();
+                w.str(&fresh);
+                if let Some(old) = previous { w.str(&old); }
+                w.end_list();
+            }
+            w.end_list();
+            w.end_object();
+            if !w.ok() { return Err(String::from("invalid writer receipt")); }
+            moving
         } else { None };
         let v = request("rdb", "placement", |w| {
+            if let Ok(s) = core::str::from_utf8(&proof) {
+                if !s.is_empty() { w.field_str("writers", s); }
+            }
             w.field_str("name", "control");
             w.field_str("group_id", self.group);
             w.field_str("vm", &folder.name);
@@ -138,10 +165,52 @@ impl Permit<'_> {
     }
 }
 
+// A crash can happen between the permit and any disk attach. Carry
+// exactly the currently observed attachment and the intended successor.
+struct Sessions<'a> {
+    owner: &'a str,
+    boot: &'a str,
+    prior: Option<&'a Value>,
+    proofs: Vec<(String, Option<String>)>,
+}
+
+impl Sessions<'_> {
+    fn verify(&mut self, volume: &Value, id: u64, uuid: &str, fenced: Option<&str>)
+        -> Result<(u64, u64), String>
+    {
+        use sha2::{Digest, Sha256};
+        let token = kcore::random::random_u64().filter(|v| *v != 0).ok_or("no session randomness")?;
+        let stamp = codec::hex(&Sha256::digest(token.to_le_bytes()));
+        let fresh = format!("{}:{}:{}:{}", id, self.owner, self.boot, stamp);
+        let mut previous = None;
+        let expected = match volume.get("writer") {
+            Some(Value::Null) => nbsmeta::EXPECT_IDLE,
+            Some(Value::Str(h)) if h == self.owner || Some(h.as_str()) == fenced => {
+                let generation = num(volume, "generation")?;
+                if generation == 0 { return Err(String::from("invalid writer generation")); }
+                let actual = text(volume, "writer_stamp")?;
+                let prefix = format!("{}:{}:", id, h);
+                let stamps = self.prior.filter(|row| row.get("uuid").and_then(Value::as_str) == Some(uuid))
+                    .and_then(|row| row.get("disks")).and_then(Value::as_list)
+                    .and_then(|rows| rows.get(self.proofs.len())).and_then(Value::as_list);
+                let old = stamps.unwrap_or_default().iter().filter_map(Value::as_str).find(|s| {
+                    s.strip_prefix(&prefix).and_then(|rest| rest.split_once(':')).is_some_and(|(boot, tag)|
+                        tag == actual && (h != self.owner || boot != self.boot))
+                }).ok_or("writer does not belong to an earlier boot of this VM")?;
+                previous = Some(String::from(old));
+                generation
+            }
+            _ => return Err(String::from("unexpected NBS writer")),
+        };
+        self.proofs.push((fresh, previous));
+        Ok((expected, token))
+    }
+}
+
 /// A standby uses the old generation only for a writer on the fenced
 /// primary. Every other foreign writer, missing volume or unconfirmed
 /// switch binding blocks admission before a vCPU is built.
-fn portable(doc: &Value, spec: &mut Spec, uuid: &str, node: u64, spare: bool)
+fn portable(doc: &Value, spec: &mut Spec, uuid: &str, node: u64, spare: bool, sessions: &mut Sessions)
     -> Result<Option<(u64, u64)>, String>
 {
     let volumes = doc.get("volumes").and_then(Value::as_list).ok_or("no disk inventory")?;
@@ -161,13 +230,9 @@ fn portable(doc: &Value, spec: &mut Spec, uuid: &str, node: u64, spare: bool)
             !v.get("readers").and_then(Value::as_list).is_some_and(|r| r.is_empty()) {
             return Err(String::from("volume identity, health or readers changed"));
         }
-        let expected = match v.get("writer") {
-            Some(Value::Null) => 0,
-            Some(Value::Str(h)) if spare && h == text(doc, "host")? && num(&v, "generation")? > 0 =>
-                num(&v, "generation")?,
-            _ => return Err(String::from("unexpected NBS writer")),
-        };
-        spec.managed_disks.push((number, expected));
+        let fenced = if spare { Some(text(doc, "host")?) } else { None };
+        let (generation, token) = sessions.verify(&v, number, uuid, fenced)?;
+        spec.managed_disks.push((number, generation, token));
     }
     if spec.net {
         if spec.network.as_deref().and_then(config::cluster_network).is_none() {
@@ -194,6 +259,9 @@ fn portable(doc: &Value, spec: &mut Spec, uuid: &str, node: u64, spare: bool)
 
 pub fn register(state: Arc<State>) -> Result<Provider, Status> {
     Provider::register("vmctl", &METHODS, include_str!("vmctl.descriptor.json"), move |m, data, call| {
+        if matches!(m, "submit" | "receipt") {
+            return crate::receipt::action(&state, m, data, call);
+        }
         match handle(&state, m, data, call) {
             Ok(id) => provider::answer(call, |w| {
                 w.begin_object();
@@ -245,13 +313,13 @@ fn handle(state: &State, method: &str, data: &[u8], call: &mut Call) -> Result<u
         } else if store::load(&folder)?.options.uuid != Some(uuid) {
             return Err(String::from("wrong VM identity"));
         }
-        if seal {
-            let rev = revision.ok_or("missing binding revision")?;
+        {
+            let rev = revision.unwrap_or(0);
             let me = nbsdrive::this_host()?;
             request("rdb", "placement", |w| {
                 w.field_str("name", "control");
                 w.field_str("group_id", group);
-                w.field_str("action", if method == "quiesce" { "quiesce" } else { "bound" });
+                w.field_str("action", if !seal { "unbound" } else if method == "quiesce" { "quiesce" } else { "bound" });
                 w.field_str("vm", name);
                 w.field_str("uuid", &config::uuid_text(&uuid));
                 w.field_str("host", &me);

@@ -159,6 +159,17 @@ fn provision(ctx: &Context, o: &Options, name: &str, nodes: &str, end: Instant) 
             .iter()
             .find(|d| d.text("name") == name)
             .ok_or_else(|| format!("{host} has no RDB slot {name}"))?;
+        if slot
+            .at("snapshot_limit")
+            .as_u64()
+            .zip(slot.at("snapshot_required").as_u64())
+            .is_some_and(|(limit, need)| limit < need)
+        {
+            return Err(format!("insufficient RDB snapshot capacity on {host}").into());
+        }
+        if host == first && slot.at("joining") == &V::Bool(true) {
+            return Err("choose an initialized member first".into());
+        }
         if slot.at("stopped") != &V::Bool(false) {
             return Err(format!("stopped RDB slot on {host}").into());
         }

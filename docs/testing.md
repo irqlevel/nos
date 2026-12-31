@@ -951,13 +951,22 @@ create, inventory and cleanup against the real guest API.
 The same gate exercises adoption, guarded power, release and a transfer
 between two independent single-voter RDB groups on one x86-64 guest.
 It checks both balances and the transaction sequence again after reboot.
+A delayed create after explicit closure is refused. Repeating an
+accepted submission returns the same job even after eviction. Rebooting before the client
+records its ID tests durable recovery and removal of both reservations.
+The same image then boots with 256 MiB to verify slot refusal when a
+complete RDB snapshot cannot fit. The Raft harness restores a nearly
+full database and catches up a voter at the minimum snapshot budget.
 For optional end-to-end timing use a release binary and set
 `NOSCTL_SHARD_ROUNDS=40`. Each sample starts a new process,
 writes the transaction file and includes the TLS connections, Raft read
 barriers and seven durable writes. A replay of the final request and
 a scan check the result outside the timed interval. The TLS fixture in
 `tests/nosctl-test.py` separately interrupts all seven phases
-and races four clients against the same revision.
+with signed deltas up to the 64-bit limits, replaces a replica during
+recovery and races four clients against the same revision. It checks
+recovery beside an unreadable map, VNet readiness after resume,
+slow jobs during lease renewal, and resident versus stopped VM budgets.
 The `place` model independently
 checks the reported CPU capacity for both core policies.
 Run `tests/nosctl-release-test.py` with Python after

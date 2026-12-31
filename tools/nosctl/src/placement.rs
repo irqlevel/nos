@@ -92,12 +92,22 @@ fn score(v: &V, detailed: bool, held: Option<&V>) -> Result<Score> {
     let held_ram = held
         .map_or(Ok(0), |e| count(e, "reserved_mib"))?
         .saturating_mul(1024 * 1024);
-    let available = count(v, "available_cpus")?.min(cpus.saturating_sub(held_cpu));
+    let resident_cpu = v.at("resident_cpus").as_u64().unwrap_or(0);
+    let resident_ram = v
+        .at("resident_mib")
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_mul(1024 * 1024);
+    let available = count(v, "available_cpus")?
+        .saturating_sub(held_cpu.saturating_sub(resident_cpu))
+        .min(cpus.saturating_sub(held_cpu));
     let cpu = remaining(available, wanted, cpus, "vCPUs")?;
     let idle = cpus.saturating_sub(assigned).saturating_sub(wanted);
     let cpu = cpu.min(((u128::from(idle) * 1_000_000) / u128::from(cpus)) as u64);
     let ram = remaining(
-        count(v, "free_bytes")?.min(count(v, "memory_bytes")?.saturating_sub(held_ram)),
+        count(v, "free_bytes")?
+            .saturating_sub(held_ram.saturating_sub(resident_ram))
+            .min(count(v, "memory_bytes")?.saturating_sub(held_ram)),
         count(v, "required_bytes")?,
         count(v, "memory_bytes")?,
         "RAM",
@@ -207,7 +217,12 @@ pub fn select(
         return Err("expected --placement spread|pack".into());
     }
     let pack = policy == "pack";
-    let (quick, full) = probes(body)?;
+    let (mut quick, mut full) = probes(body)?;
+    if !ctx.control.is_empty() {
+        for probe in [&mut quick, &mut full] {
+            probe.put("budget_group", string(&ctx.control))?;
+        }
+    }
     let (_, view) = registry(ctx, opts.via.as_deref(), end)?;
     let mut hosts = Vec::new();
     let mut rejected = Vec::new();
@@ -316,6 +331,8 @@ pub fn select(
             "policy"=>string(policy), "revision"=>now.at("applied").clone(),
             "computeProbes"=>V::Int(probes as i128), "computeFits"=>V::Int(ranked.len() as i128),
             "detailedChecks"=>V::Int(checked as i128),
+            "reserved_cpus"=>budgets.get(&owner.name).map_or(V::Int(0),|r|r.at("reserved_cpus").clone()),
+            "reserved_mib"=>budgets.get(&owner.name).map_or(V::Int(0),|r|r.at("reserved_mib").clone()),
             "capacity_revision"=>budgets.get(&owner.name).map_or(V::Int(0),|r|r.at("modified").clone()),
             "capacity"=>capacity, "rejected"=>V::List(rejected)
         );
@@ -350,6 +367,20 @@ pub fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stopped_and_resident() {
+        let held = obj!("reserved_cpus"=>V::Int(4),"reserved_mib"=>V::Int(4096));
+        let sample = |cpu, ram| {
+            obj!("cpus"=>V::Int(8),"available_cpus"=>V::Int(5),
+            "assigned_vcpus"=>V::Int(3),"required_cpus"=>V::Int(3),"free_bytes"=>V::Int(5120<<20),
+            "required_bytes"=>V::Int(3072<<20),"memory_bytes"=>V::Int(8192<<20),
+            "resident_cpus"=>V::Int(cpu),"resident_mib"=>V::Int(ram),
+            "vms_max"=>V::Int(32),"vms_listed"=>V::Int(2))
+        };
+        assert!(score(&sample(4, 0), false, Some(&held)).is_err());
+        assert!(score(&sample(0, 4096), false, Some(&held)).is_err());
+        assert!(score(&sample(3, 3072), false, Some(&held)).is_ok());
+    }
     #[test]
     fn checked_math() {
         assert_eq!(remaining(u64::MAX, 1, u64::MAX, "x").unwrap(), 999999);

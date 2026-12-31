@@ -876,7 +876,9 @@ impl Model {
                     }
                     /* A handover's: only where the writer is of the generation
                        it names, whichever host -- a compare and set */
-                    if *expect != 0 {
+                    if *expect == nbsmeta::EXPECT_IDLE {
+                        if v.writer.is_some() || !v.readers.is_empty() { return Err(NotTheWriter); }
+                    } else if *expect != 0 {
                         let writes = matches!(v.writer.as_ref(), Some((_, g, _)) if g == expect);
                         if !writes {
                             return Err(NotTheWriter);
@@ -2498,7 +2500,9 @@ fn detach_releases_token() -> Result<(), String> {
         Command::DeviceAdd { host: String::from("c"), ident: String::from("disk:c0"), slots: 8 },
         Command::VolumeCreate { name: String::from("v"), size_mib: 1, host: String::from("a") },
         Command::Attach { name: String::from("v"), host: String::from("a"), writable: true, force: false, token: 42,
-                          expect: 0 },
+                          expect: nbsmeta::EXPECT_IDLE },
+        Command::Attach { name: String::from("v"), host: String::from("a"), writable: true, force: false, token: 43,
+                          expect: nbsmeta::EXPECT_IDLE },
         Command::Detach { name: String::from("v"), host: String::from("a"), generation: 1, token: 0 },
         Command::Attach { name: String::from("v"), host: String::from("a"), writable: true, force: false, token: 42,
                           expect: 0 },

@@ -127,13 +127,17 @@ impl Record {
                 }
                 let result = match api.call("rdb", "checkpoint", &params, "action") {
                     Ok(v) => v,
-                    Err(e) if self.data.at("complete") == &V::Bool(true) => {
+                    Err(e)
+                        if self.data.at("complete") == &V::Bool(true)
+                            || self.data.get("job-run").is_some() =>
+                    {
                         // A worker or the panel can observe the same terminal job first.
                         let id = groups::uint(&self.data, "id")?;
-                        if let Ok((other, _)) = database::checkpoint(ctx, id) {
+                        if let Ok((other, latest)) = database::checkpoint(ctx, id) {
                             if self.data.as_object().is_some_and(|fields| {
                                 fields.iter().all(|(k, v)| other.get(k) == Some(v))
                             }) {
+                                *revision = latest;
                                 return Ok(());
                             }
                         }
@@ -169,6 +173,27 @@ impl Record {
     pub fn finish(&mut self) -> Result<()> {
         self.mark("complete", V::Bool(true))
     }
+    // The modification revision of sent-run is the order in which the
+    // host's reservations were granted. Later checkpoints preserve it.
+    fn request(&self, mut body: V) -> Result<V> {
+        let Journal::Shared { revision, context } = &self.journal else {
+            return Err("create receipt needs a shared operation".into());
+        };
+        let claim = match self.data.get("claim_rev") {
+            Some(v) => v.as_u64().ok_or("invalid claim revision")?,
+            None if self.data.get("job-run").is_none() => *revision,
+            None => return Err("missing claim revision".into()),
+        };
+        body.put("operation_id", self.data.at("id").clone())?;
+        body.put("claim_rev", V::Int(claim.into()))?;
+        body.put("control_group", string(&context.control))?;
+        body.put(
+            "owner_boot",
+            string(self.data.at("sent-run").field("boot")?),
+        )?;
+        Ok(body)
+    }
+
     pub fn job(
         &mut self,
         api: &mut Api,
@@ -200,13 +225,25 @@ impl Record {
             }
             commands::ready(api, "vm", method, "job")?;
             self.mark(&start, pin)?;
-            let submission = match api.call("vm", method, body, "job") {
-                Err(e) if e.0 == 1 && step == "run" && e.1.starts_with("HTTP 4") => {
-                    self.data.put("outcome", string("refused"))?;
-                    self.finish()?;
-                    return Err(e);
+            let submission = if self.data.at("plan").text("dispatch") == "receipt-v1" {
+                let args = self.request(body.clone())?;
+                let reply = api.call("vmctl", "submit", &args, "action").map_err(|e| {
+                    Error(
+                        4,
+                        format!("check create receipt with operation resume ({})", e.1),
+                    )
+                })?;
+                self.data.put("claim_rev", args.at("claim_rev").clone())?;
+                reply
+            } else {
+                match api.call("vm", method, body, "job") {
+                    Err(e) if e.0 == 1 && step == "run" && e.1.starts_with("HTTP 4") => {
+                        self.data.put("outcome", string("refused"))?;
+                        self.finish()?;
+                        return Err(e);
+                    }
+                    r => r?,
                 }
-                r => r?,
             };
             let id = commands::job_id(&submission)?;
             self.mark(&accepted, V::Int(id.into()))?;
@@ -224,6 +261,22 @@ impl Record {
 /// Track a regular VM job using only its name, owner and boot-scoped
 /// handle. Job bodies can contain credentials and never enter RDB.
 pub fn submit(ctx: &Context, api: &mut Api, method: &str, body: &V, wait: bool) -> Result<V> {
+    if method == "create" && !ctx.control.is_empty() {
+        let row = database::current(
+            &mut database::control(ctx)?,
+            &database::params(ctx),
+            &format!("capacity/{}", api.name),
+        )?;
+        let mut args = body.clone();
+        args.put("budget_group", string(&ctx.control))?;
+        let count = |k| match &row {
+            Some(r) => groups::uint(r, k).map(|v| V::Int(v.into())),
+            None => Ok(V::Int(0)),
+        };
+        args.put("reserved_cpus", count("reserved_cpus")?)?;
+        args.put("reserved_mib", count("reserved_mib")?)?;
+        return submit_reserved(ctx, api, method, &args, wait, Some(&count("modified")?));
+    }
     submit_reserved(ctx, api, method, body, wait, None)
 }
 
@@ -240,10 +293,24 @@ pub fn submit_reserved(
     }
     let mut plan = obj!("kind"=>string("job"),"provider"=>string("vm"),"method"=>string(method),
         "host"=>string(&api.name),"resource"=>string(body.text("name")));
+    if method == "create" {
+        for action in ["submit", "receipt"] {
+            commands::ready(api, "vmctl", action, "action")?;
+        }
+        plan.put("dispatch", string("receipt-v1"))?;
+    }
     if let Some(rev) = budget {
         plan.put("capacity_revision", rev.clone())?;
     }
-    let mut r = Record::new(ctx, plan)?;
+    // A create has no earlier steps to resume. Write the plan, owner
+    // and both reservations atomically on the first sent checkpoint.
+    let mut r = if method == "create" {
+        let id = ticket()?;
+        eprintln!("operation {id} (nosctl operation resume {id})");
+        Record::open(ctx, id, Some(plan))?
+    } else {
+        Record::new(ctx, plan)?
+    };
     let result = r.job(api, "run", method, body, wait);
     finish_job(&mut r, result, wait)
 }
@@ -267,6 +334,90 @@ fn finish_job(r: &mut Record, result: Result<V>, wait: bool) -> Result<V> {
     }
 }
 
+fn recover_create(api: &mut Api, r: &mut Record, p: &V) -> Result<V> {
+    let owner = r.data.at("sent-run");
+    if owner.field("id")? != api.host.field("id")? || owner.field("name")? != api.name {
+        return Err("create owner changed".into());
+    }
+    let mut args = r.request(obj!("name"=>string(p.field("resource")?)))?;
+    // Only an explicit resume may close a missing request. A controller
+    // could be observing between the live client's checkpoint and POST.
+    args.put(
+        "seal",
+        V::Bool(!r.observing() && r.data.get("job-run").is_none()),
+    )?;
+    loop {
+        let receipt = api.call("vmctl", "receipt", &args, "action")?;
+        let id = groups::uint(&receipt, "id")?;
+        let phase = receipt.field("state")?;
+        if let Some(prior) = r.data.get("job-run") {
+            if prior.as_u64() != Some(id) || id == 0 {
+                return Err("create receipt changed".into());
+            }
+        }
+        let outcome = match phase {
+            "missing" if id == 0 && r.observing() => {
+                return Err(Error(5, "waiting for submission".into()))
+            }
+            "absent" if id == 0 => "not_submitted",
+            "queued" | "running" if id != 0 => {
+                if r.observing() {
+                    return Err(Error(5, "creation pending".into()));
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            "ok" | "failed" | "interrupted" if id != 0 => phase,
+            _ => return Err("invalid create receipt".into()),
+        };
+        if r.data.get("job-run").is_none() && id != 0 {
+            r.data.put("claim_rev", args.at("claim_rev").clone())?;
+            r.data.put("job-run", V::Int(id.into()))?;
+        }
+        r.data.put("outcome", string(outcome))?;
+        r.finish()?;
+        if matches!(outcome, "failed" | "interrupted") {
+            return Err(Error(
+                1,
+                format!("create {outcome}, inspect VM before retrying"),
+            ));
+        }
+        return Ok(
+            obj!("operation"=>r.data.at("id").clone(), "id"=>V::Int(id.into()), "status"=>string(outcome)),
+        );
+    }
+}
+
+// An older owner has no durable job receipts. A different boot of the
+// very same owner proves its old worker cannot still be running.
+fn resolve(ctx: &Context, o: &Options, r: &mut Record, confirm: &str) -> Result<()> {
+    let p = r.data.at("plan");
+    if ctx.control.is_empty()
+        || p.text("kind") != "job"
+        || p.text("provider") != "vm"
+        || p.text("method") != "create"
+        || p.get("dispatch").is_some()
+        || p.field("resource")? != confirm
+        || r.data.get("complete").is_some()
+    {
+        return Err("expected an unfinished legacy create and matching --confirm VM".into());
+    }
+    let owner = r.data.at("sent-run");
+    let end = o.deadline();
+    let view = inventory::registry(ctx, o.via.as_deref(), end)?.1;
+    let mut api = inventory::target(ctx, p.field("host")?, &view, end)?;
+    if owner.field("name")? != api.name
+        || owner.field("id")? != api.host.field("id")?
+        || owner.field("boot")? == commands::boot(&mut api)?
+    {
+        return Err("legacy create requires the original owner after reboot".into());
+    }
+    r.data.put("outcome", string("interrupted"))?;
+    r.finish()?;
+    eprintln!("inspect {confirm} before retrying, creation may have completed");
+    commands::show(r.data.clone())
+}
+
 fn resume_job(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
     if r.data.get("outcome").is_some() {
         r.finish()?;
@@ -278,6 +429,9 @@ fn resume_job(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
     let mut api = inventory::target(ctx, host, &view, end)?;
     if r.data.get("sent-run").is_none() || p.text("provider") != "vm" {
         return Err("job was not submitted, rerun with the original arguments".into());
+    }
+    if p.text("method") == "create" && p.text("dispatch") == "receipt-v1" {
+        return recover_create(&mut api, r, p);
     }
     let result = r.job(&mut api, "run", p.field("method")?, &obj!(), true);
     finish_job(r, result, true)
@@ -299,7 +453,11 @@ pub fn observe(ctx: &Context, o: &Options, id: u64, epoch: u64) -> Result<Observ
     r.controller_epoch = Some(epoch);
     let p = r.data.at("plan").clone();
     let result = match p.field("kind")? {
-        "job" if r.data.get("job-run").is_some() || r.data.get("outcome").is_some() => {
+        "job"
+            if r.data.get("job-run").is_some()
+                || r.data.get("outcome").is_some()
+                || (p.text("dispatch") == "receipt-v1" && r.data.get("sent-run").is_some()) =>
+        {
             resume_job(ctx, o, &mut r, &p)
         }
         "image" if r.data.get("job-import").is_some() => image::resume(ctx, o, &mut r, &p),
@@ -347,18 +505,26 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         return commands::show(obj!("operations"=>V::List(rows)));
     }
     let id = number(&a.pop()?)?;
+    if verb == "resolve" {
+        let confirm = a.need("--confirm")?;
+        a.done()?;
+        return resolve(ctx, o, &mut Record::open(ctx, id, None)?, &confirm);
+    }
     a.done()?;
     let mut r = Record::open(ctx, id, None)?;
     if verb == "get" {
         return commands::show(r.data);
     }
     if verb != "resume" {
-        return Err("expected list|get|resume".into());
-    }
-    if r.data.get("complete").is_some() {
-        return commands::show(r.data);
+        return Err("expected list|get|resume|resolve".into());
     }
     let plan = r.data.at("plan").clone();
+    if r.data.get("complete").is_some() {
+        if o.wait == Some(true) && plan.text("kind") == "apply" {
+            return commands::show(reconcile::run(ctx, o, &mut r, &plan)?);
+        }
+        return commands::show(r.data);
+    }
     let result = match plan.field("kind")? {
         "job" => resume_job(ctx, o, &mut r, &plan)?,
         "migrate" => migration::run(ctx, o, &mut r, &plan)?,

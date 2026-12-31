@@ -54,6 +54,22 @@ impl Value {
         }
     }
 
+    /// Signed counters also accept canonical decimal text. Values outside
+    /// the exact JSON range must survive storage in a JS-compatible document.
+    pub fn signed_decimal(&self) -> Option<i64> {
+        match self {
+            Value::Str(s) => {
+                if let Some(digits) = s.strip_prefix('-') {
+                    if digits_u64(digits)? == 0 { return None; }
+                } else {
+                    digits_u64(s)?;
+                }
+                s.parse().ok()
+            }
+            _ => self.as_i64(),
+        }
+    }
+
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Int(n) => i64::try_from(*n).ok(),

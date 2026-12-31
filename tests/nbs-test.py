@@ -646,8 +646,8 @@ def managed_phase(a, b, c, call, inventory, route, fence):
     need("controller claim", lease and lease["epoch"], lease)
     epoch = lease["epoch"]
 
-    def power(peer, version):
-        params = dict(identity, start=True, expected=version, attempt=0, controller_epoch=epoch)
+    def power(peer, version, attempt=0):
+        params = dict(identity, start=True, expected=version, attempt=attempt, controller_epoch=epoch)
         return job_done(peer, peer.run("mgmt start vmctl power " + enc(params)))
 
     def running(peer):
@@ -667,6 +667,46 @@ def managed_phase(a, b, c, call, inventory, route, fence):
     need("only the current owner executes before fencing", running(a) and not running(b))
     fence(False)
     need("surviving majority", ipct.wait_for(lambda: (call(b, "rdb", "status", dict(name="control")) or {})
+         .get("confirmed") and inventory("cluster").get("confirmed"), 90, 1))
+    # Return the original host first, without transferring ownership.
+    fence(True)
+    need("primary rejoins control", ipct.wait_for(lambda: ipct.peer_up(a, "b") and
+         (call(a, "rdb", "status", dict(name="control")) or {}).get("confirmed"), 90, 1))
+    need("primary storage restored", ipct.wait_for(lambda: volume().get("health") == "ok" and
+         all((call(a, p, "inventory") or {}).get("confirmed") for p in ["nbs", "vnet"]), 180, 1))
+    old = call(a, "rdb", "get", dict(route, key="attempts/ha"))["entries"][0]
+    need("old writer still attached", volume().get("writer") == "a")
+    # A host name, VM and volume alone do not prove which attachment
+    # survived the crash. Model a permit persisted for another session.
+    saved = call(a, "rdb", "get", dict(route, key="writers/ha"))["entries"][0]["value"]
+    need("permit records the writer fingerprint", prior["writer_stamp"] in saved, saved)
+    wrong = saved.replace(prior["writer_stamp"], "0" * 64)
+
+    def permit(receipts, attempt):
+        grant = call(c, "rdb", "placement", dict(req, action="permit", start=True, expected=rev, host="a",
+                     controller_epoch=epoch, attempt=attempt, uuid=HA_UUID, writers=receipts))
+        need("test permit committed", grant and grant["matched"], grant)
+        return grant["revision"]
+
+    attempt = permit(wrong, old["modified"])
+    rejected = power(a, rev, attempt)
+    need("same owner rejects an unrelated writer without consuming an attempt",
+         rejected and not job_ok(rejected, "vmctl.power") and not running(a)
+         and volume()["generation"] == prior["generation"], rejected)
+    restored = permit(saved, attempt)
+    need("same owner recovers its own prior session", job_ok(power(a, rev, restored), "vmctl.power")
+         and ipct.wait_for(lambda: running(a), 30, 0.3))
+    now = volume()
+    need("new primary generation and session", now["generation"] > prior["generation"]
+         and now["writer_stamp"] != prior["writer_stamp"] and not running(b), now)
+    prior = now
+    for entry in call(c, "rdb", "status", dict(name="control"))["hosts"]:
+        if entry["host"] in ("a", "b"):
+            blocked = call(c, "rdb", "member_remove", dict(route, host=entry["host"], member=entry["member"]),
+                           include_error=True)
+            need("cannot remove placement member " + entry["host"], "release managed VMs" in str(blocked), blocked)
+    fence(False)
+    need("surviving majority again", ipct.wait_for(lambda: (call(b, "rdb", "status", dict(name="control")) or {})
          .get("confirmed") and inventory("cluster").get("confirmed"), 90, 1))
     frozen = call(b, "rdb", "placement", dict(req, expected=rev, controller_epoch=epoch, action="freeze"))
     need("replicated freeze", frozen and frozen["matched"], frozen)

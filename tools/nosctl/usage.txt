@@ -31,6 +31,7 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl db lease renew NAME LEASE --owner OWNER --ttl SECONDS --expected REVISION
   nosctl db lease revoke NAME LEASE --owner OWNER --expected REVISION
   nosctl operation list | operation get|resume ID
+  nosctl operation resolve ID --confirm VM  (legacy create after owner reboot)
   nosctl controller run [--once] [--fence-agent /absolute/path]
   nosctl db shard create MAP --shards DB@HOST,DB@HOST
   nosctl db shard status|scan|recover MAP

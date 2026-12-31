@@ -104,12 +104,34 @@ export async function trackedVmJob(hostId: string, method: string, body: unknown
     if (!c) return null;
     operation = randomBytes(6).readUIntBE(0, 6) + 1;
     const resource = method === 'create' ? text(object(body).name) : '';
-    const plan = { kind: 'job', provider: 'vm', method, host: c.node, resource };
+    const tracked = method === 'create';
+    if (tracked) {
+      const providers = (await request(h, 'providers')).providers;
+      const methods = Array.isArray(providers) && providers.find(p => p.name === 'vmctl')?.methods;
+      if (!Array.isArray(methods) || !['submit', 'receipt'].every(m => methods.some(x => x.name === m && x.kind === 'action')))
+        throw Error('Host does not support create receipts');
+    }
+    let capacity;
+    if (tracked) {
+      const key = 'capacity/' + c.node;
+      const rows = (await request(c.member, 'call/rdb/get', { ...params(c), key })).entries;
+      if (!Array.isArray(rows) || rows.length > 1 || (rows.length === 1 && (rows[0].key !== key ||
+          !rows[0].modified || rows[0].reserved_cpus == null || rows[0].reserved_mib == null)))
+        throw Error('Invalid capacity record');
+      capacity = rows[0];
+    }
+    const plan = { kind: 'job', provider: 'vm', method, host: c.node, resource,
+      ...(tracked ? { dispatch: 'receipt-v1', capacity_revision: capacity?.modified ?? 0 } : {}) };
     const record = { cluster: c.cluster, id: operation, plan, 'sent-run': await identity(h, c) };
     const rev = await checkpoint(c, record, 0);
     submitted = true;
-    const result = await api(h, 'POST', '/v1/jobs/vm/' + method, body);
-    if (result.status !== 202) {
+    const result = tracked
+      ? await api(h, 'POST', '/v1/call/vmctl/submit', { ...object(body), operation_id: operation,
+        budget_group: c.database, reserved_cpus: capacity?.reserved_cpus ?? 0, reserved_mib: capacity?.reserved_mib ?? 0,
+        claim_rev: rev, control_group: c.database, owner_boot: record['sent-run'].boot })
+      : await api(h, 'POST', '/v1/jobs/vm/' + method, body);
+    if (tracked && result.status !== 200) throw Error('Check create receipt');
+    if (!tracked && result.status !== 202) {
       if (result.status >= 400 && result.status < 500) {
         await checkpoint(c, { ...record, complete: true, outcome: 'refused' }, rev);
       }
@@ -117,7 +139,16 @@ export async function trackedVmJob(hostId: string, method: string, body: unknown
     }
     const job = object(result.json);
     if (!job.id) throw Error('Missing job ID');
-    await checkpoint(c, { ...record, 'job-run': job.id }, rev);
+    const accepted = { ...record, 'job-run': job.id, ...(tracked ? { claim_rev: rev } : {}) };
+    try {
+      await checkpoint(c, accepted, rev);
+    } catch (e) {
+      if (!tracked) throw e;
+      const fresh = await request(c.member, 'call/rdb/get', { ...params(c), key: 'operations/' + operation });
+      const done = Array.isArray(fresh.entries) && fresh.entries.length === 1 && object(JSON.parse(text(fresh.entries[0].value)));
+      if (!done || !done.complete || Object.entries(accepted).some(([k, v]) =>
+        JSON.stringify(done[k]) !== JSON.stringify(v))) throw e;
+    }
     return json(202, { ...job, operation });
   } catch (e) {
     return refused(503, 'control', submitted ? 'Check operation ' + operation + ' before retrying' : String(e));
@@ -160,19 +191,41 @@ export async function operations(hostId: string, verify?: string, after?: string
         if (op.cluster !== c.cluster || last !== 'operations/' + op.id) throw Error('Foreign operation');
         const plan = object(op.plan);
         const local = plan.kind === 'job' && plan.provider === 'vm' && plan.host === c.node;
+        const tracked = plan.method === 'create' && plan.dispatch === 'receipt-v1' && Boolean(op['sent-run']);
+        const check = local && (tracked || Boolean(op['job-run']));
         if (verify) {
-          if (verify !== String(op.id) || !local || !op['job-run']) throw Error('Wrong job identity');
+          if (verify !== String(op.id) || !check) throw Error('Wrong job identity');
           if (op.complete) return json(200, { complete: true });
           const sent = object(op['sent-run']);
           const owner = await identity(h, c);
-          const id = String(op['job-run']);
-          if (sent.id !== owner.id || sent.boot !== owner.boot || sent.name !== owner.name ||
-              !/^\d{1,20}$/.test(id)) throw Error('Job owner or boot changed');
-          const job = await request(h, 'jobs/' + id + '?notes_since=0');
-          if (String(job.id) !== id || job.provider !== plan.provider || job.method !== plan.method)
-            throw Error('Job identity changed');
-          if (job.state !== 'done') return json(200, { complete: false });
-          const outcome = text(job.status) === 'ok' ? 'ok' : 'failed';
+          if (sent.id !== owner.id || sent.name !== owner.name) throw Error('Job owner changed');
+          let outcome: string;
+          if (tracked) {
+            const claim = op.claim_rev ?? entry.modified;
+            if (op['job-run'] && !op.claim_rev) throw Error('Missing claim revision');
+            const receipt = await request(h, 'call/vmctl/receipt', { operation_id: op.id, claim_rev: claim,
+              control_group: c.database, owner_boot: text(sent.boot), name: text(plan.resource), seal: !op['job-run'] });
+            const id = String(receipt.id);
+            if (op['job-run'] && String(op['job-run']) !== id) throw Error('Create receipt changed');
+            if (id === '0' && receipt.state === 'absent') {
+              outcome = 'not_submitted';
+            } else {
+              if (!/^[1-9][0-9]{0,19}$/.test(id)) throw Error('Missing job ID');
+              if (receipt.state === 'queued' || receipt.state === 'running') return json(200, { complete: false });
+              outcome = text(receipt.state);
+              if (!['ok', 'failed', 'interrupted'].includes(outcome)) throw Error('Invalid receipt state');
+              op['job-run'] = receipt.id;
+              op.claim_rev = claim;
+            }
+          } else {
+            const id = String(op['job-run']);
+            if (sent.boot !== owner.boot || !/^\d{1,20}$/.test(id)) throw Error('Job boot changed');
+            const job = await request(h, 'jobs/' + id + '?notes_since=0');
+            if (String(job.id) !== id || job.provider !== plan.provider || job.method !== plan.method)
+              throw Error('Job identity changed');
+            if (job.state !== 'done') return json(200, { complete: false });
+            outcome = text(job.status) === 'ok' ? 'ok' : 'failed';
+          }
           try {
             await checkpoint(c, { ...op, complete: true, outcome }, entry.modified);
           } catch (e) {
@@ -187,7 +240,7 @@ export async function operations(hostId: string, verify?: string, after?: string
         }
         items.push({ id: String(op.id), kind: plan.kind === 'job' ? 'vm.' + text(plan.method) : text(plan.kind),
           node: typeof plan.host === 'string' ? plan.host : '', complete: op.complete === true,
-          outcome: typeof op.outcome === 'string' ? op.outcome : '', check: local && Boolean(op['job-run']) });
+          outcome: typeof op.outcome === 'string' ? op.outcome : '', check });
       }
       if (verify) return refused(404, 'not_found', 'Operation not found');
       if (!r.more) break;

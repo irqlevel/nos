@@ -370,6 +370,12 @@ fn quota() -> Result<(), String> {
     t.success[1] = Mutation::Delete(1u64.to_be_bytes().to_vec());
     assert_eq!(apply(&mut s, n + 2, &t).unwrap().changed, 2);
     assert_eq!(s.keys() as u64, n);
+    let saved = snapshot(s.freeze(), 32768);
+    assert!(saved.len() > (15 << 20) && saved.len() < rdb::replica::SNAPSHOT_REQUIRED);
+    let mut copy = empty();
+    copy.restore(&mut SnapshotReader::new(&saved)).unwrap();
+    assert_eq!(copy.keys(), s.keys());
+    assert_eq!(snapshot(copy.freeze(), 65536), saved);
     Ok(())
 }
 
@@ -403,7 +409,9 @@ fn settle(ms: &mut [Member], mut held: Option<&mut Vec<Message>>) -> Vec<(usize,
 
 fn group(voters: &[u64]) -> (Vec<Member>, u64) {
     let mut ms: Vec<_> = voters.iter().map(|&id| {
-        Rsm::new(Config::new(id), MemStorage::bootstrap(voters, &[]), empty(), id * 100).unwrap()
+        let mut cfg = Config::new(id);
+        if id == 3 { cfg.max_snapshot_bytes = rdb::replica::SNAPSHOT_REQUIRED; }
+        Rsm::new(cfg, MemStorage::bootstrap(voters, &[]), empty(), id * 100).unwrap()
     }).collect();
     ms[0].campaign().unwrap();
     settle(&mut ms, None);
@@ -451,6 +459,32 @@ fn replicated() -> Result<(), String> {
     Ok(())
 }
 
+// Voter three has exactly the minimum snapshot budget. Isolate it long
+// enough for the other two to compact, then reconnect without the log.
+fn snapshot_catchup() -> Result<(), String> {
+    let (mut ms, client) = group(&[1, 2, 3]);
+    ms[0].set_snapshot_floor(256);
+    let mut held = Vec::new();
+    for seq in 1..=100 {
+        let wire = transaction(vec![put(b"latest", seq)]).encode().unwrap();
+        ms[0].submit(client, seq, &wire).unwrap();
+        settle(&mut ms, Some(&mut held));
+    }
+    assert!(ms[0].node().storage().snapshot_meta().index > 0);
+    assert!(ms[2].state().get(b"latest").is_none());
+    // Deliver the first delayed Append so the leader learns the old index.
+    ms[2].step(held.remove(0)).unwrap();
+    for _ in 0..50 {
+        ms[0].tick();
+        settle(&mut ms, None);
+        if ms[0].state().revision() == ms[2].state().revision() { break; }
+    }
+    assert!(ms[2].node().storage().snapshot_meta().index > 0);
+    assert_eq!(value(ms[2].state(), b"latest"), 100);
+    assert!(ms.iter().all(|m| m.stats().snapshots_given_up == 0));
+    Ok(())
+}
+
 fn restart() -> Result<(), String> {
     let (mut ms, client) = group(&[1]);
     ms[0].set_snapshot_floor(256);
@@ -495,6 +529,22 @@ fn instance_snapshot() -> Result<(), String> {
         if decode_commit(&reply) == Some(Ok(Commit { matched: true, revision: 5, changed: 2 }))));
     let remove = |member| Command::Remove { host: "b".into(), member };
     assert_eq!(apply(&mut m, 6, &remove(4)), Answer::Refused);
+    // Whichever proposal wins, removal and a budget for that member
+    // cannot both succeed. A pending unbind still requires the member.
+    let mut race = m.clone();
+    let reserve = Command::Reserve { members: vec![("b".into(), 2)],
+        txn: transaction(vec![put(b"capacity/b", 9)]).encode().unwrap() };
+    let retire = Command::Retire { host: "b".into(), member: 2 };
+    assert!(matches!(apply(&mut race, 7, &reserve), Answer::Txn(_)));
+    assert_eq!(apply(&mut race, 8, &retire), Answer::Refused);
+    let release = transaction(vec![Mutation::Delete(b"capacity/b".to_vec()), put(b"unbinding/b/v",1)]);
+    apply(&mut race, 9, &Command::Txn(release.encode().unwrap()));
+    assert_eq!(apply(&mut race, 10, &retire), Answer::Refused);
+    let unbind = transaction(vec![Mutation::Delete(b"unbinding/b/v".to_vec())]);
+    apply(&mut race, 11, &Command::Txn(unbind.encode().unwrap()));
+    assert_eq!(apply(&mut race, 12, &retire), Answer::Member(2));
+    assert_eq!(apply(&mut race, 13, &reserve), Answer::Refused);
+    assert!(race.database().unwrap().get(b"capacity/b").is_none());
     let freeze = m.freeze();
     assert_eq!(apply(&mut m, 7, &remove(2)), Answer::Member(2));
     let mut copy = Replica::default();
@@ -533,6 +583,7 @@ pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("rdb_pages", pages),
     ("rdb_quota", quota),
     ("rdb_replicated", replicated),
+    ("rdb_snapshot_catchup", snapshot_catchup),
     ("rdb_restart", restart),
     ("rdb_instance_snapshot", instance_snapshot),
 ];

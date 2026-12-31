@@ -94,7 +94,10 @@ impl App for Server {
     }
 
     fn before_submit(&mut self, core: &mut Core<Self>, cmd: &Command) -> Result<(), String> {
-        if let Command::Remove { host, member } = cmd {
+        if let Command::Retire { host, member } = cmd {
+            if core.state().assigned(host) {
+                return Err(String::from("release managed VMs on this member first"));
+            }
             if *member == core.node() && *host == self.half.me.host {
                 let staying = core.state().members().voters();
                 let _ = core.hand_lead_on(&staying);
@@ -137,7 +140,7 @@ impl Group for Server {
     fn add(host: &str, member: u64) -> Command { Command::Add { host: String::from(host), member } }
 
     // Only the guarded provider issues removal. Zero can never match a member.
-    fn remove(host: &str) -> Command { Command::Remove { host: String::from(host), member: 0 } }
+    fn remove(host: &str) -> Command { Command::Retire { host: String::from(host), member: 0 } }
 
     fn done(answer: Answer) -> Result<u64, String> {
         match answer {
@@ -177,6 +180,12 @@ fn init(params: &kmod::Params, out: &mut Output) -> kcore::error::Result<Box<dyn
         let group = Offered::at(&dir, Some(String::from(name))).ok_or(Error::NoMemory)?;
         let db = Arc::new(Database { name: String::from(name), group });
         module.slots.push(db.clone());
+        if raftmember::snapshot_limit() < rdb::replica::SNAPSHOT_REQUIRED {
+            db.group.runner.hold("insufficient snapshot budget for RDB");
+            let _ = writeln!(out, "rdb {}: need {} bytes per snapshot, available {}", name,
+                             rdb::replica::SNAPSHOT_REQUIRED, raftmember::snapshot_limit());
+            continue;
+        }
         if let Err(why) = offered::load(&db) {
             let _ = writeln!(out, "rdb {}: {}", name, why);
         }

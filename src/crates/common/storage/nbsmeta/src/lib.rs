@@ -67,6 +67,9 @@ pub use rsmkit::{Checks, Diverged};
 pub use snapshot::FrozenState;
 pub use storage::*;
 
+// Reserved for conditional first writer attachment. Never allocated.
+pub const EXPECT_IDLE: u64 = u64::MAX;
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 

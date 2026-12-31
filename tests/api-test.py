@@ -1243,6 +1243,16 @@ def placement_checks(tmp, k, pin):
     pt.check("watch reports two changed commits and keeps the two-key transaction intact",
              [len(b["changes"]) for b in events["batches"]] == [1, 2] and
              events["revision"] == commits[0]["revision"] and not events["more"], events)
+    pt.check("the local RDB fits a complete snapshot",
+             int(c["snapshot_required"]) <= int(c["snapshot_limit"]) and not c["snapshots_given_up"], c)
+    for delta, expected in [(2**63 - 1, 2**63 + 4), (-(2**63), 4)]:
+        with open(program, "w") as f:
+            json.dump(dict(compare=[], success=[dict(op="add", key="user/slots", delta=str(delta),
+                       min=0, max=str(2**64 - 1))], failure=[]), f)
+        run("db", "txn", "control", "-f", program)
+        row = json.loads(run("db", "get", "control", "user/slots"))
+        pt.check("counter accepts a signed decimal delta %d" % delta, int(row["as_u64"]) == expected, row)
+
     lease = json.loads(run("db", "lease", "grant", "extra", "worker", "--owner", "test", "--ttl", "30"))
     renewed = json.loads(run("db", "lease", "renew", "extra", "worker", "--owner", "test",
                              "--expected", str(lease["revision"]), "--ttl", "3"))
@@ -1444,6 +1454,57 @@ def placement_checks(tmp, k, pin):
     pt.check("a second client without a local journal reads the committed checkpoint", found["complete"], found)
     pt.check("local image source listed separately", "raw.img" in json.dumps(local), local)
 
+    # Simulate both sides of the gap between the sent marker and job ID.
+    # No normal client persists the job body or has to resubmit it.
+    def prepare(number, name):
+        plan = dict(kind="job", provider="vm", method="create", host="compute",
+                    resource=name, dispatch="receipt-v1")
+        record = {"id": number, "cluster": receipt["cluster"], "plan": plan, "sent-run": receipt["sent-run"]}
+        rev = json.loads(run("call", "rdb", "checkpoint", json.dumps(dict(group_id=c["group_id"], name="control",
+                         operation=number, expected=0, value=json.dumps(record))), "--node", "compute"))
+        return ["call", "vmctl", "submit", json.dumps(dict(name=name, file="/images/raw.img", memory_mib=64,
+                control_group=c["group_id"], operation_id=number, claim_rev=rev["revision"],
+                owner_boot=record["sent-run"]["boot"])), "--node", "compute"]
+
+    unsent = prepare(77001, "unsent")
+    closed = json.loads(run("operation", "resume", "77001"))
+    late = subprocess.run([binary, "--config", config, *unsent], env=env, timeout=60, capture_output=True, text=True)
+    pt.check("resume closes an absent submission before a delayed POST",
+             closed["status"] == "not_submitted" and late.returncode != 0 and "closed" in late.stderr, late.stderr)
+    lost = prepare(77002, "lost")
+    original = json.loads(run(*lost))
+    duplicate = json.loads(run(*lost))
+    pt.check("the owner deduplicates a create even when no job ID reached RDB",
+             original["id"] == duplicate["id"] != 0, (original, duplicate))
+    owner = receipt["sent-run"]
+    handle = "compute/%s/%s/%s" % (owner["id"], owner["boot"], original["id"])
+    for _ in range(50):
+        job = json.loads(run("job", "get", handle))
+        if job["state"] == "done":
+            break
+        time.sleep(0.2)
+    pt.check("the uncheckpointed job finished before reboot", job.get("status") == "ok", job)
+
+    # Fill the bounded job history with unrelated work on this boot. The
+    # create slot survives eviction independently of the old job table.
+    peer = client(k, "admin", pin)
+    try:
+        for _ in range(32):
+            status, _, nap = peer.request("POST", "/v1/jobs/modtest/nap")
+            if status != 202:
+                raise RuntimeError("could not advance job history: %s" % nap)
+            for _ in range(100):
+                time.sleep(0.02)
+                _, _, rec = peer.request("GET", "/v1/jobs/%s" % nap["id"])
+                if rec.get("state") == "done":
+                    break
+        status, _, _ = peer.request("GET", "/v1/jobs/%s" % original["id"])
+        retained = json.loads(run(*lost))
+        pt.check("receipt survives eviction without submitting a replacement",
+                 status == 404 and retained == dict(id=original["id"], state="ok"), (status, retained))
+    finally:
+        peer.close()
+
 
 def x86(args, tmp, k):
     import hashlib
@@ -1528,6 +1589,13 @@ def x86(args, tmp, k):
             pt.check("which starts it: a vm start that ends ok", rec is not None and rec.get("method") == "start"
                      and rec.get("status") == "ok", rec)
             if binary := os.environ.get("NOSCTL_BIN"):
+                command_prefix = [binary, "--config", os.path.join(tmp, "nosctl.toml"), "--timeout", "60"]
+                result = json.loads(subprocess.check_output([*command_prefix, "operation", "resume", "77002"],
+                                                          timeout=70, text=True))
+                held = json.loads(subprocess.check_output([*command_prefix, "db", "scan", "control", "--prefix",
+                                                           "reservations/"], timeout=70, text=True))
+                pt.check("the create receipt survives job history loss and releases both claims",
+                         result["status"] == "ok" and not held["entries"], (result, held))
                 for name in ("control", "extra"):
                     entry = subprocess.check_output([binary, "--config", os.path.join(tmp, "nosctl.toml"),
                         "--timeout", "60", "db", "get", name, "user/test"], timeout=70, text=True)
@@ -1546,6 +1614,28 @@ def x86(args, tmp, k):
             except subprocess.TimeoutExpired:
                 pass
         pt.check("nothing panicked the second time", "PANIC" not in open(log, errors="replace").read())
+
+        # A smaller machine must not join with a smaller replicated quota.
+        # Boot the same two databases with too little snapshot space.
+        if os.environ.get("NOSCTL_BIN") and p.poll() is not None:
+            log = os.path.join(tmp, "serial-small.log")
+            argv[argv.index("-serial") + 1] = "file:" + log
+            argv[argv.index("-m") + 1] = "256M"
+            p = subprocess.Popen(argv, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not pt.check("small host reports its RDB snapshot constraint",
+                            pt.wait_log(log, "rdb extra: need", 180)):
+                return
+            time.sleep(2)
+            a = client(k, "admin", pin)
+            status, _, listing = a.request("POST", "/v1/call/rdb/list", {})
+            rows = listing.get("databases", [])
+            pt.check("both slots stay stopped with explicit snapshot limits", status == 200 and len(rows) == 2 and
+                     all(row["stopped"] and int(row["snapshot_limit"]) < int(row["snapshot_required"])
+                         for row in rows), listing)
+            status, _, _ = a.request("POST", "/v1/call/rdb/init", {"name": "control"})
+            pt.check("an undersized server cannot bootstrap a database", status == 409, status)
+            a.close()
+            pt.check("nothing panicked on the small host", "PANIC" not in open(log, errors="replace").read())
     finally:
         server.shutdown()
         stop(p)

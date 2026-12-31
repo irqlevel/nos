@@ -819,7 +819,11 @@ impl State {
                other -- taken from it as `force` takes one, refused where the
                writer is another, which the one named took anew itself
                (`Reattach`, a migration given up) or anyone took since */
-            if expect != 0 {
+            // A generation is allocated only after its successor fits.
+            // MAX therefore names a strictly idle volume, including here.
+            if expect == crate::EXPECT_IDLE {
+                if v.writer.is_some() || !v.readers.is_empty() { return Err(Refusal::NotTheWriter); }
+            } else if expect != 0 {
                 if !v.writer.as_ref().is_some_and(|w| w.generation == expect) {
                     return Err(Refusal::NotTheWriter);
                 }

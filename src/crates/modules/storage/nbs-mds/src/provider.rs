@@ -837,6 +837,12 @@ fn volume_json(w: &mut Writer, s: &nbsmeta::State, v: &Volume, hosts: bool, unli
         None => w.null(),
     }
     w.field_uint("generation", v.generation);
+    // Identify one attachment without returning its session token.
+    if hosts {
+        if let Some(writer) = &v.writer {
+            w.field_str("writer_stamp", &codec::hex(&nbscs::granule_hash(&writer.token.to_le_bytes())));
+        }
+    }
     w.key("readers");
     w.begin_list();
     for r in &v.readers {

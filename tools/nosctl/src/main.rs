@@ -113,6 +113,7 @@ impl Json for V {
                 V::Null => w.null(),
                 V::Str(s) => w.str(s),
                 V::Bool(b) => w.bool(*b),
+                V::Int(n) if *n < -i128::from(mgmtwire::SAFE_INT) => w.str(&n.to_string()),
                 V::Int(n) if *n < 0 => w.int(*n as i64),
                 V::Int(n) => w.uint(*n as u64),
                 V::List(l) => {

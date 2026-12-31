@@ -111,11 +111,30 @@ pub(super) fn program(state: &rdb::State, p: &mut Params) -> ResultOf<Transactio
             return Err(bad("standby must be another node"));
         }
         let mut tx = placement::change(state, name, uuid, 0, Some(value.as_bytes()));
+        // An older owner may still need control to remove its marker.
+        if let Some(e) = state.get(&released) {
+            let previous = spec(&e.value)?;
+            let k = alloc::format!("unbinding/{}/{}", field(&previous, "host")?, name);
+            tx.compare.push(Compare::Modified(k.into_bytes(), 0));
+        }
         account(state, &mut tx, &doc, true)?;
         tx.success.push(Mutation::Delete(released));
         tx.compare.push(Compare::Modified(decision.clone(), 0));
         tx.success.push(Mutation::Put(decision, power(p, false)?.as_bytes().to_vec()));
         return Ok(tx);
+    }
+    if action == "unbound" {
+        let host = p.str("host", 63)?;
+        let uuid = p.str("uuid", 36)?;
+        let e = state.get(&released).ok_or_else(|| conflict("no release"))?;
+        let old = spec(&e.value)?;
+        if field(&old, "host")? != host || field(&old, "uuid")? != uuid {
+            return Err(conflict("different release"));
+        }
+        let k = alloc::format!("unbinding/{}/{}", host, name).into_bytes();
+        return Ok(Transaction { db: state.id(),
+            compare: alloc::vec![Compare::Modified(released, e.modified), Compare::Modified(key, 0)],
+            success: alloc::vec![Mutation::Delete(k)], failure: Vec::new() });
     }
     let row = state.get(&key).ok_or_else(|| conflict("unmanaged VM"))?;
     let doc = spec(&row.value)?;
@@ -159,6 +178,7 @@ pub(super) fn program(state: &rdb::State, p: &mut Params) -> ResultOf<Transactio
         }
         "release" if old.ends_with("stopped") => {
             tx = placement::change(state, name, field(&doc, "uuid")?, row.modified, None);
+            tx.success.push(Mutation::Delete(alloc::format!("writers/{}", name).into_bytes()));
             account(state, &mut tx, &doc, false)?;
             for k in ["host", "standby"] {
                 if k == "standby" && field(&doc, "restart")? != "anywhere" { break; }
@@ -178,6 +198,8 @@ pub(super) fn program(state: &rdb::State, p: &mut Params) -> ResultOf<Transactio
             if codec::unhex::<16>(cluster).is_none() { return Err(bad("invalid cluster ID")); }
             let receipt = alloc::format!(r#"{{"name":"{}","uuid":"{}","host":"{}","node":"{}","cluster":"{}"}}"#,
                                         name, field(&doc, "uuid")?, host, node, cluster);
+            tx.success.push(Mutation::Put(alloc::format!("unbinding/{}/{}",host,name).into_bytes(),
+                                          row.created.to_le_bytes().to_vec()));
             tx.success.push(Mutation::Put(released, receipt.into_bytes()));
             tx.success.push(Mutation::Delete(decision.clone()));
         }
@@ -199,6 +221,17 @@ pub(super) fn program(state: &rdb::State, p: &mut Params) -> ResultOf<Transactio
             if p.str("host", 63)? != host || p.str("uuid", 36)? != field(&doc, "uuid")? ||
                 p.bool("start")? != start {
                 return Err(conflict("wrong power transition or owner"));
+            }
+            if start && field(&doc, "restart")? == "anywhere" {
+                let writers = p.text("writers", 6144)?;
+                let saved = spec(writers.as_bytes())?;
+                if field(&saved,"uuid")? != field(&doc,"uuid")? ||
+                    saved.get("disks").and_then(Value::as_list).map(<[_]>::len)
+                    != doc.get("volumes").and_then(Value::as_list).map(<[_]>::len) {
+                    return Err(bad("inconsistent disk receipts"));
+                }
+                tx.success.push(Mutation::Put(alloc::format!("writers/{}", name).into_bytes(),
+                                               writers.as_bytes().to_vec()));
             }
             // One permit per expected attempt. Retrying a delayed command
             // cannot spend another attempt, even under the same lease.

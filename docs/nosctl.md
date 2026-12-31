@@ -313,6 +313,14 @@ and snapshot memory per instance. Loading a module never initializes a
 database. Install matching versions on **all** participants before the
 first write. A rolling downgrade across new Raft commands is unsafe.
 
+Each database has a 16 MiB encoded data limit. Every member needs enough
+snapshot space for that data, the membership record and the largest
+session table. Check `db list` for `snapshot_limit` and
+`snapshot_required` in bytes. An undersized slot stays stopped and
+will not accept offers. Increase RAM before reloading it. A running
+member also reports `snapshots_given_up` in `db status`. Monitor that
+counter for increases.
+
 Here `a`, `b` and `c` are already in the same registry and enrolled as
 trusted endpoints. Keep at least two of the control voters as context
 seeds so that recovery can proceed if a seed is lost.
@@ -329,6 +337,9 @@ nosctl db member remove control d --confirm d --via b
 `db create --nodes` checks every slot, bootstraps the first member and
 waits for stable membership before adding the next. After a lost reply,
 inspect `db status` and rerun with the original first member and order.
+A joining slot reports the UUID from the durable offer while it catches
+up. Keep an initialized member first and check the joining UUID against
+it. A different UUID blocks the retry.
 Do not start a second group with the same alias. There is no global alias
 directory. `db init NAME --via NODE` initializes a single member.
 The client and the panel pin the control UUID. A cluster with a matching
@@ -451,10 +462,31 @@ The hypervisor still checks CPU, memory, disk and network at execution.
 An observed terminal job releases both claims. For `--no-wait`, use
 `operation resume` or the controller below. A closing browser, a lost
 response or a workstation crash cannot cancel an accepted host job.
-Resume checks the API identity and boot before using a job ID. If the
-submission marker exists without a receipt, inspect the host jobs, VM,
-volumes and ports. The client refuses to guess or to repeat an ambiguous
-job. The control leader periodically removes older completed operations,
+For bound creates, upgrade the owner, client and panel together. The
+owner keeps one durable record per control UUID in `/etc/hv/requests`.
+Preserve this directory with the VM definitions. Each record binds the
+reservation revision to a request digest, VM name, boot, operation and
+job. An older request cannot replace a newer one. A reboot or eviction
+from job history does not erase the last recorded result.
+
+After losing a create response, run `nosctl operation resume ID` or
+use **Check job** in the panel. Either action can finish the original
+operation even if the submitting client never recorded the job ID.
+If the owner never accepted the request, this explicit check closes it
+against delayed delivery and records `not_submitted`. The background
+controller leaves a missing receipt pending so that a live client has
+time to submit. If execution stopped without a durable result, check the
+VM folder, volumes and ports before retrying an `interrupted` creation.
+No timeout releases a claim.
+
+For a legacy create without owner receipts, try normal resume first.
+If the outcome remains unknown, inspect the original owner and its
+resources. After a verified reboot of that owner, use
+`nosctl operation resolve ID --confirm VM` to record interruption and
+release the claims. An unchanged boot or a replacement host is refused.
+Other job types still require the original boot and matching job ID.
+
+The control leader periodically removes older completed operations,
 retaining the newest 512 by completion revision. Pending records,
 reservations and accepted network specs survive this cleanup. Export
 completed receipts to a separate store if you need a longer audit history.
@@ -468,7 +500,7 @@ nosctl controller run
 
 Run the second command under a supervisor with a bound context and
 access to the managed hosts. The process holds the `nosctl-controller`
-lease for 30 seconds, renewing every 10 seconds. Only the matching
+lease for 30 seconds. A separate thread renews it every 10 seconds. Only the matching
 epoch can commit its guarded checkpoint. A standby retries every five
 seconds. After losing a worker, allow time for committed expiry.
 
@@ -477,6 +509,10 @@ its queue after a gap. It checks up to 16 queued operations per turn
 with retry delays up to 64 seconds. `--once` visits the current queue
 once, reports `completed`, `pending` and `errors`, then releases the
 lease. Pending work may require operator intervention.
+A failed shard map leaves unrelated work eligible. Inspect
+`operation_errors`, `shard_errors`, `shards_recovered` and
+`placements_blocked` in the report. An incomplete pass with errors
+returns a nonzero exit code.
 
 The worker verifies host identity, boot, job ID, provider and method.
 It can record completed VM jobs, imported images, confirmed image
@@ -510,6 +546,8 @@ missing bindings, preserving an existing decision. Use `vm desired NAME`
 to inspect the decision. For an adopted VM, `vm start` and `vm stop`
 commit the desired state. The panel shows that state alongside actual
 power. Check `vm describe NAME --node HOST` to verify execution.
+The commands `vm desired`, `vm managed` and `vm unmanage` use
+the recorded placement. Omit `--node` on these commands.
 
 The control transaction claims the UUID and name and debits logical CPU
 and MiB budgets for the primary and any standby. `db get control
@@ -517,6 +555,13 @@ capacity/a` shows the commitment. These are scheduling budgets. The
 hypervisor still checks actual memory, placement and devices. Other
 administrative workloads can exhaust physical capacity. The current
 planner does not reserve individual NUMA pages, cores or disk blocks.
+
+For each resource the allocator subtracts the unused part of the
+commitment from current free capacity. For example, 5 GiB free with
+4 GiB reserved for stopped guests leaves 1 GiB available. A running
+managed guest already consumes its share of physical capacity. The
+owner repeats the check before starting a downloaded image. A pending
+assignment or unbind keeps the corresponding control member in the group.
 
 `hv` binds a stopped definition by writing a `# nos-managed` marker to
 its `vm.toml` under the VM name reservation. Leave this marker intact.
@@ -586,12 +631,23 @@ the old disk cannot reuse a stale decision. There is no automatic
 failback. Never downgrade a bound host, remove its marker, start an
 unmanaged copy or boot an old control database while this policy is active.
 
+When the original owner reboots before transfer, it can replace its
+own stale NBS writer only if the volume, VM UUID, writer session digest
+and previous boot agree with the permit recorded in control. The attach
+checks the observed generation again. A previously idle volume must
+still have no open sessions. The writer token itself stays private.
+Upgrade all NBS and control members together. Before upgrading older
+placements, stop the guests and confirm that their writers are detached.
+A writer left behind without a matching receipt blocks automated recovery.
+
 ## Sharded databases
 
 Provision each physical group with `db create` first. The logical
 database uses the bound `control` group as coordinator. The directory
-pins the group UUIDs, order and enrolled replica endpoints at creation.
-It is immutable. Use two to eight distinct groups, which may run on
+pins the group UUIDs and order at creation. The initial endpoints are
+hints. When the replicas move, enroll a current member of each group.
+Recovery searches enrolled registry members for the same confirmed
+database name, UUID and local membership. Use two to eight distinct groups, which may run on
 different sets of hosts. Keys are assigned by the first 64 bits of
 SHA-256 in big endian order modulo the number of groups.
 
@@ -614,6 +670,11 @@ Use a JSON array in `initial.json`.
   {"op":"put","key":"bob","value":"0","expected":0}
 ]
 ```
+
+An `add` delta is a signed 64-bit integer. For clients that use
+floating-point JSON numbers, send a canonical decimal string outside
+the exact range from −(2⁵³−1) through 2⁵³−1. Recovery also accepts
+the decimal strings stored by older clients.
 
 A `transfer.json` can check both balances in one atomic transfer.
 
@@ -703,6 +764,10 @@ managed document skips writes. A changed VNI requires review. Readiness
 compares each active keeper's instance, table revision and hosts digest
 with its local VNet member. An idle switch without consumers needs no
 installation. Unknown observations remain pending.
+The `--wait` requirement survives a client restart. A controller
+keeps the operation pending until the accepted VNI and version are
+installed. `operation resume ID --wait` checks current readiness even
+when a previous observation had already completed the operation.
 
 ## Planned retirement
 

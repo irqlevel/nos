@@ -6,6 +6,7 @@ use api::Api;
 use config::Context;
 use operations::Observation;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{mpsc, Mutex};
 
 const PREFIX: &str = "operations/";
 const TTL: u64 = 30;
@@ -20,7 +21,9 @@ struct Claim {
 
 impl Claim {
     fn update(&mut self, ctx: &Context, action: &str) -> Result<()> {
-        let mut api = database::control(ctx)?;
+        let mut bounded = ctx.clone();
+        bounded.timeout = bounded.timeout.min(Duration::from_secs(TTL / 3));
+        let mut api = database::control(&bounded)?;
         let mut p = database::params(ctx);
         p.put("lease", string("nosctl-controller"))?;
         p.put("owner", string(&self.owner))?;
@@ -45,6 +48,71 @@ impl Claim {
         self.renew = start + Duration::from_secs(TTL / 3);
         Ok(())
     }
+}
+
+// Only this thread renews and revokes. The executor checks the local
+// deadline between items. RDB still fences every conditional effect.
+struct Election {
+    epoch: u64,
+    valid_until: Mutex<Instant>,
+}
+impl Election {
+    fn check(&self) -> Result<()> {
+        if Instant::now() >= *self.valid_until.lock().map_err(|_| "lease thread failed")? {
+            return Err("controller lease lost".into());
+        }
+        Ok(())
+    }
+}
+fn run_elected(
+    ctx: &Context,
+    o: &Options,
+    once: bool,
+    agent: Option<&std::path::Path>,
+    claim: &mut Claim,
+) -> Result<()> {
+    let election = Election {
+        epoch: claim.epoch,
+        valid_until: Mutex::new(claim.renew + Duration::from_secs(2 * TTL / 3)),
+    };
+    let (stop, rx) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let elected = &election;
+        let worker = std::thread::Builder::new()
+            .name("lease".into())
+            .spawn_scoped(scope, move || -> Result<()> {
+                loop {
+                    let delay = claim.renew.saturating_duration_since(Instant::now());
+                    if !matches!(rx.recv_timeout(delay), Err(mpsc::RecvTimeoutError::Timeout)) {
+                        return claim.update(ctx, "revoke");
+                    }
+                    let result = claim.update(ctx, "renew");
+                    let mut valid = elected
+                        .valid_until
+                        .lock()
+                        .map_err(|_| "lease lock failed")?;
+                    if let Err(e) = result {
+                        *valid = Instant::now();
+                        return Err(e);
+                    }
+                    *valid = claim.renew + Duration::from_secs(2 * TTL / 3);
+                }
+            })?;
+        let result = lead(ctx, o, once, &election, agent);
+        drop(stop);
+        let release = worker.join().map_err(|_| "controller renewal failed")?;
+        result.and(release)
+    })
+}
+
+#[derive(Default)]
+struct Report {
+    completed: usize,
+    errors: usize,
+    recovered: usize,
+    shard_errors: usize,
+    checked: usize,
+    blocked: usize,
 }
 
 #[derive(Default)]
@@ -97,7 +165,14 @@ impl Queue {
         Ok(more)
     }
 
-    fn work(&mut self, ctx: &Context, o: &Options, claim: &mut Claim, once: bool) -> Result<()> {
+    fn work(
+        &mut self,
+        ctx: &Context,
+        o: &Options,
+        claim: &Election,
+        once: bool,
+        report: &mut Report,
+    ) -> Result<()> {
         let now = Instant::now();
         let mut due = BTreeSet::new();
         for (&id, &(at, _)) in &self.pending {
@@ -108,23 +183,19 @@ impl Queue {
                 }
             }
         }
-        let mut completed = 0;
-        let mut errors = 0;
         for (_, id) in due {
-            if Instant::now() >= claim.renew {
-                claim.update(ctx, "renew")?;
-            }
+            claim.check()?;
             match operations::observe(ctx, o, id, claim.epoch) {
                 Ok(Observation::Pending) => {}
                 Ok(state) => {
                     self.pending.remove(&id);
                     if matches!(state, Observation::Finished) {
-                        completed += 1;
+                        report.completed += 1;
                     }
                     continue;
                 }
                 Err(e) => {
-                    errors += 1;
+                    report.errors += 1;
                     eprintln!("operation {id} needs rechecking ({})", e.1);
                 }
             }
@@ -132,15 +203,6 @@ impl Queue {
                 *attempt = (*attempt + 1).min(6);
                 *at = Instant::now() + Duration::from_secs(1 << *attempt);
             }
-        }
-        if once || completed > 0 || errors > 0 {
-            commands::show(
-                obj!("completed"=>V::Int(completed), "pending"=>V::Int(self.pending.len() as i128),
-                "errors"=>V::Int(errors), "revision"=>V::Int(self.revision.into())),
-            )?;
-        }
-        if once && errors > 0 {
-            return Err("some observations failed".into());
         }
         Ok(())
     }
@@ -150,7 +212,7 @@ fn lead(
     ctx: &Context,
     o: &Options,
     once: bool,
-    claim: &mut Claim,
+    claim: &Election,
     agent: Option<&std::path::Path>,
 ) -> Result<()> {
     let mut api = database::control(ctx)?;
@@ -159,23 +221,34 @@ fn lead(
     let mut cursor = 0;
 
     loop {
-        if Instant::now() >= claim.renew {
-            claim.update(ctx, "renew")?;
-        }
-        queue.work(ctx, o, claim, once)?;
+        claim.check()?;
+        let mut report = Report::default();
+        queue.work(ctx, o, claim, once, &mut report)?;
         if Instant::now() >= power_due {
             let mut db = database::control(ctx)?;
-            let shards = shard::recover(ctx, &mut db);
-            if let Err(e) = &shards {
-                eprintln!("distributed transaction recovery deferred ({})", e.1);
-            }
-            db.io.get_mut().sock.until = o.deadline();
-            let rows = database::scan(&mut db, &database::params(ctx), "resources/vm/")?;
-            let mut failed = false;
-            for _ in 0..rows.len().min(if once { usize::MAX } else { WORK }) {
-                if Instant::now() >= claim.renew {
-                    claim.update(ctx, "renew")?;
+            match shard::recover(ctx, &mut db) {
+                Ok((done, errors)) => {
+                    report.recovered = done;
+                    report.shard_errors = errors;
                 }
+                Err(e) => {
+                    report.shard_errors += 1;
+                    eprintln!("transaction recovery deferred ({})", e.1);
+                }
+            }
+            drop(db);
+            let mut db = database::control(ctx)?;
+            let rows = match database::scan(&mut db, &database::params(ctx), "resources/vm/") {
+                Ok(v) => v,
+                Err(e) => {
+                    report.blocked += 1;
+                    eprintln!("placement scan failed ({})", e.1);
+                    Vec::new()
+                }
+            };
+            for _ in 0..rows.len().min(if once { usize::MAX } else { WORK }) {
+                claim.check()?;
+                report.checked += 1;
                 if cursor >= rows.len() {
                     cursor = 0;
                 }
@@ -184,16 +257,22 @@ fn lead(
                 db.io.get_mut().sock.until = o.deadline();
                 if let Err(e) = managed::reconcile(ctx, &mut db, row, claim.epoch, agent) {
                     eprintln!("{} blocked ({})", row.text("key"), e.1);
-                    failed = true;
+                    report.blocked += 1;
                 }
             }
-            if once {
-                shards?;
-            }
-            if once && failed {
-                return Err("some placements are blocked".into());
-            }
+
             power_due = Instant::now() + Duration::from_secs(5);
+        }
+        let errors = report.errors + report.shard_errors + report.blocked;
+        if once || errors + report.completed + report.recovered > 0 {
+            commands::show(obj!("completed"=>V::Int(report.completed as i128),
+                "pending"=>V::Int(queue.pending.len() as i128),"revision"=>V::Int(queue.revision.into()),
+                "errors"=>V::Int(errors as i128),"operation_errors"=>V::Int(report.errors as i128),
+                "shards_recovered"=>V::Int(report.recovered as i128),"shard_errors"=>V::Int(report.shard_errors as i128),
+                "placements_checked"=>V::Int(report.checked as i128),"placements_blocked"=>V::Int(report.blocked as i128)))?;
+        }
+        if once && errors > 0 {
+            return Err("some observations failed or placements are blocked".into());
         }
         if once {
             return Ok(());
@@ -234,11 +313,9 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         renew: Instant::now(),
     };
     loop {
-        let result = claim.update(ctx, "grant").and_then(|_| {
-            let result = lead(ctx, o, once, &mut claim, agent.as_deref());
-            let released = claim.update(ctx, "revoke");
-            result.and(released)
-        });
+        let result = claim
+            .update(ctx, "grant")
+            .and_then(|_| run_elected(ctx, o, once, agent.as_deref(), &mut claim));
         if once {
             return result;
         }

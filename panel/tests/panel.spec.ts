@@ -1362,6 +1362,29 @@ test('RDB operations track a VM job without its request body', async ({ page }) 
   expect(saved.entries[0].value).not.toContain('private=redact');
 });
 
+test('reserved create records a claim and verifies it through the owner', async ({ page }) => {
+  const id = await login(page);
+  await page.goto('/en/h/' + id + '/jobs');
+  const job = await page.evaluate(async base => {
+    const post = async (path: string, body: object) => (await fetch(base + path, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+    const result = await post('/jobs/vm/create', { name: 'receipt-test', url: 'https://example.test/a?private=redact' });
+    const db = await post('/call/rdb/status', { name: 'control' });
+    const row = await post('/call/rdb/get', { name: 'control', group_id: db.group_id, key: 'operations/' + result.operation });
+    return { ...result, record: row.entries[0].value };
+  }, '/api/h/' + id);
+  expect(job.record).not.toContain('private=redact');
+  const record = JSON.parse(job.record);
+  expect(record.plan.dispatch).toBe('receipt-v1');
+  expect(record.claim_rev).toBeGreaterThan(0);
+  expect(record['job-run']).toBe(job.id);
+  const op = page.getByTestId('cluster-operations').getByRole('listitem').filter({ hasText: '#' + job.operation });
+  await expect(async () => {
+    await op.getByRole('button', { name: 'Check job' }).click();
+    await expect(op).toContainText('Done', { timeout: 1000 });
+  }).toPass({ timeout: 20_000 });
+});
+
 test('a managed VM requests power through its pinned decision and rejects stale updates', async ({ page }) => {
   const id = await login(page);
   await page.goto('/en/h/' + id + '/vms/ledger');

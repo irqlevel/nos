@@ -612,6 +612,13 @@
             "en": "Attempt revision",
             "ru": "Ревизия попытки"
           }
+        },
+        "writers": {
+          "type": "string",
+          "title": {
+            "en": "Writer receipts",
+            "ru": "Подтверждения сеансов записи"
+          }
         }
       }
     },

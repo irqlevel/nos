@@ -185,6 +185,112 @@
           }
         }
       }
+    },
+    "submit": {
+      "kind": "action",
+      "title": {
+        "en": "Submit reserved vm.create",
+        "ru": "Создать ВМ по резерву"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Name",
+            "ru": "Имя"
+          }
+        },
+        "operation_id": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Operation ID",
+            "ru": "ID операции"
+          }
+        },
+        "claim_rev": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Reservation revision",
+            "ru": "Ревизия резерва"
+          }
+        },
+        "control_group": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Control UUID",
+            "ru": "UUID базы control"
+          }
+        },
+        "owner_boot": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Owner boot ID",
+            "ru": "ID загрузки узла"
+          }
+        }
+      }
+    },
+    "receipt": {
+      "kind": "action",
+      "title": {
+        "en": "Check reserved creation",
+        "ru": "Проверить создание ВМ"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Name",
+            "ru": "Имя"
+          }
+        },
+        "operation_id": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Operation ID",
+            "ru": "ID операции"
+          }
+        },
+        "claim_rev": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Reservation revision",
+            "ru": "Ревизия резерва"
+          }
+        },
+        "control_group": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Control UUID",
+            "ru": "UUID базы control"
+          }
+        },
+        "owner_boot": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Owner boot ID",
+            "ru": "ID загрузки узла"
+          }
+        },
+        "seal": {
+          "type": "bool",
+          "required": true,
+          "title": {
+            "en": "Close if absent",
+            "ru": "Закрыть, если не получено"
+          }
+        }
+      }
     }
   }
 }

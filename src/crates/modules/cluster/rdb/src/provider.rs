@@ -77,7 +77,7 @@ fn branch(ops: &[Value]) -> ResultOf<Vec<Mutation>> {
             "put" => Mutation::Put(key, p.any("value", rdb::VALUE_MAX)?.as_bytes().to_vec()),
             "delete" => Mutation::Delete(key),
             "counter" => Mutation::Put(key, p.uint("value", 0, u64::MAX)?.to_le_bytes().to_vec()),
-            "add" => Mutation::Add { key, delta: p.int("delta", i64::MIN, i64::MAX)?,
+            "add" => Mutation::Add { key, delta: p.signed_decimal("delta")?,
                                      min: p.uint("min", 0, u64::MAX)?, max: p.uint("max", 0, u64::MAX)? },
             _ => return Err(bad("unknown mutation")),
         });
@@ -267,17 +267,27 @@ fn available(host: &str, identity: Option<(&str, u64)>) -> ResultOf<()> {
 fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) -> ResultOf<Status> {
     if method == "list" {
         p.finish()?;
+        // An offer is persisted before its recipient has the initial log.
+        let mut offers = Vec::new();
+        for db in slots {
+            offers.push(raftmember::offered::MemberFile::read(&db.group.dir)?);
+        }
         return reply(call, |w| {
             w.key("databases");
             w.begin_list();
-            for db in slots {
+            for (db, offer) in slots.iter().zip(&offers) {
                 let v = db.group.view();
                 w.begin_object();
                 w.field_str("name", &db.name);
-                if let Some(g) = v.as_ref().and_then(|v| v.state.members().group()) {
-                    w.field_str("group_id", &codec::hex(&g.id));
+                let group = v.as_ref().and_then(|v| v.state.members().group());
+                if let Some(id) = group.map(|g| g.id).or_else(|| offer.as_ref().map(|m| m.group)) {
+                    w.field_str("group_id", &codec::hex(&id));
                 }
-                w.field_bool("member", v.is_some());
+                w.field_bool("joining", group.is_none() && offer.is_some());
+                w.field_bool("member", v.is_some() || offer.is_some());
+                w.field_uint("snapshot_limit", raftmember::snapshot_limit());
+                w.field_uint("snapshot_required", rdb::replica::SNAPSHOT_REQUIRED);
+                if let Some(why) = db.group.runner.held() { w.field_str("reason", &why); }
                 w.field_bool("stopped", db.group.runner.held().is_some() || v.is_some_and(|v| v.stopped.is_some()));
                 w.end_object();
             }
@@ -287,6 +297,9 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
     let name = p.str("name", NAME_MAX)?;
     let slot = slots.iter().find(|s| s.name == name).ok_or_else(|| bad("unknown RDB slot"))?;
     if method == "init" {
+        if raftmember::snapshot_limit() < rdb::replica::SNAPSHOT_REQUIRED {
+            return Err(conflict("insufficient snapshot budget for RDB"));
+        }
         p.finish()?;
         may_join(&raftmember::ipcnet::identity()?.name)?;
         let made = raftmember::offered::init(slot, name, NONE)?;
@@ -308,6 +321,9 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
             w.field_str("name", name);
             w.field_uint("keys", state.keys() as u64);
             w.field_uint("bytes", state.size());
+            w.field_uint("snapshot_limit", raftmember::snapshot_limit());
+            w.field_uint("snapshot_required", rdb::replica::SNAPSHOT_REQUIRED);
+            w.field_uint("snapshots_given_up", view.snapshots_given_up);
             w.field_uint("revision", state.revision());
             w.field_uint("watch_floor", state.watch_floor());
             if name == "control" { w.field_uint("history_keep", crate::maintenance::KEEP as u64); }
@@ -327,7 +343,8 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
             if roll.members().len() <= 1 || roll.member(host).is_none_or(|m| m.id != member) {
                 return Err(conflict("last member or membership changed"));
             }
-            slot.group.ask(&Command::Remove { host: String::from(host), member }, NONE)?
+            if view.state.assigned(host) { return Err(conflict("release managed VMs on this member first")); }
+            slot.group.ask(&Command::Retire { host: String::from(host), member }, NONE)?
         };
         return reply(call, |w| { w.field_str("host", host); w.field_uint("member", id); });
     }
@@ -417,7 +434,20 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
         Transaction { db, compare, success: alloc::vec![op], failure: Vec::new() }
     };
     p.finish()?;
-    let cmd = Command::Txn(tx.encode().ok_or_else(|| bad("invalid or oversized transaction"))?);
+    let bytes = tx.encode().ok_or_else(|| bad("invalid or oversized transaction"))?;
+    let mut pins = Vec::new();
+    if method == "placement" {
+        for op in &tx.success {
+            if let Mutation::Put(k, _) = op {
+                if let Some(name) = k.strip_prefix(b"capacity/") {
+                    let host = core::str::from_utf8(name).map_err(|_| bad("invalid host"))?;
+                    let m = roll.member(host).ok_or_else(|| conflict("host must serve control"))?;
+                    pins.push((String::from(host), m.id));
+                }
+            }
+        }
+    }
+    let cmd = if pins.is_empty() { Command::Txn(bytes) } else { Command::Reserve { members: pins, txn: bytes } };
     let response = raftmember::ask(&slot.group.runner.shared, &cmd, NONE)?;
     let Answer::Txn(bytes) = response else { return Err(conflict("RDB refused transaction")) };
     let c = rdb::decode_commit(&bytes).ok_or_else(|| conflict("invalid transaction result"))?

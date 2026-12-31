@@ -1044,6 +1044,7 @@ fn reboot(shared: &Shared, machine: &Machine, spec: &Spec, runner: &Runner, why:
 
 /// A VM as the table keeps it.
 struct Vm {
+    managed_group: Option<[u8; 16]>,
     shared: Arc<Shared>,
     /// Its task, joined by `stop` -- taken out of the table first, and
     /// dropped outside the lock, since dropping it waits.
@@ -1779,6 +1780,14 @@ impl Vms {
         Some(Folder { name: n, path: p })
     }
 
+    /// Only account for live guests of the sampled placement group.
+    pub fn resident(&self, group: Option<[u8; 16]>) -> (u64, u64) {
+        let Some(id) = group else { return (0, 0) };
+        let table = self.table.lock();
+        table.vms.iter().filter(|v| v.managed_group == Some(id) && v.shared.running())
+            .fold((0, 0), |(cpu, ram), v| (cpu + v.cpus.len() as u64, ram + v.mem_mib))
+    }
+
     /// Count active slots without allocating a snapshot of every VM.
     pub fn listed_count(&self) -> usize {
         self.table.lock().vms.len()
@@ -2395,6 +2404,7 @@ impl Vms {
         for (word, _) in &spec.disks {
             disk_words.push(copied(word).ok_or_else(|| not_started(&"out of memory"))?);
         }
+        let managed_group = spec.managed_group;
         let start = Start {
             shared: shared.clone(), built, machine: machine.clone(), spec, runner, placement, hold: core_hold,
         };
@@ -2410,6 +2420,7 @@ impl Vms {
         };
         let port = hold.as_ref().map(|h| h.port);
         let vm = Vm {
+            managed_group,
             shared: shared.clone(), task: Some(task), cpus, disk_cpu: has_disks.then_some(disk_cpu), kernel, mem_mib,
             node: mem_node, port, name: vm_name, folder: vm_folder, log, disks: disk_words,
         };

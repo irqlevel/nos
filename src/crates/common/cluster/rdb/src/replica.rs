@@ -10,11 +10,22 @@ use raft::{Frozen, RestoreError, SnapshotReader, StateMachine};
 
 use crate::{decode_commit, Id, State, Transaction};
 
+// Include the largest legal database, membership envelope and every
+// bounded RSM session. This is a host admission requirement, never a
+// machine-dependent predicate on a replicated transaction.
+pub const SNAPSHOT_REQUIRED: u64 = (4 + 4 + 16 + 1 + NAME_MAX + 2 + 2
+    + (1 + NAME_MAX + 8 + 8) * (MEMBERS_MAX + REMOVED_MAX)
+    + crate::SNAP_HEADER + crate::DATA_MAX + 8
+    + raft::rsm::MAX_SESSIONS * (28 + raft::rsm::MAX_ANSWER)) as u64;
+
 #[derive(Clone, Debug)]
 pub enum Command {
     Init { db: Id, name: String, host: String, member: u64 },
     Add { host: String, member: u64 },
     Remove { host: String, member: u64 },
+    // Separate tags keep pre-upgrade log replay deterministic.
+    Retire { host: String, member: u64 },
+    Reserve { members: Vec<(String, u64)>, txn: Vec<u8> },
     Txn(Vec<u8>),
 }
 
@@ -35,6 +46,17 @@ impl Command {
                 w.str(host);
                 w.u64(*member);
             }
+            Self::Retire { host, member } => {
+                w.u8(5);
+                w.str(host);
+                w.u64(*member);
+            }
+            Self::Reserve { members, txn } => {
+                w.u8(6);
+                w.u8(members.len() as u8);
+                for (host, id) in members { w.str(host); w.u64(*id); }
+                w.fixed(txn);
+            }
             Self::Txn(bytes) => {
                 w.u8(4);
                 w.fixed(bytes);
@@ -51,6 +73,18 @@ impl Command {
                               host: String::from(r.str(NAME_MAX)?), member: r.u64()? },
             2 => Self::Add { host: String::from(r.str(NAME_MAX)?), member: r.u64()? },
             3 => Self::Remove { host: String::from(r.str(NAME_MAX)?), member: r.u64()? },
+            5 => Self::Retire { host: String::from(r.str(NAME_MAX)?), member: r.u64()? },
+            6 => {
+                let count = r.u8()?;
+                if !(1..=2).contains(&count) { return None; }
+                let mut members = Vec::new();
+                for _ in 0..count {
+                    members.push((String::from(r.str(NAME_MAX)?), r.u64()?));
+                }
+                let b = r.bytes(r.remaining())?;
+                Transaction::decode(b)?;
+                Self::Reserve { members, txn: b.to_vec() }
+            }
             4 => {
                 let b = r.bytes(r.remaining())?;
                 Transaction::decode(b)?;
@@ -111,6 +145,13 @@ impl Replica {
         self.state.as_ref()
     }
 
+    pub fn assigned(&self, host: &str) -> bool {
+        self.database().is_some_and(|db| {
+            db.get(&crate::placement::budget(host)).is_some()
+                || db.prefix(alloc::format!("unbinding/{}/", host).as_bytes(), b"").next().is_some()
+        })
+    }
+
     fn execute(&mut self, index: u64, cmd: Command) -> Answer {
         let result = match cmd {
             Command::Init { db, name, host, member } => {
@@ -120,6 +161,19 @@ impl Replica {
                 result
             }
             Command::Add { host, member } => self.roll.add(index, &host, member),
+            Command::Retire { host, member } => {
+                if self.assigned(&host) || self.roll.member(&host).is_none_or(|m| m.id != member) {
+                    return Answer::Refused;
+                }
+                self.roll.remove(index, &host)
+            }
+            Command::Reserve { members, txn } => {
+                if members.iter().any(|(host, id)| self.roll.member(host).is_none_or(|m| m.id != *id)) {
+                    return Answer::Refused;
+                }
+                let Some(state) = &mut self.state else { return Answer::Refused };
+                return Answer::Txn(state.apply(index, &txn));
+            }
             Command::Remove { host, member } => {
                 if self.roll.member(&host).is_none_or(|m| m.id != member) { return Answer::Refused; }
                 self.roll.remove(index, &host)

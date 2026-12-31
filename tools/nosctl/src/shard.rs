@@ -78,7 +78,10 @@ fn validate(ops: &[V]) -> Result<()> {
             "delete" => {}
             "check" if op.get("expected").is_some() => {}
             "add" => {
-                let _ = op.at("delta").as_i64().ok_or("expected signed delta")?;
+                let _ = op
+                    .at("delta")
+                    .signed_decimal()
+                    .ok_or("expected signed delta")?;
                 if uint(op, "min")? > uint(op, "max")? {
                     return Err("invalid counter bounds".into());
                 }
@@ -182,6 +185,14 @@ impl Root {
         if value.len() > 6500 {
             return Err("transaction and directory exceed 6500 bytes".into());
         }
+        if next == "P" {
+            let saved = Self::decode(
+                &obj!("key"=>string(self.key()),"value"=>string(&value),"modified"=>V::Int(self.revision.into())),
+            )?;
+            if saved.fingerprint("P") != self.fingerprint("P") {
+                return Err("transaction cannot be recovered exactly".into());
+            }
+        }
         let mut changes = vec![write(&self.key(), self.revision, Some(&value))];
         if next == "P" {
             changes.push(write(&self.receipt(), 0, Some(&self.fingerprint("P"))));
@@ -214,15 +225,29 @@ fn connect(ctx: &Context, view: &V, route: &V, prefix: String) -> Result<Partici
     let mut last = String::new();
     let name = route.field("name")?;
     let id = route.field("group_id")?;
+    // Replica addresses are hints. The shard order and group UUID are
+    // immutable, even during recovery after all old members were retired.
+    let mut candidates = Vec::new();
     for h in route.list("hosts")? {
-        let host = h.as_str().ok_or("invalid shard host")?;
-        let result = target(
-            ctx,
-            host,
-            view,
-            Instant::now() + ctx.timeout.min(Duration::from_secs(5)),
-        )
-        .and_then(|mut api| {
+        candidates.push(h.as_str().ok_or("invalid shard host")?);
+    }
+    for h in ctx.hosts.keys() {
+        if !candidates.contains(&h.as_str()) {
+            candidates.push(h);
+        }
+    }
+    let end = Instant::now() + ctx.timeout;
+    for (i, &host) in candidates.iter().enumerate() {
+        if ctx.host(host).is_err() || inventory::member(view, host).is_err() {
+            continue;
+        }
+        let now = Instant::now();
+        if now >= end {
+            break;
+        }
+        let budget = (end.saturating_duration_since(now) / (candidates.len() - i) as u32)
+            .clamp(Duration::from_millis(500), Duration::from_secs(5));
+        let result = target(ctx, host, view, end.min(now + budget)).and_then(|mut api| {
             database::status(&mut api, name, Some(id))?;
             api.io.get_mut().sock.until = Instant::now() + ctx.timeout;
             Ok(api)
@@ -312,7 +337,7 @@ impl Participant {
                         let Some(n) = prior
                             .as_ref()
                             .and_then(|e| e.text("value").parse::<u64>().ok())
-                            .and_then(|v| v.checked_add_signed(op.at("delta").as_i64()?))
+                            .and_then(|v| v.checked_add_signed(op.at("delta").signed_decimal()?))
                         else {
                             return Ok(false);
                         };
@@ -372,10 +397,17 @@ fn drive(ctx: &Context, db: &mut Api, root: &mut Root) -> Result<bool> {
     Ok(committed)
 }
 
-pub fn recover(ctx: &Context, db: &mut Api) -> Result<()> {
-    let mut errors = None;
+pub fn recover(ctx: &Context, db: &mut Api) -> Result<(usize, usize)> {
+    let (mut done, mut errors) = (0, 0);
     for row in database::scan(db, &params(ctx), MAPS)? {
-        let mut root = Root::decode(&row)?;
+        let mut root = match Root::decode(&row) {
+            Ok(root) => root,
+            Err(e) => {
+                errors += 1;
+                eprintln!("{} unreadable ({})", row.text("key"), e.1);
+                continue;
+            }
+        };
         if root.phase != "I" {
             db.io.get_mut().sock.until = Instant::now() + ctx.timeout;
             if let Err(e) = drive(ctx, db, &mut root) {
@@ -383,11 +415,13 @@ pub fn recover(ctx: &Context, db: &mut Api) -> Result<()> {
                     "shard {} transaction {} unresolved ({})",
                     root.map, root.id, e.1
                 );
-                errors = Some(e);
+                errors += 1;
+            } else {
+                done += 1;
             }
         }
     }
-    errors.map_or(Ok(()), Err)
+    Ok((done, errors))
 }
 
 fn create(ctx: &Context, o: &Options, db: &mut Api, map: String, shards: String) -> Result<()> {
@@ -599,4 +633,36 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         )
     })?;
     output(&root, committed, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn durable_signed_delta() {
+        for n in [
+            i64::MIN,
+            -(1i64 << 53),
+            -(1i64 << 53) + 1,
+            0,
+            (1i64 << 53) - 1,
+            1i64 << 53,
+            i64::MAX,
+        ] {
+            let op = obj!("op"=>string("add"),"delta"=>V::Int(n.into()),"min"=>V::Int(0),"max"=>V::Int(u64::MAX.into()),"key"=>string("account"));
+            let parsed = parse(op.json().as_bytes(), &Limits::PARAMS).unwrap();
+            assert_eq!(parsed.at("delta").signed_decimal(), Some(n));
+            assert_eq!(op.json(), parsed.json());
+            validate(&[parsed]).unwrap();
+        }
+        for invalid in [
+            "+2",
+            "00",
+            "-0",
+            "9223372036854775808",
+            "-9223372036854775809",
+        ] {
+            assert_eq!(string(invalid).signed_decimal(), None);
+        }
+    }
 }

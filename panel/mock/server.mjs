@@ -826,7 +826,31 @@ const reads = {
   },
 };
 
+const creates = new Map();
 const actions = {
+  'vmctl.submit': (p) => {
+    const key = String(p.claim_rev);
+    const prev = creates.get(key);
+    if (prev) {
+      if (!prev.job || prev.op !== p.operation_id) throw new Refused('conflict', 'closed request');
+      return { id: prev.job.id };
+    }
+    let j;
+    try { j = jobMethods['vm.create'](p); }
+    catch (e) { j = job('vm', 'create', 0, () => '', () => { throw e; }); }
+    creates.set(key, { job: j, op: p.operation_id });
+    return { id: j.id };
+  },
+  'vmctl.receipt': (p) => {
+    const key = String(p.claim_rev);
+    if (p.seal && !creates.has(key)) creates.set(key, { op: p.operation_id });
+    const prev = creates.get(key);
+    if (!prev) return { state: 'missing', id: 0 };
+    if (prev.op !== p.operation_id) throw new Refused('conflict', 'different request');
+    const j = prev.job;
+    if (!j) return { state: 'absent', id: 0 };
+    return { id: j.id, state: j.state !== 'done' ? 'running' : j.status === 'ok' ? 'ok' : 'failed' };
+  },
   'rdb.placement': (p) => {
     controlCheck(p);
     const d = placements.get('desired/' + p.vm);

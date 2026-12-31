@@ -40,6 +40,7 @@ impl Drop for Admission {
 }
 
 pub struct Compute {
+    resident: (u64, u64),
     cpus: u32,
     available: u32,
     assigned: u64,
@@ -54,6 +55,8 @@ pub struct Compute {
 impl Compute {
     pub fn write(&self, w: &mut Writer) {
         w.field_uint("cpus", u64::from(self.cpus));
+        w.field_uint("resident_cpus", self.resident.0);
+        w.field_uint("resident_mib", self.resident.1);
         w.field_uint("available_cpus", u64::from(self.available));
         w.field_uint("assigned_vcpus", self.assigned);
         w.field_uint("required_cpus", u64::from(self.wanted));
@@ -66,14 +69,27 @@ impl Compute {
     }
 }
 
-pub fn compute(state: &State, mut options: Options, windows: bool) -> Result<Compute, String> {
+/// Debit only reservations not already represented in physical usage.
+#[derive(Clone, Copy, Default)]
+pub struct Budget {
+    pub group: Option<[u8; 16]>,
+    pub cpus: u64,
+    pub mib: u64,
+}
+
+pub fn compute(state: &State, mut options: Options, windows: bool, budget: Budget) -> Result<Compute, String> {
     hv::run::ensure_runnable(&state.machine).map_err(|e| alloc::format!("no guest can run here -- {}", e))?;
     cloud::defaults(&mut options, windows, cloud::HVBOOT);
     let spec = guest::spec(options)?;
-    available(state, &spec)
+    check(state, &spec, budget)
 }
 
 pub fn available(state: &State, spec: &guest::Spec) -> Result<Compute, String> {
+    check(state, spec, Budget::default())
+}
+
+fn check(state: &State, spec: &guest::Spec, budget: Budget) -> Result<Compute, String> {
+    let before = state.vms.resident(budget.group);
     if state.vms.admission().0 != 0 { return Err(String::from("host is draining")); }
     let listed = state.vms.listed_count();
     if listed >= crate::vms::MAX_VMS {
@@ -95,7 +111,16 @@ pub fn available(state: &State, spec: &guest::Spec) -> Result<Compute, String> {
     if spec.mem_bytes > free {
         return Err(alloc::format!("{} MiB RAM requested, {} MiB free", spec.mem_bytes / MIB, free / MIB));
     }
-    Ok(Compute { cpus, available, assigned, wanted: spec.cpus, total, free, memory: spec.mem_bytes, huge, listed })
+    let after = state.vms.resident(budget.group);
+    if before != after { return Err(String::from("managed usage changed, retry capacity check")); }
+    if u64::from(available).saturating_sub(budget.cpus.saturating_sub(after.0)) < u64::from(spec.cpus)
+        || u64::from(cpus).saturating_sub(budget.cpus) < u64::from(spec.cpus)
+        || free.saturating_sub(budget.mib.saturating_sub(after.1).saturating_mul(MIB)) < spec.mem_bytes
+        || total.saturating_sub(budget.mib.saturating_mul(MIB)) < spec.mem_bytes {
+        return Err(String::from("capacity reserved by managed VMs"));
+    }
+    Ok(Compute { resident: after, cpus, available, assigned, wanted: spec.cpus, total, free,
+                 memory: spec.mem_bytes, huge, listed })
 }
 
 pub struct Storage {

@@ -105,8 +105,9 @@ pub struct Spec {
     /// clears it once that one is built, and every boot after attaches
     /// plainly.
     pub force: bool,
-    /// NBS volume number and any writer generation to take over. One boot only.
-    pub managed_disks: Vec<(u64, u64)>,
+    /// NBS volume, expected generation and fresh token. One boot only.
+    pub managed_disks: Vec<(u64, u64, u64)>,
+    pub managed_group: Option<[u8; 16]>,
     pub managed_port: Option<(u64, u64)>,
     /// `net`, for `hv start`: a NIC on the guests' switch. Which port is
     /// `nic`'s, once `hv start` has claimed one.
@@ -487,6 +488,7 @@ pub fn spec(o: Options) -> Result<Spec, String> {
         restart: o.restart,
         force: o.force,
         managed_disks: Vec::new(),
+        managed_group: None,
         managed_port: None,
         net: o.net,
         port,
@@ -836,13 +838,9 @@ fn open_disks(spec: &Spec, runner: &Runner) -> Result<Vec<Option<QueuedDisk>>, S
     disks.try_reserve_exact(spec.disks.len()).map_err(|_| String::from("out of memory"))?;
     for (i, (path, ro)) in spec.disks.iter().enumerate() {
         let index = u8::try_from(i).map_err(|_| String::from("more disks than a guest has"))?;
-        if let Some(&(number, generation)) = spec.managed_disks.get(i) {
-            let disk = if generation == 0 {
-                QueuedDisk::open(path, *ro, false, runner, index)?
-            } else {
-                let token = kcore::random::random_u64().filter(|v| *v != 0).ok_or_else(|| String::from("no randomness"))?;
-                QueuedDisk::open_handover(path, generation, token, runner, index).map_err(nbsdrive::NotTaken::said)?
-            };
+        if let Some(&(number, generation, token)) = spec.managed_disks.get(i) {
+            let disk = QueuedDisk::open_handover(path, generation, token, runner, index)
+                .map_err(nbsdrive::NotTaken::said)?;
             if disk.serial() != Some(alloc::format!("nbs-{}", number).as_str()) {
                 return Err(String::from("managed disk was replaced"));
             }

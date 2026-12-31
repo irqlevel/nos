@@ -37,6 +37,7 @@ DB_MEMBERS = set()
 JOURNAL = {}
 CHECKPOINTS = []
 LEASE = {}
+RENEWALS = []
 SHARD_IDS = {"east": "b1" * 16, "west": "c1" * 16}
 PARTITIONS = {"control": JOURNAL, "east": {}, "west": {}}
 SHARD_STEPS = []
@@ -86,6 +87,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/v1/providers/"):
             self.send(DESCRIPTORS[self.path.split("/")[-1]])
         elif self.path.startswith("/v1/jobs/"):
+            if getattr(node, "slow_job", False):
+                node.slow_job = False
+                time.sleep(11)
             provider, method = getattr(node, "job", ("vm", "unknown"))
             self.send(dict(id=self.path.split("/")[3].split("?")[0], provider=provider, method=method,
                            state="done", status="ok", result=dict(volume=8), notes=[dict(seq=0, text="done")], notes_next=2))
@@ -125,9 +129,17 @@ class Handler(BaseHTTPRequestHandler):
                      drain_ticket=x.ticket)
                 for x in NODES.values() if x.member]))
         elif (p, m) == ("rdb", "list"):
-            self.send(dict(databases=[dict(name="control", member=n.name in DB_MEMBERS, stopped=False,
-                                           group_id=CONTROL if n.name in DB_MEMBERS else None)]))
+            joining = getattr(n, "joining", False) and n.name not in DB_MEMBERS
+            self.send(dict(databases=[dict(name="control", member=n.name in DB_MEMBERS or joining,
+                                           stopped=False, joining=joining, snapshot_required=20,
+                                           snapshot_limit=getattr(n, "limit", 30),
+                                           group_id=CONTROL if n.name in DB_MEMBERS or joining else None)]))
         elif (p, m) == ("rdb", "status") and body["name"] in SHARD_IDS:
+            if body["name"] == "east" and getattr(n, "moved", False):
+                if n.name == "a":
+                    return self.send(dict(error="not a member"), 409)
+                return self.send(dict(name="east", group_id="ee" * 16, confirmed=True, stable=True,
+                                      member=n.index, hosts=[dict(host=n.name, vote="voter", member=n.index)]))
             self.send(dict(name=body["name"], group_id=SHARD_IDS[body["name"]], confirmed=True, stable=True,
                            member=n.index, hosts=[dict(host=n.name, vote="voter", member=n.index)]))
         elif (p, m) == ("rdb", "status"):
@@ -163,6 +175,29 @@ class Handler(BaseHTTPRequestHandler):
                 decision["value"] = "standby-running"
             decision["modified"] += 1
             self.send(dict(revision=decision["modified"], matched=True, changed=1))
+        elif p == "vmctl" and m in ("submit", "receipt"):
+            assert body["control_group"] == CONTROL
+            key = tuple(body[k] for k in ("claim_rev", "operation_id", "owner_boot", "name"))
+            if m == "submit":
+                assert body["owner_boot"] == n.boot and "url" in body
+                if getattr(n, "before_post", False):
+                    self.close_connection = True
+                    return
+                assert not hasattr(n, "claim") or n.claim[0] < key[0]
+                n.claim = key
+                n.accepted = 1222
+                n.job = ("vm", "create")
+                WRITES.append((n.name, "vm", "create", body))
+                if n.drop:
+                    self.close_connection = True
+                    return
+                return self.send(dict(id=n.accepted, state="queued"))
+            if key != n.claim:
+                if body["seal"] and key[0] > n.claim[0]:
+                    n.claim, n.accepted = key, 0
+                else:
+                    return self.send(dict(state="missing", id=0))
+            return self.send(dict(id=n.accepted, state="ok" if n.accepted else "absent"))
         elif (p, m) == ("vmctl", "power"):
             assert n.name == "b" and body["controller_epoch"] == LEASE["epoch"] and body["start"]
             assert body["expected"] == JOURNAL["desired/ha"]["modified"]
@@ -181,6 +216,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 assert LEASE["owner"] == body["owner"] and body["expected"] == LEASE["epoch"]
             self.send(dict(matched=True, revision=LEASE["epoch"], epoch=LEASE["epoch"]))
+            if body["action"] == "renew":
+                RENEWALS.append(LEASE["epoch"])
             if body["action"] == "revoke":
                 LEASE.clear()
         elif (p, m) == ("rdb", "shard_txn"):
@@ -322,6 +359,8 @@ class Handler(BaseHTTPRequestHandler):
             fit = dict(cpus=8, available_cpus=n.room, assigned_vcpus=8-n.room, required_cpus=body.get("cpus", 1),
                        free_bytes=n.ram << 20, memory_bytes=8192 << 20, required_bytes=body.get("memory_mib", 1024) << 20,
                        vms_listed=1, vms_max=32)
+            if body.get("budget_group") == CONTROL:
+                fit["resident_mib"] = getattr(n, "resident", 0)
             if "name" in body:
                 if n.maintenance_on_check:
                     n.maintenance = True
@@ -485,6 +524,9 @@ def power_checks(d, b, c, second):
                 restart="anywhere", uuid=vmid)
     JOURNAL["resources/vm/ha"] = dict(key="resources/vm/ha", created=10, modified=10, value=json.dumps(spec))
     JOURNAL["desired/ha"] = dict(key="desired/ha", created=10, modified=10, value="running")
+    for suffix in [[], ["--dry-run"]]:
+        cli("vm", "desired", "ha", "running", "--node", "b", *suffix, code=2)
+        cli("vm", "unmanage", "ha", "--node", "b", "--confirm", "ha", *suffix, code=2)
     b.vms.append(dict(name="ha", uuid=vmid, state="off", folder=True, protected=False))
     c.api_down = True
     args = ["controller", "run", "--once"]
@@ -510,8 +552,11 @@ print(json.dumps(dict(challenge=q, powered_off=True, held=True, receipt='indepen
     agent.write_text(source)
     cli(*args, "--fence-agent", agent, env=second)
     assert JOURNAL["desired/ha"]["value"] == "standby-running" and not WRITES
-    for _ in range(2):
-        cli(*args, env=second)
+    b.slow_job = True
+    RENEWALS.clear()
+    result = subprocess.run([BIN, *args, "--timeout", "30"], env=second, timeout=40, capture_output=True, text=True)
+    assert result.returncode == 0 and RENEWALS and not b.slow_job, (result.stderr, RENEWALS)
+    cli(*args, env=second)
     assert [(h, p, m) for h, p, m, _ in WRITES] == [("b", "vmctl", "power")]
     c.api_down = False
     b.vms.pop()
@@ -580,6 +625,35 @@ def shard_checks(d, second):
     print("one of four concurrent two-group transfers committed", flush=True)
 
 
+    # Exercise all seven durable transitions across the JSON precision
+    # boundary. The last debit also reaches the signed minimum.
+    balances = [40, 60]
+    deltas = [2**53-1, -(2**53-1), 2**53, -(2**53), 2**63-1, -(2**63), 2**53]
+    for step, delta in enumerate(deltas, 1):
+        token = "wide%d" % step
+        file.write_text(json.dumps([dict(op="add", key=k, delta=delta, min=0, max=2**64-1) for k in keys]))
+        SHARD_LOSS.append(len(SHARD_STEPS) + step)
+        txn(token, code=4)
+        assert not SHARD_LOSS
+        if step == 1:
+            # Replace every original east replica while P is pending.
+            NODES["a"].moved = NODES["b"].moved = True
+            bad = "shards/maps/alpha"
+            JOURNAL[bad] = dict(key=bad, modified=1, value="{}")
+            report = json.loads(cli("controller", "run", "--once", code=2, env=second))
+            assert report["shard_errors"] == report["shards_recovered"] == 1
+            del JOURNAL[bad]
+        else:
+            cli(*shard, "recover", "bank", env=second)
+        replay = json.loads(txn(token))
+        assert replay["committed"] and replay["replayed"]
+        balances = [x + delta for x in balances]
+        rows = json.loads(cli(*shard, "scan", "bank"))["entries"]
+        assert {e["key"]: int(e["value"]) for e in rows} == dict(zip(keys, balances))
+    NODES["a"].moved = NODES["b"].moved = False
+    print("wide deltas, replacement member and independent recovery", flush=True)
+
+
 def operations(d, a, b, c):
     manifest = d / "app.toml"
     manifest.write_text('apiVersion = "nos/v1alpha1"\nkind = "VNet"\n[metadata]\nname = "app"\n'
@@ -611,17 +685,45 @@ def operations(d, a, b, c):
     assert WRITES.pop()[2] == "image_delete"
     cli("db", "create", "control", "--nodes", "a,b,c", "--dry-run")
     assert not WRITES
+    b.limit = 10
+    cli("db", "create", "control", "--nodes", "a,b,c", code=2)
+    assert not WRITES
+    b.limit = 30
+    cli("db", "init", "control", "--via", "a")
+    b.joining = True
     for _ in range(2):
         cli("db", "create", "control", "--nodes", "a,b,c")
     assert [w[2] for w in WRITES] == ["init", "member_add", "member_add"]
     WRITES.clear()
     cli("config", "bind-db", "a")
+    b.stale = True
+    cli("apply", "-f", manifest, "--wait", "--timeout", "2", code=4)
+    apply_id = str(json.loads(CHECKPOINTS[-1])["id"])
+    report = json.loads(cli("controller", "run", "--once"))
+    assert report["pending"] == 1 and not report["completed"]
+    b.stale = False
+    assert json.loads(cli("controller", "run", "--once"))["completed"] == 1
+    b.stale = True
+    cli("operation", "resume", apply_id, "--wait", "--timeout", "2", code=4)
+    b.stale = False
+    assert json.loads(cli("operation", "resume", apply_id, "--wait"))["ready"]
     a.control = b.control = "00" * 16
     cli("operation", "list", code=2)  # cannot revert to the pre-binding journal
     b.control = CONTROL
     # The primary registry seed serves a different control group.
     assert json.loads(cli("db", "status", "control"))["group_id"] == CONTROL
     cli("db", "status", "control", "--via", "a", code=2)
+    room = b.ram
+    b.ram = 5120
+    a.maintenance = c.maintenance = True
+    JOURNAL["capacity/b"] = dict(key="capacity/b", reserved_mib=4096, reserved_cpus=1, modified=41)
+    budget = ["vm", "create", "budget", "--memory", "3GiB", "--url", url, "--start", "--dry-run"]
+    assert json.loads(cli(*budget, code=1))["node"] is None
+    b.resident = 4096
+    assert json.loads(cli(*budget))["node"] == "b"
+    del JOURNAL["capacity/b"]
+    b.ram, b.resident = room, 0
+    a.maintenance = c.maintenance = False
     job = json.loads(cli("vm", "create", "shared-test", "--node", "b", "--url", url, "--no-wait"))
     assert [w[2] for w in WRITES] == ["create"] and all(url not in v for v in CHECKPOINTS)
     WRITES.clear()
@@ -636,16 +738,34 @@ def operations(d, a, b, c):
     WRITES.clear()
     saved_boot = b.boot
     b.boot = "different-boot"
-    cli("controller", "run", "--once", code=2, env=second)
-    b.boot = saved_boot
-    b.job = ("vm", "delete")
-    cli("controller", "run", "--once", code=2, env=second)
-    b.job = ("vm", "create")
-    assert not json.loads(cli("operation", "get", str(tracked["operation"]))).get("complete")
+    b.job = ("vm", "delete")  # the old job is gone, its durable outcome remains
     observed = json.loads(cli("controller", "run", "--once", env=second))
     assert observed["completed"] == 1 and not observed["pending"]
     assert json.loads(cli("controller", "run", "--once"))["completed"] == 0
     assert json.loads(cli("operation", "get", str(tracked["operation"])))["outcome"] == "ok"
+    b.boot = saved_boot
+    b.drop = True
+    cli("vm", "create", "lost", "--node", "b", "--url", url, code=4)
+    b.drop = False
+    lost = json.loads(CHECKPOINTS[-1])
+    assert "job-run" not in lost and "sent-run" in lost
+    assert json.loads(cli("operation", "resume", str(lost["id"]), env=second))["status"] == "ok"
+    assert len(WRITES) == 1 and WRITES.pop()[2] == "create"
+    b.before_post = True
+    cli("vm", "create", "absent", "--node", "b", "--url", url, code=4)
+    b.before_post = False
+    absent = json.loads(CHECKPOINTS[-1])
+    assert json.loads(cli("controller", "run", "--once"))["pending"] == 1
+    assert json.loads(cli("operation", "resume", str(absent["id"]), env=second))["status"] == "not_submitted"
+    # Upgrade with a legacy sent marker but no job number.
+    del absent["plan"]["dispatch"]
+    absent["id"] = 741
+    JOURNAL["operations/741"] = dict(key="operations/741", modified=41, value=json.dumps(absent))
+    cli("operation", "resolve", "741", "--confirm", "absent", code=2)
+    b.boot = "reboot"
+    cli("operation", "resolve", "741", "--confirm", "wrong", code=2)
+    cli("operation", "resolve", "741", "--confirm", "absent")
+    b.boot = saved_boot
     assert not WRITES and not LEASE and all(url not in v for v in CHECKPOINTS)
     a.control = CONTROL
     shard_checks(d, second)

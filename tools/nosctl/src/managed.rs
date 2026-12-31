@@ -64,8 +64,8 @@ fn definition(api: &mut Api, name: &str) -> Result<V> {
     api.call("vm", "get", &obj!("name"=>string(name)), "read")
 }
 
-fn limit(api: &mut Api, vm: &V) -> Result<V> {
-    let ask = obj!("cpus"=>vm.at("cpus").clone(),"memory_mib"=>vm.at("memory_mib").clone());
+fn limit(ctx: &Context, api: &mut Api, vm: &V) -> Result<V> {
+    let ask = obj!("budget_group"=>string(&ctx.control),"cpus"=>vm.at("cpus").clone(),"memory_mib"=>vm.at("memory_mib").clone());
     let c = api.call("vm", "capacity", &ask, "read")?;
     if uint(&c, "available_cpus")? < uint(vm, "cpus")?
         || uint(&c, "free_bytes")? < uint(&c, "required_bytes")?
@@ -73,7 +73,8 @@ fn limit(api: &mut Api, vm: &V) -> Result<V> {
         return Err("host does not fit the VM".into());
     }
     Ok(
-        obj!("cpus"=>c.at("cpus").clone(),"memory_mib"=>V::Int((uint(&c,"memory_bytes")? >> 20).into())),
+        obj!("cpus"=>V::Int(uint(&c,"cpus")?.min(uint(&c,"available_cpus")?.saturating_add(c.at("resident_cpus").as_u64().unwrap_or(0))).into()),
+             "memory_mib"=>V::Int((uint(&c,"memory_bytes")? >> 20).min((uint(&c,"free_bytes")? >> 20).saturating_add(c.at("resident_mib").as_u64().unwrap_or(0))).into())),
     )
 }
 
@@ -117,7 +118,7 @@ fn portable(
     if digest(&other, ctx)? != doc.field("config_sha256")? {
         return Err("standby vm.toml differs".into());
     }
-    doc.put("standby_limit", limit(dst, other.at("vm"))?)?;
+    doc.put("standby_limit", limit(ctx, dst, other.at("vm"))?)?;
     let nbs = groups::read(src, "nbs", None)?;
     groups::read(dst, "nbs", Some(nbs.field("group_id")?))?;
     let mut volumes = vec![];
@@ -222,7 +223,7 @@ fn adopt(
     let mut doc = obj!("name"=>string(name),"uuid"=>string(uuid),"cluster"=>string(&ctx.cluster),
         "host"=>string(host),"node"=>member(&view,host)?.at("node").clone(),"restart"=>string(&policy),
         "config_sha256"=>string(digest(&row, ctx)?),
-        "cpus"=>vm.at("cpus").clone(),"memory_mib"=>vm.at("memory_mib").clone(),"limit"=>limit(&mut src, vm)?);
+        "cpus"=>vm.at("cpus").clone(),"memory_mib"=>vm.at("memory_mib").clone(),"limit"=>if old.is_none() {limit(ctx,&mut src, vm)?}else{V::Null});
     if let Some(api) = dst.as_mut() {
         doc.put("standby", string(&api.name))?;
         doc.put("standby_id", member(&view, &api.name)?.at("node").clone())?;
@@ -278,6 +279,9 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         return Err("bind the control database first".into());
     }
     let verb = a.pop()?;
+    if verb != "manage" && o.node.is_some() {
+        return Err("--node is only valid for vm manage, the placement selects the owner".into());
+    }
     let mut db = database::control(ctx)?;
     if verb == "managed" {
         a.done()?;

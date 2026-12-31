@@ -361,6 +361,12 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         // Exactly one submission. A lost response must never move a
         // possibly successful request to a second host.
         r.body.put("check_capacity", V::Bool(true))?;
+        if !ctx.control.is_empty() {
+            r.body.put("budget_group", string(&ctx.control))?;
+            for key in ["reserved_cpus", "reserved_mib"] {
+                r.body.put(key, plan.at(key).clone())?;
+            }
+        }
         eprintln!("selected {}", owner.name);
         let mut reply = operations::submit_reserved(
             ctx,
