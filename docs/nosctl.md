@@ -369,6 +369,54 @@ The text API accepts up to 16 KiB of transaction JSON, subject to wire
 limits. Values are up to 8 KiB. Eight-byte values have an additional
 `as_u64` interpretation. No raw KV changes are allowed outside `user/`.
 
+## Following changes
+
+A scan returns `group_id` and `revision` with its ordered entries. Keep both
+when restarting a consumer. Use the same database UUID with `--group-id`
+and the last fully processed revision with `--after`.
+
+```sh
+nosctl db scan control --prefix user/
+nosctl db watch control --prefix user/ --after 42 --once
+nosctl db watch control --prefix operations/
+```
+
+Without `--after`, watching begins at the current confirmed revision.
+Each JSON line contains `revision`, `more` and `batches`. Each batch lists
+the changed keys and deletion flags for one transaction. Fetch current
+values with `db get`. An empty page can advance the cursor past unrelated
+writes. Process the entire page before advancing. With `--once`, repeat
+while `more` is true. Continuous mode polls every 500 ms when caught up.
+
+History retains up to 256 revisions and 2,048 changes per replica. A
+snapshot restore restarts the window at the restored revision. On
+`Compacted`, discard the derived view, scan again and resume at the scan
+revision. A UUID mismatch requires checking the database identity.
+Aborted transactions and identical writes generate no events.
+
+## Leases
+
+```sh
+nosctl db lease grant control worker --owner agent1 --ttl 30
+nosctl db lease renew control worker --owner agent1 --ttl 30 --expected 45
+nosctl db lease revoke control worker --owner agent1 --expected 47
+```
+
+Replace the example revisions with the `revision` from the preceding
+successful call. Each database admits 128 active leases. Names and
+owners contain 1–64 ASCII letters, digits, dots, underscores or hyphens.
+The grant revision is also the `epoch`. Renewing advances the modification
+revision and preserves the epoch. A fresh grant has a new epoch. To
+guard a transaction include `{"op":"lease","lease":"worker","epoch":45}`
+in `compare`. Choose the failure branch accordingly. Only a committed
+revocation or expiry removes the lease.
+
+The leader observes a full TTL of 1–86,400 seconds before proposing
+expiry. A new leader waits a full TTL again. Quorum loss can delay
+expiry indefinitely. Owner labels identify writers. Authentication
+still uses the host API credentials. An RDB epoch guards RDB writes only. Never
+restart a VM on another host based on lease expiration alone.
+
 ## Shared operations and recovery
 
 `config bind-db NODE` enables shared operations for this context. Run
@@ -399,13 +447,43 @@ A create takes a claim on the VM name and selected node in the same
 transaction as the submission marker. One managed create per node is
 admitted while pending. This is a conservative temporary admission guard.
 The hypervisor still checks CPU, memory, disk and network at execution.
-An observed terminal job releases both claims. For `--no-wait`, follow up
-with `operation resume` to record completion. A closing browser, a lost
+An observed terminal job releases both claims. For `--no-wait`, use
+`operation resume` or the controller below. A closing browser, a lost
 response or a workstation crash cannot cancel an accepted host job.
 Resume checks the API identity and boot before using a job ID. If the
 submission marker exists without a receipt, inspect the host jobs, VM,
 volumes and ports. The client refuses to guess or to repeat an ambiguous
-job. There is no automatic garbage collection or background retry worker.
+job. The control leader periodically removes older completed operations,
+retaining the newest 512 by completion revision. Pending records,
+reservations and accepted network specs survive this cleanup. Export
+completed receipts to a separate store if you need a longer audit history.
+
+### Background observation
+
+```sh
+nosctl controller run --once
+nosctl controller run
+```
+
+Run the second command under a supervisor with a bound context and
+access to the managed hosts. The process holds the `nosctl-controller`
+lease for 30 seconds, renewing every 10 seconds. Only the matching
+epoch can commit its guarded checkpoint. A standby retries every five
+seconds. After losing a worker, allow time for committed expiry.
+
+The worker scans incomplete operations, follows changes and rebuilds
+its queue after a gap. It checks up to 16 queued operations per turn
+with retry delays up to 64 seconds. `--once` visits the current queue
+once, reports `completed`, `pending` and `errors`, then releases the
+lease. Pending work may require operator intervention.
+
+The worker verifies host identity, boot, job ID, provider and method.
+It can record completed VM jobs, imported images, confirmed image
+deletions, accepted VNet changes, migration handovers, completed drains
+and retired node identities. It issues no new VM jobs, deletions or
+membership changes. Inspect ambiguous submissions and use `operation
+resume` to authorize remaining steps. The panel follows the same
+operation changes on its Jobs page. Standalone hosts require no worker.
 
 ## Images
 

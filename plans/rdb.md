@@ -378,9 +378,33 @@ The native API gate initializes two databases through pinned HTTPS, verifies
 independent keys and CAS, reads operations from a second client, checks
 VM admission release and VNet intent, and reboots the original disk.
 The browser test checks tracking a VM job and excludes its URL from RDB.
-Authentication, enrollment and metrics remain local to the panel. Current
-recovery is explicit. Watches, lease expiration, unattended controllers,
-automatic partitioning and cross-group transactions remain design work.
+Authentication, enrollment and metrics remain local to the panel.
+
+## R3 implementation and verification
+
+[Watch pages](../src/crates/common/cluster/rdb/src/watch.rs) provide
+key invalidations and tombstones from confirmed state. The local
+window is bounded by both event count and revision count. Snapshot restore
+forces a rescan for older cursors. [Leases](../src/crates/common/cluster/rdb/src/lease.rs)
+use the creation revision for the epoch and the modification revision for
+a conditional renewal, revocation or expiry. [Leader maintenance](../src/crates/modules/cluster/rdb/src/maintenance.rs)
+limits expiry batches to 16 leases. The operation history sweep examines
+16 records per step, retaining the 512 most recent completions. All
+maintenance proposals use the ordinary conditional transaction format.
+
+The [operator guide](../docs/nosctl.md#background-observation) describes
+the optional worker. It recovers evidence without submitting new external
+effects. VM execution fencing, autonomous retries of destructive effects,
+automatic partitioning and cross-group transactions remain open.
+
+With watch tracking enabled, three release runs of `rdb-load` on macOS
+arm64 measured 262,321–266,299 operations/s on three in-memory voters,
+p99 5.42–5.92 µs. All three converged after four leader snapshots.
+Every eight-thread run had 5,000 successful writes and 35,000 conflicts.
+The four-guest TCG rerun completed 120 attempts in 2.82 s, with 40
+winners, p50 63.40 ms, p95 84.32 ms and p99 85.35 ms. The two
+remaining voters observed a renewal and an expiry after the original
+leader retired. An older revision could not revoke the renewed lease.
 
 ## Implementation sequence
 

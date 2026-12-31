@@ -8,8 +8,10 @@ test should work on one VNet across three nodes before we generalize.
 **Implementation status, 2026-12-31.** The [RDB branch](rdb.md) connects
 the CLI and panel to a common operation journal, guarded VM creation
 claims and accepted VNet manifests. The [operator guide](../docs/nosctl.md)
-covers the executable subset. Scope below includes future work. Current
-recovery is explicit and the planner covers one VNet per document.
+covers the executable subset. An optional controller follows RDB changes
+and records verified outcomes under a lease. Operators authorize remaining
+external steps. The planner covers one VNet per document. Scope below
+includes future work.
 
 ## What to build first
 

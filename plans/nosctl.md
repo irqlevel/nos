@@ -637,7 +637,8 @@ bounded periodic refresh to recover from missed notifications.
 
 Start with network creation and enabling encryption. A manifest is a
 versioned, typed request. The operator owns the file. The provider owns
-the accepted configuration. The CLI has no background process.
+the accepted configuration. A separate `nosctl controller run` process
+can verify accepted changes and record completion in RDB.
 
 ```toml
 apiVersion = "nos/v1alpha1"
