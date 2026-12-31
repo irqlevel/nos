@@ -21,7 +21,8 @@ nosctl — manage NOS hosts over pinned HTTPS
 
   nosctl vm list [--node NAME] [--selector state=running] [--watch] [-o table|wide|json]
   nosctl vm describe|config|console VM [--node NAME]
-  nosctl vm create VM --node NAME (--file /images/FILE | --url URL | --image nbs:IMAGE)
+  nosctl vm create VM [--node NAME | --placement spread|pack]
+            (--file /images/FILE | --url URL | --image nbs:IMAGE) [--dry-run]
             [--onto nbs:VOLUME] [--cpus N] [--memory 4GiB] [--size 16GiB]
             [--numa-node N] [--network NAME] [--firewall NAME] [--start]
   nosctl vm start|stop|restart VM [--node NAME] [--wait|--no-wait]
@@ -47,5 +48,7 @@ Use --node for a host, --via for a registry or group member, --timeout SECONDS
 for requests and waits (default 30), --context NAME and --config PATH for trust.
 Direct mode uses --host HOST --port PORT --cert FILE --key FILE --pin HEX
 or NOSCTL_HOST, NOSCTL_PORT, NOSCTL_CERT, NOSCTL_KEY, NOSCTL_PIN. Ctrl-] detaches.
---dry-run only checks the client side. Exit 3 means partial, 4 means uncertain.
+Omit --node in a context for automatic placement. --dry-run shows the choice,
+host capacity and rejections without starting a job. Other dry runs check the client side.
+Exit 3 means partial, 4 means uncertain.
 See docs/nosctl.md for the supported operations and their limits.

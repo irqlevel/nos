@@ -157,6 +157,15 @@ def rootfs(tmp, arch, k, rc, panel=None):
             f.write(panel[0] + "\n")
     for m in ("api", "modtest", "sshd"):
         shutil.copy(pt.module_path(arch, m), rootdir)
+    registry = ""
+    if arch == "x86_64" and os.environ.get("NOSCTL_BIN"):
+        # A real one-member registry for the native placement path.
+        for m in ("ipcnet", "cluster"):
+            shutil.copy(pt.module_path(arch, m), rootdir)
+        os.makedirs(os.path.join(rootdir, "etc", "ipc"))
+        with open(os.path.join(rootdir, "etc", "ipc", "hosts.toml"), "w") as f:
+            f.write('name = "compute"\ncluster = "%s"\npeers = []\n' % os.urandom(16).hex())
+        registry = "insmod /ipcnet.ko\nipcnet start\ninsmod /cluster.ko\n"
     if arch == "x86_64":
         shutil.copy(pt.module_path(arch, "hv"), rootdir)
         os.makedirs(os.path.join(rootdir, "lib"))
@@ -173,7 +182,7 @@ def rootfs(tmp, arch, k, rc, panel=None):
     if rc:
         with open(os.path.join(rootdir, "etc", "rc"), "w") as f:
             f.write("# api-test.py\ninsmod /modtest.ko\ninsmod /api.ko\napi start\n"
-                    + (VM_RC if arch == "x86_64" else "") + (panel[1] if panel else ""))
+                    + registry + (VM_RC if arch == "x86_64" else "") + (panel[1] if panel else ""))
     image = os.path.join(tmp, "root.img")
     subprocess.run([os.path.join(ROOT, "scripts", "mkrootfs.sh"), image, "64", rootdir, "1024"], cwd=ROOT, check=True,
                    stdout=subprocess.DEVNULL)
@@ -727,6 +736,24 @@ def vm_checks(k, pin, port):
              local.get("/images/raw.img", {}).get("name") == "raw.img"
              and local.get("/images/raw.img", {}).get("size_bytes") == RAW_SIZE, (s, library))
 
+    dims = {"memory_mib": 64, "cpus": 1}
+    probe = dict(dims, name="fit", file="/images/raw.img")
+    s, _, fast = r.request("POST", "/v1/call/vm/capacity", dims)
+    pt.check("compute filter only checks CPU, RAM and slots", s == 200 and fast.get("available_cpus", 0) >= 1 and
+             fast.get("required_bytes") == 64 << 20 and fast["free_bytes"] >= fast["required_bytes"] and
+             fast["vms_listed"] < fast["vms_max"] and "disk_free_bytes" not in fast, (s, fast))
+    s, _, full = r.request("POST", "/v1/call/vm/capacity", probe)
+    pt.check("shortlist checks the image and the VM folder filesystem without creating", s == 200 and
+             full.get("folder") == "/vms/fit" and full["disk_free_bytes"] >= full["disk_required_bytes"] >= RAW_SIZE
+             and not full["estimated"] and vm_get(a, "fit")[0] == 404, (s, full))
+    for override in ({"cpus": 3}, {"memory_mib": 2048}, {"node": 42}, {"file": "/images/missing.img"},
+                     {"size_bytes": 1 << 34}, {"network": "vnet:missing"}, {"onto": "dev:missing"}):
+        s, _, err = r.request("POST", "/v1/call/vm/capacity", dict(probe, **override))
+        pt.check("placement refuses %s" % override, s in (400, 409), (s, err))
+    started, refused = vm_job(a, "create", dict(probe, check_capacity=True, memory_mib=2048))
+    pt.check("job rechecks capacity before creating a folder", (refused or {}).get("status") == "conflict" and
+             vm_get(a, "fit")[0] == 404, (started, refused))
+
     # The host's PCI functions as VMs are given them: none here -- DMA is
     # not translated (no iommu=on) -- each said so, and a function put on a
     # vm.toml refused, saying why
@@ -844,7 +871,8 @@ def vm_checks(k, pin, port):
                  duplicate.returncode == 1 and created["result"]["uuid"] == before and after == [before], (created, duplicate, after))
         deleted = json.loads(subprocess.check_output(cli + ["delete", "cli1"], timeout=100))
         pt.check("native delete of the temporary VM", deleted["status"] == "ok", deleted)
-    started, rec = vm_job(a, "create", {"name": "local1", "file": "/images/raw.img", "memory_mib": 64})
+    started, rec = vm_job(a, "create", {"name": "local1", "file": "/images/raw.img", "memory_mib": 64,
+                                          "check_capacity": True})
     pt.check("a VM made of a file in the local image library, without a download",
              rec is not None and rec.get("status") == "ok" and rec.get("result", {}).get("disk_bytes") == RAW_SIZE
              and not any(n.get("text", "").startswith("download:") for n in rec.get("notes", [])), (started, rec))
@@ -892,7 +920,8 @@ def vm_checks(k, pin, port):
     started, rec = vm_job(a, "delete", {"name": "win1"})
     pt.check("and deleted", rec is not None and rec.get("status") == "ok", (started, rec))
 
-    s, _, body = a.request("POST", "/v1/jobs/vm/create", {"name": "c3", "url": url + "slow.img"})
+    s, _, body = a.request("POST", "/v1/jobs/vm/create", {"name": "c3", "url": url + "slow.img", "memory_mib": 64,
+                                                           "size_bytes": 8 << 20, "check_capacity": True})
     job = body.get("id") if s == 202 else None
     going = None
     end = time.time() + 60
@@ -904,6 +933,8 @@ def vm_checks(k, pin, port):
     pt.check("a create of an image served slowly is under way", going is not None and going.get("state") == "running"
              and going.get("done", 0) > 0, going)
     if job is not None:
+        s, _, held = r.request("POST", "/v1/call/vm/capacity", dims)
+        pt.check("capacity is held during an automatic download", s == 429 and held.get("error", {}).get("code") == "busy", (s, held))
         s, _, body = a.request("POST", "/v1/jobs/%d/cancel" % job)
         rec = None
         end = time.time() + 60
@@ -914,6 +945,8 @@ def vm_checks(k, pin, port):
             time.sleep(0.5)
         pt.check("cancelled, it stops as the next of the image comes", rec is not None and rec.get("state") == "done"
                  and rec.get("status") == "cancelled", rec)
+    s, _, free = r.request("POST", "/v1/call/vm/capacity", dims)
+    pt.check("cancel releases automatic admission", s == 200, (s, free))
     s, got = vm_get(a, "c3")
     s2, _, listed = a.request("POST", "/v1/call/vm/list")
     pt.check("and leaves nothing behind: no c3, nor a folder being made",
@@ -1167,6 +1200,34 @@ def panel_files(tmp, image, pin, panel_key, password_hash, bundle_sha):
              and "max_handshakes = 2" in toml, toml)
 
 
+def placement_checks(tmp, k, pin):
+    binary = os.environ.get("NOSCTL_BIN")
+    if not binary:
+        return
+    config = os.path.join(tmp, "nosctl.toml")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NOSCTL_")}
+
+    def run(*args):
+        return subprocess.check_output([binary, "--config", config, "--timeout", "60", *args],
+                                       env=env, timeout=70, text=True)
+
+    run("config", "create-context", "lab", "--cert", k["admin"][0], "--key", k["admin"][1])
+    run("config", "add-host", "compute", "--endpoint", "https://127.0.0.1:%d" % PORT, "--pin", pin, "--seed")
+    run("cluster", "init", "lab", "--node", "compute")
+    run("config", "bind", "compute")
+    command = ["vm", "create", "allocated", "--file", "/images/raw.img", "--memory", "64MiB"]
+    preview = json.loads(run(*command, "--dry-run"))
+    pt.check("native placement dry-run chose the verified member", preview.get("node") == "compute"
+             and preview["computeProbes"] == preview["detailedChecks"] == 1, preview)
+    created = json.loads(run(*command))
+    rows = json.loads(run("vm", "list", "-o", "json"))
+    pt.check("automatic create on the real registry reports the same owner and UUID as inventory",
+             created.get("status") == "ok" and created.get("node") == "compute" and
+             [(r["owner"], r["uuid"]) for r in rows["items"] if r["name"] == "allocated"] ==
+             [("compute", created["result"]["uuid"])], (created, rows))
+    run("vm", "delete", "allocated", "--node", "compute", "--confirm", "allocated")
+
+
 def x86(args, tmp, k):
     import hashlib
     import secrets
@@ -1206,6 +1267,7 @@ def x86(args, tmp, k):
         panel_key = panel_checks(k, pin, log)
         vm_checks(k, pin, port)
         fw_checks(k, pin)
+        placement_checks(tmp, k, pin)
         pt.check("nothing panicked", "PANIC" not in open(log, errors="replace").read())
         a = client(k, "admin", pin)
         a.request("POST", "/v1/call/system/power_off")
@@ -1265,7 +1327,12 @@ def main():
     ap.add_argument("--arch", choices=("aarch64", "x86_64"), default="aarch64")
     ap.add_argument("--tcg", action="store_true")
     args = ap.parse_args()
-    for m in ("api", "modtest", "sshd") + (("hv",) if args.arch == "x86_64" else ()):
+    modules = ["api", "modtest", "sshd"]
+    if args.arch == "x86_64":
+        modules.append("hv")
+        if os.environ.get("NOSCTL_BIN"):
+            modules.extend(["ipcnet", "cluster"])
+    for m in modules:
         if not os.path.exists(pt.module_path(args.arch, m)):
             sys.exit("no %s -- make modules%s first" % (pt.module_path(args.arch, m),
                                                        " ARCH=aarch64" if args.arch == "aarch64" else ""))

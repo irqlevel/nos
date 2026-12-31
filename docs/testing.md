@@ -937,7 +937,17 @@ Build using `scripts/nosctl version --client` and run
 binary. Three TLS endpoints exercise the client across pin refusal,
 terminal recovery, duplicate names, seed failover, membership mismatch,
 missing VM coverage, routing, guarded jobs, boot changes, join, settings
-and lost writes. Run `tests/nosctl-release-test.py` with Python after
+and lost writes. The placement case expands to ten endpoints and checks
+ten compute probes, two detailed checks and one submission. It covers
+the fallback pair, maintenance changes, automatic and explicit targets,
+secret isolation and loss of the create reply. On x86-64 `api-test.py`
+checks real CPU, memory, image and disk refusals, admission during a slow
+download and release after cancellation. With `NOSCTL_BIN` it also boots
+ipcnet and the registry, enrolls the guest, and runs an automatic dry run,
+create, inventory and cleanup against the real guest API.
+The `place` model independently
+checks the reported CPU capacity for both core policies.
+Run `tests/nosctl-release-test.py` with Python after
 [building the release artifacts](build.md#release-packaging).
 
 | Client contract | Regression check |

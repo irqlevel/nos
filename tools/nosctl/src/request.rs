@@ -277,14 +277,16 @@ impl Request {
         {
             let more = parse(a.pop()?.as_bytes(), &Limits::PARAMS)?;
             for (k, v) in more.as_object().ok_or("expected a JSON object")? {
-                if params.get(k).is_none() || k == "expected_uuid" {
+                if params.get(k).is_none()
+                    || matches!(k.as_str(), "expected_uuid" | "check_capacity")
+                {
                     return Err(format!("unknown or reserved {k}").into());
                 }
                 body.put(k, v.clone())?;
             }
         }
         for (k, p) in params.as_object().unwrap_or_default() {
-            if k == "expected_uuid" {
+            if matches!(k.as_str(), "expected_uuid" | "check_capacity") {
                 continue;
             }
             let flag = match k.as_str() {

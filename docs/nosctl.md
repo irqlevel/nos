@@ -146,6 +146,72 @@ order. Configuration contains file paths, endpoint pins and identities.
 Keep it private. Updates take a lock and replace the file atomically.
 `config remove-host b` forgets the local mapping only.
 
+## Automatic VM placement
+
+In a cluster context, omit `--node` to let `nosctl` find a suitable
+machine. The default `spread` policy prefers the host with more room
+after creation. `pack` prefers a tighter fit. Use a dry run to see the
+choice before submitting. For example, with the local image already
+on some of the machines, run
+
+```sh
+nosctl vm create worker1 --file /images/debian.raw --cpus 4 --memory 8GiB --size 40GiB --dry-run
+nosctl vm create worker1 --file /images/debian.raw --cpus 4 --memory 8GiB --size 40GiB --start
+nosctl vm create worker2 --image nbs:debian --network vnet:app --placement pack --no-wait
+```
+
+The client gets a quorum-confirmed registry view. Only enrolled voters
+and learners outside maintenance are eligible. Each host has to pass
+the normal API, pin and IPC identity checks. Placement requires the
+updated x86-64 hypervisor with `vm.capacity`, an administrator key and
+the host's virtualization extension enabled. Older or unreachable
+hosts are skipped. Explicit `--node` and direct mode keep their
+single-host semantics.
+
+1. Up to four workers probe compute capacity. Only sizing fields go to
+   the VM provider in this pass. It applies the Linux or Windows
+   defaults, checks VM slots, CPU availability under the host's core
+   policy and the optional NUMA constraint, and free guest memory.
+   A host configured with huge pages must supply the entire guest from
+   that pool. Shared cores can be overcommitted according to host policy.
+2. Hosts are ranked by the smallest fraction of CPU and memory left
+   after the request, then the combined fractions, spare VM slots and
+   current CPU load. A stable tie break based on VM and node names
+   spreads equal requests for different VMs across equivalent machines.
+3. The client checks the best two candidates together, then the next
+   pair only if both fail. It checks the VM directory's mount, space,
+   loader, image, ports and requested network. It chooses within the
+   first successful pair using disk headroom as an additional resource.
+   A worse-ranked machine may have more disk space. The expensive pass
+   does not run on the rest of the cluster when a pair succeeds.
+4. The client confirms membership and maintenance again and submits one
+   create job on the checked connection. Only this endpoint receives the
+   image URL, password and user data. The job repeats admission before
+   writing. At most one automatic create per hypervisor can hold this
+   admission through image preparation and optional startup.
+
+The dry-run JSON reports `node`, `computeProbes`, `computeFits`,
+`detailedChecks`, the winning `capacity` and `rejected` reasons. A
+failed search returns exit 1 and submits no job. A successful automatic
+create includes the selected `node` in the reply. A failed or uncertain
+submission never causes a second create on another host.
+
+The disk budget includes 4 MiB for folder metadata and the seed.
+A local image uses its virtual size or the larger requested size.
+For URLs the client avoids downloads during planning. The host estimates
+space for a download and converted disk at twice the requested size,
+or 2 GiB total when no size was given. This is an estimate. NBS image
+clones need local space for metadata only. NBS decides replica placement
+and actual space availability. Choose `--node` explicitly to write an
+image onto an existing volume or a device. A local file path refers to
+the selected machine's copy. Distribute identical images or use NBS.
+
+Placement is a one-time decision. A dry run reserves nothing. Powered-off
+VMs have no CPU or memory reservation. Normal explicit operations can
+change availability between checks. Names remain local to each host.
+Inspect the selected host before retrying an interrupted operation.
+There is no cluster-wide name lock, automatic restart or rebalancing.
+
 ## Inventory and operations
 
 ```sh
@@ -224,7 +290,7 @@ operations currently have the existing providers' concurrency semantics.
 The client has no device initialization or wipe command.
 
 A migration needs an eligible running VM and destination. `--cold`
-pauses it for the whole copy. Dry runs check routing, identity and
+pauses it for the whole copy. Migration dry runs check routing, identity and
 visible prerequisites only. Resource reservations and the hypervisor's
 storage, network and CPU checks happen at execution. After a successful
 wait the client checks the destination UUID. After an interrupted move

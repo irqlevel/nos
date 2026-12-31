@@ -15,6 +15,7 @@ mod commands;
 mod config;
 mod inventory;
 mod node;
+mod placement;
 mod request;
 mod stream;
 
@@ -266,7 +267,7 @@ impl Args {
         while let Some(arg) = self.0.get(i) {
             match arg.as_str() {
                 "--config" | "--context" | "--host" | "--port" | "--cert" | "--key" | "--pin"
-                | "--timeout" | "--via" | "--node" | "-o" | "--selector" => i += 2,
+                | "--timeout" | "--via" | "--node" | "-o" | "--selector" | "--placement" => i += 2,
                 "--wait" | "--no-wait" | "--dry-run" | "--watch" => i += 1,
                 _ => {
                     // A leading --port is always the API port. After the

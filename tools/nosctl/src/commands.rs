@@ -320,9 +320,28 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
             _ => {}
         }
     }
+    let automatic = cmd == "vm" && verb == Some("create") && !ctx.direct && o.node.is_none();
+    let policy = if automatic {
+        a.opt("--placement")?
+    } else {
+        None
+    };
     let mut r = Request::parse(cmd, a, o, ctx.direct)?;
     let (p, m) = (r.provider, r.method.as_str());
     let end = o.deadline();
+    if automatic {
+        let (mut owner, plan) = placement::select(ctx, o, &r.body, policy.as_deref(), end)?;
+        if o.dry {
+            return show(plan);
+        }
+        // Exactly one submission. A lost response must never move a
+        // possibly successful request to a second host.
+        r.body.put("check_capacity", V::Bool(true))?;
+        eprintln!("selected {}", owner.name);
+        let mut reply = job(&mut owner, p, m, &r.body, o.wait.unwrap_or(true), false)?;
+        reply.put("node", string(owner.name))?;
+        return show(reply);
+    }
     let mut expected = None;
     let mut view = V::Null;
     let mut api = if ctx.direct {

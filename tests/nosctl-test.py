@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the native binary against three pinned TLS servers with independent identities."""
+"""Run the native binary against up to ten pinned TLS servers with independent identities."""
 import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +25,7 @@ for path in (ROOT / "src/crates").rglob("*.descriptor.json"):
     desc = json.loads(path.read_text())
     DESCRIPTORS[desc["provider"]] = desc
 WRITES = []
+PROBES = []
 NODES = {}
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("NOSCTL_")}
 
@@ -94,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(dict(error="no quorum"), 503)
                 return
             self.send(dict(cluster_id=n.cluster, applied=3, confirmed=True, invitations=[], hosts=[
-                dict(name=x.name, node=x.index, vote="voter", leader=x.index == 1, maintenance=False, key=x.ipc)
+                dict(name=x.name, node=x.index, vote="voter", leader=x.index == 1, maintenance=x.maintenance, key=x.ipc)
                 for x in NODES.values() if x.member]))
         elif (p, m) == ("system", "info"):
             self.send(dict(boot_id=n.boot, cpus=4, log_level=n.level))
@@ -106,6 +107,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send(dict(forwards=[]))
         elif (p, m) == ("system", "memory"):
             self.send(dict(total_bytes=1 << 30))
+        elif (p, m) == ("vm", "capacity"):
+            PROBES.append((n.name, body))
+            if not n.compute:
+                self.send(dict(error="not a compute node"), 404)
+                return
+            fit = dict(cpus=8, available_cpus=n.room, assigned_vcpus=8-n.room, required_cpus=body.get("cpus", 1),
+                       free_bytes=n.ram << 20, memory_bytes=8192 << 20, required_bytes=body.get("memory_mib", 1024) << 20,
+                       vms_listed=1, vms_max=32)
+            if "name" in body:
+                if n.maintenance_on_check:
+                    n.maintenance = True
+                if n.missing_image:
+                    self.send(dict(error="no image here"), 409)
+                    return
+                fit.update(folder="/vms/" + body["name"], disk_free_bytes=n.disk << 30,
+                           disk_bytes=128 << 30, disk_required_bytes=body.get("size_bytes", 1 << 30))
+            self.send(fit)
+        elif (p, m) == ("fs", "mounts"):
+            self.send(dict(mounts=[dict(path="/", read_only=True), dict(path="/vms", read_only=n.readonly)]))
         elif (p, m) == ("vm", "list"):
             self.send(dict(vms=n.vms))
         elif (p, m) == ("vm", "get"):
@@ -145,6 +165,8 @@ def start(dirpath, name, index):
     s.identity, s.boot = "host-" + name, "boot-" + name
     s.role, s.requests, s.member, s.quorum = "admin", 0, index != 3, True
     s.level = s.version = 1
+    s.room, s.ram, s.disk = 8, 8192, 128
+    s.maintenance = s.maintenance_on_check = s.missing_image = s.readonly = False
     s.compute, s.drop, s.bad_frame = True, False, False
     s.vms = [dict(name="shared" if index < 3 else "unique", uuid="uuid-" + name, state="off", cpus=2, memory_mib=512)]
     NODES[name] = s
@@ -175,6 +197,74 @@ def console(node, env, bad_frame):
             proc.wait()
         os.close(slave)
         os.close(master)
+
+
+def placement(d, a, b, c):
+    create = ["vm", "create", "allocated", "--file", "/images/raw.img", "--cpus", "2",
+              "--memory", "2GiB", "--size", "10GiB", "--numa-node", "0"]
+    def plan(*extra):
+        PROBES.clear()
+        return json.loads(cli(*create, "--dry-run", *extra))
+
+    def checked():
+        return sorted(name for name, body in PROBES if "name" in body)
+
+    a.room, b.ram, c.room = 1, 128, 6
+    result = plan()
+    assert result["node"] == "c" and checked() == ["c"] and not WRITES, result
+    assert len(result["rejected"]) == 2 and result["computeFits"] == 1
+    assert all(v == dict(cpus=2, memory_mib=2048, node=0) for _, v in PROBES if "name" not in v)
+    a.room, b.ram = 8, 4096
+    a.compute, b.role = False, "read"
+    assert plan()["node"] == "c" and checked() == ["c"]
+    a.compute, b.role = True, "admin"
+    assert plan()["node"] == "a" and checked() == ["a", "c"]
+    assert plan("--placement", "pack")["node"] == "b" and checked() == ["b", "c"]
+    a.maintenance = True
+    assert plan()["node"] == "c" and all(n != "a" for n, _ in PROBES)
+    a.maintenance = False
+    a.disk, c.missing_image = 1, True
+    result = plan()
+    assert result["node"] == "b" and checked() == ["a", "b", "c"]
+    b.readonly = True
+    cli(*create, code=1)
+    refused = json.loads(cli(*create, "--dry-run", code=1))
+    assert refused["node"] is None and len(refused["rejected"]) == 3 and not WRITES
+    b.readonly, c.missing_image, a.disk = False, False, 128
+    a.maintenance_on_check = True
+    cli(*create, code=2)
+    a.maintenance = a.maintenance_on_check = False
+    cli(*create, "--placement", "random", code=2)
+    cli(*create, "--onto", "disk:local", code=2)
+    assert not WRITES
+
+    # Ten hosts, two full checks even when all ten have room. Only the
+    # chosen owner receives the URL and the guest's private user data.
+    extra = [start(d, name, i) for i, name in enumerate("defghij", 4)]
+    for node in extra:
+        node.room = 4
+        cli("config", "add-host", node.name, "--endpoint", "https://127.0.0.1:%s" % node.server_port, "--pin", node.pin)
+    private = d / "user-data"
+    private.write_text("private-input")
+    PROBES.clear()
+    url = "https://example.org/a.raw?private-url"
+    result = json.loads(cli("vm", "create", "allocated", "--url", url, "--user-data-file", private,
+                            "--memory", "2GiB", "--cpus", "2", "--start", "--no-wait"))
+    assert result["node"] == "a" and result["handle"].startswith("a/")
+    assert len(PROBES) == 12 and checked() == ["a", "c"], PROBES
+    assert "private" not in str(PROBES) and all("url" not in v and "user_data" not in v for _, v in PROBES)
+    assert WRITES == [("a", "vm", "create", dict(name="allocated", cpus=2, memory_mib=2048, url=url,
+                                                 user_data="private-input", start=True, check_capacity=True))]
+    print("automatic placement: 10 compute probes, 2 detailed checks, 1 create")
+    WRITES.clear()
+    for node in extra:
+        node.member = False
+    a.drop = True
+    cli(*create, code=4)
+    assert len(WRITES) == 1 and WRITES[0][:3] == ("a", "vm", "create")
+    WRITES.clear()
+    a.drop = False
+    PROBES.clear()
 
 
 def test(d):
@@ -217,6 +307,7 @@ def test(d):
         cli("node", "join", "c", "--via", "a")
     assert [w[2] for w in WRITES] == ["invite", "join"]
     WRITES.clear()
+    placement(d, a, b, c)
     a.quorum = False
     nodes = json.loads(cli("nodes", "-o", "json"))
     assert nodes["complete"] and [n["name"] for n in nodes["items"]] == list("abc")
@@ -258,6 +349,7 @@ def test(d):
     assert not WRITES
     cli("vm", "create", "guest", "--node", "a", "--image", "nbs:debian", "--onto", "nbs:root",
         "--memory", "8GiB", "--cpus", "4", "--numa-node", "0", "--start")
+    assert not PROBES
     assert WRITES.pop()[3] == dict(name="guest", image="nbs:debian", onto="nbs:root", memory_mib=8192, cpus=4, node=0, start=True)
     cli("forward", "add", "unique", "--port", "8443", "--guest-port", "443")
     assert WRITES.pop() == ("c", "vm", "forward_add", dict(name="unique", port=8443, guest_port=443))

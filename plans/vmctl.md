@@ -11,6 +11,15 @@ for adoption, placement, execution rights and the failover gates.
 The existing [migration protocol](vm-migration.md) handles an explicit
 move. A controller needs to preserve its handover decision.
 
+## One-shot placement in nosctl
+
+[Automatic create](../docs/nosctl.md#automatic-vm-placement) uses
+`vm.capacity` to filter by CPU and memory before checking storage and
+network on a bounded shortlist. The selected host repeats the checks in
+its create job. This works over the existing registry and per-host API.
+It does not keep desired state, reserve resources for powered-off VMs or
+initiate recovery. The replicated controller below remains a separate plan.
+
 ## Where it starts
 
 - **A VM belongs to a host today.** Its folder, `/vms/<name>/vm.toml`, is on
@@ -19,8 +28,8 @@ move. A controller needs to preserve its handover decision.
   default (`Cores::Own`), shared only when asked. Its memory comes from the
   huge pool or the heap. `modules/hypervisor/hv/src/cores.rs` decides and takes those
   holds under one lock.
-- **Nothing knows the cluster's VMs**: the panel asks every host's API in
-  turn.
+- **Inventory** comes from each host's API. The panel and nosctl combine
+  observations without assuming a durable cluster owner.
 - **What it will stand on**: the raft crate; the registry (hosts, labels,
   maintenance); ipc; NBS, whose disks belong to no host; and later the VM
   networks across hosts (ipc.md), whose networks belong to no host either.

@@ -294,8 +294,40 @@ impl Scan {
         Ok(())
     }
 }
+pub const WORKERS: usize = 4;
+
+/// Keep the fan-out bounded and preserve input order even when a slow
+/// endpoint finishes last. Each worker owns the connection it opens.
+pub fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    read: impl Fn(&T) -> Result<R> + Sync,
+) -> Vec<Result<R>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let mut result: Vec<Result<R>> = items.iter().map(|_| Err("reader failed".into())).collect();
+    std::thread::scope(|scope| {
+        let worker = || {
+            let mut rows = vec![];
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                rows.push((i, read(item)));
+            }
+            rows
+        };
+        let jobs: Vec<_> = (0..items.len().min(WORKERS))
+            .map(|_| scope.spawn(worker))
+            .collect();
+        for job in jobs {
+            for (i, row) in job.join().unwrap_or_default() {
+                result[i] = row;
+            }
+        }
+    });
+    result
+}
+
 pub fn scan(ctx: &Context, opts: &Options, vms: bool, end: Instant) -> Result<Scan> {
-    const WORKERS: usize = 4;
     for attempt in 0..2 {
         let (seed, view) = registry(ctx, opts.via.as_deref(), end)?;
         let mut hosts = view.list("hosts")?.to_vec();
@@ -307,33 +339,27 @@ pub fn scan(ctx: &Context, opts: &Options, vms: bool, end: Instant) -> Result<Sc
         let mut errors = vec![];
         let mut observations = vec![];
         drop(seed);
-        for chunk in hosts.chunks(WORKERS) {
-            let read = |h: &V| observe(&mut target(ctx, h.text("name"), &view, end)?, h, vms);
-            let results = std::thread::scope(|scope| {
-                let jobs: Vec<_> = chunk.iter().map(|h| scope.spawn(move || read(h))).collect();
-                jobs.into_iter()
-                    .map(|job| job.join().unwrap_or_else(|_| Err("reader failed".into())))
-                    .collect::<Vec<_>>()
-            });
-            for (h, result) in chunk.iter().zip(results) {
-                match result {
-                    Ok(o) => {
-                        rows.extend(o.rows);
-                        observations.push(o.metadata)
-                    }
-                    Err(e) => {
-                        let name = h.text("name");
-                        let code = if ctx.hosts.contains_key(name) {
-                            "unknown"
-                        } else {
-                            "unconfigured"
-                        };
-                        errors.push(obj!("node"=>string(name),"code"=>string(code),"field"=>V::Null,"reason"=>string(e.1)));
-                        if !vms {
-                            let mut row = h.clone();
-                            row.put("status", string(code))?;
-                            rows.push(row)
-                        }
+        let results = parallel(&hosts, |h| {
+            observe(&mut target(ctx, h.text("name"), &view, end)?, h, vms)
+        });
+        for (h, result) in hosts.iter().zip(results) {
+            match result {
+                Ok(o) => {
+                    rows.extend(o.rows);
+                    observations.push(o.metadata)
+                }
+                Err(e) => {
+                    let name = h.text("name");
+                    let code = if ctx.hosts.contains_key(name) {
+                        "unknown"
+                    } else {
+                        "unconfigured"
+                    };
+                    errors.push(obj!("node"=>string(name),"code"=>string(code),"field"=>V::Null,"reason"=>string(e.1)));
+                    if !vms {
+                        let mut row = h.clone();
+                        row.put("status", string(code))?;
+                        rows.push(row)
                     }
                 }
             }

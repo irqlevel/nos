@@ -101,9 +101,11 @@ On members of each group
   its VM folders, active VMs, local firewalls and forwards. The network
   and storage groups have independent leaders and member incarnations.
   The client combines observed state. It has no durable placement authority.
-  Keep [vmctl](vmctl.md) separate for later reservations, placement,
-  reconciliation and HA. The first cluster release requires `--node`
-  for create and clone. No automatic failover or cluster-wide name lock.
+  A [one-shot allocator](../docs/nosctl.md#automatic-vm-placement) now
+  handles create without `--node`. It filters by compute capacity, then
+  probes pairs for disk, image and network fit. Clone stays on its source.
+  Keep [vmctl](vmctl.md) separate for durable reservations, reconciliation
+  and HA. No automatic failover or cluster-wide name lock.
 * **Transport.** Use `GET /v1/host`, `GET /v1/providers` and individual
   descriptors with ETags. Dispatch reads/actions to `POST /v1/call/P/M`
   and jobs to `POST /v1/jobs/P/M`. Stream logs, metrics, jobs and consoles
@@ -686,7 +688,7 @@ nosctl diff -f app.toml
 ### When a continuous VM controller is worth adding
 
 If the operator asks for `running` across crashes, automatic maintenance
-evacuation or placement without `--node`, implement the
+evacuation or persistent placement guarantees, implement the
 [vmctl plan](vmctl.md) against the existing migration protocol. Introduce
 a durable VM UUID, spec generation, desired power state, placement policy
 and single current owner with a fencing generation. Store intent and
