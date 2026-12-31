@@ -1,0 +1,319 @@
+//! Management API for an explicitly selected database. Reads go through a
+//! Raft read barrier. Every change to an existing database pins its UUID.
+
+use alloc::{string::String, sync::Arc, vec::Vec};
+use kcore::mgmt::{Call, Kind, Method, Provider, Status, Writer};
+use mgmtwire::{Invalid, Limits, Params, Value};
+use raft::StateMachine;
+use rdb::{Compare, Mutation, Query, Transaction};
+use rdb::replica::{Answer, Command};
+
+use crate::{Database, NAME_MAX, NONE};
+
+const METHODS: [Method; 11] = [
+    Method { name: "list", kind: Kind::Read },
+    Method { name: "status", kind: Kind::Read },
+    Method { name: "init", kind: Kind::Action },
+    Method { name: "member_add", kind: Kind::Job },
+    Method { name: "member_remove", kind: Kind::Action },
+    Method { name: "get", kind: Kind::Read },
+    Method { name: "scan", kind: Kind::Read },
+    Method { name: "put", kind: Kind::Action },
+    Method { name: "delete", kind: Kind::Action },
+    Method { name: "txn", kind: Kind::Action },
+    Method { name: "checkpoint", kind: Kind::Action },
+];
+
+pub fn register(slots: Vec<Arc<Database>>) -> Result<Provider, Status> {
+    Provider::register("rdb", &METHODS, include_str!("rdb.descriptor.json"), move |m, data, call| {
+        let result = if data.is_empty() { Ok(Value::Null) }
+            else { mgmtwire::json::parse(data, &Limits::PARAMS).map_err(|_| bad("invalid RDB parameters")) };
+        match result.and_then(|v| serve(&slots, m, Params::new(&v)?, call)) {
+            Ok(s) => s,
+            Err(Failure(status, why)) => {
+                call.json(|w| status.write_error(w, &why, None));
+                status
+            }
+        }
+    })
+}
+
+struct Failure(Status, String);
+type ResultOf<T> = Result<T, Failure>;
+
+impl From<Invalid<'_>> for Failure {
+    fn from(e: Invalid) -> Self { Failure(Status::Invalid, alloc::format!("{} {}", e.field, e.why)) }
+}
+
+impl From<String> for Failure {
+    fn from(why: String) -> Self { Failure(Status::Failed, why) }
+}
+
+fn bad(why: &str) -> Failure { Failure(Status::Invalid, String::from(why)) }
+fn conflict(why: &str) -> Failure { Failure(Status::Conflict, String::from(why)) }
+
+fn reply(call: &mut Call, write: impl FnOnce(&mut Writer)) -> ResultOf<Status> {
+    Ok(if call.json(|w| { w.begin_object(); write(w); w.end_object(); }) { Status::Ok } else { Status::TooLarge })
+}
+
+fn user_key(p: &mut Params) -> ResultOf<Vec<u8>> {
+    let k = p.str("key", rdb::KEY_MAX)?;
+    if !k.starts_with("user/") { return Err(bad("write keys under user/")); }
+    Ok(k.as_bytes().to_vec())
+}
+
+fn branch(ops: &[Value]) -> ResultOf<Vec<Mutation>> {
+    let mut result = Vec::new();
+    for op in ops {
+        let mut p = Params::new(op)?;
+        let key = user_key(&mut p)?;
+        result.push(match p.str("op", 16)? {
+            "put" => Mutation::Put(key, p.any("value", rdb::VALUE_MAX)?.as_bytes().to_vec()),
+            "delete" => Mutation::Delete(key),
+            "counter" => Mutation::Put(key, p.uint("value", 0, u64::MAX)?.to_le_bytes().to_vec()),
+            "add" => Mutation::Add { key, delta: p.int("delta", i64::MIN, i64::MAX)?,
+                                     min: p.uint("min", 0, u64::MAX)?, max: p.uint("max", 0, u64::MAX)? },
+            _ => return Err(bad("unknown mutation")),
+        });
+        p.finish()?;
+    }
+    Ok(result)
+}
+
+fn program(db: rdb::Id, text: &str) -> ResultOf<Transaction> {
+    let value = mgmtwire::json::parse(text.as_bytes(), &Limits::PARAMS).map_err(|_| bad("invalid transaction JSON"))?;
+    let mut p = Params::new(&value)?;
+    let mut compare = Vec::new();
+    for op in p.list("compare", rdb::OPS_MAX)? {
+        let mut c = Params::new(op)?;
+        compare.push(match c.str("op", 16)? {
+            "revision" => Compare::Revision(c.uint("revision", 0, u64::MAX)?),
+            "modified" => Compare::Modified(user_key(&mut c)?, c.uint("revision", 0, u64::MAX)?),
+            "created" => Compare::Created(user_key(&mut c)?, c.uint("revision", 1, u64::MAX)?),
+            "value" => Compare::Value(user_key(&mut c)?, c.any("value", rdb::VALUE_MAX)?.as_bytes().to_vec()),
+            "empty" => Compare::Empty(user_key(&mut c)?),
+            _ => return Err(bad("unknown comparison")),
+        });
+        c.finish()?;
+    }
+    let success = branch(p.list("success", rdb::OPS_MAX)?)?;
+    let failure = branch(p.list("failure", rdb::OPS_MAX)?)?;
+    p.finish()?;
+    Ok(Transaction { db, compare, success, failure })
+}
+
+fn rows(w: &mut Writer, page: &rdb::Page) {
+    w.field_uint("revision", page.revision);
+    w.field_bool("more", page.more);
+    w.key("entries");
+    w.begin_list();
+    for row in &page.entries {
+        w.begin_object();
+        w.field_str("key", &String::from_utf8_lossy(&row.key));
+        if let Ok(value) = core::str::from_utf8(&row.value) { w.field_str("value", value); }
+        else { w.field_str("hex", &codec::hex(&row.value)); }
+        if let Ok(bytes) = row.value.as_ref().try_into() { w.field_uint("as_u64", u64::from_le_bytes(bytes)); }
+        w.field_uint("created", row.created);
+        w.field_uint("modified", row.modified);
+        w.field_uint("version", row.version);
+        w.end_object();
+    }
+    w.end_list();
+}
+
+/// A control checkpoint can extend a journal but cannot rewrite its plan,
+/// identity or earlier receipts. The version check and all derived records
+/// commit in one Raft entry. No claim is ever dropped on a timeout.
+fn checkpoint(state: &rdb::State, id: u64, expected: u64, value: &str) -> ResultOf<Transaction> {
+    let parse = |b: &[u8]| mgmtwire::json::parse(b, &Limits::PARAMS).map_err(|_| bad("invalid checkpoint"));
+    let doc = parse(value.as_bytes())?;
+    let key = alloc::format!("operations/{}", id).into_bytes();
+    if doc.get("id").and_then(Value::as_u64) != Some(id)
+        || doc.get("cluster").and_then(Value::as_str).and_then(codec::unhex::<16>).is_none() {
+        return Err(bad("operation identity mismatch"));
+    }
+    let old = match state.get(&key) {
+        Some(e) if e.modified == expected => Some(parse(&e.value)?),
+        None if expected == 0 => None,
+        _ => return Err(conflict("operation changed")),
+    };
+    if let Some(prior) = &old {
+        if prior.get("complete").is_some() || !prior.as_object().is_some_and(|fields|
+            fields.iter().all(|(k, v)| doc.get(k) == Some(v))) {
+            return Err(conflict("checkpoint would replace earlier evidence"));
+        }
+    }
+    let plan = doc.get("plan").ok_or_else(|| bad("missing plan"))?;
+    let field = |k| plan.get(k).and_then(Value::as_str).ok_or_else(|| bad("incomplete operation plan"));
+    let complete = doc.get("complete").and_then(Value::as_bool) == Some(true);
+    let mut compare = alloc::vec![Compare::Modified(key.clone(), expected)];
+    let mut success = alloc::vec![Mutation::Put(key, value.as_bytes().to_vec())];
+    if field("kind")? == "job" && field("method")? == "create" && doc.get("sent-run").is_some() {
+        // Serialize creates on a selected node until the host has made its
+        // final capacity check. Also protect the name across destinations.
+        let node = field("host")?;
+        let vm = field("resource")?;
+        if !members::valid_name(node) || vm.is_empty() || vm.len() > 128 {
+            return Err(bad("invalid reservation identity"));
+        }
+        let held = old.as_ref().is_some_and(|v| v.get("sent-run").is_some());
+        for claim in [alloc::format!("reservations/node/{}", node), alloc::format!("reservations/vm/{}", vm)] {
+            let k = claim.into_bytes();
+            if held {
+                compare.push(Compare::Value(k.clone(), id.to_le_bytes().to_vec()));
+                if complete { success.push(Mutation::Delete(k)); }
+            } else if !complete {
+                compare.push(Compare::Modified(k.clone(), 0));
+                success.push(Mutation::Put(k, id.to_le_bytes().to_vec()));
+            }
+        }
+    }
+    if field("kind")? == "apply" && complete {
+        let params = plan.get("params").ok_or_else(|| bad("missing network spec"))?;
+        let network = params.get("name").and_then(Value::as_str).ok_or_else(|| bad("missing network name"))?;
+        let group = params.get("group_id").and_then(Value::as_str).ok_or_else(|| bad("missing VNet ID"))?;
+        let version = plan.get("control_version").and_then(Value::as_u64).ok_or_else(|| bad("missing CAS revision"))?;
+        if codec::unhex::<16>(group).is_none() || !members::valid_name(network)
+            || doc.get("accepted").and_then(Value::as_u64).unwrap_or(0) == 0 {
+            return Err(bad("incomplete network receipt"));
+        }
+        let k = alloc::format!("resources/vnet/{}/{}", group, network).into_bytes();
+        compare.push(Compare::Modified(k.clone(), version));
+        success.push(Mutation::Put(k, value.as_bytes().to_vec()));
+    }
+    Ok(Transaction { db: state.id(), compare, success, failure: Vec::new() })
+}
+
+/// Reject offers to a registry member that is fenced for evacuation.
+fn may_join(host: &str) -> ResultOf<()> {
+    const MAX: usize = 512 * 1024;
+    let mut data = Vec::new();
+    let status = kcore::mgmt::call("cluster", "inventory", b"{}", MAX, &mut |b| {
+        if data.try_reserve(b.len()).is_err() { return false; }
+        data.extend_from_slice(b);
+        true
+    });
+    let limits = Limits { bytes: MAX, values: 32768, ..Limits::PARAMS };
+    if status != Status::Ok || !mgmtwire::json::parse(&data, &limits).ok().is_some_and(|v| {
+        v.get("confirmed").and_then(Value::as_bool) == Some(true)
+            && v.get("hosts").and_then(Value::as_list).unwrap_or_default().iter().any(|h| {
+                h.get("name").and_then(Value::as_str) == Some(host)
+                    && h.get("maintenance").and_then(Value::as_bool) == Some(false)
+            })
+    }) {
+        return Err(conflict("registry member unavailable or in maintenance"));
+    }
+    Ok(())
+}
+
+fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) -> ResultOf<Status> {
+    if method == "list" {
+        p.finish()?;
+        return reply(call, |w| {
+            w.key("databases");
+            w.begin_list();
+            for db in slots {
+                let v = db.group.view();
+                w.begin_object();
+                w.field_str("name", &db.name);
+                if let Some(g) = v.as_ref().and_then(|v| v.state.members().group()) {
+                    w.field_str("group_id", &codec::hex(&g.id));
+                }
+                w.field_bool("member", v.is_some());
+                w.field_bool("stopped", db.group.runner.held().is_some() || v.is_some_and(|v| v.stopped.is_some()));
+                w.end_object();
+            }
+            w.end_list();
+        });
+    }
+    let name = p.str("name", NAME_MAX)?;
+    let slot = slots.iter().find(|s| s.name == name).ok_or_else(|| bad("unknown RDB slot"))?;
+    if method == "init" {
+        p.finish()?;
+        may_join(&raftmember::ipcnet::identity()?.name)?;
+        let made = raftmember::offered::init(slot, name, NONE)?;
+        return reply(call, |w| {
+            w.field_str("name", name);
+            w.field_str("group_id", &codec::hex(&made.group));
+            w.field_uint("member", made.member);
+        });
+    }
+
+    let view = slot.group.confirmed(NONE)?;
+    let state = view.state.database().ok_or_else(|| conflict(NONE))?;
+    let db = state.id();
+    let roll = view.state.members();
+    if roll.member_of_id(view.node).is_none() { return Err(conflict(NONE)); }
+    if method == "status" {
+        p.finish()?;
+        return reply(call, |w| {
+            w.field_str("name", name);
+            w.field_uint("keys", state.keys() as u64);
+            w.field_uint("bytes", state.size());
+            w.field_uint("revision", state.revision());
+            raftmember::offered::inventory(w, &view, &[], |_| false);
+        });
+    }
+    if codec::unhex(p.str("group_id", 32)?) != Some(db) { return Err(conflict("database UUID changed")); }
+    if matches!(method, "member_add" | "member_remove") {
+        let host = p.str("host", members::NAME_MAX)?;
+        let id = if method == "member_add" {
+            p.finish()?;
+            may_join(host)?;
+            slot.group.add(host, &|| call.cancelled(), NONE)?
+        } else {
+            let member = p.uint("member", 1, u64::MAX)?;
+            p.finish()?;
+            if roll.members().len() <= 1 || roll.member(host).is_none_or(|m| m.id != member) {
+                return Err(conflict("last member or membership changed"));
+            }
+            slot.group.ask(&Command::Remove { host: String::from(host), member }, NONE)?
+        };
+        return reply(call, |w| { w.field_str("host", host); w.field_uint("member", id); });
+    }
+    if matches!(method, "get" | "scan") {
+        let q = if method == "get" {
+            Query::Get { db, key: p.str("key", rdb::KEY_MAX)?.as_bytes().to_vec() }
+        } else {
+            Query::List { db, prefix: p.opt_str("prefix", rdb::KEY_MAX)?.unwrap_or("").as_bytes().to_vec(),
+                          after: p.opt_str("after", rdb::KEY_MAX)?.unwrap_or("").as_bytes().to_vec(),
+                          revision: p.opt_uint("revision", 0, u64::MAX)?.unwrap_or(0),
+                          limit: p.opt_uint("limit", 1, rdb::PAGE_MAX as u64)?.unwrap_or(64) as u16 }
+        };
+        p.finish()?;
+        let data = state.query(&q.encode().ok_or_else(|| bad("invalid cursor"))?);
+        let page = rdb::decode_page(&data).ok_or_else(|| bad("invalid page"))?
+            .map_err(|_| conflict("revision changed, restart the scan"))?;
+        return reply(call, |w| rows(w, &page));
+    }
+    let tx = if method == "txn" {
+        program(db, p.text("program", 16 * 1024)?)?
+    } else if method == "checkpoint" {
+        if name != "control" { return Err(bad("operations belong to control")); }
+        checkpoint(state, p.uint("operation", 1, u64::MAX)?, p.uint("expected", 0, u64::MAX)?,
+                   p.any("value", rdb::VALUE_MAX)?)?
+    } else {
+        let key = user_key(&mut p)?;
+        let expected = p.uint("expected", 0, u64::MAX)?;
+        let compare = alloc::vec![Compare::Modified(key.clone(), expected)];
+        let op = if method == "delete" {
+            Mutation::Delete(key)
+        } else {
+            let value = p.any("value", rdb::VALUE_MAX)?;
+            Mutation::Put(key, value.as_bytes().to_vec())
+        };
+        Transaction { db, compare, success: alloc::vec![op], failure: Vec::new() }
+    };
+    p.finish()?;
+    let cmd = Command::Txn(tx.encode().ok_or_else(|| bad("invalid or oversized transaction"))?);
+    let response = raftmember::ask(&slot.group.runner.shared, &cmd, NONE)?;
+    let Answer::Txn(bytes) = response else { return Err(conflict("RDB refused transaction")) };
+    let c = rdb::decode_commit(&bytes).ok_or_else(|| conflict("invalid transaction result"))?
+        .map_err(|e| conflict(&alloc::format!("RDB refused transaction: {:?}", e)))?;
+    if method != "txn" && !c.matched { return Err(conflict("key revision changed")); }
+    reply(call, |w| {
+        w.field_uint("revision", c.revision);
+        w.field_bool("matched", c.matched);
+        w.field_uint("changed", u64::from(c.changed));
+    })
+}

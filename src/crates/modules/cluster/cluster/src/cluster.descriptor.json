@@ -8,6 +8,7 @@
   },
   "ui": {"section": "system", "order": 18, "icon": "server"},
   "methods": {
+    "drain": {"kind":"action","title":{"en":"Drain or retire","ru":"Освободить или исключить"},"params":{"cluster_id":{"type":"string","required":true,"title":{"en":"Cluster ID","ru":"ID кластера"}},"host":{"type":"string","required":true,"title":{"en":"Host","ru":"Хост"}},"node":{"type":"int","required":true,"title":{"en":"Node","ru":"Узел"}},"key":{"type":"string","required":true,"title":{"en":"Key","ru":"Ключ"}},"ticket":{"type":"int","required":true,"title":{"en":"Ticket","ru":"Номер операции"}},"retire":{"type":"bool","required":true,"title":{"en":"Retire","ru":"Исключить"}}}},
     "status": {
       "kind": "read",
       "title": {"en": "Member", "ru": "Участник"},

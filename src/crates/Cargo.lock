@@ -913,6 +913,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mod-rdb"
+version = "0.1.0"
+dependencies = [
+ "codec",
+ "kcore",
+ "kmod",
+ "members",
+ "mgmtwire",
+ "raft",
+ "raftmember",
+ "rdb",
+]
+
+[[package]]
 name = "mod-slowexit"
 version = "0.1.0"
 dependencies = [
@@ -1280,6 +1294,7 @@ dependencies = [
  "ipcctl",
  "kcore",
  "members",
+ "mgmtwire",
  "raft",
 ]
 
@@ -1324,6 +1339,7 @@ name = "rdb"
 version = "0.1.0"
 dependencies = [
  "codec",
+ "members",
  "raft",
 ]
 

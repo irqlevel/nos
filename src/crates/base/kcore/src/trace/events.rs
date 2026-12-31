@@ -648,6 +648,8 @@ names! {
         Nbs = "nbs",
         /// vnet's state: the cluster's networks for VMs (vnet.ko)
         Vnet = "vnet",
+        /// An RDB instance (rdb.ko)
+        Rdb = "rdb",
     }
 
     /// A raft member's role (`raft_role`'s `role`): raft's `Role`

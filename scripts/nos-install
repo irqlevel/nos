@@ -185,6 +185,7 @@ NBS_RC=(
     "insmod /lib/modules/ipcnet.ko"
     "ipcnet start"
     "insmod /lib/modules/cluster.ko"
+    "insmod /lib/modules/rdb.ko"
     "insmod /lib/modules/nbs-mds.ko"
     "insmod /lib/modules/nbs-cs.ko"
 )

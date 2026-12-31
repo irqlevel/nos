@@ -28,7 +28,8 @@ use crate::{files, op_address, op_init, op_invite, op_join, op_maintenance, op_r
 
 const DESCRIPTOR: &str = include_str!("cluster.descriptor.json");
 
-const METHODS: [Method; 11] = [
+const METHODS: [Method; 12] = [
+    Method { name: "drain", kind: Kind::Action },
     Method { name: "status", kind: Kind::Read },
     Method { name: "hosts", kind: Kind::Read },
     Method { name: "inventory", kind: Kind::Read },
@@ -97,6 +98,7 @@ fn provide(state: &ModState, method: &str, params: &[u8], call: &mut Call) -> St
         Err(e) => return invalid(call, e),
     };
     match method {
+        "drain" => drain(state, p, call),
         "status" => status(state, p, call),
         "hosts" | "inventory" => hosts(state, p, call, method == "inventory"),
         "init" => init(state, p, call),
@@ -264,6 +266,11 @@ fn hosts(state: &ModState, p: Params<'_>, call: &mut Call, confirm: bool) -> Sta
         }
         w.field_uint("applied", v.applied);
         w.field_bool("confirmed", confirm);
+        let stable = |current: &[u64], expected: alloc::vec::Vec<u64>| {
+            current.len() == expected.len() && expected.iter().all(|n| current.contains(n))
+        };
+        w.field_bool("stable", stable(&v.membership.voters, v.state.voters())
+            && stable(&v.membership.learners, v.state.learners()));
         w.key("hosts");
         w.begin_list();
         for h in v.state.hosts() {
@@ -292,6 +299,7 @@ fn hosts(state: &ModState, p: Params<'_>, call: &mut Call, confirm: bool) -> Sta
             w.key("public");
             ip_or_null(w, of_role(AddrRole::Public));
             w.field_bool("maintenance", h.maintenance);
+            w.field_uint("drain_ticket", h.drain_ticket().unwrap_or(0));
             w.field_str("key", &h.keys.first().map(|k| files::hex(k)).unwrap_or_default());
             w.key("moving_to");
             match h.keys.get(1) {
@@ -301,6 +309,17 @@ fn hosts(state: &ModState, p: Params<'_>, call: &mut Call, confirm: bool) -> Sta
             w.end_object();
         }
         w.end_list();
+        if confirm {
+            w.key("retired");
+            w.begin_list();
+            for r in v.state.removed() {
+                w.begin_object();
+                w.field_str("host", &r.name);
+                w.field_uint("node", r.node);
+                w.end_object();
+            }
+            w.end_list();
+        }
         w.key("invitations");
         w.begin_list();
         for i in v.state.invitations() {
@@ -430,6 +449,32 @@ fn revoke(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status {
         Ok(()) => answer(call, |w| {
             w.begin_object();
             w.field_str("host", host);
+            w.end_object();
+        }),
+        Err(why) => failed(call, &why),
+    }
+}
+
+fn drain(state: &ModState, mut p: Params, call: &mut Call) -> Status {
+    let request = (|| {
+        let invalid = |field| Invalid { field, why: "expected a hex identifier" };
+        let cmd = registry::Command::Drain {
+            now: crate::now(),
+            cluster: codec::unhex(p.str("cluster_id", 32)?).ok_or_else(|| invalid("cluster_id"))?,
+            key: codec::unhex(p.str("key", 64)?).ok_or_else(|| invalid("key"))?,
+            host: alloc::string::String::from(p.str("host", HOST_MAX)?),
+            node: p.uint("node", 1, u64::MAX)?,
+            ticket: p.uint("ticket", 1, u64::MAX)?,
+            retire: p.bool("retire")?,
+        };
+        p.finish()?;
+        Ok(cmd)
+    })();
+    let cmd = match request { Ok(cmd) => cmd, Err(e) => return invalid(call, e) };
+    match crate::ask(state, &cmd).and_then(crate::done) {
+        Ok(node) => answer(call, |w| {
+            w.begin_object();
+            w.field_uint("node", node);
             w.end_object();
         }),
         Err(why) => failed(call, &why),

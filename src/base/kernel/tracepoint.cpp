@@ -954,7 +954,7 @@ static_assert(sizeof(RaftRecv) <= TraceRing::PAYLOAD_BYTES, "a payload fits a sl
 static_assert(sizeof(RaftCommit) <= TraceRing::PAYLOAD_BYTES, "a payload fits a slot");
 
 /* Which raft a member is of: the cluster's registry, NBS's metadata */
-const char* const RAFT_OF[] = { "registry", "nbs", "vnet" };
+const char* const RAFT_OF[] = { "registry", "nbs", "vnet", "rdb" };
 const char* const RAFT_ROLES[] = { "follower", "pre_candidate", "candidate", "leader" };
 /* A message's kind: raft's `Body`, a vote's and its answer's pre-vote apart */
 const char* const RAFT_KINDS[] = { "vote", "pre_vote", "vote_resp", "pre_vote_resp", "append", "append_resp",

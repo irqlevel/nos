@@ -108,6 +108,7 @@ impl Model {
         self.invites.retain(|i| i.expires > now);
         let refuse = Answer::Refused;
         match cmd {
+            Command::Drain { .. } => unreachable!("drain has a dedicated lifecycle test"),
             Command::Init { now, cluster, name, host, key, ip, port } => {
                 if self.cluster.is_some() {
                     return refuse(Refusal::Initialized);
@@ -1098,6 +1099,29 @@ fn addresses() -> Result<(), String> {
 }
 
 /// A host's maintenance, on and off: asked twice, answered alike.
+fn registry_drain() -> Result<(), String> {
+    let mut s = State::new();
+    two_hosts(&mut s)?;
+    let cmd = |node, ticket, retire| Command::Drain { now: 150, cluster: [1; 16], host: "ax41".into(),
+                                                     node, key: key(3), ticket, retire };
+    let hold = cmd(2, 41, false);
+    if Command::decode(&hold.encode()) != Some(hold.clone())
+        || !matches!(s.apply_command(&cmd(3, 41, false)), Answer::Refused(_))
+        || !matches!(s.apply_command(&cmd(2, 41, true)), Answer::Refused(_))
+        || s.apply_command(&hold) != (Answer::Done { node: 2 }) {
+        return Err("unconditional registry drain".into());
+    }
+    let mut s = State::decode(&s.encode()).map_err(|e| format!("{:?}", e))?;
+    if s.host("ax41").and_then(|h| h.drain_ticket()) != Some(41)
+        || !matches!(s.apply_command(&Command::Maintenance { now: 150, host: "ax41".into(), on: false }), Answer::Refused(_))
+        || !matches!(s.apply_command(&cmd(2, 42, true)), Answer::Refused(_))
+        || s.apply_command(&cmd(2, 41, true)) != (Answer::Done { node: 2 })
+        || s.removed().iter().all(|r| r.node != 2) {
+        return Err("registry ticket lost or wrong host retired".into());
+    }
+    Ok(())
+}
+
 fn maintenance() -> Result<(), String> {
     let mut s = State::new();
     two_hosts(&mut s)?;
@@ -1197,6 +1221,7 @@ pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("registry_keys", keys),
     ("registry_addresses", addresses),
     ("registry_ports", ports),
+    ("registry_drain", registry_drain),
     ("registry_maintenance", maintenance),
     ("registry_voters", voters),
     ("registry_join_once", join_once),

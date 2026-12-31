@@ -165,6 +165,11 @@ pub struct Host {
 }
 
 impl Host {
+    /// Reserved label persisted with the host across snapshots and leader changes.
+    pub fn drain_ticket(&self) -> Option<u64> {
+        self.labels.iter().find_map(|s| s.strip_prefix("drain-")?.parse().ok())
+    }
+
     /// The address the other hosts' ipcnet calls.
     pub fn ipc(&self) -> u32 {
         self.addrs.first().map_or(0, |a| a.ip)
@@ -340,7 +345,26 @@ impl State {
         }
     }
 
+    fn retire(&mut self, host: &str, now: u64) -> Result<u64, Refusal> {
+        let at = self.hosts.iter().position(|h| h.name == host).ok_or(Refusal::NoSuchHost)?;
+        if self.hosts.len() == 1 {
+            return Err(Refusal::LastHost);
+        }
+        if self.removed.len() >= REMOVED_MAX {
+            return Err(Refusal::Full);
+        }
+        let h = self.hosts.remove(at);
+        let node = h.node;
+        self.removed.push(Removed { name: h.name, node, keys: h.keys, removed: now });
+        Ok(node)
+    }
+
     fn change(&mut self, command: &Command) -> Result<u64, Refusal> {
+        if let Command::AddKey { host, .. } | Command::DropKey { host, .. } | Command::Address { host, .. } = command {
+            if self.host(host).is_some_and(|h| h.drain_ticket().is_some()) {
+                return Err(Refusal::HostExists);
+            }
+        }
         if let Command::Init { now, cluster, name, host, key, ip, port } = command {
             if self.cluster.is_some() {
                 return Err(Refusal::Initialized);
@@ -434,18 +458,32 @@ impl State {
                 });
                 Ok(node)
             }
+            Command::Drain { now, cluster, host, node, key, ticket, retire } => {
+                if self.cluster.as_ref().map(|c| &c.id) != Some(cluster) || *ticket == 0 {
+                    return Err(Refusal::Malformed);
+                }
+                let h = self.hosts.iter_mut().find(|h| h.name == *host).ok_or(Refusal::NoSuchHost)?;
+                if h.node != *node || h.keys.as_slice() != [*key] {
+                    return Err(Refusal::NotItsKey);
+                }
+                if let Some(old) = h.drain_ticket() {
+                    if old != *ticket || !h.maintenance {
+                        return Err(Refusal::HostExists);
+                    }
+                } else {
+                    if *retire || h.labels.len() >= LABELS_MAX {
+                        return Err(Refusal::Malformed);
+                    }
+                    h.labels.push(alloc::format!("drain-{}", ticket));
+                    h.maintenance = true;
+                }
+                if *retire { self.retire(host, *now) } else { Ok(*node) }
+            }
             Command::Remove { now, host } => {
-                let at = self.hosts.iter().position(|h| h.name == *host).ok_or(Refusal::NoSuchHost)?;
-                if self.hosts.len() == 1 {
-                    return Err(Refusal::LastHost);
+                if self.host(host).is_some_and(|h| h.drain_ticket().is_some()) {
+                    return Err(Refusal::HostExists);
                 }
-                if self.removed.len() >= REMOVED_MAX {
-                    return Err(Refusal::Full);
-                }
-                let h = self.hosts.remove(at);
-                let node = h.node;
-                self.removed.push(Removed { name: h.name, node, keys: h.keys, removed: *now });
-                Ok(node)
+                self.retire(host, *now)
             }
             Command::Revoke { invitation, .. } => {
                 let at = self.invitations.iter().position(|i| i.id == *invitation)
@@ -457,6 +495,9 @@ impl State {
                is already so */
             Command::Maintenance { host, on, .. } => {
                 let h = self.hosts.iter_mut().find(|h| h.name == *host).ok_or(Refusal::NoSuchHost)?;
+                if !*on && h.drain_ticket().is_some() {
+                    return Err(Refusal::HostExists);
+                }
                 h.maintenance = *on;
                 Ok(h.node)
             }

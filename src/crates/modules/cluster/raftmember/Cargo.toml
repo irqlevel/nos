@@ -22,3 +22,4 @@ ipcctl = { path = "../ipcctl" }
 # its offers (raftmember::offered).
 members = { path = "../../../common/cluster/members" }
 codec = { path = "../../../common/codec" }
+mgmtwire = { path = "../../../common/ipc/mgmtwire" }

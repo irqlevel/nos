@@ -199,6 +199,10 @@ pub trait App: Sized {
 
     /// The member's mailbox, the same `Cluster` name on every host.
     const NAME: &'static str;
+    /// A runtime mailbox for modules running multiple independent groups.
+    fn address(&self) -> &str {
+        Self::NAME
+    }
     /// What the member's lines in the log begin with.
     const LOG: &'static str;
     /// What may wait in the mailbox.
@@ -348,6 +352,7 @@ impl<A: App> Shared<A> {
 /// The engine's half of the member: raft, the mailbox, the requests in
 /// flight. The app's hooks are handed it.
 pub struct Core<A: App> {
+    address: String,
     rsm: Rsm<Log, A::State>,
     mb: Mailbox,
     node: u64,
@@ -421,7 +426,8 @@ pub struct Member<A: App> {
 impl<A: App> Member<A> {
     /// The member over `rsm`, node `node`, its mailbox named.
     pub fn new(app: A, rsm: Rsm<Log, A::State>, node: u64) -> Result<Member<A>, String> {
-        Ok(Member { app, core: Core::new(rsm, node)? })
+        let core = Core::new(rsm, node, app.address())?;
+        Ok(Member { app, core })
     }
 
     pub fn view(&self, stopped: Option<String>) -> View<A> {
@@ -430,7 +436,7 @@ impl<A: App> Member<A> {
 }
 
 impl<A: App> Core<A> {
-    fn new(rsm: Rsm<Log, A::State>, node: u64) -> Result<Core<A>, String> {
+    fn new(rsm: Rsm<Log, A::State>, node: u64, address: &str) -> Result<Core<A>, String> {
         /* Request numbers from a random start, never 0: the log may hold this
            member's own session registrations of an earlier start, applied
            again as it starts, and one of the same number would be taken for
@@ -441,10 +447,11 @@ impl<A: App> Core<A> {
            asked under would be taken for it */
         let asks_first = kcore::random::random_u64().ok_or_else(|| String::from("no randomness for the member's start"))?;
         let mb = Mailbox::new(A::LIMITS).map_err(|e| alloc::format!("no mailbox: {}", e.name()))?;
-        mb.register(A::NAME, Scope::Cluster).map_err(|e| alloc::format!("{} not named: {}", A::NAME, e.name()))?;
+        mb.register(address, Scope::Cluster).map_err(|e| alloc::format!("{} not named: {}", address, e.name()))?;
         let traced_role = (rsm.role(), rsm.node().term(), rsm.leader());
         let traced_commit = (rsm.node().committed(), rsm.applied());
         Ok(Core {
+            address: String::from(address),
             traced_role,
             traced_commit,
             rsm,
@@ -669,7 +676,7 @@ impl<A: App> Core<A> {
         let mut data = Vec::new();
         data.extend_from_slice(&request.to_le_bytes());
         data.extend_from_slice(&A::encode_command(&cmd));
-        let to = alloc::format!("{}@{}", A::NAME, host);
+        let to = alloc::format!("{}@{}", self.address, host);
         let framed = self.framed(app, &data);
         if let Err(e) = self.mb.send_to(&to, TAG_PROPOSE, 0, &framed) {
             self.finish(app, w, Err(alloc::format!("the leader, {}, out of reach: {}", host, e.name())), 0);
@@ -714,7 +721,7 @@ impl<A: App> Core<A> {
         }
         let bytes = self.framed(app, &bytes);
         let tag = if ordered || bytes.len() > BULK_BYTES { TAG_RAFT | TAG_BULK } else { TAG_RAFT };
-        let _ = self.mb.send_to(&alloc::format!("{}@{}", A::NAME, host), tag, 0, &bytes);
+        let _ = self.mb.send_to(&alloc::format!("{}@{}", self.address, host), tag, 0, &bytes);
         if trace::on::<RaftSend>() {
             let (kind, index, count, ok) = traced(&m.body);
             trace::emit(&RaftSend {
@@ -1016,7 +1023,7 @@ impl<A: App> Core<A> {
                 let framed = self.framed(app, &data);
                 let tag = if framed.len() > BULK_BYTES { TAG_SESSION | TAG_BULK } else { TAG_SESSION };
                 /* Not sent, it is sent again: as one not heard of is */
-                let _ = self.mb.send_to(&alloc::format!("{}@{}", A::NAME, host), tag, 0, &framed);
+                let _ = self.mb.send_to(&alloc::format!("{}@{}", self.address, host), tag, 0, &framed);
             }
         }
         Self::tell_asks(done);

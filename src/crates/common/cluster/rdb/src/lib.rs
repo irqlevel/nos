@@ -11,6 +11,7 @@
 extern crate alloc;
 
 mod index;
+pub mod replica;
 mod snapshot;
 mod wire;
 

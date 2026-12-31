@@ -268,3 +268,24 @@ impl Members {
         Ok(())
     }
 }
+
+/// Identity captured before closing a group's admissions. The registry
+/// node and the group's member id belong to different namespaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drain {
+    pub host: String,
+    pub node: u64,
+    pub member: u64, // zero for a registry host outside this group
+    pub ticket: u64,
+}
+
+impl Drain {
+    pub fn valid(&self) -> bool {
+        valid_name(&self.host) && self.node != 0 && self.ticket != 0
+    }
+
+    pub fn matches(&self, roll: &Members, expected: &[u8; 16]) -> bool {
+        self.valid() && roll.group().is_some_and(|g| g.id == *expected)
+            && roll.member(&self.host).map_or(0, |m| m.id) == self.member
+    }
+}

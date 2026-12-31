@@ -317,6 +317,54 @@ fn restart() -> Result<(), String> {
     Ok(())
 }
 
+/// Check the actual module envelope too. Membership precedes the KV stream
+/// and must never be installed independently of a successful restore.
+fn instance_snapshot() -> Result<(), String> {
+    use rdb::replica::{Answer, Command, Replica};
+    let mut m = Replica::default();
+    let init = Command::Init { db: DB, name: "control".into(), host: "a".into(), member: 1 };
+    let apply = |s: &mut Replica, index: u64, op: &Command| {
+        let wire = op.encode();
+        assert_eq!(Command::decode(&wire).unwrap().encode(), wire);
+        Answer::decode(&s.apply(index, &wire)).unwrap()
+    };
+    assert_eq!(apply(&mut m, 1, &init), Answer::Member(1));
+    let add = Command::Add { host: "b".into(), member: 2 };
+    assert_eq!(apply(&mut m, 2, &add), Answer::Member(2));
+    let t = transaction(vec![put(b"first", 1), put(b"second", 2)]);
+    let cmd = Command::Txn(t.encode().unwrap());
+    assert!(matches!(apply(&mut m, 5, &cmd), Answer::Txn(reply)
+        if decode_commit(&reply) == Some(Ok(Commit { matched: true, revision: 5, changed: 2 }))));
+    let remove = |member| Command::Remove { host: "b".into(), member };
+    assert_eq!(apply(&mut m, 6, &remove(4)), Answer::Refused);
+    let freeze = m.freeze();
+    assert_eq!(apply(&mut m, 7, &remove(2)), Answer::Member(2));
+    let mut copy = Replica::default();
+    copy.restore(&mut SnapshotReader::new(&snapshot(freeze, 3))).unwrap();
+    assert_eq!(copy.members().member("b").unwrap().id, 2);
+    let saved = snapshot(m.freeze(), 79);
+    let bytes = saved.read(0, saved.len() as usize);
+    assert_eq!(bytes.len() as u64, saved.len());
+    for end in 0..bytes.len() {
+        let mut builder = SnapshotBuilder::new();
+        assert!(builder.push(&bytes[..end]));
+        assert!(copy.restore(&mut SnapshotReader::new(&builder.finish())).is_err());
+        assert_eq!(copy.members().member("b").unwrap().id, 2);
+        assert_eq!(value(copy.database().unwrap(), b"second"), 2);
+    }
+    copy.restore(&mut SnapshotReader::new(&saved)).unwrap();
+    assert!(copy.members().id_removed(2));
+    assert_eq!(snapshot(copy.freeze(), 1), saved);
+    let mut foreign = Replica::default();
+    let other = Command::Init { db: [2; 16], name: "extra".into(), host: "a".into(), member: 7 };
+    assert_eq!(apply(&mut foreign, 2, &other), Answer::Member(7));
+    assert!(foreign.restore(&mut SnapshotReader::new(&saved)).is_err());
+    assert!(matches!(apply(&mut foreign, 3, &cmd), Answer::Txn(reply)
+        if decode_commit(&reply) == Some(Err(Error::Foreign))));
+    assert_eq!(foreign.database().unwrap().keys(), 0);
+    Ok(())
+}
+
 pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("rdb_atomic", atomic),
     ("rdb_isolation", isolation),
@@ -324,6 +372,7 @@ pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("rdb_quota", quota),
     ("rdb_replicated", replicated),
     ("rdb_restart", restart),
+    ("rdb_instance_snapshot", instance_snapshot),
 ];
 
 #[derive(Clone, Debug)]

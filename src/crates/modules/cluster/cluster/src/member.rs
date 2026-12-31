@@ -242,7 +242,10 @@ impl App for Registry {
     /// registry keeps, while every host still reaches this one. The command
     /// asked again reaches the new leader.
     fn before_submit(&mut self, core: &mut Core<Registry>, cmd: &Command) -> Result<(), String> {
-        let Command::Remove { host, .. } = cmd else { return Ok(()) };
+        let host = match cmd {
+            Command::Remove { host, .. } | Command::Drain { host, retire: true, .. } => host,
+            _ => return Ok(()),
+        };
         if !core.state().host(host).is_some_and(|h| h.node == core.node()) {
             return Ok(());
         }

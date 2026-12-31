@@ -87,6 +87,10 @@ const IDLE_LIMITS: Limits = Limits { messages: 256, bytes: 1 << 20 };
 
 /// A group of the kind: its member's app, and what its module is called.
 pub trait Group: App {
+    fn mailbox(_slot: Option<&str>) -> String {
+        String::from(Self::NAME)
+    }
+
     /// The module, for `rmmod`.
     const MODULE: &'static str;
     /// What the group is called in what is said: "NBS cluster" -- with its
@@ -365,6 +369,7 @@ impl Half {
 /// A group's module: its member, the listener while there is none, its
 /// folder and the hosts said to be lost.
 pub struct Offered<G: Group> {
+    slot: Option<String>,
     pub runner: Runner<G>,
     pub dir: String,
     pub lost: Lost,
@@ -392,7 +397,14 @@ pub struct Made {
 
 impl<G: Group> Offered<G> {
     pub fn new(dir: &str) -> Option<Offered<G>> {
+        Self::at(dir, None)
+    }
+
+    /// A slot is configured before the group UUID is known. Its listener
+    /// accepts only offers for this alias. Raft traffic also checks the UUID.
+    pub fn at(dir: &str, slot: Option<String>) -> Option<Offered<G>> {
         Some(Offered {
+            slot,
             runner: Runner::new()?,
             dir: String::from(dir.trim_end_matches('/')),
             lost: Arc::new(Locked::new(BTreeMap::new())?),
@@ -423,6 +435,18 @@ impl<G: Group> Offered<G> {
     /// none, why it did not start where it did not.
     pub fn member_view(&self, none: &str) -> Result<View<G>, String> {
         self.view().filter(|v| v.stopped.is_none()).ok_or_else(|| self.runner.no_member(none))
+    }
+
+    /// Linearizable inventory. A cached member view alone cannot prove evacuation.
+    pub fn confirmed(&self, none: &str) -> Result<View<G>, String> {
+        let floor = crate::read(&self.runner.shared, &self.runner.no_member(none), 3000)?;
+        self.member_view(none).and_then(|v| {
+            if v.applied < floor || G::members(&v.state).group().is_none() {
+                Err(String::from("no confirmed group view"))
+            } else {
+                Ok(v)
+            }
+        })
     }
 
     /// This member's view once its log has the group: a member just added
@@ -523,7 +547,8 @@ pub fn listen<G: Group, S: Starter<G>>(s: &Arc<S>) -> Result<(), String> {
     let o = s.offered();
     o.idle_stop.store(false, Ordering::Release);
     let mb = Mailbox::new(IDLE_LIMITS).map_err(|e| alloc::format!("no mailbox: {}", e.name()))?;
-    mb.register(G::NAME, Scope::Cluster).map_err(|e| alloc::format!("{} not named: {}", G::NAME, e.name()))?;
+    let address = G::mailbox(o.slot.as_deref());
+    mb.register(&address, Scope::Cluster).map_err(|e| alloc::format!("{} not named: {}", address, e.name()))?;
     let Some(task) = kcore::task::spawn_with(G::IDLE_TASK, (s.clone(), mb), idle_run::<G, S>) else {
         return Err(String::from("could not start the listener's task"));
     };
@@ -586,6 +611,10 @@ fn take_offer<G: Group>(o: &Offered<G>, mb: &Mailbox, m: &Message) -> Option<Mem
         let _ = mb.send(m.from, TAG_DECLINED, m.reference, why.as_bytes());
     };
     let off = Offer::decode(&m.data)?;
+    if o.slot.as_ref().is_some_and(|slot| *slot != off.name) {
+        decline("wrong database name");
+        return None;
+    }
     let Ok(_one) = o.runner.starting("") else {
         decline(&alloc::format!("an `{} init` is under way on this host", G::WORD));
         return None;
@@ -640,7 +669,7 @@ pub fn offer<G: Group>(v: &View<G>, host: &str, stop: &dyn Fn() -> bool) -> Resu
         members: all.members().iter().map(|m| Known { host: m.host.clone(), id: m.id }).collect(),
     };
     let mb = Mailbox::new(Limits { messages: 8, bytes: 16 * 1024 }).map_err(|e| alloc::format!("no mailbox: {}", e.name()))?;
-    let to = alloc::format!("{}@{}", G::NAME, host);
+    let to = alloc::format!("{}@{}", G::mailbox(Some(&g.name)), host);
     let data = o.encode();
     let end = boot_time_ns() + OFFER_TOTAL_MS * NS_PER_MS;
     let mut last = alloc::format!("no answer from {}", host);
@@ -756,4 +785,87 @@ pub fn recover<G: Group, S: Starter<G>>(s: &Arc<S>, confirm: Option<&str>, none:
     let remove = |host: &str| o.ask(&G::remove(host), none);
     let done = host::recover(&o.runner, &held, &o.dir, r, confirm, &prepare, &restart, &remove)?;
     Ok((told, done))
+}
+
+
+/// The caller checks the same immutable identities as the replicated command.
+/// A group hold is only installed for a host already sealed in the registry.
+pub fn drain_request(mut p: mgmtwire::Params) -> Result<([u8; 16], members::Drain, bool), String> {
+    use mgmtwire::Value;
+    let bad = |e: mgmtwire::Invalid| alloc::format!("{} {}", e.field, e.why);
+    let group = codec::unhex(p.str("group_id", 32).map_err(bad)?).ok_or("invalid group id")?;
+    let hold = members::Drain {
+        host: String::from(p.str("host", 63).map_err(bad)?),
+        member: p.uint("member", 0, u64::MAX).map_err(bad)?,
+        node: p.uint("node", 1, u64::MAX).map_err(bad)?,
+        ticket: p.uint("ticket", 1, u64::MAX).map_err(bad)?,
+    };
+    let retire = p.bool("retire").map_err(bad)?;
+    p.finish().map_err(bad)?;
+    let mut body = Vec::new();
+    let status = kcore::mgmt::call("cluster", "inventory", b"{}", 512 * 1024, &mut |b| {
+        if body.try_reserve(b.len()).is_err() { return false; }
+        body.extend_from_slice(b);
+        true
+    });
+    let limits = mgmtwire::Limits { bytes: 512 * 1024, values: 32768, ..mgmtwire::Limits::PARAMS };
+    if status != kcore::mgmt::Status::Ok || !mgmtwire::json::parse(&body, &limits).ok().is_some_and(|v| {
+        v.get("confirmed").and_then(Value::as_bool) == Some(true)
+        && v.get("hosts").and_then(Value::as_list).unwrap_or_default().iter().any(|h| {
+            h.get("name").and_then(Value::as_str) == Some(&hold.host)
+                && h.get("node").and_then(Value::as_u64) == Some(hold.node)
+                && h.get("drain_ticket").and_then(Value::as_u64) == Some(hold.ticket)
+                && h.get("maintenance").and_then(Value::as_bool) == Some(true)
+        })
+    }) {
+        return Err(String::from("registry drain not confirmed"));
+    }
+    Ok((group, hold, retire))
+}
+
+pub fn inventory<G: Group>(w: &mut kcore::mgmt::Writer, v: &View<G>, holds: &[members::Drain],
+                           evacuated: impl Fn(&members::Drain) -> bool) {
+    let roll = G::members(&v.state);
+    w.field_bool("confirmed", true);
+    let stable = |current: &[u64], expected: Vec<u64>| {
+        current.len() == expected.len() && expected.iter().all(|n| current.contains(n))
+    };
+    w.field_bool("stable", stable(&v.membership.voters, roll.voters())
+        && stable(&v.membership.learners, roll.learners()));
+    w.field_uint("applied", v.applied);
+    w.field_uint("member", v.node);
+    if let Some(g) = roll.group() { w.field_str("group_id", &codec::hex(&g.id)); }
+    w.key("hosts");
+    w.begin_list();
+    for m in roll.members() {
+        w.begin_object();
+        w.field_str("host", &m.host);
+        w.field_uint("member", m.id);
+        w.field_bool("leader", m.id == v.leader);
+        w.field_str("vote", if v.membership.voters.contains(&m.id) { "voter" }
+                    else if v.membership.learners.contains(&m.id) { "learner" } else { "joining" });
+        w.end_object();
+    }
+    w.end_list();
+    w.key("holds");
+    w.begin_list();
+    for h in holds {
+        w.begin_object();
+        w.field_str("host", &h.host);
+        w.field_uint("node", h.node);
+        w.field_uint("member", h.member);
+        w.field_uint("ticket", h.ticket);
+        w.field_bool("evacuated", evacuated(h));
+        w.end_object();
+    }
+    w.end_list();
+}
+
+pub fn hand_over<G: Group>(core: &mut Core<G>, hold: &members::Drain) -> Result<(), String> {
+    if hold.member == core.node() {
+        let staying = G::members(core.state()).voters();
+        let _ = core.hand_lead_on(&staying);
+        return Err(String::from("leader transfer requested, retry on the next leader"));
+    }
+    Ok(())
 }

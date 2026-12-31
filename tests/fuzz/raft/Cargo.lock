@@ -112,6 +112,7 @@ version = "0.1.0"
 dependencies = [
  "crc",
  "firewall",
+ "members",
  "nbsmeta",
  "raft",
  "rdb",
@@ -124,6 +125,7 @@ name = "rdb"
 version = "0.1.0"
 dependencies = [
  "codec",
+ "members",
  "raft",
 ]
 

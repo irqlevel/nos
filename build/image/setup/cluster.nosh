@@ -48,6 +48,7 @@ for host in hosts
     call module ${host.name} ipcnet
     call ipc ${host.name} ${host.nic}
     call module ${host.name} cluster
+    call module ${host.name} rdb
 end
 
 let state = run cluster

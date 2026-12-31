@@ -1,0 +1,18 @@
+[package]
+name = "mod-rdb"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mod_rdb"
+crate-type = ["staticlib"]
+
+[dependencies]
+kmod = { path = "../../../base/kmod" }
+kcore = { path = "../../../base/kcore" }
+raft = { path = "../../../common/cluster/raft" }
+raftmember = { path = "../raftmember" }
+members = { path = "../../../common/cluster/members" }
+rdb = { path = "../../../common/cluster/rdb" }
+codec = { path = "../../../common/codec" }
+mgmtwire = { path = "../../../common/ipc/mgmtwire" }

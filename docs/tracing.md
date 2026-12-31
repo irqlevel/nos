@@ -979,8 +979,8 @@ its client and its chunk servers: 1330, 3539 and 35075, inside it too.
 ## Raft's events
 
 A raft member's life, group `raft`: recorded by raftmember, the engine
-cluster.ko's registry, nbs-mds.ko's metadata and vnet.ko's state all run,
-so every record says which (`of`: `registry`, `nbs`, `vnet`):
+the registry, NBS, VNet and RDB can all run. Each record identifies its
+service in `of` (`registry`, `nbs`, `vnet`, `rdb`).
 
 | event | where, and what it records |
 |---|---|

@@ -1,0 +1,392 @@
+{
+  "schema": 1,
+  "provider": "rdb",
+  "title": {
+    "en": "Databases",
+    "ru": "Базы данных"
+  },
+  "ui": {
+    "section": "system",
+    "order": 19,
+    "icon": "server"
+  },
+  "methods": {
+    "list": {
+      "kind": "read",
+      "title": {
+        "en": "Local databases",
+        "ru": "Локальные базы"
+      }
+    },
+    "status": {
+      "kind": "read",
+      "title": {
+        "en": "Confirmed status",
+        "ru": "Подтверждённое состояние"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        }
+      }
+    },
+    "init": {
+      "kind": "action",
+      "title": {
+        "en": "Initialize database",
+        "ru": "Создать базу"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        }
+      }
+    },
+    "member_add": {
+      "kind": "job",
+      "title": {
+        "en": "Add member",
+        "ru": "Добавить участника"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "host": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Host",
+            "ru": "Узел"
+          }
+        }
+      }
+    },
+    "member_remove": {
+      "kind": "action",
+      "title": {
+        "en": "Remove member",
+        "ru": "Исключить участника"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "host": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Host",
+            "ru": "Узел"
+          }
+        },
+        "member": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Member ID",
+            "ru": "ID участника"
+          }
+        }
+      }
+    },
+    "get": {
+      "kind": "read",
+      "title": {
+        "en": "Read key",
+        "ru": "Прочитать ключ"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "key": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Key",
+            "ru": "Ключ"
+          }
+        }
+      }
+    },
+    "scan": {
+      "kind": "read",
+      "title": {
+        "en": "List keys",
+        "ru": "Список ключей"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "prefix": {
+          "type": "string",
+          "required": false,
+          "title": {
+            "en": "Key prefix",
+            "ru": "Префикс"
+          }
+        },
+        "after": {
+          "type": "string",
+          "required": false,
+          "title": {
+            "en": "After key",
+            "ru": "После ключа"
+          }
+        },
+        "revision": {
+          "type": "int",
+          "required": false,
+          "title": {
+            "en": "Scan revision",
+            "ru": "Ревизия списка"
+          }
+        },
+        "limit": {
+          "type": "int",
+          "required": false,
+          "title": {
+            "en": "Limit",
+            "ru": "Лимит"
+          }
+        }
+      }
+    },
+    "put": {
+      "kind": "action",
+      "title": {
+        "en": "Write key",
+        "ru": "Записать ключ"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "key": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Key",
+            "ru": "Ключ"
+          }
+        },
+        "value": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Value",
+            "ru": "Значение"
+          }
+        },
+        "expected": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Expected modification revision",
+            "ru": "Ожидаемая ревизия ключа"
+          }
+        }
+      }
+    },
+    "delete": {
+      "kind": "action",
+      "title": {
+        "en": "Delete key",
+        "ru": "Удалить ключ"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "key": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Key",
+            "ru": "Ключ"
+          }
+        },
+        "expected": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Expected modification revision",
+            "ru": "Ожидаемая ревизия ключа"
+          }
+        }
+      }
+    },
+    "txn": {
+      "kind": "action",
+      "title": {
+        "en": "Transaction",
+        "ru": "Транзакция"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "program": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Transaction JSON",
+            "ru": "Транзакция JSON"
+          }
+        }
+      }
+    },
+    "checkpoint": {
+      "kind": "action",
+      "title": {
+        "en": "Save operation",
+        "ru": "Сохранить операцию"
+      },
+      "params": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Database",
+            "ru": "База"
+          }
+        },
+        "group_id": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Group UUID",
+            "ru": "UUID группы"
+          }
+        },
+        "operation": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Operation ID",
+            "ru": "ID операции"
+          }
+        },
+        "value": {
+          "type": "string",
+          "required": true,
+          "title": {
+            "en": "Value",
+            "ru": "Значение"
+          }
+        },
+        "expected": {
+          "type": "int",
+          "required": true,
+          "title": {
+            "en": "Expected modification revision",
+            "ru": "Ожидаемая ревизия ключа"
+          }
+        }
+      }
+    }
+  }
+}

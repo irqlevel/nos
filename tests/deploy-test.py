@@ -62,7 +62,7 @@ def main(tmp):
         shutil.copy(str(ident) + ".pub", root / "etc/ssh/authorized_keys")
         (root / "etc/setup").mkdir()
         shutil.copytree(ROOT / "build/image/setup", root / "lib/setup")
-        for m in ["sshd", "nosh", "deploy", "ipcnet", "cluster", "vnet", "hv", "nbs-mds", "nbs-cs"]:
+        for m in ["sshd", "nosh", "deploy", "ipcnet", "cluster", "rdb", "vnet", "hv", "nbs-mds", "nbs-cs"]:
             ko = m + ".ko"
             shutil.copy(ROOT / "out/x86_64/modules" / ko, root / "lib/modules" / ko)
         (root / "etc/rc").write_text(("insmod /lib/modules/nosh.ko\ninsmod /lib/modules/deploy.ko\n" if not i else "") +
@@ -203,7 +203,9 @@ exit 99
     # preserve 127 and revoke its exact invitation without logging a token.
     recipes = ROOT / "build/image/setup"
     join = (recipes / "cluster.nosh").read_text().replace("include common.nosh", "include /lib/setup/common.nosh")
-    join = join.replace("    call module ${host.name} cluster\nend", "end\ncall module local cluster")
+    load = "    call module ${host.name} cluster\n"
+    assert join.count(load) == 1 and join.count("let state = run cluster\n") == 1
+    join = join.replace(load, "").replace("let state = run cluster\n", "call module local cluster\nlet state = run cluster\n")
     (first / "join-fail.nosh").write_text(join)
     # Inject a failure into each shipped recipe after the change. The
     # already plain backend must stay plain, and lan must be sealed again.
@@ -532,6 +534,7 @@ run missingcommand
             assert "invited" not in ssh(0, "cluster hosts")
             ssh(0, "setup apply", "done")
             for i in range(2):
+                ssh(i, "mgmt call rdb list", "control")
                 ip = "10.9.0.%d/24" % (i + 1)
                 ssh(i, "net", ip)
                 saved = ssh(i, "cat /etc/net.toml", 'dhcp_eth1 = "private"' if i else ip)

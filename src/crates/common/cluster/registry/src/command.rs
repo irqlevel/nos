@@ -23,6 +23,7 @@ const VERSION: u8 = 2;
 /// The format before: its addresses read with ports 0.
 const VERSION_NO_PORTS: u8 = 1;
 
+const TAG_DRAIN: u8 = 10;
 const TAG_INIT: u8 = 1;
 const TAG_INVITE: u8 = 2;
 const TAG_JOIN: u8 = 3;
@@ -36,6 +37,7 @@ const TAG_DROP_KEY: u8 = 9;
 /// A change of the registry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    Drain { now: u64, cluster: [u8; 16], host: String, node: u64, key: Fingerprint, ticket: u64, retire: bool },
     /// The cluster made, with its first host -- the one entry an empty
     /// registry takes.
     Init { now: u64, cluster: [u8; 16], name: String, host: String, key: Fingerprint, ip: u32, port: u16 },
@@ -75,6 +77,7 @@ impl Command {
             Command::Init { now, .. }
             | Command::Invite { now, .. }
             | Command::Join { now, .. }
+            | Command::Drain { now, .. }
             | Command::Remove { now, .. }
             | Command::Revoke { now, .. }
             | Command::Maintenance { now, .. }
@@ -113,6 +116,16 @@ impl Command {
                 w.u8(TAG_JOIN);
                 w.u64(*now);
                 w.u64(*invitation);
+            }
+            Command::Drain { now, cluster, host, node, key, ticket, retire } => {
+                w.u8(TAG_DRAIN);
+                w.u64(*now);
+                w.fixed(cluster);
+                w.str(host);
+                w.u64(*node);
+                w.fixed(key);
+                w.u64(*ticket);
+                w.u8(u8::from(*retire));
             }
             Command::Remove { now, host } => {
                 w.u8(TAG_REMOVE);
@@ -185,6 +198,10 @@ impl Command {
                 expires: r.u64()?,
             },
             TAG_JOIN => Command::Join { now, invitation: r.u64()? },
+            TAG_DRAIN if ports => Command::Drain {
+                now, cluster: r.fixed()?, host: String::from(r.str(STR_MAX)?), node: r.u64()?,
+                key: r.fixed()?, ticket: r.u64()?, retire: match r.u8()? { 0 => false, 1 => true, _ => return None },
+            },
             TAG_REMOVE => Command::Remove { now, host: String::from(r.str(STR_MAX)?) },
             TAG_REVOKE => Command::Revoke { now, invitation: r.u64()? },
             TAG_MAINTENANCE => Command::Maintenance {
