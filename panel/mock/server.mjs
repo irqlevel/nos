@@ -546,7 +546,7 @@ const nbsShare = (from, name, kind, host) => {
 };
 
 // Shared control records in this fixture follow the same compare-on-modified contract.
-const clusterID = crypto.randomBytes(16).toString('hex');
+let clusterID = crypto.randomBytes(16).toString('hex');
 const controlID = crypto.randomBytes(16).toString('hex');
 const operations = new Map();
 let controlRevision = 0;
@@ -562,7 +562,8 @@ const controlCheck = (p) => {
   if (p.name !== 'control' || p.group_id !== controlID) throw new Refused('conflict', 'database changed');
 };
 
-let workerEnabled = true;
+const controlVoters = FRESH ? [] : [me.name];
+let workerEnabled = !FRESH;
 const reads = {
   'control.status': () => ({ enabled: workerEnabled, group_id: controlID, controller_epoch: 7, blocked: 0 }),
   'control.schedule': p => {
@@ -575,10 +576,18 @@ const reads = {
     if (p.url || p.password || p.user_data) throw new Refused('invalid', 'unexpected private field');
     return { folder: '/vms/' + p.name, cpus: CPUS, available_cpus: CPUS };
   },
-  'cluster.inventory': () => ({ confirmed: cluster.member, cluster_id: clusterID, hosts: cluster.hosts }),
-  'rdb.list': () => ({ databases: FRESH ? [] : [{ name: 'control', member: true, stopped: false, group_id: controlID }] }),
+  // A fresh fixture runs as an isolated process. As in nbs.host_add,
+  // model the remote peers through their invitations after the join jobs.
+  'cluster.inventory': () => ({ confirmed: cluster.member, stable: true, cluster_id: clusterID, hosts: [
+    ...cluster.hosts, ...(FRESH ? cluster.invitations.map((i, index) => ({
+      name: i.host, node: index + 2, key: i.key, vote: 'voter', maintenance: false, moving_to: null,
+    })) : []),
+  ] }),
+  'rdb.list': () => ({ databases: [{ name: 'control', member: !!controlVoters.length, stopped: false,
+    joining: false, snapshot_limit: 33554432, snapshot_required: 16777216, group_id: controlVoters.length ? controlID : undefined }] }),
   'rdb.status': () => ({ name: 'control', confirmed: true, group_id: controlID, revision: controlRevision,
-                         keys: operations.size, bytes: 1024, member: 1, stable: true, hosts: [{ host: me.name, member: 1, vote: "voter", leader: true }] }),
+                         keys: operations.size, bytes: 1024, member: 1, stable: true, hosts: controlVoters.map((host,i) =>
+                           ({ host, member: i + 1, vote: 'voter', leader: i === 0 })) }),
   'rdb.get': (p) => {
     controlCheck(p);
     if (placements.has(p.key)) return { entries: [placements.get(p.key)], revision: controlRevision, more: false };
@@ -842,6 +851,11 @@ const reads = {
 
 const creates = new Map();
 const actions = {
+  'rdb.init': p => {
+    if (p.name !== 'control' || controlVoters.length || !cluster.member) throw new Refused('conflict', 'not an empty slot');
+    controlVoters.push(me.name);
+    return { name: p.name, group_id: controlID, member: 1 };
+  },
   'control.enable': p => { controlCheck({ name: 'control', ...p }); workerEnabled = true; return reads['control.status'](); },
   'control.disable': p => { controlCheck({ name: 'control', ...p }); workerEnabled = false; return reads['control.status'](); },
   'vmctl.submit': (p) => {
@@ -1270,8 +1284,9 @@ const actions = {
       throw new Refused('failed', 'a host of that name is in the cluster or invited');
     }
     const expires_s = Math.floor(Date.now() / 1000) + 900;
-    cluster.invitations.push({ host, ip: need(p, 'ip'), expires_s });
-    return { host, token: 'nos1-' + crypto.randomBytes(40).toString('hex'), expires_s };
+    cluster.invitations.push({ host, ip: need(p, 'ip'), key: p.key, expires_s });
+    const id = (cluster.invitations.length + 1).toString(16).padStart(2, '0');
+    return { host, token: 'nos1-' + clusterID + id + crypto.randomBytes(23).toString('hex'), expires_s };
   },
   'cluster.revoke': (p) => {
     clusterMember();
@@ -1504,6 +1519,15 @@ const guarded = (v, p) => {
 };
 
 const jobMethods = {
+  'rdb.member_add': p => {
+    controlCheck(p);
+    if (!controlVoters.length || controlVoters.includes(p.host) ||
+        !cluster.invitations.some(i => i.host === p.host)) throw new Refused('conflict', 'invalid member');
+    return job('rdb', 'member_add', 1, () => 'adding voter', () => {
+      controlVoters.push(p.host);
+      return { host: p.host, member: controlVoters.length };
+    });
+  },
   /* An image of NBS's made of a URL's image or a file's, as `hv image`
    * makes one: downloaded, a volume of its disk's size, poured, frozen. */
   'vm.image': (p) => {
@@ -1576,14 +1600,16 @@ const jobMethods = {
     return job('cluster', 'join', 2, (i) => ['cluster: the join asked of the inviting member',
       'cluster: ' + me.name + ' let in as node 5'][i], () => {
       cluster.member = true;
+      clusterID = token.slice(5, 37);
+      const node = parseInt(token.slice(37, 39), 16) || 5;
       cluster.name = 'test';
       cluster.hosts = [
         { name: 'mock-a', node: 1, vote: 'voter', leader: true, ip: '10.9.0.1', underlay: null, public: null,
           maintenance: false, key: crypto.createHash('sha256').update('mock-a').digest('hex'), moving_to: null },
-        { name: me.name, node: 5, vote: 'learner', leader: false, ip: me.ip, underlay: null, public: null,
+        { name: me.name, node, vote: 'voter', leader: false, ip: me.ip, underlay: null, public: null,
           maintenance: false, key: me.key, moving_to: null },
       ];
-      return { host: me.name, node: 5, hosts: cluster.hosts.length };
+      return { host: me.name, node, hosts: cluster.hosts.length };
     });
   },
   'vm.start': (p) => {

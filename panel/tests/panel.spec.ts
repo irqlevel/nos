@@ -1291,6 +1291,8 @@ test('cluster setup: three fresh hosts join, NBS is made and each device is chos
   await setup.locator('input[name=cluster_name]').fill('test');
   await setup.locator('input[name=nbs_name]').fill('store');
   await expect(setup.locator('input[name=nbs_encrypt]')).toBeChecked();
+  await expect(setup.locator('input[name=control]')).not.toBeChecked();
+  await setup.locator('input[name=control]').check();
   await setup.getByRole('button', { name: 'Review the setup' }).click();
   await expect(setup.getByTestId('setup-node-c')).toBeVisible();
   await expect(setup.getByTestId('setup-node-d')).toBeVisible();
@@ -1306,6 +1308,10 @@ test('cluster setup: three fresh hosts join, NBS is made and each device is chos
   await expect(setup.getByTestId('setup-log')).toContainText('cluster.init test');
   await expect(setup.getByTestId('setup-log')).toContainText('cluster.invite node-d');
   await expect(setup.getByTestId('setup-log')).toContainText('cluster.invite node-e');
+  await expect(setup.getByTestId('setup-log')).toContainText('rdb.init control on node-c');
+  await expect(setup.getByTestId('setup-log')).toContainText('rdb.member_add node-d');
+  await expect(setup.getByTestId('setup-log')).toContainText('rdb.member_add node-e');
+  await expect(setup.getByTestId('setup-log')).toContainText('control ready');
   await expect(setup.getByTestId('setup-log')).toContainText('nbs.init store');
   await expect(setup.getByTestId('setup-log')).toContainText('nbs.host_add node-d');
   await expect(setup.getByTestId('setup-log')).toContainText('nbs.device_add part:704db7dd-0007');
@@ -1326,6 +1332,8 @@ test('cluster setup preflight never makes a new group beside an existing member'
   expect(() => validateSetup({ candidates, leaderId: 'a', clusterName: 'test', nbsName: 'store', devices }))
     .toThrow(/choose an existing member first/);
   const nbsCandidates = [candidate('a', true), candidate('b', true, true), candidate('c', true)];
+  expect(() => validateSetup({ candidates: candidates.map(c => candidate(c.host.name, true)), leaderId: 'a',
+    clusterName: 'test', nbsName: 'store', devices, control: true })).toThrow(/three fresh hosts/);
   expect(() => validateSetup({ candidates: nbsCandidates, leaderId: 'a', clusterName: 'test', nbsName: 'store', devices }))
     .toThrow(/choose an existing member first/);
 });

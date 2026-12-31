@@ -81,6 +81,14 @@ cluster of three and of an NBS cluster of them.
 
 ## Cluster operations
 
+For a new three-host registry the setup wizard can also bootstrap
+`control` before adding NBS devices. This is opt-in. It checks all three
+empty slots, the snapshot budget, registry keys and voting membership.
+Keep the first host fixed. After an interrupted initialization inspect
+`nosctl db status control`, then resume with `nosctl db create control
+--nodes a,b,c` using the original order. Controller activation is a
+separate action.
+
 The **Hosts** overview combines enrolled machines from one confirmed
 registry. It shows VM inventory, compute totals, reservations, volume
 counts per NBS member and control database status. A missing host makes

@@ -9,6 +9,8 @@ export interface SetupHost {
 }
 
 export interface ClusterStatus {
+  cluster_id?: string;
+  node?: number | string;
   member: boolean;
   cluster?: string | null;
   stopped: string | null;
@@ -42,6 +44,7 @@ export interface SetupRequest {
   nbsName: string;
   /** Encryption of a new NBS cluster's traffic (default on); off only for a private underlay. */
   nbsEncrypt?: boolean;
+  control?: boolean;
   devices: Record<string, DeviceChoice>;
 }
 
@@ -91,6 +94,9 @@ export function validateSetup(req: SetupRequest): void {
   if (!leader.nbs.member && req.candidates.some((c) => c.nbs.member)) {
     throw new Error('the first host is in no NBS cluster, but another chosen host is: choose an existing member first');
   }
+  if (req.control && (req.candidates.length !== 3 || req.candidates.some(c => c.cluster.member || c.nbs.member))) {
+    throw new Error('Control bootstrap requires three fresh hosts. Use nosctl db create to resume an existing cluster.');
+  }
   const names = new Set<string>();
   const keys = new Set<string>();
   for (const c of req.candidates) {
@@ -113,10 +119,84 @@ export function validateSetup(req: SetupRequest): void {
   }
 }
 
+// Only bootstrap the operator-selected first node of a new registry.
+// Membership writes are single attempts. A lost reply leaves the UUID
+// on that node for nosctl db create to discover and resume.
+type Slot = { name: string; member: boolean; stopped: boolean; joining: boolean; group_id?: string;
+  snapshot_limit: number; snapshot_required: number };
+
+async function emptySlot(c: Candidate) {
+  const { databases } = await ask(c.host.id, 'rdb', 'list') as { databases: Slot[] };
+  const slot = databases.find(s => s.name === 'control');
+  if (!slot || slot.member !== false || slot.stopped !== false || slot.joining !== false || slot.group_id ||
+      !(slot.snapshot_limit >= slot.snapshot_required && slot.snapshot_required > 0)) {
+    throw failed(c.host.name, 'control slot missing, occupied, stopped or too small');
+  }
+}
+
+async function setupControl(nodes: Candidate[], step: (text: string) => void) {
+  const first = nodes[0]!.host.id;
+  const names = nodes.map(c => c.cluster.this_host!.name);
+  async function stableRegistry(expected?: string) {
+    for (let turn = 0; turn < 60; turn++) {
+      const result = await call(first, 'cluster', 'inventory');
+      if (result.ok) {
+        const registry = result.data as { confirmed: boolean; stable: boolean; cluster_id: string;
+          hosts: { name: string; key: string; node: number | string; vote: string; moving_to: string | null; maintenance: boolean }[] };
+        if (registry.confirmed && registry.stable) {
+          if (!registry.cluster_id || (expected && registry.cluster_id !== expected) || registry.hosts.length !== nodes.length)
+            throw Error('Registry changed during control bootstrap');
+          await Promise.all(nodes.map(async c => {
+            const status = await ask(c.host.id, 'cluster', 'status') as ClusterStatus;
+            const me = c.cluster.this_host!;
+            if (!status.member || status.stopped || status.cluster_id !== registry.cluster_id ||
+                status.this_host?.key !== me.key || status.this_host.name !== me.name || !status.node ||
+                !registry.hosts.some(h => h.name === me.name && h.key === me.key && h.node === status.node &&
+                  h.vote === 'voter' && h.moving_to === null && h.maintenance === false))
+              throw failed(c.host.name, 'Registry identity or eligibility changed');
+          }));
+          return registry.cluster_id;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    throw Error('Wait for a stable three-voter registry and review membership');
+  }
+  const cluster = await stableRegistry();
+  await Promise.all(nodes.map(emptySlot));
+  step('rdb.init control on ' + names[0]);
+  const { group_id } = await ask(first, 'rdb', 'init', { name: 'control' }) as { group_id: string };
+  if (!/^[0-9a-f]{32}$/.test(group_id)) throw Error('Missing control UUID');
+  for (let count = 1; count <= nodes.length; count++) {
+    if (count > 1) {
+      await stableRegistry(cluster);
+      await emptySlot(nodes[count - 1]!);
+      step('rdb.member_add ' + names[count - 1]);
+      await job(first, 'rdb', 'member_add', { name: 'control', group_id, host: names[count - 1] });
+    }
+    for (let turn = 0; ; turn++) {
+      const status = await call(first, 'rdb', 'status', { name: 'control' });
+      if (status.ok) {
+        const db = status.data as { group_id: string; stable: boolean; confirmed: boolean;
+          hosts: { host: string; member: number | string; vote: string }[] };
+        if (db.group_id !== group_id || db.hosts.some(h => !names.slice(0, count).includes(h.host))) {
+          throw Error('Control membership changed during bootstrap');
+        }
+        if (db.confirmed && db.stable && db.hosts.length === count &&
+            names.slice(0, count).every(name => db.hosts.some(h => h.host === name && h.member && h.vote === 'voter'))) break;
+      }
+      if (turn >= 59) throw Error('Control voters have not converged. Inspect nosctl db status control');
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+  }
+  step('control ready · ' + group_id);
+}
+
 export async function runSetup(req: SetupRequest, step: (text: string) => void): Promise<void> {
   validateSetup(req);
   const leader = req.candidates.find((c) => c.host.id === req.leaderId)!;
   const others = req.candidates.filter((c) => c.host.id !== req.leaderId);
+  if (req.control) await Promise.all(req.candidates.map(emptySlot));
   if (!leader.cluster.member) {
     step(`cluster.init ${req.clusterName} on ${leader.host.name}`);
     await ask(leader.host.id, 'cluster', 'init', { name: req.clusterName });
@@ -143,6 +223,14 @@ export async function runSetup(req: SetupRequest, step: (text: string) => void):
       { host: me.name, ip: at.ip, port: me.port ?? 0, key: me.key }) as { token?: string };
     if (!invited.token) throw new Error(`${leader.host.name}: the invitation has no token`);
     await job(c.host.id, 'cluster', 'join', { token: invited.token });
+  }
+  if (req.control) {
+    try { await setupControl([leader, ...others], step); }
+    catch (e) {
+      step('Inspect the registry and resume with nosctl db create control --nodes ' +
+        [leader, ...others].map(c => c.cluster.this_host!.name).join(','));
+      throw e;
+    }
   }
   if (!leader.nbs.member) {
     step(`nbs.init ${req.nbsName} on ${leader.host.name}`);

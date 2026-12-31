@@ -14,6 +14,7 @@ export function ClusterSetup({ hosts, locale, w }: { hosts: SetupHost[]; locale:
   const [clusterName, setClusterName] = useState('cluster');
   const [nbsName, setNbsName] = useState('store');
   const [nbsEncrypt, setNbsEncrypt] = useState(true);
+  const [control, setControl] = useState(false);
   const [phase, setPhase] = useState<'choose' | 'review' | 'running' | 'done' | 'error'>('choose');
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [devices, setDevices] = useState<Record<string, DeviceChoice>>({});
@@ -76,7 +77,7 @@ export function ClusterSetup({ hosts, locale, w }: { hosts: SetupHost[]; locale:
   }
 
   async function run() {
-    const req = { candidates, leaderId, clusterName, nbsName, devices, nbsEncrypt };
+    const req = { candidates, leaderId, clusterName, nbsName, devices, nbsEncrypt, control };
     try {
       validateSetup(req);
       if (candidates.some((c) => c.devices.find((d) => d.id === devices[c.host.id]?.id)?.holds) && !wipeApproved) return;
@@ -123,6 +124,10 @@ export function ClusterSetup({ hosts, locale, w }: { hosts: SetupHost[]; locale:
             <input type="checkbox" name="nbs_encrypt" checked={nbsEncrypt} onChange={(e) => setNbsEncrypt(e.target.checked)} />
             {w.setupNbsEncrypt}
           </label>
+          <label className="flex items-center gap-2 text-sm text-fg-soft">
+            <input type="checkbox" name="control" checked={control} onChange={(e) => setControl(e.target.checked)} />
+            {ru ? 'Создать базу RDB control на трёх новых узлах' : 'Create the RDB control database on three fresh hosts'}
+          </label>
           <button type="button" onClick={() => void review()} disabled={busy || selected.length < 3 || !leaderId}
             className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-bg hover:bg-accent-strong disabled:opacity-60">
             {w.setupReview}
@@ -131,6 +136,7 @@ export function ClusterSetup({ hosts, locale, w }: { hosts: SetupHost[]; locale:
       )}
       {phase === 'review' && (
         <>
+          {control && <p className="text-sm text-fg-soft">{ru ? 'RDB control · 3 голосующие реплики' : 'RDB control · 3 voting replicas'}</p>}
           <ul className="space-y-3">
             {candidates.map((c) => {
               const choice = devices[c.host.id];
