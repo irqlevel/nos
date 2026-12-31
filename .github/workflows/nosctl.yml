@@ -1,0 +1,65 @@
+name: nosctl
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  client:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-22.04
+            targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          - os: macos
+            runner: macos-15
+            targets: x86_64-apple-darwin,aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ github.ref_name }}
+      RUSTUP_TOOLCHAIN: 1.91.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host and cross targets
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "${{ matrix.targets }}"
+      - name: Test the standalone client
+        working-directory: tools/nosctl
+        run: cargo test --locked --offline
+      - name: Build and verify binaries
+        run: scripts/build-nosctl.sh "${{ matrix.os }}"
+      - name: Check static linkage and execute both Linux builds
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static
+          cd out/nosctl-linux
+          for bin in nosctl-*; do
+            readelf -ld "$bin" > ../elf.txt
+            if grep -E 'INTERP|NEEDED' ../elf.txt; then exit 1; fi
+          done
+          ./nosctl-linux-x86_64 version --client | grep -F "$VERSION $GITHUB_SHA linux-x86_64"
+          qemu-aarch64-static ./nosctl-linux-arm64 version --client | grep -F "$VERSION $GITHUB_SHA linux-aarch64"
+      - name: Exercise pinned TLS, inventory and commands
+        env:
+          NOSCTL_BIN: ${{ matrix.os == 'linux' && 'out/nosctl-linux/nosctl-linux-x86_64' || 'out/nosctl-macos/nosctl-macos-universal' }}
+        run: python3 tests/nosctl-test.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nosctl-${{ matrix.os }}
+          path: out/nosctl-${{ matrix.os }}/
+          if-no-files-found: error
+
+  stage:
+    needs: client
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nosctl-*
+          path: out
+      - run: python3 tests/nosctl-release-test.py

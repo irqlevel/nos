@@ -1,6 +1,6 @@
 # nosctl for a NOS cluster
 
-**Proposed, 2026-12-30.** Ship one command with every NOS release. From
+**Design, 2026-12-30.** Ship one command with every NOS release. From
 Linux or macOS an operator can see every node and VM, configure a host,
 move a running VM, manage its network and disks, and add or retire a node.
 The examples below are the target interface.
@@ -11,6 +11,18 @@ operate VMs across an existing cluster. Add [join and removal](#cluster-lifecycl
 in stages as the safety checks become available. Start [reconciliation](#resource-reconciliation)
 with explicit comparisons and changes. Continuous VM management needs
 its own owner and fencing. See the [milestones](#delivery-order-and-acceptance).
+
+**Implementation, 2026-12-31.** See the [operator guide](../docs/nosctl.md)
+for current commands. The native client, release workflow, confirmed
+inventory and guarded VM lifecycle are implemented. The boot ID is in
+`system.info` so API module reloads preserve it. For existing clusters use
+the current client with updated kernel, cluster and hv modules. Fresh
+clusters need `config bind` after init. Group commands select an endpoint
+with `--via`. Join, conditional invitation revocation and runtime log
+level diff/apply work. Group identity and revision guards, provider-side
+migration preflight, durable multi-step recovery, drain and retirement,
+and declarative resource management remain open. No tag has been
+published as part of this implementation.
 
 ## What an operator does
 
@@ -223,12 +235,12 @@ Do any distribution signing before generating checksums.
 
 ### Port the existing CLI without breaking its users
 
-* Treat [scripts/nosctl](../scripts/nosctl) as the current single-host
-  contract. Keep `--host`, `--port`, `--cert`, `--key`, `--pin`, their
+* Treat the original [single-host protocol fixture](../tests/nosctl_fixture.py)
+  as the compatibility baseline. Keep `--host`, `--port`, `--cert`, `--key`, `--pin`, their
   `NOSCTL_*` equivalents, existing verbs and positional forms. Preserve
   `vm create NAME URL [json]` and the existing single-host output and exit
-  codes. Make the pin mandatory for connections. Today the Python
-  verifier skips comparison when no pin is given. Document that change.
+  codes. Make the pin mandatory for connections. The old Python
+  verifier skipped comparison when no pin was given. Document that change.
 * Split command parsing, contexts, transport, provider discovery, routing,
   jobs, output and resource-specific requests. Use rustls with a pinned
   peer verifier that also verifies the TLS handshake signature. Keep
@@ -723,35 +735,35 @@ once a new CLI can identify a server that supports it.
 
 **N0. Client and release pipeline**
 
-- [ ] Capture the existing single-host requests and outputs as fixtures.
+- [x] Capture the existing single-host requests and outputs as fixtures.
   Separate the Python test client from the executable entry point.
-  Keep a parity matrix for flags, environment, commands, console and
-  failure exits.
-- [ ] Create the host workspace. Implement local version, key generation,
+  Keep a [parity matrix](../docs/testing.md#native-nosctl) for flags,
+  environment, commands, console and failure exits.
+- [x] Create the host workspace. Implement local version, key generation,
   fingerprinting, config validation, then the pinned HTTP client. Test
   bad pins with a server that counts application requests.
-- [ ] Add provider lookup, typed errors, job following, WebSocket streams
+- [x] Add provider lookup, typed errors, job following, WebSocket streams
   and terminal cleanup. Test against the panel mock and real api.ko.
-- [ ] Add the two musl targets and the two macOS slices. Exercise
+- [x] Add the two musl targets and the two macOS slices. Exercise
   [final release assembly](#build-and-publish) with the actual staged
   files and a deliberately incomplete matrix. Check that the installer
   still selects its own image by name.
 
 **N1–N2. Inventory and the first operating release**
 
-- [ ] Make management access reproducible on a newly installed node.
+- [x] Make management access reproducible on a newly installed node.
   Add explicit context creation, host pin enrollment and seed failover.
   Document how to migrate from the single-host environment variables.
-- [ ] In the [API handler](../src/crates/modules/mgmt/api/src/http.rs)
+- [x] In [system.info](../src/crates/kernel/src/system.rs)
   expose a boot identity stable across API module reloads. Add confirmed
   registry identity and member reads. Include a stable VM UUID in
   [inventory replies](../src/crates/modules/hypervisor/hv/src/provider.rs)
   where known. Distinguish an unknown UUID from an absent VM.
-- [ ] Implement bounded parallel reads, deterministic sorting and JSON
+- [x] Implement bounded parallel reads, deterministic sorting and JSON
   output, partial-result exit status and scope-aware name resolution.
   Black-box test three hosts, including duplicate VM names, two seeds,
   a detached VM console and a node with no hypervisor.
-- [ ] Add version and identity guards to owner-side writes. Port VM
+- [x] Add version and identity guards to owner-side VM lifecycle writes. Port VM
   lifecycle, image source selection and storage options. Verify a
   duplicate create cannot modify a pre-existing folder. Recheck the
   chosen node and VM identity before start, stop and delete.
@@ -761,9 +773,10 @@ once a new CLI can identify a server that supports it.
 
 **N3–N6. Membership and operations**
 
-- [ ] Add invitation IDs and conditional revoke. Implement
-  [node join](#join-an-already-installed-node), including restart after
-  a lost answer. Add the first typed node setting with a read-only diff.
+- [x] Add invitation IDs and conditional revoke, [node join](#join-an-already-installed-node)
+  and the first typed node setting with a read-only diff.
+- [ ] Recover a partially admitted member after a lost response and
+  persist enough progress to resume a multi-step operation.
 - [ ] Implement host and group selectors separately. Add read commands
   for both firewall scopes, forwards, ports, gateways, chunk servers,
   volumes and devices before enabling their mutations. Check group

@@ -361,6 +361,26 @@ from the chosen Git tag. `scripts/stage-release.sh dist` prepares four
 images plus their manifest in a fresh directory. Before publication,
 run `python3 tests/release-images-test.py dist`.
 
+The [nosctl client](nosctl.md) is a separate host workspace. The
+[client workflow](../.github/workflows/nosctl.yml) pins Rust 1.91.1.
+Install the matching rustup targets once. From a checkout run
+
+```sh
+(cd tools/nosctl && cargo test --offline --locked)
+scripts/nosctl version --client
+scripts/build-nosctl.sh linux   # x86_64-unknown-linux-musl and aarch64-unknown-linux-musl
+scripts/build-nosctl.sh macos   # on macOS with Apple tools and both Darwin targets
+python3 tests/nosctl-release-test.py
+```
+
+The developer launcher builds in `out/nosctl`. The two release jobs
+supply `VERSION` and `GITHUB_SHA`. Each transfers its binaries with a
+separate digest file. The publisher runs the equivalent of
+`scripts/stage-release.sh --final publish dist out/nosctl-linux out/nosctl-macos`.
+It verifies the input manifests, platform headers and exact file sets,
+restores executable modes, and checks all seven final payloads against
+one manifest. The installer continues to fetch its image by name.
+
 ## hvboot
 
 `make` on x86-64 also builds `out/x86_64/hvboot` (`make hvboot` alone):

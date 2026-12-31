@@ -66,6 +66,16 @@ another from there with what that host's status says, and joins it on the
 other's (`cluster.descriptor.json`). `recover` is typed at the host's own
 shell alone: it is unsafe by design.
 
+The [native CLI](nosctl.md#register-endpoints-and-join) uses the read
+`cluster.inventory`. It waits for a Raft read and requires a running
+member whose applied view covers that read. The result carries
+`confirmed: true`, `applied` and the immutable hex `cluster_id`.
+`cluster.hosts` remains a local read with `confirmed: false`.
+`cluster.status` includes the ID once the registry exists.
+`invite` and each pending invitation include their numeric `id`.
+Pass it with `host` to `revoke` to avoid revoking a newer invitation
+for the same name. The token is returned only when inviting.
+
 For three or more fresh hosts, **Hosts → Set up cluster and NBS** drives the
 same calls as one reviewed setup: the first host is initialized, each other
 is invited and joined, then NBS is initialized and its hosts and devices are

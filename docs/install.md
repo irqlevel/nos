@@ -65,8 +65,9 @@ but cannot fix any of them:
 ## Release files
 
 Each tag publishes the x86-64 installer `nos-installer-x86_64.iso`,
-the system image `nos-x86_64.squashfs`, the [two VM disks](run.md#release-disks)
-and `SHA256SUMS`. The ISO contains the same SquashFS at its root.
+the system image `nos-x86_64.squashfs`, the [two VM disks](run.md#release-disks),
+the [nosctl binaries](nosctl.md#install) for Linux x86-64, Linux ARM64 and
+macOS Universal 2, and one `SHA256SUMS` for all seven payloads. The ISO contains the same SquashFS at its root.
 Use the installer menu to try nos without installing.
 
 To extract one file in a running nos, give the image a path on a

@@ -5,7 +5,12 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 jobs:
+  nosctl:
+    uses: ./.github/workflows/nosctl.yml
   build:
     runs-on: ubuntu-22.04
     env:
@@ -53,17 +58,22 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [build, nosctl]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: release
-          path: dist
-      - name: Verify the downloaded files
-        run: cd dist && sha256sum -c SHA256SUMS
+          path: staged
+      - name: Verify and assemble seven payloads and one manifest
+        run: |
+          scripts/stage-release.sh --final dist staged/release staged/nosctl-linux staged/nosctl-macos
+          cd dist
+          sha256sum -c SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           name: nos ${{ github.ref_name }}
@@ -79,6 +89,14 @@ jobs:
             ```sh
             curl -fsSL https://nos-os.tech/install.sh | NOS_VERSION=${{ github.ref_name }} sh
             ```
+
+            ### nosctl
+
+            Download the matching `nosctl-linux-x86_64`, `nosctl-linux-arm64` or
+            `nosctl-macos-universal` and `SHA256SUMS`. Check the binary with
+            `shasum -a 256` against its entry and install with
+            `install -m 755 <binary> /usr/local/bin/nosctl`. See the
+            [client guide](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/nosctl.md).
 
             ### Virtual machines
 
@@ -101,4 +119,7 @@ jobs:
             dist/nos-x86_64.squashfs
             dist/nos-x86_64.qcow2
             dist/nos-arm64.qcow2
+            dist/nosctl-linux-x86_64
+            dist/nosctl-linux-arm64
+            dist/nosctl-macos-universal
             dist/SHA256SUMS

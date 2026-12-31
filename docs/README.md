@@ -24,6 +24,7 @@ How it works, by subsystem:
 - [Rust in the kernel](rust.md) — how the crates are layered, how a kernel service reaches Rust, the type each shape that used to need `unsafe` has now, a map of `kcore`, and how a driver is written
 - [Filesystems](filesystems.md) — the root filesystem and `root=`, the file API, what the ext2 driver writes and how, making and checking a root image
 - [File logs](logs.md) — lines kept for a person in files under `/logs` rather than in the kernel log -- `net.log` (TCP's connections, sshd's sessions), `hv.log` (what became of each VM), `nbs.log` (NBS's metadata's history): written from anywhere without waiting, rotated by a file's size and all the files' together, a place that says too much held to a rate, what a line costs, and what happens when one cannot be written
+- [nosctl](nosctl.md) — install the native Linux or macOS client, enroll hosts, inspect the cluster and manage VMs
 - [The host API](api.md) — what nos is managed through by programs: a module serving the management bus over TLS 1.3 to clients let in by their keys, its routes and stream, its roles, its folder, and `nosctl`
 - [Raft](raft.md) — consensus as a crate of its own: a member as a state machine with no I/O, driving it, bootstrapping a group, and what the fuzzer holds it to
 - [The cluster's registry](cluster.md) — one list of a cluster's hosts, their keys and addresses, kept by every host through Raft: making a cluster, inviting and joining a host, removing one, and how ipcnet is told its peers

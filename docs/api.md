@@ -275,21 +275,24 @@ What it does not do yet:
 
 ## nosctl
 
-`scripts/nosctl`: the API from the command line, Python's standard library
-alone.
+[nosctl](nosctl.md) is the native client for Linux and macOS.
+`scripts/nosctl` builds and launches it from a checkout. For one host,
+set the operator credentials and the server's mandatory SPKI pin.
 
 ```
-nosctl keygen admin ~/.config/nos         # a key and a certificate (openssl); prints the fingerprint
-nosctl fingerprint admin.crt              # a certificate's key, as the host pins a client by
+nosctl keygen admin ~/.config/nos         # generates the key and certificate and prints the fingerprint
+nosctl fingerprint ~/.config/nos/admin.crt              # a certificate's key, as the host pins a client by
 export NOSCTL_HOST=203.0.113.5 NOSCTL_CERT=~/.config/nos/admin.crt \
-       NOSCTL_KEY=~/.config/nos/admin.key NOSCTL_PIN=<the host's key>
+       NOSCTL_KEY=~/.config/nos/admin.key NOSCTL_PIN="$PIN_A"
 nosctl host
 nosctl call system info
-nosctl start modtest nap; nosctl wait 5
+nosctl start modtest nap
+nosctl wait 5                            # use the returned job number
 nosctl stream metrics,log 30
 nosctl vm list
 nosctl vm create noble https://cloud-images.ubuntu.com/.../noble-server-cloudimg-amd64.img '{"size_bytes": 21474836480}'
-nosctl vm clone noble noble2; nosctl vm start noble2
+nosctl vm clone noble noble2
+nosctl vm start noble2
 nosctl vm console noble2                  # live, typed at -- ^] detaches
 ```
 
@@ -298,6 +301,14 @@ is sent. `vm start`, `stop`, `restart`, `create`, `clone` and `delete` start
 the `vm` provider's job and follow it to its end, its log printed as it
 comes ([On the management bus](hypervisor.md#on-the-management-bus)); `vm
 console` opens the stream's console channel on a raw terminal.
+
+For cluster operation the client uses `cluster.inventory` and reads the
+boot ID from `system.info`. This ID lives in the kernel across API module
+reloads. An unavailable RNG leaves it absent and blocks new cluster job
+handles. `vm.list` and `vm.get` return the live UUID or the folder UUID
+where available. A missing identity is null. `vm.create` returns the new
+UUID. The start, stop, restart, migrate and delete jobs accept an optional
+`expected_uuid`. A stale request fails before affecting a replacement.
 
 ## What it costs
 

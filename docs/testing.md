@@ -930,6 +930,26 @@ per-SQ frame and doorbell counts at the receiver, both sides' TCP
 retransmissions, and RQ shortages. Check for idle queues and restore
 `net gro eth1 off` on both hosts before changing any other settings.
 
+### Native nosctl
+
+Build using `scripts/nosctl version --client` and run
+`python3 tests/nosctl-test.py`. Set `NOSCTL_BIN` to test an installed
+binary. Three TLS endpoints exercise the client across pin refusal,
+terminal recovery, duplicate names, seed failover, membership mismatch,
+missing VM coverage, routing, guarded jobs, boot changes, join, settings
+and lost writes. Run `tests/nosctl-release-test.py` with Python after
+[building the release artifacts](build.md#release-packaging).
+
+| Client contract | Regression check |
+|---|---|
+| `--host`, `--port`, `--cert`, `--key`, `--pin` and environment equivalents | Direct flags and environment in `nosctl-test.py`, wrong pin before HTTP in both tests |
+| `keygen`, `fingerprint`, old P-256 keys | Compare with the Python fixture and use OpenSSL credentials in QEMU |
+| `host`, `providers`, `describe`, `call` | Read the identity, descriptors and system information, filter by role |
+| `start`, `jobs`, `job`, `wait`, `cancel` | Real job and notes in QEMU, boot-scoped handles and stale cancel in the client test, independent wire checks for job lists and cancellation |
+| `vm` positional forms and JSON | Assert create, clone and stop requests in the fixture, run create, list and delete in QEMU |
+| `stream` and `vm console` | Text frames, Ctrl-] and malformed frame with PTY restoration |
+| Exit status | Check refusal, invalid input, partial read and uncertain write separately. Count writes across failures |
+
 ### `api-test.py` -- the host API, end to end
 
 The host API is the one module everything managing the machine goes through,
@@ -937,9 +957,10 @@ and what it must not do is the kind of thing that looks like success: let a
 stranger's bytes reach its parser, answer a reader's action, leave a slot in
 TIME-WAIT for every client it served, hold an unload for a handshake. nos
 boots with api.ko, modtest.ko and sshd.ko on its root, an api.toml that
-listens on eth0 (on x86-64, on hv0 at the same time), and two clients' keys -- an admin's and a reader's, made by
-`nosctl keygen` -- and a stranger's in no file. Through nosctl's own client
-it checks:
+listens on eth0 (on x86-64, on hv0 at the same time), and two clients' keys -- an admin's and a reader's, plus
+a stranger's in no file. With `NOSCTL_BIN` set, the test also runs the
+native binary against the guest, including VM creation and cleanup on
+x86-64. The independent Python client in `tests/nosctl_fixture.py` checks
 
 - the host's key is the one `api start` and `api cert` print, and the one
   the connection shows; a host with another is refused before a request;

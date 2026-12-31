@@ -342,7 +342,7 @@ every one of its turns. And every link (`scripts/check-simd.py`).
   most do, agrees on it; the kernel's own server (`pinned`: the host
   API's, ipcnet's) holds its clients to its order rather than theirs, so
   a client with AES-NI, which puts AES-GCM first -- the panel's Node,
-  nosctl's OpenSSL -- gets ChaCha20-Poly1305 too. The net fuzzer holds
+  the API test fixture's OpenSSL -- gets ChaCha20-Poly1305 too. The net fuzzer holds
   both: the world's server, following its client, agrees on
   ChaCha20-Poly1305 with the kernel's HTTP client, and the kernel's server
   on it with a client that asks for AES-GCM first. On an Apple M-series

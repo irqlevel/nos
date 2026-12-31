@@ -6,6 +6,10 @@ on:
   pull_request:
 
 jobs:
+  nosctl:
+    uses: ./.github/workflows/nosctl.yml
+    permissions:
+      contents: read
   build:
     runs-on: ubuntu-22.04
     strategy:
@@ -379,7 +383,9 @@ jobs:
       # limits, no TIME-WAIT left on its port, an unload under a handshake.
       - name: Host API test (TCG)
         if: matrix.arch == 'aarch64'
-        run: python3 tests/api-test.py --tcg
+        run: |
+          (cd tools/nosctl && cargo build --locked --offline)
+          NOSCTL_BIN="$PWD/out/nosctl/debug/nosctl" python3 tests/api-test.py --tcg
 
       # The same kernel with both halves checking themselves (docs/build.md):
       # UBSAN=1 puts clang's sanitizer in front of every operation the C++
