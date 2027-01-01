@@ -178,7 +178,10 @@ a deployed service.
 
 * `cluster.toml` starts ipcnet on each specified interface, initializes
   the registry and joins peers with their own ipcnet keys. Invitations
-  go directly to the joining node. Keep the host names stable.
+  go directly to the joining node. Keep the host names stable. The
+  recipe also loads RDB and control on every host and saves their boot
+  commands. To [create the control database](nosctl.md#rdb-deployment)
+  use nosctl after joining.
 * `vnet.toml` specifies the [VNet](vnet.md) group and VM networks. With
   no group name, the first network names the group. Encryption defaults
   to true and MTU to 1400. Each network can override either value.

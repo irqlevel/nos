@@ -203,9 +203,11 @@ exit 99
     # preserve 127 and revoke its exact invitation without logging a token.
     recipes = ROOT / "build/image/setup"
     join = (recipes / "cluster.nosh").read_text().replace("include common.nosh", "include /lib/setup/common.nosh")
-    load = "    call module ${host.name} cluster\n"
-    assert join.count(load) == 1 and join.count("let state = run cluster\n") == 1
-    join = join.replace(load, "").replace("let state = run cluster\n", "call module local cluster\nlet state = run cluster\n")
+    begin = join.index("    if not row loaded cluster\n")
+    end = join.index("    if not row loaded rdb\n", begin)
+    assert join.count("let state = run cluster\n") == 1
+    join = (join[:begin] + join[end:]).replace(
+        "let state = run cluster\n", "call module local cluster\nlet state = run cluster\n")
     (first / "join-fail.nosh").write_text(join)
     # Inject a failure into each shipped recipe after the change. The
     # already plain backend must stay plain, and lan must be sealed again.
@@ -543,6 +545,11 @@ run missingcommand
                 assert ("dhcp_eth0 = true" if i else 'gw_eth0 = "10.0.2.2"') in saved
             assert lan.acked == {1}
             ssh(0, "setup apply", "done")
+            for i in range(2):
+                commands = ssh(i, "cat /etc/rc", "ipcnet start").splitlines()
+                for line in ["ipcnet start", "insmod /lib/modules/cluster.ko",
+                             "insmod /lib/modules/rdb.ko", "insmod /lib/modules/control.ko"]:
+                    assert commands.count(line) == 1, (i, line, commands)
             ssh(0, "setup ip b dhcp eth2", "saved")
             ssh(0, "setup apply", "cluster hosts has 10.9.0.2", 1)
             ssh(0, "setup ip b auto eth1", "saved")

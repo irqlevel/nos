@@ -12,7 +12,6 @@ fn ipc node nic
     let active = run ssh ${node} "ipcnet"
     assert row active ipcnet: ${node} in cluster
     assert contains active , on ${nic} port
-    call persist ${node} ipcnet start
 end
 
 fn abort-join node id
@@ -44,12 +43,38 @@ fn join node ip
     end
 end
 
+# Loading ipcnet has created /etc/rc. Read both lists once per host
+# to keep a full inventory within the plan limits.
+fn services node
+    let loaded = run ssh ${node} "lsmod"
+    let entries = run ssh ${node} "cat /etc/rc"
+    if not line entries ipcnet start
+        run ssh ${node} "rc add ipcnet start"
+    end
+    if not row loaded cluster
+        run ssh ${node} "insmod /lib/modules/cluster.ko"
+    end
+    if not line entries insmod /lib/modules/cluster.ko
+        run ssh ${node} "rc add insmod /lib/modules/cluster.ko"
+    end
+    if not row loaded rdb
+        run ssh ${node} "insmod /lib/modules/rdb.ko"
+    end
+    if not line entries insmod /lib/modules/rdb.ko
+        run ssh ${node} "rc add insmod /lib/modules/rdb.ko"
+    end
+    if not row loaded control
+        run ssh ${node} "insmod /lib/modules/control.ko"
+    end
+    if not line entries insmod /lib/modules/control.ko
+        run ssh ${node} "rc add insmod /lib/modules/control.ko"
+    end
+end
+
 for host in hosts
     call module ${host.name} ipcnet
     call ipc ${host.name} ${host.nic}
-    call module ${host.name} cluster
-    call module ${host.name} rdb
-    call module ${host.name} control
+    call services ${host.name}
 end
 
 let state = run cluster

@@ -238,7 +238,7 @@ fn cluster_recipe_fits_full_inventory() {
             Ok(include_str!("../../../build/image/setup/common.nosh").into())
         }).unwrap();
     let mut env = Fixture::default();
-    env.vars.insert("name".into(), word("lab"));
+    env.vars.insert("name".into(), word(&"x".repeat(63)));
     for (key, first) in [("hosts", 1), ("peers", 2)] {
         let rows = (first..=16).map(|i| Value::object([
             ("name", word(&format!("node{i:059}"))), ("nic", word("eth15")),
@@ -249,6 +249,10 @@ fn cluster_recipe_fits_full_inventory() {
     let plan = compile(&files, &[], env, Some("config cluster.toml")).unwrap();
     let mut io = Console::default();
     plan.execute(&mut io, "test", true).unwrap();
+    for module in ["cluster", "rdb", "control"] {
+        let line = format!("rc add insmod /lib/modules/{module}.ko");
+        assert_eq!(io.output.matches(&line).count(), 16);
+    }
     assert_eq!(io.output.matches("run cluster invite ").count(), 15);
     assert!(io.output.contains("192.168.100.116"));
 }
