@@ -201,6 +201,14 @@
         "ru": "На что стоит обратить внимание в кластере NBS по данным участника этого хоста, худшее первым -- или что всё в порядке."
       }
     },
+    "device_check": {"kind":"read","title":{"en":"Check a storage device","ru":"Проверить устройство хранения"},"params":{
+      "device":{"type":"string","required":true,"title":{"en":"Stable device ID","ru":"ID устройства"}},
+      "group_id":{"type":"string","required":true,"title":{"en":"Group ID","ru":"ID группы"}},
+      "member":{"type":"int","required":true,"title":{"en":"Member ID","ru":"ID участника"}}}},
+    "device_register": {"kind":"action","title":{"en":"Register a blank device","ru":"Зарегистрировать пустое устройство"},"params":{
+      "device":{"type":"string","required":true,"title":{"en":"Stable device ID","ru":"ID устройства"}},
+      "group_id":{"type":"string","required":true,"title":{"en":"Group ID","ru":"ID группы"}},
+      "member":{"type":"int","required":true,"title":{"en":"Member ID","ru":"ID участника"}}}},
     "device_add": {
       "kind": "action",
       "title": {"en": "Add a device", "ru": "Добавить устройство"},

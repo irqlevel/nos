@@ -36,7 +36,7 @@ use crate::{member_view, view, ModState};
 
 const DESCRIPTOR: &str = include_str!("nbs.descriptor.json");
 
-const METHODS: [Method; 26] = [
+const METHODS: [Method; 28] = [
     Method { name: "image_import", kind: MethodKind::Action },
     Method { name: "inventory", kind: MethodKind::Read },
     Method { name: "drain", kind: MethodKind::Action },
@@ -61,6 +61,8 @@ const METHODS: [Method; 26] = [
     Method { name: "host_replace", kind: MethodKind::Job },
     Method { name: "devices", kind: MethodKind::Read },
     Method { name: "alerts", kind: MethodKind::Read },
+    Method { name: "device_check", kind: MethodKind::Read },
+    Method { name: "device_register", kind: MethodKind::Action },
     Method { name: "device_add", kind: MethodKind::Action },
     Method { name: "device_drain", kind: MethodKind::Action },
 ];
@@ -149,6 +151,7 @@ fn provide(state: &Arc<ModState>, method: &str, params: &[u8], call: &mut Call) 
         "host_remove" => host_remove(state, p, call),
         "host_replace" => host_replace(state, p, call),
         "devices" => devices(state, p, call),
+        "device_check" | "device_register" => device_guarded(state, p, call, method == "device_check"),
         "device_add" => device_add(state, p, call),
         "device_drain" => device_drain(state, p, call),
         _ => Status::NoMethod,
@@ -327,6 +330,36 @@ fn devices(state: &ModState, p: Params<'_>, call: &mut Call) -> Status {
         w.end_list();
         w.end_object();
     })
+}
+
+fn device_guarded(state: &ModState, mut p: Params<'_>, call: &mut Call, check: bool) -> Status {
+    let device = match p.str("device", DEVICE_MAX) {
+        Ok(d) if nbsmeta::valid_ident(d) => d,
+        Ok(_) => return refuse(call, Status::Invalid, "use a stable part: or disk: ID", Some("device")),
+        Err(e) => return invalid(call, e),
+    };
+    let group = match p.str("group_id", 32) {
+        Ok(s) => s,
+        Err(e) => return invalid(call, e),
+    };
+    let member = match p.uint("member", 1, u64::MAX) {
+        Ok(id) => id,
+        Err(e) => return invalid(call, e),
+    };
+    if let Err(e) = p.finish() { return invalid(call, e); }
+    match store::device_guarded(state, device, group, member, check) {
+        Ok((ident, slots, id, _)) => answer(call, |w| {
+            w.begin_object();
+            w.field_str("id", &ident);
+            w.field_str("group_id", group);
+            w.field_uint("member", member);
+            w.field_uint("size", u64::from(slots) * (u64::from(nbsmeta::CHUNK_MIB) << 20));
+            w.key("device");
+            if id == 0 { w.null(); } else { w.uint(u64::from(id)); }
+            w.end_object();
+        }),
+        Err(f) => failed(call, f),
+    }
 }
 
 fn device_add(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status {

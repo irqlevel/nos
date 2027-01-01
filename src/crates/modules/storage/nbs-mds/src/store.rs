@@ -132,7 +132,31 @@ fn wipe_first(claim: &DiskClaim, page: &mut DmaBuffer) -> Result<(), String> {
 /// was wiped.
 pub fn device_add(state: &ModState, word: &str, wipe: bool, expected: Option<&str>) -> Result<(String, u32, u32, bool), Failure> {
     let v = caught_up(state)?;
-    let host = this_host(&v)?;
+    register(state, &v, word, expected, DeviceOp::Add { wipe })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceOp {
+    Add { wipe: bool },
+    Check,
+    Register,
+}
+
+/// The native client selects a stable device ID on one pinned member.
+/// It may neither reactivate a drained disk nor erase an existing format.
+pub fn device_guarded(state: &ModState, word: &str, group: &str, member: u64, check: bool)
+    -> Result<(String, u32, u32, bool), Failure> {
+    let v = state.group.confirmed(crate::NO_MEMBER)?;
+    if v.node != member || !nbsmeta::valid_ident(word) {
+        return Err(Failure::Refused(Refusal::Stale));
+    }
+    let op = if check { DeviceOp::Check } else { DeviceOp::Register };
+    register(state, &v, word, Some(group), op)
+}
+
+fn register(state: &ModState, v: &View, word: &str, expected: Option<&str>, op: DeviceOp)
+    -> Result<(String, u32, u32, bool), Failure> {
+    let host = this_host(v)?;
     let cluster = v.state.cluster().map(|c| c.id).ok_or_else(|| String::from("no NBS cluster yet"))?;
     if expected.is_some_and(|id| id != codec::hex(&cluster)) {
         return Err(Failure::Other(String::from("NBS cluster ID changed before device registration")));
@@ -144,10 +168,23 @@ pub fn device_add(state: &ModState, word: &str, wipe: bool, expected: Option<&st
              number -- and a name is not kept", disk.name())));
     };
     let ident = String::from(ident.as_str());
+    let wipe = op == DeviceOp::Add { wipe: true };
+    let guarded = !matches!(op, DeviceOp::Add { .. });
+    if guarded && (ident != word || disk.kind().boots_the_machine().is_some() || v.state.hold(&host).is_some()) {
+        return Err(Failure::Other(String::from("device identity changed, boot partition or host draining")));
+    }
     let bytes = disk.sectors().saturating_mul(disk.sector_size());
     let slots = nbscs::device_slots(bytes);
     if slots == 0 {
         return Err(Failure::Other(alloc::format!("{} is too small for a chunk server: {} MiB", ident, bytes >> 20)));
+    }
+    if guarded {
+        if let Some((cs, d)) = v.state.device(&ident) {
+            if cs.host != host || d.slots != slots || d.state != DeviceState::Active {
+                return Err(Failure::Other(String::from("registered device changed, draining or failed")));
+            }
+            return Ok((ident, slots, d.id, false));
+        }
     }
     /* This host's already, as it is: the same device -- its cs's, which
        holds it -- answered as it is, nothing read or written. One drained is
@@ -167,10 +204,22 @@ pub fn device_add(state: &ModState, word: &str, wipe: bool, expected: Option<&st
     }
     /* Nothing else holds it while it is looked at, recorded and wiped; then
        the cs takes it, and keeps it */
+    if op == DeviceOp::Check {
+        if let Some(holder) = disk.in_the_way() {
+            return Err(Failure::Other(alloc::format!("{} is held by {}", ident, holder.as_str())));
+        }
+        let mut page = DmaBuffer::new(1).ok_or_else(|| String::from("no memory for a page to read it through"))?;
+        if !matches!(contents(&disk, &mut page)?, Holds::Nothing) {
+            return Err(Failure::Other(String::from("device already has data or an NBS format")));
+        }
+        // Zero is reserved for the preview of an unregistered device.
+        return Ok((ident, slots, 0, false));
+    }
     let claim = disk.claim_as("nbs").map_err(|holder| alloc::format!("{} is held by {}", ident, holder))?;
     let mut page = DmaBuffer::new(1).ok_or_else(|| String::from("no memory for a page to read it through"))?;
     let other = match contents(&disk, &mut page)? {
         Holds::Nothing => None,
+        Holds::Nbs(_) if guarded => return Err(Failure::Other(String::from("device already has an NBS format"))),
         Holds::Nbs(s) if s.identity.cluster == cluster => None,
         Holds::Nbs(s) => Some(alloc::format!("is NBS's, of another NBS cluster ({}...)", codec::hex(&s.identity.cluster[..4]))),
         Holds::Other => Some(String::from("has something on it that is not NBS's -- a filesystem, a partition table?")),
