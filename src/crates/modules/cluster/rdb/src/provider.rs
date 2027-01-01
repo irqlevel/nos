@@ -13,7 +13,7 @@ use rdb::replica::{Answer, Command};
 
 use crate::{Database, NAME_MAX, NONE};
 
-const METHODS: [Method; 17] = [
+const METHODS: [Method; 18] = [
     Method { name: "list", kind: Kind::Read },
     Method { name: "status", kind: Kind::Read },
     Method { name: "init", kind: Kind::Action },
@@ -31,6 +31,7 @@ const METHODS: [Method; 17] = [
     Method { name: "restore", kind: Kind::Action },
     Method { name: "catalog", kind: Kind::Action },
     Method { name: "checkpoint", kind: Kind::Action },
+    Method { name: "intent", kind: Kind::Action },
 ];
 
 pub fn register(slots: Vec<Arc<Database>>) -> Result<Provider, Status> {
@@ -428,6 +429,9 @@ fn serve(slots: &[Arc<Database>], method: &str, mut p: Params, call: &mut Call) 
     } else if method == "placement" {
         if name != "control" { return Err(bad("placements belong to control")); }
         managed::program(state, &mut p)?
+    } else if method == "intent" {
+        if name != "control" { return Err(bad("resource intents belong to control")); }
+        admin::intent(state, &mut p)?
     } else if method == "checkpoint" {
         if name != "control" { return Err(bad("operations belong to control")); }
         let mut tx = checkpoint(state, p.uint("operation", 1, u64::MAX)?, p.uint("expected", 0, u64::MAX)?,

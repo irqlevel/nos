@@ -1074,6 +1074,55 @@ and `apply`. A failed dependency never causes a rollback. Deleting a
 file leaves the resource intact. Directory recovery requires the
 operator's files and an explicit `resume`.
 
+## Persistent resource reconciliation
+
+Ordinary `apply` remains a one-shot operation. To keep a reviewed
+standalone manifest in RDB, upgrade the control group's `rdb.ko` on all
+members and register it. The default mode observes drift. For example,
+save a NodeSettings document and run
+
+```sh
+nosctl reconcile register -f node.toml --dry-run
+nosctl reconcile register -f node.toml
+nosctl reconcile list
+nosctl reconcile get ID
+nosctl reconcile status ID
+nosctl controller run --reconcile --once
+```
+
+The ID identifies the resource and scope. The controller reads the
+normalized manifest from the bound control database. Only the typed
+intent API can change the `intents/` namespace. Comments and paths on
+the workstation are omitted. Each stored document including metadata
+must fit in 8 KiB. No guest credentials belong in these files.
+
+To opt into repair, supply the revision from the current registration.
+Use the new revision for subsequent edits or to stop tracking it.
+
+```sh
+nosctl reconcile register -f node.toml --enforce --expected REVISION
+nosctl controller run --reconcile
+nosctl reconcile forget ID --expected NEW_REVISION --confirm ID
+```
+
+Run the controller under a supervisor. Use a separate terminal for
+`forget`. It removes only the desired state. An already authorized
+change can finish. Each repair checks the controller lease and intent
+revision in one RDB transaction, then uses the provider's own mutation
+guards and compares again. There is no transaction spanning RDB and the
+target host. A stale version, changed UUID or changed group still requires
+review. A failed controller pass returns separate counts of drift,
+repairs and resource errors. The continuous controller checks up to
+four resources per pass and waits ten seconds between scans.
+
+Repair is supported for NodeSettings, HostFirewall, VNetFirewall,
+TCPForward, VNetPort and growth of existing NBS volumes. Other manifests
+can be observed. VM power follows the separate managed decision so an
+operator's stop takes precedence. Unattended reconciliation never creates
+a replacement VM, removes a live resource or performs a migration.
+The full controller uses the power lease and cannot run alongside a
+native power leader. The operations-only worker cannot apply repairs.
+
 ## Provisioning a VM from a manifest
 
 With a bound control database, an existing NBS image and a VNet network,

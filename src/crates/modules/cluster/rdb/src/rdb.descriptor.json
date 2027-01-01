@@ -339,6 +339,19 @@
         }
       }
     },
+    "intent": {
+      "kind": "action",
+      "title": {"en":"Resource intent","ru":"Желаемое состояние ресурса"},
+      "params": {
+        "name": {"type":"string","required":true,"title":{"en":"Database","ru":"База"}},
+        "group_id": {"type":"string","required":true,"title":{"en":"Group UUID","ru":"UUID группы"}},
+        "id": {"type":"string","required":true,"title":{"en":"Resource ID","ru":"ID ресурса"}},
+        "expected": {"type":"int","required":true,"title":{"en":"Expected revision","ru":"Ожидаемая ревизия"}},
+        "action": {"type":"string","required":true,"title":{"en":"Action","ru":"Действие"}},
+        "value": {"type":"string","title":{"en":"Desired state","ru":"Желаемое состояние"}},
+        "controller_epoch": {"type":"int","title":{"en":"Controller epoch","ru":"Эпоха контроллера"}}
+      }
+    },
     "checkpoint": {
       "kind": "action",
       "title": {

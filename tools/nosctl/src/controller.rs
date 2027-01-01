@@ -13,6 +13,7 @@ const TTL: u64 = 30;
 const WORK: usize = 16;
 
 struct Claim {
+    reconcile: bool,
     operations_only: bool,
     owner: String,
     epoch: u64,
@@ -60,12 +61,20 @@ impl Claim {
 
 // Only this thread renews and revokes. The executor checks the local
 // deadline between items. RDB still fences every conditional effect.
-struct Election {
+pub(crate) struct Election {
+    reconcile: bool,
     operations_only: bool,
     epoch: u64,
     valid_until: Mutex<Instant>,
 }
 impl Election {
+    pub(crate) fn checked_epoch(&self) -> Result<u64> {
+        self.check()?;
+        if self.operations_only || !self.reconcile {
+            return Err("not a resource controller".into());
+        }
+        Ok(self.epoch)
+    }
     fn check(&self) -> Result<()> {
         if Instant::now() >= *self.valid_until.lock().map_err(|_| "lease thread failed")? {
             return Err("controller lease lost".into());
@@ -81,6 +90,7 @@ fn run_elected(
     claim: &mut Claim,
 ) -> Result<()> {
     let election = Election {
+        reconcile: claim.reconcile,
         operations_only: claim.operations_only,
         epoch: claim.epoch,
         valid_until: Mutex::new(claim.renew + Duration::from_secs(2 * TTL / 3)),
@@ -228,6 +238,7 @@ fn lead(
     let mut api = database::control(ctx)?;
     let mut queue = Queue::load(&mut api, ctx)?;
     let mut power_due = Instant::now();
+    let mut intents = reconcile::saved::Worker::default();
     let mut cursor = 0;
 
     loop {
@@ -274,10 +285,17 @@ fn lead(
             }
             power_due = Instant::now() + Duration::from_secs(5);
         }
-        let errors = report.errors + report.shard_errors + report.blocked;
-        if once || errors + report.completed + report.recovered > 0 {
+        let (seen, drift, repaired, conflicts) = if claim.reconcile {
+            intents.turn(ctx, o, claim, once)?
+        } else {
+            (0, 0, 0, 0)
+        };
+        let errors = report.errors + report.shard_errors + report.blocked + conflicts;
+        if once || errors + report.completed + report.recovered + drift > 0 {
             commands::show(obj!("completed"=>V::Int(report.completed as i128),
                 "pending"=>V::Int(queue.pending.len() as i128),"revision"=>V::Int(queue.revision.into()),
+                "resources_checked"=>V::Int(seen as i128),"drifted"=>V::Int(drift as i128),
+                "repaired"=>V::Int(repaired as i128),"resource_errors"=>V::Int(conflicts as i128),
                 "errors"=>V::Int(errors as i128),"operation_errors"=>V::Int(report.errors as i128),
                 "shards_recovered"=>V::Int(report.recovered as i128),"shard_errors"=>V::Int(report.shard_errors as i128),
                 "placements_checked"=>V::Int(report.checked as i128),"placements_blocked"=>V::Int(report.blocked as i128)))?;
@@ -357,6 +375,10 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     }
     let once = a.flag("--once");
     let operations_only = a.flag("--operations-only");
+    let reconcile = a.flag("--reconcile");
+    if operations_only && reconcile {
+        return Err("an operations worker cannot apply resource intents".into());
+    }
     let agent = a.opt("--fence-agent")?.map(std::path::PathBuf::from);
     if operations_only && agent.is_some() {
         return Err("an operations worker cannot run a fence agent".into());
@@ -369,6 +391,7 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     }
     a.done()?;
     let mut claim = Claim {
+        reconcile,
         operations_only,
         owner: format!("worker-{}", operations::ticket()?),
         modified: 0,

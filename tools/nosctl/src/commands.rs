@@ -270,6 +270,7 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
             return groups::add_device(ctx, o, a);
         }
         "controller" => return controller::command(ctx, o, a),
+        "reconcile" => return reconcile::saved::command(ctx, o, a),
         "db" => return database::command(ctx, o, a),
         "image" => return image::command(ctx, o, a),
         "operation" | "op" => return operations::command(ctx, o, a),

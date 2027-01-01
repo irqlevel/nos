@@ -3,6 +3,40 @@
 use super::*;
 use alloc::{format, vec};
 
+// Keep desired state separate from user/ (including application restore)
+// and the bounded history of completed operations. A worker checks its
+// lease and the reviewed version together before each repair.
+pub(super) fn intent(state: &rdb::State, p: &mut Params) -> ResultOf<Transaction> {
+    let id = p.str("id", 64)?;
+    if codec::unhex::<32>(id).is_none() || id.bytes().any(|c| c.is_ascii_uppercase()) {
+        return Err(bad("invalid resource id"));
+    }
+    let key = format!("intents/{}", id).into_bytes();
+    let expected = p.uint("expected", 0, u64::MAX)?;
+    let mut compare = vec![Compare::Modified(key.clone(), expected)];
+    let success = match p.str("action", 10)? {
+        "put" => {
+            let value = p.any("value", rdb::VALUE_MAX)?;
+            let doc = mgmtwire::json::parse(value.as_bytes(), &Limits::PARAMS)
+                .map_err(|_| bad("invalid resource intent"))?;
+            if doc.get("id").and_then(Value::as_str) != Some(id)
+                || !matches!(doc.get("mode").and_then(Value::as_str), Some("observe" | "enforce"))
+                || doc.get("manifest").and_then(Value::as_str).is_none_or(str::is_empty) {
+                return Err(bad("invalid resource intent"));
+            }
+            vec![Mutation::Put(key, value.as_bytes().to_vec())]
+        }
+        "forget" if expected != 0 => vec![Mutation::Delete(key)],
+        "authorize" if expected != 0 => {
+            let epoch = p.uint("controller_epoch", 1, u64::MAX)?;
+            compare.push(Compare::Created(b"leases/nosctl-controller".to_vec(), epoch));
+            Vec::new()
+        }
+        _ => return Err(bad("expected put, forget or authorize at a reviewed version")),
+    };
+    Ok(Transaction { db: state.id(), compare, success, failure: Vec::new() })
+}
+
 pub(super) fn catalog(state: &rdb::State, p: &mut Params) -> ResultOf<Transaction> {
     let alias = p.str("database", NAME_MAX)?;
     let host = p.str("host", members::NAME_MAX)?;

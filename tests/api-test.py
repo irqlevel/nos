@@ -1303,6 +1303,32 @@ def placement_checks(tmp, k, pin):
         pt.check("counter accepts a signed decimal delta %d" % delta, int(row["as_u64"]) == expected, row)
 
     initial = json.loads(run("controller", "status", "--node", "compute"))
+    settings = os.path.join(tmp, "desired-node.toml")
+    current = json.loads(run("node", "config", "get", "compute", "-o", "json"))["log_level"]
+    with open(settings, "w") as f:
+        f.write('apiVersion = "nos/v1alpha1"\nkind = "NodeSettings"\n[metadata]\nname = "compute"\n'
+                '[spec]\nlog_level = %d # workstation-only comment\n' % ((current + 1) % 6))
+    register = ["reconcile", "register", "-f", settings]
+    saved = json.loads(run(*register))
+    rid = saved["id"]
+    seen = json.loads(run("controller", "run", "--reconcile", "--once"))
+    pt.check("observation records drift without changing the node",
+             seen["drifted"] == 1 and not seen["repaired"] and
+             "workstation-only" not in run("reconcile", "get", rid), seen)
+    enforced = json.loads(run(*register, "--enforce", "--expected", str(saved["revision"])))
+    pt.check("repeated desired state needs no write", not json.loads(run(*register, "--enforce"))["change"])
+    os.unlink(settings)
+    fixed = json.loads(run("controller", "run", "--reconcile", "--once"))
+    clean = json.loads(run("controller", "run", "--reconcile", "--once"))
+    pt.check("a controller without the source file repairs once and then observes a match",
+             fixed["repaired"] == 1 and clean["resources_checked"] == 1 and not clean["drifted"]
+             and not json.loads(run("reconcile", "status", rid))["drift"], (fixed, clean))
+    run("reconcile", "forget", rid, "--expected", str(enforced["revision"]), "--confirm", rid)
+    pt.check("forget leaves live settings in place", not json.loads(run("reconcile", "list"))["items"] and
+             json.loads(run("node", "config", "get", "compute", "-o", "json"))["log_level"] != current)
+    with open(settings, "w") as f:
+        f.write("log_level = %d\n" % current)
+    run("node", "config", "apply", "compute", "-f", settings)
     fit = json.loads(run("controller", "schedule", "--cpus", "1", "--memory", "64MiB", "--node", "compute"))
     pt.check("native scheduler available before enabling power reconciliation",
              not initial["enabled"] and fit["candidates"][0]["host"] == "compute", (initial, fit))

@@ -12,6 +12,7 @@ pub(crate) mod local;
 mod machine;
 pub(crate) mod policy;
 pub(crate) mod port;
+pub(crate) mod saved;
 pub(crate) mod settings;
 pub(crate) mod volume;
 
@@ -53,6 +54,7 @@ struct Manifest {
     memory_mib: Option<u64>,
     machine: machine::Fields,
     fields: Vec<String>,
+    canonical: String,
     depends_on: Option<Vec<String>>,
     earlier_allocations: u64,
 }
@@ -62,6 +64,7 @@ impl conf::Keys for Manifest {
             return Err(conf::error(line, "unknown table"));
         }
         self.section = name.into();
+        self.canonical.push_str(&format!("[{name}]\n"));
         Ok(())
     }
     fn known(&mut self, line: usize, key: &str) -> std::result::Result<(), String> {
@@ -90,6 +93,23 @@ impl conf::Keys for Manifest {
         value: conf::Value,
     ) -> std::result::Result<(), String> {
         use conf::Value::*;
+        self.canonical.push_str(&format!("{key} = "));
+        match &value {
+            Str(s) => conf::quoted(&mut self.canonical, s),
+            Int(n) => self.canonical.push_str(&n.to_string()),
+            Bool(b) => self.canonical.push_str(&b.to_string()),
+            List(items) => {
+                self.canonical.push('[');
+                for (i, s) in items.iter().enumerate() {
+                    if i != 0 {
+                        self.canonical.push_str(", ");
+                    }
+                    conf::quoted(&mut self.canonical, s);
+                }
+                self.canonical.push(']');
+            }
+        }
+        self.canonical.push('\n');
         self.fields.push(key.into());
         match (key, value) {
             ("apiVersion", Str(v)) => self.api = v,
