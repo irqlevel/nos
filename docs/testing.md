@@ -988,6 +988,16 @@ during a disk create and a policy update before a port edit, conflicting
 receipts, stale growth, completed-step drift and pending replica health. The Raft scenario `nbsmeta_volume_apply` also
 checks snapshot recovery and rejection after deletion and name reuse.
 
+In a separate run use `--retirement` in place of `--volumes`. After
+RDB failover the test initializes empty VNet and NBS groups, drains
+host `c`, verifies its receipts and removes it. Both survivors must
+agree on the remaining RDB voters. The TLS tests lose replies during
+VM admission closure, VNet retirement, RDB member removal and registry
+retirement. They also introduce a concurrent placement claim and a
+new database offer between attempts. Exercise live VM migration and
+storage rebuild separately on at least four storage hosts with space
+for three replicas after removal.
+
 The single-host `api-test.py` gate exercises adoption, guarded power,
 release and a transfer between two independent single-voter RDB groups
 on one x86-64 guest.

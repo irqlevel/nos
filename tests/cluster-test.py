@@ -106,7 +106,7 @@ def need(name, ok, detail=""):
         raise Stop(name)
 
 
-def rootfs(tmp, arch, name, cluster, tag="", port=None, admin=None, storage=False):
+def rootfs(tmp, arch, name, cluster, tag="", port=None, admin=None, storage=False, retirement=False):
     """A root for host `name`: both modules, and hosts.toml naming this host
     alone, in a cluster of its own until it joins one -- listening on `port`
     where one is given -- `tag` telling one install of a host from another."""
@@ -140,6 +140,11 @@ def rootfs(tmp, arch, name, cluster, tag="", port=None, admin=None, storage=Fals
             shutil.copy(pt.module_path(arch, module), rootdir)
         with open(os.path.join(rootdir, "etc", "rc"), "a") as f:
             f.write("insmod /nbs-mds.ko compact=4096\ninsmod /nbs-cs.ko\n")
+    if retirement:
+        for module in ("nbs-mds", "vnet", "hv"):
+            shutil.copy(pt.module_path(arch, module), rootdir)
+        with open(os.path.join(rootdir, "etc", "rc"), "a") as f:
+            f.write("insmod /nbs-mds.ko\ninsmod /vnet.ko\ninsmod /hv.ko\nhv on\n")
     image = os.path.join(tmp, "root-%s%s.img" % (name, tag))
     subprocess.run([os.path.join(ROOT, "scripts", "mkrootfs.sh"), image, "64", rootdir, "1024"], cwd=ROOT, check=True,
                    stdout=subprocess.DEVNULL)
@@ -311,7 +316,7 @@ def volume_checks(run, tmp, guids, shell):
     return create_id
 
 
-def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed, guids, shell):
+def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed, guids, shell, retirement):
     """Use a separate user-mode NIC for HTTPS. All consensus traffic goes over the LAN."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("NOSCTL_")}
     command = [binary, "--config", os.path.join(tmp, "config.toml")]
@@ -437,6 +442,27 @@ def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed, guids, shel
         disk = json.loads(run("wait", "nbsvolume", "work", "--for", "ready", "--via", leader))
         need("the rebooted member confirms the original creation and new size",
              disk["create_id"] == receipt and disk["committed_mib"] == 16, disk)
+    if retirement:
+        for provider, group_name in (("vnet", "fabric"), ("nbs", "storage")):
+            run(provider, "init", group_name, "--via", "a")
+            for host in HOSTS[1:]:
+                run(provider, "host", "add", host, "--via", "a", "--wait")
+        drain = ["node", "drain", "c", "--via", "b", "--auto"]
+        review = json.loads(run(*drain, "--dry-run"))
+        need("drain reviewed all local groups",
+             len(review["databases"]) == 1 and all(int(review[k]["member"]) > 0 for k in ("vnet", "nbs")), review)
+        sealed = json.loads(run(*drain, "--wait"))
+        need("the empty host has both evacuation receipts", all(sealed[k] for k in ("admission_closed", "compute_empty", "vnet", "nbs", "complete")))
+        remove = ["node", "remove", "c", "--via", "b"]
+        need("the evacuated host is removable", json.loads(run(*remove, "--dry-run"))["safeToRemove"])
+        result = json.loads(run(*remove, "--confirm", "c"))
+        need("registry retirement follows database removal", result["rdb-0"] and result["registry_ready"] and result["complete"])
+        for host in HOSTS[:2]:
+            state = json.loads(run("db", "status", "control", "--via", host))
+            need(host + " confirms only the two remaining voters",
+                 state["stable"] and {h["host"] for h in state["hosts"]} == {"a", "b"}, state)
+        need("confirmation survives another client",
+             json.loads(run("operation", "get", str(result["id"]))) == result)
 
 
 def main():
@@ -444,6 +470,7 @@ def main():
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], default="aarch64")
     ap.add_argument("--nosctl", help="x86-64: run the HTTPS admission and RDB scenario with this binary")
     ap.add_argument("--volumes", action="store_true", help="with --nosctl, grow a disk on three NBS replicas")
+    ap.add_argument("--retirement", action="store_true", help="with --nosctl, evacuate and retire an idle third host")
     ap.add_argument("--rounds", type=int, default=3, help="three-client CAS rounds with --nosctl")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--iso", default=os.path.join(ROOT, "nos-test.iso"),
@@ -451,6 +478,8 @@ def main():
     args = ap.parse_args()
     if not 1 <= args.rounds <= 256:
         ap.error("expected 1 to 256 rounds")
+    if args.retirement and (not args.nosctl or args.volumes):
+        ap.error("--retirement requires --nosctl and a separate run without --volumes")
     if args.volumes and not args.nosctl:
         ap.error("--volumes needs --nosctl")
     if args.nosctl and args.arch != "x86_64":
@@ -465,7 +494,7 @@ def main():
     if args.nosctl:
         admin = subprocess.check_output([args.nosctl, "keygen", "operator", tmp], text=True).split()[0]
     images = [rootfs(tmp, args.arch, h, os.urandom(16).hex(), port=C_PORT if h == "c" else None,
-                     admin=admin, storage=args.volumes) for h in HOSTS]
+                     admin=admin, storage=args.volumes, retirement=args.retirement) for h in HOSTS]
     guids = [uuid.uuid4() for _ in HOSTS] if args.volumes else []
     pools = []
     for guid in guids:
@@ -517,7 +546,7 @@ def main():
                   "-- serving" in out and not re.search(r"^  \S", out, re.M), out)
 
         if args.nosctl:
-            return nosctl_cluster(args.nosctl, tmp, boot_logs, args.rounds, kill, boot, addressed, guids, a)
+            return nosctl_cluster(args.nosctl, tmp, boot_logs, args.rounds, kill, boot, addressed, guids, a, args.retirement)
 
         # -- a cluster of a alone, made through the bus as the panel makes it --
         out = a.run('mgmt call cluster init {"name":"test"}')

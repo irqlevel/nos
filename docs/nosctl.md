@@ -1309,3 +1309,17 @@ A partial failure leaves maintenance in force. Reuse the operation ID
 to finish after resolving the blocker. Verify `nosctl nodes`, remove the
 retired mapping with `config remove-host`, then separately decommission
 the server and its credentials. There is no force removal of a lost host.
+
+Use `nosctl operation get ID` to see the durable evidence. The fields
+`admission_closed` and `compute_empty` confirm the local ticket and
+compute evacuation. `vnet` and `nbs` record group verification. For a
+removal, `rdb-0`, `rdb-1` and subsequent entries refer to the databases
+in `plan.databases` in order. `registry_ready` means the final checks
+passed. Require `complete` before decommissioning.
+
+After a lost response use `nosctl operation resume ID --wait` from the
+same context or another workstation bound to the same control database.
+The client checks the maintenance ticket, placements, outstanding
+creates and database identities again. A new database or an unfinished
+join blocks removal. The surviving voters must confirm departure before
+the client asks the registry to retire the host.

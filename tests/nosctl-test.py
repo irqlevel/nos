@@ -146,7 +146,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(dict(databases=[dict(name="control", member=n.name in DB_MEMBERS or joining,
                                            stopped=False, joining=joining, snapshot_required=20,
                                            snapshot_limit=getattr(n, "limit", 30),
-                                           group_id=CONTROL if n.name in DB_MEMBERS or joining else None)]))
+                                           group_id=CONTROL if n.name in DB_MEMBERS or joining else None)]
+                           + getattr(n, "late_slots", [])))
         elif (p, m) == ("rdb", "status") and body["name"] in SHARD_IDS:
             if body["name"] == "east" and getattr(n, "moved", False):
                 if n.name == "a":
@@ -174,6 +175,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 assert body["member"] == NODES[body["host"]].index
                 DB_MEMBERS.remove(body["host"])
+                if getattr(n, "lost_rdb_leave", False):
+                    n.lost_rdb_leave = False
+                    self.close_connection = True
+                    return
                 self.send(dict(member=body["member"]))
         elif (p, m) == ("rdb", "placement"):
             decision = JOURNAL["desired/ha"]
@@ -355,6 +360,10 @@ class Handler(BaseHTTPRequestHandler):
         elif (p, m) == ("vm", "drain"):
             WRITES.append((n.name, p, m, body))
             n.seal = body["ticket"]
+            if getattr(n, "lost_seal", False):
+                n.lost_seal = False
+                self.close_connection = True
+                return
             self.send(body)
         elif (p, m) == ("vm", "migrate_check"):
             if body["name"] == "second":
@@ -1367,7 +1376,15 @@ def operations(d, a, b, c):
     preview = json.loads(cli("node", "drain", "c", "--auto", "--dry-run"))
     assert preview["automatic"] and preview["moves"][0]["destination"]["name"] == "a"
     assert not WRITES
-    cli("node", "drain", "c", "--auto", "--wait")
+    c.lost_seal = True
+    cli("node", "drain", "c", "--auto", "--wait", code=4)
+    drain = str(json.loads(CHECKPOINTS[-1])["id"])
+    assert c.ticket and c.seal == c.ticket
+    c.maintenance = False
+    cli("operation", "resume", drain, code=2)
+    c.maintenance = True
+    done = json.loads(cli("operation", "resume", drain, "--wait"))
+    assert all(done[k] for k in ("admission_closed", "compute_empty", "vnet", "nbs", "complete"))
     b.ram = 8192
     assert [(p, m) for _, p, m, _ in WRITES] == [
         ("cluster", "drain"), ("vm", "drain"), ("vm", "migrate"), ("vnet", "drain"), ("nbs", "drain")]
@@ -1381,6 +1398,20 @@ def operations(d, a, b, c):
     recovered = json.loads(cli("controller", "run", "--once", env=second))
     # Only VNet acknowledged. No permission to infer that retirement is done.
     assert recovered["pending"] == 1 and not recovered["completed"] and len(WRITES) == before
+    # Changed membership and placement claims invalidate an earlier
+    # review. Neither may be skipped when a second workstation resumes.
+    c.late_slots = [dict(name="late", stopped=False, member=True, joining=True, group_id="ee" * 16)]
+    cli("operation", "resume", op, env=second, code=2)
+    c.late_slots = []
+    JOURNAL["reservations/node/c"] = dict(key="reservations/node/c", modified=41, value="pending")
+    cli("operation", "resume", op, env=second, code=2)
+    del JOURNAL["reservations/node/c"]
+    assert len(WRITES) == before and c.member
+    a.lost_rdb_leave = True
+    cli("operation", "resume", op, env=second, code=4)
+    state = json.loads(cli("operation", "get", op))
+    assert state["vnet"] and state["nbs"] and "registry_ready" not in state
+    assert "c" not in DB_MEMBERS and c.member
     a.lost_final = True
     cli("operation", "resume", op, env=second, code=4)
     before = len(WRITES)
@@ -1389,6 +1420,8 @@ def operations(d, a, b, c):
     cli("operation", "resume", op, env=second)
     cli("operation", "resume", op)
     assert [p for _, p, _, _ in WRITES] == ["vnet", "nbs", "rdb", "cluster"]
+    result = json.loads(cli("operation", "get", op))
+    assert result["rdb-0"] and result["registry_ready"] and result["complete"]
     assert not c.member
     WRITES.clear()
 

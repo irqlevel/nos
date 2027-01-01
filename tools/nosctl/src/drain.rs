@@ -187,9 +187,17 @@ fn databases(ctx: &Context, view: &V, name: &str, end: Instant) -> Result<Vec<V>
     Ok(result)
 }
 
-fn retire_databases(ctx: &Context, view: &V, p: &V, end: Instant) -> Result<()> {
+fn retire_databases(
+    ctx: &Context,
+    view: &V,
+    p: &V,
+    r: &mut Record,
+    end: Instant,
+    observe: bool,
+) -> Result<()> {
     let owner = p.at("owner").field("name")?;
-    for db in p.list("databases")? {
+    for (i, db) in p.list("databases")?.iter().enumerate() {
+        let field = format!("rdb-{i}");
         let via = db.at("via");
         verify(view, via)?;
         loop {
@@ -200,8 +208,15 @@ fn retire_databases(ctx: &Context, view: &V, p: &V, end: Instant) -> Result<()> 
                 continue;
             }
             let Some(current) = g.list("hosts")?.iter().find(|h| h.text("host") == owner) else {
+                confirm(r, &field)?;
                 break;
             };
+            if observe || r.data.get(&field).is_some() {
+                return Err(Error(
+                    5,
+                    format!("RDB {} still contains {owner}", db.text("name")),
+                ));
+            }
             if current.at("member") != db.at("member") {
                 return Err("RDB member changed".into());
             }
@@ -216,6 +231,71 @@ fn retire_databases(ctx: &Context, view: &V, p: &V, end: Instant) -> Result<()> 
                 Ok(_) => {}
             }
         }
+    }
+    Ok(())
+}
+
+fn unreserved(ctx: &Context, name: &str) -> Result<()> {
+    if !ctx.control.is_empty() {
+        let mut db = database::control(ctx)?;
+        let base = database::params(ctx);
+        for prefix in ["capacity/", "reservations/node/"] {
+            if database::current(&mut db, &base, &format!("{prefix}{name}"))?.is_some() {
+                return Err("release managed placements and finish pending creates first".into());
+            }
+        }
+        if !database::scan(&mut db, &base, &format!("unbinding/{name}/"))?.is_empty() {
+            return Err("complete the pending managed release first".into());
+        }
+    }
+    Ok(())
+}
+
+fn confirm(r: &mut Record, field: &str) -> Result<()> {
+    match r.data.get(field) {
+        Some(V::Bool(true)) => Ok(()),
+        Some(_) => Err("invalid drain checkpoint".into()),
+        None => r.mark(field, V::Bool(true)),
+    }
+}
+
+// Membership can change between the original review and a resume. Even
+// after a lost removal reply, a local slot may still have the old log.
+// Use the pinned survivor to confirm departure, and reject any new slot.
+fn check_slots(ctx: &Context, view: &V, p: &V, end: Instant) -> Result<()> {
+    let name = p.at("owner").field("name")?;
+    let mut api = target(ctx, name, view, end)?;
+    let reviewed = p.list("databases")?;
+    for slot in api
+        .call("rdb", "list", &obj!(), "read")?
+        .list("databases")?
+    {
+        if slot.at("member") == &V::Bool(false) && slot.at("stopped") == &V::Bool(false) {
+            continue;
+        }
+        let alias = slot.field("name")?;
+        let gid = slot.field("group_id")?;
+        if slot.at("joining") != &V::Bool(false)
+            || !reviewed
+                .iter()
+                .any(|db| db.text("name") == alias && db.text("group_id") == gid)
+        {
+            return Err(format!("unreviewed or joining RDB slot {alias}").into());
+        }
+    }
+    Ok(())
+}
+
+fn ticket_matches(view: &V, p: &V) -> Result<()> {
+    let pin = p.at("owner");
+    verify(view, pin)?;
+    let host = member(view, pin.field("name")?)?;
+    let ticket = uint(p, "ticket")?;
+    if ticket == 0
+        || uint(host, "drain_ticket")? != ticket
+        || host.at("maintenance") != &V::Bool(true)
+    {
+        return Err("registry maintenance or drain ticket changed".into());
     }
     Ok(())
 }
@@ -241,18 +321,7 @@ fn inspect(
             .field("name")?
             .into()
     };
-    if !ctx.control.is_empty() {
-        let mut db = database::control(ctx)?;
-        let base = database::params(ctx);
-        for prefix in ["capacity/", "reservations/node/"] {
-            if database::current(&mut db, &base, &format!("{prefix}{name}"))?.is_some() {
-                return Err("release managed placements and finish pending creates first".into());
-            }
-        }
-        if !database::scan(&mut db, &base, &format!("unbinding/{name}/"))?.is_empty() {
-            return Err("complete the pending managed release first".into());
-        }
-    }
+    unreserved(ctx, name)?;
     let owner = identity(&view, name)?;
     let mut api = target(ctx, name, &view, end)?;
     commands::ready(&mut api, "vm", "drain", "action")?;
@@ -400,6 +469,19 @@ fn group_step(
     }
 }
 
+fn verify_groups(ctx: &Context, view: &V, p: &V, r: &mut Record, end: Instant) -> Result<()> {
+    for provider in GROUPS {
+        if !group_step(ctx, view, p, provider, end, GroupMode::Observe)? {
+            return Err(Error(5, format!("{provider} evacuation not confirmed")));
+        }
+        confirm(r, provider)?;
+    }
+    if p.text("kind") == "remove" {
+        retire_databases(ctx, view, p, r, end, true)?;
+    }
+    Ok(())
+}
+
 fn retired(view: &V, pin: &V) -> Result<bool> {
     let name = pin.field("name")?;
     let node = uint(pin, "node")?;
@@ -423,28 +505,19 @@ pub fn observe(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
             return Err(Error(5, "retirement pending".into()));
         }
     } else {
-        verify(&view, pin)?;
-        let host = member(&view, pin.field("name")?)?;
-        let ticket = uint(p, "ticket")?;
-        if ticket == 0
-            || uint(host, "drain_ticket")? != ticket
-            || host.at("maintenance") != &V::Bool(true)
-        {
-            return Err(Error(5, "drain not confirmed".into()));
-        }
+        ticket_matches(&view, p).map_err(|_| Error(5, "drain not confirmed".into()))?;
+        unreserved(ctx, pin.field("name")?)?;
         empty(ctx, &view, p, end)?;
+        confirm(r, "admission_closed")?;
         for (i, m) in p.list("moves")?.iter().enumerate() {
             if r.data.get(&format!("sent-move{i}")).is_none() {
                 return Err(Error(5, "migration receipt missing".into()));
             }
             migration::step(ctx, &view, r, m, &format!("move{i}"), end, true)?;
         }
-        for provider in GROUPS {
-            if !group_step(ctx, &view, p, provider, end, GroupMode::Observe)? {
-                return Err(Error(5, "evacuation not confirmed".into()));
-            }
-        }
+        confirm(r, "compute_empty")?;
     }
+    verify_groups(ctx, &view, p, r, end)?;
     r.finish()?;
     Ok(r.data.clone())
 }
@@ -465,36 +538,45 @@ pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
                 pause(end, "waiting for registry membership change")?;
                 continue;
             }
+            verify_groups(ctx, &view, p, r, end)?;
             break;
         }
         verify(&view, pin)?;
         check_registry(ctx, &view, name, end)?;
         let ticket = uint(member(&view, name)?, "drain_ticket")?;
-        if ticket == 0 && !retire {
+        unreserved(ctx, name)?;
+        if ticket == 0 && !retire && r.data.get("admission_closed").is_none() {
             api.call("cluster", "drain", &body, "action")?;
             continue;
         }
-        if ticket != uint(p, "ticket")? {
-            return Err("registry ticket changed".into());
-        }
+        ticket_matches(&view, p)?;
         if !retire {
             let mut owner = target(ctx, name, &view, end)?;
-            owner.call(
-                "vm",
-                "drain",
-                &obj!("ticket"=>p.at("ticket").clone()),
-                "action",
-            )?;
+            let mut host = owner.call("vm", "host", &obj!(), "read")?;
+            if uint(&host, "drain_ticket")? == 0 && r.data.get("admission_closed").is_none() {
+                owner.call(
+                    "vm",
+                    "drain",
+                    &obj!("ticket"=>p.at("ticket").clone()),
+                    "action",
+                )?;
+                host = owner.call("vm", "host", &obj!(), "read")?;
+            }
+            if uint(&host, "drain_ticket")? != ticket || uint(&host, "pending")? != 0 {
+                return Err("VM admission seal not confirmed".into());
+            }
+            confirm(r, "admission_closed")?;
             for (i, m) in p.list("moves")?.iter().enumerate() {
                 let (_, fresh) = registry(ctx, Some(seed), end)?;
-                verify(&fresh, pin)?;
-                if uint(member(&fresh, name)?, "drain_ticket")? != ticket {
-                    return Err("drain ticket changed".into());
-                }
+                verify(&fresh, p.at("seed"))?;
+                ticket_matches(&fresh, p)?;
                 migration::step(ctx, &fresh, r, m, &format!("move{i}"), end, true)?;
             }
         }
         empty(ctx, &view, p, end)?;
+        check_slots(ctx, &view, p, end)?;
+        confirm(r, "admission_closed")?;
+        confirm(r, "compute_empty")?;
         for provider in GROUPS {
             let mode = if o.wait.unwrap_or(true) {
                 GroupMode::Wait
@@ -504,15 +586,23 @@ pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
             if !group_step(ctx, &view, p, provider, end, mode)? {
                 return Ok(r.data.clone());
             }
-            if r.data.get(provider).is_none() {
-                r.mark(provider, V::Bool(true))?
-            }
+            confirm(r, provider)?;
         }
         if !retire {
             break;
         }
-        empty(ctx, &view, p, end)?;
-        retire_databases(ctx, &view, p, end)?;
+        retire_databases(ctx, &view, p, r, end, false)?;
+        // A group change can take minutes. Re-read all preconditions
+        // before asking the registry to make the host unreachable.
+        let (mut api, fresh) = registry(ctx, Some(seed), end)?;
+        verify(&fresh, p.at("seed"))?;
+        stable(&fresh)?;
+        ticket_matches(&fresh, p)?;
+        unreserved(ctx, name)?;
+        empty(ctx, &fresh, p, end)?;
+        check_slots(ctx, &fresh, p, end)?;
+        verify_groups(ctx, &fresh, p, r, end)?;
+        confirm(r, "registry_ready")?;
         match api.call("cluster", "drain", &body, "action") {
             Err(e) if e.1.contains("lead is handed") || e.1.contains("lead could not") => {
                 pause(end, "leadership transfer")?

@@ -805,10 +805,13 @@ once a new CLI can identify a server that supports it.
   for preflight, then expose source submission, wait, cancellation and
   resolution after handover. Test cold and live moves using a guest
   whose counter, disk writes and network traffic can be verified.
-- [ ] Introduce persistent drain holds and group evacuation evidence
+- [x] Introduce persistent drain holds and group evacuation evidence
   before enabling [node removal](#maintenance-drain-and-removal).
-  Test interruption between each step, including loss of the client
-  and leader transfer. Ensure a second operator can safely resume.
+  Test idle retirement on three NOS hosts and second-operator recovery
+  from lost replies at the VM, VNet, RDB and registry steps.
+- [ ] Exercise loaded retirement on four storage hosts. Interrupt
+  live migration and replica rebuild, transfer leadership during
+  evacuation and confirm data, guest ownership and networking.
 
 **N7–N8. Declarative management and optional automation**
 

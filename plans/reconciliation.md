@@ -426,6 +426,13 @@ after the VNet slice.
 
 ### R7. Resumable drain and membership changes
 
+**Implemented and tested.** The client now [records each confirmed
+step](../docs/nosctl.md#planned-retirement) and rechecks the original
+ticket, placements and group identities on resume. The three-node
+`--retirement` test covers an idle host. A four-host rehearsal with
+live guests, storage copies and an independent power controller is
+still outstanding.
+
 Use [the node lifecycle](nosctl.md#cluster-lifecycle) for join and
 retirement. A drain is a finite operation. Persist a drain generation
 on the target and in the services that admit new work. Prevent racing
