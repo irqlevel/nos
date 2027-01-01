@@ -54,8 +54,8 @@ pub(super) fn recipe(m: &Manifest) -> Result<V> {
     }
     let policy = f.get("placement").map_or("spread", String::as_str);
     let restart = f.get("restart").map_or("never", String::as_str);
-    if !matches!(policy, "spread" | "pack") || !matches!(restart, "never" | "here") {
-        return Err("use spread|pack and never|here (anywhere requires a prepared standby)".into());
+    if !matches!(policy, "spread" | "pack") || !matches!(restart, "never" | "here" | "anywhere") {
+        return Err("use spread|pack and never|here|anywhere".into());
     }
     // Parse using the same descriptor and units as imperative VM creation.
     // Credentials and cloud-init content are intentionally excluded from RDB.
@@ -151,12 +151,15 @@ pub(super) fn command(
             dry: o.dry || cmd != "apply",
             ..o.clone()
         };
-        let args = Args(vec![
+        let mut args = Args(vec![
             "--restart".into(),
             spec.field("restart")?.into(),
             "--power".into(),
             power.into(),
         ]);
+        if spec.text("restart") == "anywhere" {
+            args.0.extend(["--standby".into(), "auto".into()]);
+        }
         let mut reply = managed::adopt(
             ctx,
             &opts,
@@ -193,6 +196,13 @@ pub(super) fn command(
     let pin = identity(&all.view, &host)?;
     let mut result = obj!("kind"=>string("VirtualMachine"),"name"=>string(name),"action"=>string("create"),
         "owner"=>string(&host),"change"=>V::Bool(true),"revision"=>pin.clone(),"desired"=>string(power),"spec"=>spec.clone());
+    if spec.text("restart") == "anywhere" {
+        let spare = placement::standby(ctx, &all.view, &host, name, &body, end)?;
+        result.put("standby", identity(&all.view, &spare)?)?;
+        if reviewed.is_some_and(|p| p.at("standby") != result.at("standby")) {
+            return Err("standby changed since preflight".into());
+        }
+    }
     if reviewed.is_some_and(|p| p.at("revision") != &pin) {
         return Err("selected host changed after preflight".into());
     }
@@ -222,12 +232,19 @@ pub(super) fn command(
             "create returned no UUID, inspect the stopped VM before adoption".into(),
         )
     })?;
-    let args = Args(vec![
+    let mut args = Args(vec![
         "--restart".into(),
         spec.field("restart")?.into(),
         "--power".into(),
         power.into(),
     ]);
+    if let Some(spare) = result.get("standby") {
+        args.0.extend([
+            "--standby".into(),
+            spare.field("name")?.into(),
+            "--prepare".into(),
+        ]);
+    }
     let opts = Options {
         node: Some(host.clone()),
         ..o.clone()
@@ -285,7 +302,7 @@ power = "stopped"
         for change in [
             "password = \"abc\"",
             "url = \"http://example.org\"",
-            "restart = \"anywhere\"",
+            "restart = \"always\"",
             "size_mib = 3",
             "cpu_model = \"unknown\"",
         ] {

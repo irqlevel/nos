@@ -995,6 +995,11 @@ a conflicting power request, live arrival on a compute-only host and
 release of the old reservation. The TLS fixture loses the final reply
 and uses another client to verify the result without sending another move.
 
+Run `python3 tests/nbs-test.py --phase standby --arch x86_64 --tcg`
+to check cross-host preparation with a 64 KiB seed, refusal on another
+host, replay after the first copy and recovery after killing the
+primary QEMU process. The old VM must stay off on restart.
+
 ### Native nosctl
 
 Build using `scripts/nosctl version --client` and run

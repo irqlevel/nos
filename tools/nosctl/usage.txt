@@ -47,7 +47,7 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl db shard get MAP KEY [KEY ...]
   nosctl db shard txn MAP --id REQUEST -f operations.json [--epoch N] [--dry-run]
   nosctl db shard compact MAP --epoch N --confirm MAP
-  nosctl vm manage NAME --node HOST [--power running|stopped] [--restart never|here|anywhere] [--standby HOST]
+  nosctl vm manage NAME --node HOST [--power running|stopped] [--restart never|here|anywhere] [--standby HOST|auto] [--prepare]
   nosctl vm managed | vm desired NAME [running|stopped]
   nosctl vm relocate NAME --to STANDBY [--start] [--dry-run | --confirm NAME]
   nosctl vm unmanage NAME --confirm NAME

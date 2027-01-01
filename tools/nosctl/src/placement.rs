@@ -233,6 +233,69 @@ fn detail(
 pub struct Evacuation {
     assigned: std::collections::BTreeMap<String, Load>,
 }
+/// Pick a distinct, reachable host for the cold copy before the primary
+/// starts. The placement transaction reserves both hosts' budgets.
+pub fn standby(
+    ctx: &Context,
+    view: &V,
+    from: &str,
+    name: &str,
+    dims: &V,
+    end: Instant,
+) -> Result<String> {
+    let mut primary = target(ctx, from, view, end)?;
+    commands::ready(&mut primary, "vmctl", "standby_prepare", "action")?;
+    let nbs = groups::read(&mut primary, "nbs", None)?;
+    let net = if dims.text("network").starts_with("vnet:") {
+        Some(groups::read(&mut primary, "vnet", None)?)
+    } else {
+        None
+    };
+    let mut db = database::control(ctx)?;
+    let base = database::params(ctx);
+    let held = database::scan(&mut db, &base, "capacity/")?;
+    let busy = database::scan(&mut db, &base, "reservations/node/")?;
+    let mut probe = dimensions(dims)?;
+    probe.put("budget_group", string(&ctx.control))?;
+    let choices = parallel(view.list("hosts")?, |h| {
+        let peer = h.field("name")?;
+        if peer == from
+            || busy
+                .iter()
+                .any(|r| r.text("key").strip_prefix("reservations/node/") == Some(peer))
+        {
+            return Err(Error(2, "unavailable".into()));
+        }
+        eligible(h)?;
+        let mut api = target(ctx, peer, view, end)?;
+        let fit = api.call("vm", "capacity", &probe, "read")?;
+        let budget = held
+            .iter()
+            .find(|r| r.text("key").strip_prefix("capacity/") == Some(peer));
+        let spare = score(&fit, false, budget)?;
+        commands::ready(&mut api, "vmctl", "standby_prepare", "action")?;
+        managed::route(ctx, &mut api, view)?;
+        groups::read(&mut api, "nbs", Some(nbs.field("group_id")?))?;
+        if let Some(net) = &net {
+            groups::read(&mut api, "vnet", Some(net.field("group_id")?))?;
+        }
+        if api
+            .call("vm", "list", &obj!(), "read")?
+            .list("vms")?
+            .iter()
+            .any(|vm| vm.text("name") == name)
+        {
+            return Err("standby folder exists".into());
+        }
+        Ok((Reverse(spare), tie(name, peer), peer.to_owned()))
+    });
+    choices
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|(_, _, host)| host)
+        .ok_or_else(|| Error(1, "no compatible standby with spare capacity".into()))
+}
 
 impl Evacuation {
     pub fn choose(

@@ -1520,6 +1520,10 @@ fn serve(state: Arc<State>) {
     }
     while !kcore::task::stopping() {
         let Some(m) = mb.recv(Duration::from_millis(TURN_MS)) else { continue };
+        if !m.is_system() && m.tag == crate::managed::standby::FETCH {
+            crate::managed::standby::serve(&state, &mb, &m);
+            continue;
+        }
         if m.is_system() || !matches!(m.tag, migwire::TAG | MANAGED_OFFER) {
             continue;
         }

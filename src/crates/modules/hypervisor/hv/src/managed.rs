@@ -9,7 +9,11 @@ use rdbclient::Database;
 use mgmtwire::{Limits, Params, Value};
 use crate::{config, guest::Spec, provider, store::{self, Folder}, State};
 
-const METHODS: [Method; 12] = [
+pub(crate) mod standby;
+
+const METHODS: [Method; 14] = [
+    Method { name: "standby_prepare", kind: Kind::Action },
+    Method { name: "seed_digest", kind: Kind::Read },
     Method { name: "settle", kind: Kind::Action },
     Method { name: "control", kind: Kind::Read },
     Method { name: "settings_check", kind: Kind::Read },
@@ -214,8 +218,15 @@ fn portable(doc: &Value, spec: &mut Spec, uuid: &str, node: u64, fenced: Option<
     -> Result<Option<(u64, u64)>, String>
 {
     let volumes = doc.get("volumes").and_then(Value::as_list).ok_or("no disk inventory")?;
-    if volumes.is_empty() || volumes.len() != spec.disks.len() || !spec.pci.is_empty() {
+    let seed = doc.get("seed_sha256").and_then(Value::as_str);
+    if volumes.is_empty() || volumes.len() + usize::from(seed.is_some()) != spec.disks.len() || !spec.pci.is_empty() {
         return Err(String::from("nonportable VM"));
+    }
+    if let Some(hash) = seed {
+        let (path, ro) = spec.disks.last().ok_or("missing seed")?;
+        if !*ro || !path.ends_with("/seed.iso") || store::file_version(&standby::seed(path)?) != hash {
+            return Err(String::from("wrong standby seed"));
+        }
     }
     inventory("nbs", text(doc, "nbs")?)?;
     for ((path, ro), prior) in spec.disks.iter().zip(volumes) {
@@ -289,6 +300,29 @@ pub fn migration(name: &str, raw: &str, spec: &mut Spec, from: &str, to: &str,
 
 pub fn register(state: Arc<State>) -> Result<Provider, Status> {
     Provider::register("vmctl", &METHODS, include_str!("vmctl.descriptor.json"), move |m, data, call| {
+        if m == "seed_digest" {
+            let check = || -> Result<String, String> {
+                let v = mgmtwire::json::parse(data, &Limits::PARAMS).map_err(|_| "invalid request")?;
+                let mut p = Params::new(&v).map_err(|e| e.why)?;
+                let name = p.str("name", store::NAME_MAX).map_err(|e| e.why)?;
+                let uuid = config::uuid(p.str("uuid", 36).map_err(|e| e.why)?).ok_or("bad VM UUID")?;
+                p.finish().map_err(|e| e.why)?;
+                let folder = store::folder_of(&state.vms_root, name)?;
+                let cfg = store::load(&folder)?;
+                if cfg.options.uuid != Some(uuid) || !cfg.options.disks.last()
+                    .is_some_and(|(path, ro)| *ro && path == crate::cloud::SEED) {
+                    return Err(String::from("missing seed or wrong VM"));
+                }
+                let file = store::join(&folder.path, crate::cloud::SEED).ok_or("no seed path")?;
+                Ok(store::file_version(&standby::seed(&file)?))
+            };
+            return match check() {
+                Ok(hash) => provider::answer(call, |w| {
+                    w.begin_object(); w.field_str("seed_sha256",&hash); w.end_object();
+                }),
+                Err(why) => provider::refuse(call, Status::Conflict, &why, None),
+            };
+        }
         if m == "control" {
             let route = || -> Result<(String, Database), String> {
                 let v = mgmtwire::json::parse(data, &Limits::PARAMS).map_err(|_| "invalid request")?;
@@ -338,6 +372,11 @@ fn handle(state: &State, method: &str, data: &[u8], call: &mut Call) -> Result<u
     let group = p.str("group_id", 32).map_err(invalid)?;
     let uuid = config::uuid(p.str("uuid", 36).map_err(invalid)?).ok_or("bad VM UUID")?;
     if !store::valid_name(name) || codec::unhex::<16>(group).is_none() { return Err(String::from("invalid identity")); }
+    if method == "standby_prepare" {
+        let expected = p.uint("expected", 1, u64::MAX).map_err(invalid)?;
+        p.finish().map_err(invalid)?;
+        return standby::prepare(state, name, group, uuid, expected);
+    }
     let folder = store::folder_of(&state.vms_root, name)?;
     if method == "settle" {
         let expected = p.uint("expected", 1, u64::MAX).map_err(invalid)?;

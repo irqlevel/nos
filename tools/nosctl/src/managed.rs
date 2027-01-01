@@ -110,19 +110,47 @@ fn portable(
     row: &V,
 ) -> Result<()> {
     let name = doc.field("name")?.to_owned();
-    let other = definition(dst, &name)?;
-    stopped(&other, doc.field("uuid")?)?;
+    let staging = doc.at("prepare") == &V::Bool(true);
+    if staging {
+        commands::ready(src, "vmctl", "standby_prepare", "action")?;
+        commands::ready(dst, "vmctl", "standby_prepare", "action")?;
+        if dst
+            .call("vm", "list", &obj!(), "read")?
+            .list("vms")?
+            .iter()
+            .any(|v| v.text("name") == name || v.at("uuid") == doc.at("uuid"))
+        {
+            return Err("standby already contains this name or UUID".into());
+        }
+    } else {
+        let other = definition(dst, &name)?;
+        stopped(&other, doc.field("uuid")?)?;
+        if digest(&other, ctx)? != doc.field("config_sha256")? {
+            return Err("standby vm.toml differs".into());
+        }
+    }
     if row.at("config").at("has_pci") != &V::Bool(false) {
         return Err("standby cannot use PCI passthrough".into());
     }
-    if digest(&other, ctx)? != doc.field("config_sha256")? {
-        return Err("standby vm.toml differs".into());
-    }
-    doc.put("standby_limit", limit(ctx, dst, other.at("vm"))?)?;
+    doc.put("standby_limit", limit(ctx, dst, row.at("vm"))?)?;
     let nbs = groups::read(src, "nbs", None)?;
     groups::read(dst, "nbs", Some(nbs.field("group_id")?))?;
     let mut volumes = vec![];
-    for d in row.list("disks")? {
+    let disks = row.list("disks")?;
+    for (index, d) in disks.iter().enumerate() {
+        if index + 1 == disks.len()
+            && d.text("file") == "seed.iso"
+            && d.at("read_only") == &V::Bool(true)
+        {
+            let args = obj!("name"=>string(&name),"uuid"=>doc.at("uuid").clone());
+            let hash = src.call("vmctl", "seed_digest", &args, "read")?;
+            config::check_hex(hash.field("seed_sha256")?, 64)?;
+            if !staging && dst.call("vmctl", "seed_digest", &args, "read")? != hash {
+                return Err("standby seed differs".into());
+            }
+            doc.put("seed_sha256", hash.at("seed_sha256").clone())?;
+            continue;
+        }
         let key = d
             .field("path")?
             .strip_prefix("nbs:")
@@ -210,7 +238,12 @@ pub fn adopt(
 ) -> Result<V> {
     let host = o.node.as_deref().ok_or("select the VM owner with --node")?;
     let policy = a.opt("--restart")?.unwrap_or_else(|| "never".into());
-    let peer = a.opt("--standby")?;
+    let mut peer = a.opt("--standby")?;
+    let automatic = peer.as_deref() == Some("auto");
+    let prepare = a.flag("--prepare") || automatic;
+    if prepare && policy != "anywhere" {
+        return Err("--prepare requires --restart anywhere".into());
+    }
     let power = a.opt("--power")?.unwrap_or_else(|| "stopped".into());
     a.done()?;
     if !matches!(power.as_str(), "running" | "stopped")
@@ -223,6 +256,19 @@ pub fn adopt(
     let end = o.deadline();
     let (_, view) = registry(ctx, None, end)?;
     let mut src = target(ctx, host, &view, end)?;
+    let row = definition(&mut src, name)?;
+    if automatic {
+        peer = Some(if let Some(prev) = old {
+            document(ctx, prev)?.field("standby")?.to_owned()
+        } else {
+            let mut probe = obj!("cpus"=>row.at("vm").at("cpus").clone(),
+                "memory_mib"=>row.at("vm").at("memory_mib").clone(),"network"=>row.at("vm").at("network").clone());
+            if let Some(model) = row.at("config").get("cpu_model") {
+                probe.put("cpu_model", model.clone())?;
+            }
+            placement::standby(ctx, &view, host, name, &probe, end)?
+        });
+    }
     let mut dst = peer
         .as_deref()
         .map(|h| target(ctx, h, &view, end))
@@ -235,7 +281,6 @@ pub fn adopt(
             return Err("member in maintenance".into());
         }
     }
-    let row = definition(&mut src, name)?;
     let vm = row.at("vm");
     let uuid = vm.field("uuid")?;
     stopped(&row, uuid)?;
@@ -297,6 +342,9 @@ pub fn adopt(
         doc.put("recipe", recipe.clone())?;
     }
     if let Some(api) = dst.as_mut() {
+        if prepare {
+            doc.put("prepare", V::Bool(true))?;
+        }
         doc.put("standby", string(&api.name))?;
         doc.put("standby_id", member(&view, &api.name)?.at("node").clone())?;
         if old.is_none() {
@@ -340,7 +388,11 @@ pub fn adopt(
     // binds any missing copy. Running requires all durable acknowledgements.
     let mut p = binding(ctx, &doc);
     p.put("expected", V::Int(revision.into()))?;
-    for api in dst.iter_mut().chain(std::iter::once(&mut src)) {
+    src.call("vmctl", "bind", &p, "action")?;
+    if let Some(api) = dst.as_mut() {
+        if doc.at("prepare") == &V::Bool(true) {
+            api.call("vmctl", "standby_prepare", &p, "action")?;
+        }
         api.call("vmctl", "bind", &p, "action")?;
     }
     Ok(obj!("placement"=>doc,"revision"=>V::Int(revision.into())))
@@ -400,7 +452,7 @@ fn relocate(ctx: &Context, o: &Options, mut a: Args, db: &mut Api, doc: &V, d: &
     let mut check = obj!("name"=>string(name),"uuid"=>string(uuid),"node"=>doc.at("node").clone(),
         "config_sha256"=>doc.at("config_sha256").clone());
     portable(ctx, &view, &mut check, &mut src, &mut dst, &source)?;
-    for key in ["volumes", "nbs", "vnet", "port"] {
+    for key in ["volumes", "nbs", "vnet", "port", "seed_sha256"] {
         if check.at(key) != doc.at(key) {
             return Err(format!("changed placement dependency: {key}").into());
         }

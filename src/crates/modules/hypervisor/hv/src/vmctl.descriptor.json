@@ -6,6 +6,14 @@
     "ru": "Управляемые ВМ"
   },
   "methods": {
+    "standby_prepare":{"kind":"action","title":{"en":"Prepare standby","ru":"Подготовить резервную копию ВМ"},"params":{
+      "name":{"type":"string","required":true,"title":{"en":"VM","ru":"ВМ"}},
+      "group_id":{"type":"string","required":true,"title":{"en":"Control UUID","ru":"UUID базы"}},
+      "uuid":{"type":"string","required":true,"title":{"en":"VM UUID","ru":"UUID ВМ"}},
+      "expected":{"type":"int","required":true,"title":{"en":"Decision","ru":"Ревизия"}}}},
+    "seed_digest":{"kind":"read","title":{"en":"Cloud seed digest","ru":"Хеш cloud-init"},"params":{
+      "name":{"type":"string","required":true,"title":{"en":"VM","ru":"ВМ"}},
+      "uuid":{"type":"string","required":true,"title":{"en":"VM UUID","ru":"UUID ВМ"}}}},
     "settle":{"kind":"action","title":{"en":"Confirm managed migration","ru":"Подтвердить миграцию"},"params":{
       "name":{"type":"string","required":true,"title":{"en":"VM","ru":"ВМ"}},
       "group_id":{"type":"string","required":true,"title":{"en":"Control UUID","ru":"UUID базы"}},

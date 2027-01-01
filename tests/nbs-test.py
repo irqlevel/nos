@@ -198,7 +198,7 @@ def need(name, ok, detail=""):
         raise Stop(name)
 
 
-def rootfs(tmp, arch, name, cluster, retire=False, ha=False):
+def rootfs(tmp, arch, name, cluster, retire=False, ha=False, staging=False):
     """A root for host `name`: the three modules, and hosts.toml naming this
     host alone, in a cluster of its own until it joins one."""
     rootdir = os.path.join(tmp, "root-" + name)
@@ -227,13 +227,18 @@ def rootfs(tmp, arch, name, cluster, retire=False, ha=False):
         with open(os.path.join(rootdir, "pulse"), "wb") as f:
             f.write(guest)
         folder = os.path.join(rootdir, "vms", "compute" if name == "d" else "ha")
-        os.makedirs(folder)
-        with open(os.path.join(folder, "vm.toml"), "w") as f:
-            if name == "d":
-                f.write('kernel = "/pulse"\nmemory = 128\ncpus = 1\nnet = false\nuuid = "' + COMPUTE_UUID + '"\n')
-            else:
-                f.write('kernel = "/pulse"\nmemory = 128\ncpus = 1\ndisks = ["nbs:disk1"]\n'
-                    'net = true\nnetwork = "vnet:service"\nuuid = "' + HA_UUID + '"\n')
+        if not (staging and name == "b"):
+            os.makedirs(folder)
+            with open(os.path.join(folder, "vm.toml"), "w") as f:
+                if name == "d":
+                    f.write('kernel = "/pulse"\nmemory = 128\ncpus = 1\nnet = false\nuuid = "' + COMPUTE_UUID + '"\n')
+                else:
+                    suffix = ', "seed.iso:ro"' if staging else ""
+                    f.write('kernel = "/pulse"\nmemory = 128\ncpus = 1\ndisks = ["nbs:disk1"' + suffix + ']\n'
+                        'net = true\nnetwork = "vnet:service"\nuuid = "' + HA_UUID + '"\n')
+            if staging and name == "a":
+                with open(os.path.join(folder, "seed.iso"), "wb") as f:
+                    f.write(bytes(range(256)) * 256)
     image = os.path.join(tmp, "root-%s.img" % name)
     subprocess.run([os.path.join(ROOT, "scripts", "mkrootfs.sh"), image, "64", rootdir, "1024"], cwd=ROOT, check=True,
                    stdout=subprocess.DEVNULL)
@@ -663,8 +668,9 @@ def managed_phase(a, b, c, call, inventory, route, fence, planned, d):
     limits = dict(cpus=2, memory_mib=512)
     raw = call(a, "vm", "config_get", dict(name="ha"))["text"]
     digest = hashlib.sha256(raw.encode()).hexdigest()
-    need("both configurations match the expected digest", all(
-        call(peer, "vm", "get", dict(name="ha"))["config_sha256"] == digest for peer in (a, b)))
+    staging = planned == "standby"
+    need("configured hosts match the expected digest", all(
+        call(peer, "vm", "get", dict(name="ha"))["config_sha256"] == digest for peer in ([a] if staging else [a, b])))
     doc = dict(name="ha", host="a", node=nodes["a"], standby="b", standby_id=nodes["b"],
                cluster=reg["cluster_id"], uuid=HA_UUID, restart="anywhere", limit=limits,
                config_sha256=digest,
@@ -672,6 +678,10 @@ def managed_phase(a, b, c, call, inventory, route, fence, planned, d):
                volumes=[dict(name="disk1", volume=disk["volume"])], vnet=inventory("vnet")["group_id"],
                port=dict(id=port["port"], vni=port["vni"], generation=port["generation"]))
     req = dict(route, vm="ha")
+    if staging:
+        seed = call(a, "vmctl", "seed_digest", dict(name="ha", uuid=HA_UUID))
+        need("seed digest verified", seed["seed_sha256"] == hashlib.sha256(bytes(range(256)) * 256).hexdigest())
+        doc.update(prepare=True, seed_sha256=seed["seed_sha256"])
     if planned == "live":
         doc = {k: v for k, v in doc.items() if k not in
                ("standby", "standby_limit", "standby_id", "nbs", "volumes", "vnet", "port")}
@@ -722,10 +732,19 @@ def managed_phase(a, b, c, call, inventory, route, fence, planned, d):
     need("the same idle storage cannot back two placements", clash and "error" in clash, clash)
     rev = placed["revision"]
     identity = dict(name="ha", uuid=HA_UUID, group_id=route["group_id"])
-    need("edit between preflight and bind", call(b, "vm", "config_set", dict(name="ha", text=raw + "# edited\n")))
-    changed = call(b, "vmctl", "bind", dict(identity, expected=rev), include_error=True)
-    need("standby rejects a changed vm.toml", changed and "changed since admission" in str(changed), changed)
-    need("restore the admitted configuration", call(b, "vm", "config_set", dict(name="ha", text=raw)))
+    if staging:
+        need("seal primary first", call(a, "vmctl", "bind", dict(identity, expected=rev)))
+        need("unassigned host cannot receive standby", "error" in call(c, "vmctl", "standby_prepare",
+             dict(identity, expected=rev), include_error=True))
+        for _ in range(2):
+            staged = call(b, "vmctl", "standby_prepare", dict(identity, expected=rev), include_error=True)
+            need("idempotent sealed standby preparation", staged and "error" not in staged, staged)
+        need("standby seed identical", call(b, "vmctl", "seed_digest", dict(name="ha", uuid=HA_UUID)) == seed)
+    else:
+        need("edit between preflight and bind", call(b, "vm", "config_set", dict(name="ha", text=raw + "# edited\n")))
+        changed = call(b, "vmctl", "bind", dict(identity, expected=rev), include_error=True)
+        need("standby rejects a changed vm.toml", changed and "changed since admission" in str(changed), changed)
+        need("restore the admitted configuration", call(b, "vm", "config_set", dict(name="ha", text=raw)))
     for peer in [a, b]:
         need("binding durable before first start", call(peer, "vmctl", "bind", dict(identity, expected=rev)))
         out = peer.run("hv start ha")
@@ -753,7 +772,7 @@ def managed_phase(a, b, c, call, inventory, route, fence, planned, d):
     early = power(b, rev)
     need("standby cannot start on the primary decision", early and not job_ok(early, "vmctl.power"), early)
     need("only the current owner executes before fencing", running(a) and not running(b))
-    if planned:
+    if planned is True:
         move = dict(req, expected=rev, action="relocate", uuid=HA_UUID, host="b", power="running")
         need("relocation of a running VM refused", "error" in call(b, "rdb", "placement", move, include_error=True))
         decision = call(c, "rdb", "placement", dict(req, expected=rev, action="power", power="stopped"))
@@ -1012,7 +1031,7 @@ def main():
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], default="aarch64")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--tcg", action="store_true", help="use emulation even when an accelerator is available")
-    ap.add_argument("--phase", choices=["all", "plain", "retire", "ha", "relocate", "live"], default="all")
+    ap.add_argument("--phase", choices=["all", "plain", "retire", "ha", "relocate", "live", "standby"], default="all")
     ap.add_argument("--iso", default=os.path.join(ROOT, "nos-test.iso"),
                     help="x86-64: an ISO whose command line has udpshell=%d" % SHELL_PORT)
     args = ap.parse_args()
@@ -1022,11 +1041,11 @@ def main():
     tmp = tempfile.mkdtemp(prefix="nos-nbs-")
     print("nbs-test: %s, %s, scratch in %s" % (args.arch, accel, tmp), flush=True)
     ip = hubmod.Hub.ip
-    ha = args.phase in ("ha", "relocate", "live")
+    ha = args.phase in ("ha", "relocate", "live", "standby")
     retiring = args.phase == "retire" or ha
     if retiring and args.arch != "x86_64":
         sys.exit("retirement checks use hv.ko on x86_64")
-    images = [rootfs(tmp, args.arch, h, os.urandom(16).hex(), retiring, ha) for h in ALL]
+    images = [rootfs(tmp, args.arch, h, os.urandom(16).hex(), retiring, ha, args.phase == "standby") for h in ALL]
     guids = {h: [uuid.uuid4() for _ in POOL_PARTS] for h in ALL}
     # c's third partition a copy of a's first, as if a's disk were moved to c
     guids["c"][2] = guids["a"][0]
@@ -1187,7 +1206,7 @@ def main():
                     process = procs[0]
                     kill(0)
                     need("power fence witnessed by the hypervisor", process.poll() is not None)
-            retire_phase(sh, ids, fence if ha else None, "live" if args.phase == "live" else args.phase == "relocate")
+            retire_phase(sh, ids, fence if ha else None, args.phase if args.phase in ("live","standby") else args.phase == "relocate")
             raise PlainDone
         out = b.run("nbs volume create disk1 64")
         check("made again with the same size: the same volume", ("volume disk1 (%d)" % vol1) in out, out)

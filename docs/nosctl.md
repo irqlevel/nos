@@ -872,9 +872,28 @@ voters in independent failure domains for the registry, control, NBS
 and VNet. Before adoption provision the same stopped VM folder on both
 hosts with identical `vm.toml` and UUID, compatible CPU and boot assets,
 one to sixteen idle writable NBS volumes and no PCI passthrough. If
-networked, use VNet with an existing port on the primary. A local
-cloud-init seed disk is not portable in this version. Back up the VM
+networked, use VNet with an existing port on the primary. A final
+read-only `seed.iso` is supported when the digest matches on both hosts.
+Back up the VM
 and verify the fencing system before enabling unattended recovery.
+
+To select and prepare a standby while the primary is healthy, use
+
+```sh
+nosctl vm manage db1 --node a --restart anywhere --standby auto --dry-run
+nosctl vm manage db1 --node a --restart anywhere --standby auto
+```
+
+Use `--standby b --prepare` to choose the destination yourself. The
+destination must have no conflicting VM folder and must provide the
+boot loader and any kernel or initrd the guest uses. The client checks
+capacity and group membership. The primary sends the sealed definition
+and optional cloud seed directly to the member recorded in RDB. Only
+the digests are recorded in the placement. Admission needs durable
+bindings on both hosts. Repeat the command to resume interrupted
+preparation using the existing placement. There is no selection of an
+unprepared host after a crash. Leave the old owner fenced until it
+can no longer resume its old execution context.
 
 For a **planned cold move** to the prepared standby, stop the VM and
 wait until both copies report `off`. Check that the disk writer is idle.
@@ -1182,7 +1201,9 @@ memory, root clone, network port and firewall before adopting it. A power
 controller must be active to reach `running`. The placement stores the
 creation parameters alongside the config digest. Subsequent applies
 can change power. A different creation spec requires manual review.
-Use `pack` or `spread` and a restart policy of `never` or `here`.
+Use `pack` or `spread` and a restart policy of `never`, `here` or
+`anywhere`. The latter selects and prepares a standby on a second
+host. Automatic takeover still requires the external power verifier.
 The image uses the host's default cloud-init settings. Credential files,
 public URLs and raw devices are outside this manifest.
 
