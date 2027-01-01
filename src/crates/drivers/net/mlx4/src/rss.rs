@@ -2,6 +2,22 @@
 #![forbid(unsafe_code)]
 
 pub const QP_FLAG: u32 = 1 << 13;
+
+pub const RX_MIN: u32 = 256;
+const RX_DEEP: u32 = 1024;
+
+/// One tunnel between two hosts hashes to one lane. Keep space for a
+/// burst of several segmented guest sends while the softirq is busy.
+/// A CQ must advertise at least one entry more than the chosen depth.
+pub fn rx_depth(log_cqes: u8, log_wqes: u8, free_pages: u64) -> u32 {
+    let order = RX_DEEP.ilog2();
+    if u32::from(log_cqes) > order && u32::from(log_wqes) >= order && free_pages >= 1 << 18 {
+        RX_DEEP
+    } else {
+        RX_MIN
+    }
+}
+
 /// `pri_path` (0x18 in the QP context) plus RSS's 0x24 offset within it.
 pub const AT: usize = 0x3c;
 pub const BYTES: usize = 56;

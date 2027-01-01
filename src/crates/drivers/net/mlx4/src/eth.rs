@@ -28,7 +28,7 @@ use crate::sent::Sent;
 
 /// Queue sizes: EQ entries (4.6), receive descriptors (5.6), send TXBBs (5.7).
 const EQ_ENTRIES: u32 = 256;
-const RX_ENTRIES: u32 = 256;
+const RX_MIN: u32 = rss::RX_MIN;
 const TX_TXBBS: u32 = 128;
 /// Entry sizes: EQE and CQE (32 bytes, 4.6/4.7), TXBB (5.7), receive stride (5.6).
 const EQE: usize = 32;
@@ -609,10 +609,10 @@ fn shared(hca: &mut Hca, pci: &mut PciIo, s: &Setup, intr: u8) -> Result<Shared,
     if u64::from(uar) >= cap.uar_bytes / PAGE as u64 {
         return Err(fail!("UAR page {uar} is outside the UAR area; stopping"));
     }
-    if u32::from(cap.log_max_cqes) < fw::log2(u64::from(RX_ENTRIES.max(TX_TXBBS))) + 1
-        || u32::from(cap.log_max_qp_wqes) < fw::log2(u64::from(RX_ENTRIES.max(TX_TXBBS)))
+    if u32::from(cap.log_max_cqes) < fw::log2(u64::from(RX_MIN.max(TX_TXBBS))) + 1
+        || u32::from(cap.log_max_qp_wqes) < fw::log2(u64::from(RX_MIN.max(TX_TXBBS)))
     {
-        return Err(fail!("queues of {RX_ENTRIES} entries exceed the device's limits; stopping"));
+        return Err(fail!("queues of {RX_MIN} entries exceed the device's limits; stopping"));
     }
     let mut mtt = Mtt { mem: hca.mtt_mem(), entry: 8, next: s.prof.first_free_mtt, end: t[fw::MTT].count };
     trace!("  objects: PD {pd:#x}, UAR page {uar:#x}, EQ {eqn:#x}, intr {intr}, first MTT {}", mtt.next);
@@ -690,17 +690,24 @@ fn shared(hca: &mut Hca, pci: &mut PciIo, s: &Setup, intr: u8) -> Result<Shared,
 }
 
 /// One data RX QP, its CQ, doorbell records and posted buffers.
-fn rx_ring(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, port: u8, qpn: u32, cqn: u32) -> Result<RxRing, Fail> {
+fn rx_ring(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, port: u8, qpn: u32, cqn: u32,
+           depth: u32) -> Result<RxRing, Fail> {
+    // Choose before publishing either queue to firmware. A fragmented
+    // machine can still use the original 512 KiB allocation on this lane.
+    let large = if depth > RX_MIN { hca.try_lend(pci, depth as usize * BUF).ok() } else { None };
+    let (n, rx_bufs) = match large {
+        Some(bufs) => (depth, bufs),
+        None => (RX_MIN, hca.lend(pci, "receive buffers", RX_MIN as usize * BUF)?),
+    };
     let db = hca.lend(pci, "RX doorbell records", PAGE)?;
-    let rx_cq = cq(hca, pci, sh, cqn, RX_ENTRIES, db.slice(RX_CQ_DB, 8))?;
+    let rx_cq = cq(hca, pci, sh, cqn, n, db.slice(RX_CQ_DB, 8))?;
 
     // 4.8.2: one dummy TXBB, owner bit set, then the RQ.
-    let rxq = hca.lend(pci, "RX QP", TXBB + RX_ENTRIES as usize * RX_STRIDE)?;
+    let rxq = hca.lend(pci, "RX QP", TXBB + n as usize * RX_STRIDE)?;
     rxq.set_be32(0, 0x8000_0000);
-    let rq = rxq.slice(TXBB, RX_ENTRIES as usize * RX_STRIDE);
-    let rx_bufs = hca.lend(pci, "receive buffers", RX_ENTRIES as usize * BUF)?;
+    let rq = rxq.slice(TXBB, n as usize * RX_STRIDE);
     // 5.6: one 2 KiB buffer per descriptor, the whole ring filled.
-    for i in 0..RX_ENTRIES as usize {
+    for i in 0..n as usize {
         let d = i * RX_STRIDE;
         rq.set_be32(d, BUF as u32);
         rq.set_be32(d + 4, sh.lkey);
@@ -709,7 +716,7 @@ fn rx_ring(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, port: u8, qpn: u32, 
     let mtt = sh.mtt.map(rxq)?;
     let rx = Qp {
         qpn,
-        rq_size_stride: (fw::log2(u64::from(RX_ENTRIES)) << 3) as u8,
+        rq_size_stride: (fw::log2(u64::from(n)) << 3) as u8,
         sq_size_stride: 0x02,
         cqn_send: cqn,
         cqn_recv: cqn,
@@ -721,8 +728,8 @@ fn rx_ring(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, port: u8, qpn: u32, 
     qp(hca, pci, sh, port, &rx)?;
     let rx_db = db.slice(RX_QP_DB, 4);
     wmb();
-    rx_db.set_be32(0, RX_ENTRIES & 0xffff);
-    Ok(RxRing { qpn, cq: rx_cq, db: rx_db, bufs: rx_bufs, prod: RX_ENTRIES, mtt, db_addr: db.dev + RX_QP_DB as u64 })
+    rx_db.set_be32(0, n & 0xffff);
+    Ok(RxRing { qpn, cq: rx_cq, db: rx_db, bufs: rx_bufs, prod: n, mtt, db_addr: db.dev + RX_QP_DB as u64 })
 }
 
 /// 6.1 steps 19–27 for one port.
@@ -753,9 +760,12 @@ fn port_up(hca: &mut Hca, pci: &mut PciIo, sh: &mut Shared, s: &Setup, p: &PortI
     );
 
     let mut rx_rings = Vec::new();
+    let depth = rss::rx_depth(s.cap.log_max_cqes, s.cap.log_max_qp_wqes, kcore::system::memory().free_pages);
     for lane in 0..queues {
-        rx_rings.push(rx_ring(hca, pci, sh, p.num, data_qpn + lane, rx_cqn + lane)?);
+        rx_rings.push(rx_ring(hca, pci, sh, p.num, data_qpn + lane, rx_cqn + lane, depth)?);
     }
+    let deep = rx_rings.iter().filter(|r| r.cq.n > RX_MIN).count();
+    kcore::klog!(0, "mlx4: port {} RX target {}, {}/{} lanes above {} entries", p.num, depth, deep, queues, RX_MIN);
     if queues > 1 {
         let first = &rx_rings[0];
         let indirection = Qp {
@@ -1054,7 +1064,7 @@ impl Port {
                     e.u8(0x1a)
                 );
             } else if e.u8(0x13) & 0x10 == 0 {
-                let slot = (u32::from(e.be16(0x18)) % RX_ENTRIES) as usize;
+                let slot = (u32::from(e.be16(0x18)) % self.rx[0].cq.n) as usize;
                 let len = (e.be32(0x14) as usize).min(BUF);
                 return Some((self.rx[0].bufs.slice(slot * BUF, BUF), len));
             }
@@ -1230,7 +1240,7 @@ impl RxPort {
                     e.u8(0x1a)
                 );
             } else if e.u8(0x13) & 0x10 == 0 {
-                let slot = (u32::from(e.be16(0x18)) % RX_ENTRIES) as usize;
+                let slot = (u32::from(e.be16(0x18)) % self.rx_cq.n) as usize;
                 let len = (e.be32(0x14) as usize).min(BUF);
                 return Some((self.rx_bufs.slice(slot * BUF, BUF), len));
             }

@@ -1997,7 +1997,12 @@ Compiles the driver's hardware-independent modules as they are and holds them
 to simulated firmware and known bytes: BAR numbering on EDK2 and AMI, MCG
 entry encoding and chained attach/detach with rollback on failure, the RSS
 indirection-QP context (consecutive QP range, TCP/UDP flags and Toeplitz key),
-and SFP/QSFP EEPROM and PTYS link-mode decoding. ConnectX-3 has no emulator:
+and SFP/QSFP EEPROM and PTYS link-mode decoding. The RX tests check
+the firmware limits and MTT budget for 1024 descriptors per lane.
+With at least 1 GiB free and sufficiently large queues, the driver
+requests 2 MiB of contiguous DMA buffers per lane. A failed allocation
+leaves that lane at 256 descriptors. Check the actual number of deep
+lanes in the boot log on both ports. ConnectX-3 has no emulator:
 the RX/TX path, both ports, static IPv4, ARP, SSH, RSS distribution across all
 four receive lanes, raw TCP/UDP throughput against the tree before, reboot and
 link recovery are the manual hardware checklist on the Supermicro X9 machines

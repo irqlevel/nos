@@ -520,7 +520,11 @@ impl Hca {
 
     /// Zeroed DMA memory for the device, kept until teardown (see `lent`).
     pub fn lend(&mut self, pci: &mut PciIo, what: &str, bytes: usize) -> Result<Mem, Fail> {
-        let b = DmaBuf::new(pci, bytes).map_err(|e| Fail::log(what, e.status()))?;
+        self.try_lend(pci, bytes).map_err(|e| Fail::log(what, e.status()))
+    }
+
+    pub fn try_lend(&mut self, pci: &mut PciIo, bytes: usize) -> Result<Mem, crate::pci::Error> {
+        let b = DmaBuf::new(pci, bytes)?;
         let m = b.mem();
         self.lent.push(b);
         Ok(m)

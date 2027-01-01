@@ -3,6 +3,43 @@
 #[path = "../../../src/crates/drivers/net/mlx4/src/rss.rs"]
 mod rss;
 
+#[test]
+fn rx_depth_keeps_the_legacy_ring_on_small_hosts_and_limited_adapters() {
+    let pages = 1 << 18;
+    assert_eq!(rss::rx_depth(11, 10, pages), 1024);
+    assert_eq!(rss::rx_depth(10, 10, pages), 256);
+    assert_eq!(rss::rx_depth(11, 9, pages), 256);
+    assert_eq!(rss::rx_depth(11, 10, pages - 1), 256);
+    assert_eq!(rss::rx_depth(255, 255, u64::MAX), 1024);
+}
+
+#[test]
+fn two_ports_fit_the_reserved_mtt_space_even_with_alignment() {
+    // The DMA payloads are addressed directly. Only the queues need
+    // translations. Count one full aligned block and its worst padding.
+    let depth = rss::rx_depth(11, 10, u64::MAX) as usize;
+    let pages = |bytes: usize| bytes.div_ceil(4096).next_power_of_two();
+    let rx = pages(32 * depth) + pages(64 + 16 * depth);
+    let tx = pages(32 * 128) + pages(64 * 128 + 4096);
+    // Each aligned allocation can lose at most the preceding block's
+    // unused suffix. Account for the exact sequence in eth::port_up.
+    for offset in 0usize..16 {
+        let mut next = offset;
+        let mut map = |n: usize| next = next.next_multiple_of(n) + n;
+        map(pages(32 * 256));
+        for _ in 0..2 {
+            for _ in 0..4 {
+                map(pages(32 * depth));
+                map(pages(64 + 16 * depth));
+            }
+            map(pages(32 * 128));
+            map(pages(64 * 128 + 4096));
+        }
+        assert!(next - offset >= 2 * (rx * 4 + tx));
+        assert!(next - offset <= 256);
+    }
+}
+
 fn be32(bytes: &[u8], at: usize) -> u32 {
     u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())
 }
