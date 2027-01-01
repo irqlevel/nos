@@ -8,6 +8,8 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl config bind NODE | config remove-host NODE
 
   nosctl nodes | node list | node describe NAME
+  nosctl node capacity [-o json]
+  nosctl vm balance [--dry-run | --confirm UUID] [--min-gain PERCENT]
   nosctl node cpu|memory|numa|tasks|logs|interrupts|disks|mounts NAME
   nosctl node net interfaces|tcp|arp --node NAME
   nosctl node api status|clients --node NAME
@@ -36,7 +38,7 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl db lease revoke NAME LEASE --owner OWNER --expected REVISION
   nosctl operation list | operation get|resume ID
   nosctl operation resolve ID --confirm VM  (legacy create after owner reboot)
-  nosctl controller run [--once] [--operations-only | --fence-agent /absolute/path] [--reconcile]
+  nosctl controller run [--once] [--operations-only | --fence-agent /absolute/path] [--reconcile] [--balance]
   nosctl reconcile register -f FILE [--enforce] [--expected REVISION] [--dry-run]
   nosctl reconcile list | reconcile get ID | reconcile status ID
   nosctl reconcile forget ID --expected REVISION --confirm ID

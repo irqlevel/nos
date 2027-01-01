@@ -13,6 +13,7 @@ const TTL: u64 = 30;
 const WORK: usize = 16;
 
 struct Claim {
+    balance: bool,
     reconcile: bool,
     operations_only: bool,
     owner: String,
@@ -62,6 +63,7 @@ impl Claim {
 // Only this thread renews and revokes. The executor checks the local
 // deadline between items. RDB still fences every conditional effect.
 pub(crate) struct Election {
+    balance: bool,
     reconcile: bool,
     operations_only: bool,
     epoch: u64,
@@ -90,6 +92,7 @@ fn run_elected(
     claim: &mut Claim,
 ) -> Result<()> {
     let election = Election {
+        balance: claim.balance,
         reconcile: claim.reconcile,
         operations_only: claim.operations_only,
         epoch: claim.epoch,
@@ -238,6 +241,7 @@ fn lead(
     let mut api = database::control(ctx)?;
     let mut queue = Queue::load(&mut api, ctx)?;
     let mut power_due = Instant::now();
+    let mut balance_due = Instant::now();
     let mut intents = reconcile::saved::Worker::default();
     let mut cursor = 0;
 
@@ -290,10 +294,27 @@ fn lead(
         } else {
             (0, 0, 0, 0)
         };
+        let mut balanced = V::Null;
+        if claim.balance
+            && Instant::now() >= balance_due
+            && report.blocked == 0
+            && report.errors == 0
+        {
+            claim.check()?;
+            match balance::automatic(ctx, o, claim.epoch) {
+                Ok(v) => balanced = v,
+                Err(e) => {
+                    eprintln!("balance deferred ({})", e.1);
+                    report.blocked += 1;
+                }
+            }
+            balance_due = Instant::now() + Duration::from_secs(300);
+        }
         let errors = report.errors + report.shard_errors + report.blocked + conflicts;
-        if once || errors + report.completed + report.recovered + drift > 0 {
+        if once || errors + report.completed + report.recovered + drift > 0 || balanced != V::Null {
             commands::show(obj!("completed"=>V::Int(report.completed as i128),
                 "pending"=>V::Int(queue.pending.len() as i128),"revision"=>V::Int(queue.revision.into()),
+                "balanced"=>balanced,
                 "resources_checked"=>V::Int(seen as i128),"drifted"=>V::Int(drift as i128),
                 "repaired"=>V::Int(repaired as i128),"resource_errors"=>V::Int(conflicts as i128),
                 "errors"=>V::Int(errors as i128),"operation_errors"=>V::Int(report.errors as i128),
@@ -375,6 +396,10 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     }
     let once = a.flag("--once");
     let operations_only = a.flag("--operations-only");
+    let balance = a.flag("--balance");
+    if balance && operations_only {
+        return Err("operations-only cannot move guests".into());
+    }
     let reconcile = a.flag("--reconcile");
     if operations_only && reconcile {
         return Err("an operations worker cannot apply resource intents".into());
@@ -391,6 +416,7 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     }
     a.done()?;
     let mut claim = Claim {
+        balance,
         reconcile,
         operations_only,
         owner: format!("worker-{}", operations::ticket()?),

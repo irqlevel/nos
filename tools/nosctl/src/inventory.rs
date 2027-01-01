@@ -334,6 +334,9 @@ pub struct Scan {
     pub view: V,
 }
 impl Scan {
+    pub fn complete(&self) -> bool {
+        self.errors.is_empty()
+    }
     pub fn require_absent(&self, name: &str) -> Result<()> {
         if !self.errors.is_empty() {
             return Err(Error(

@@ -1573,6 +1573,36 @@ keeps the operation pending until the accepted VNI and version are
 installed. `operation resume ID --wait` checks current readiness even
 when a previous observation had already completed the operation.
 
+## Capacity and balancing
+
+```sh
+nosctl node capacity
+nosctl vm balance --dry-run --min-gain 10
+nosctl vm balance --confirm VM_UUID --min-gain 10 --timeout 600
+```
+
+Capacity shows admitted resources, including cores excluded by the
+hypervisor and outstanding reservations. Assigned vCPUs can be fewer
+than occupied CPU slots. Free memory includes the effect of host
+allocations. The percentages describe available placement capacity.
+Use performance counters for CPU activity and guest I/O rates.
+
+The planner ranks moves by the predicted reduction in the higher
+of CPU and memory occupancy on the busier host. The default minimum
+improvement is ten percentage points. At most eight candidates undergo
+detailed migration checks. Previewing a plan makes no changes. Confirmation
+requires the suggested UUID and repeats discovery and eligibility checks.
+One invocation moves at most one guest.
+
+For continuous balancing, explicitly enable `nosctl controller run
+--balance --timeout 600`. The elected worker considers only managed
+VirtualMachine manifests with spread placement and local restart policies.
+It checks at most once every five minutes and skips balancing while a
+managed move is outstanding. A committed transfer must match the controller
+lease epoch. The controller never changes a prepared HA pair's owner
+to rebalance capacity. Review interrupted transfers using the operation
+journal. Replacing the worker also resets its local scheduling interval.
+
 ## Temporary maintenance
 
 Use the following commands when a machine will return with its original

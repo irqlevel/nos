@@ -163,6 +163,9 @@ pub(super) fn program(state: &rdb::State, p: &mut Params) -> ResultOf<Transactio
     }
     match action {
         "move" if old == "running" && field(&doc, "restart")? != "anywhere" => {
+            if let Some(epoch) = p.opt_uint("controller_epoch", 1, u64::MAX)? {
+                tx.compare.push(Compare::Created(b"leases/nosctl-controller".to_vec(), epoch));
+            }
             // Hold both budgets until one hypervisor proves execution.
             let value = p.text("value", 4096)?;
             let next = spec(value.as_bytes())?;

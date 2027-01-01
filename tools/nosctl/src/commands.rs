@@ -299,6 +299,12 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         return list(ctx, o, false, a);
     }
     let verb = a.0.first().map(String::as_str);
+    if matches!(
+        (cmd, verb),
+        ("node", Some("capacity")) | ("vm", Some("balance"))
+    ) {
+        return balance::command(ctx, o, cmd, a);
+    }
     if matches!(cmd, "vm" | "node") && verb == Some("list") {
         a.pop()?;
         return list(ctx, o, cmd == "vm", a);

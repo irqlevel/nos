@@ -181,7 +181,13 @@ pub fn step(
     let mut params = p.at("params").clone();
     if managed {
         if !sent {
-            transfer::reserve(ctx, p, &mut dst, token)?;
+            transfer::reserve(
+                ctx,
+                p,
+                &mut dst,
+                token,
+                r.data.at("plan").get("balance_epoch"),
+            )?;
         }
         params.put("move_id", V::Int(token.into()))?;
     }

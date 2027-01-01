@@ -79,7 +79,13 @@ pub(super) fn check(
     )
 }
 
-pub(super) fn reserve(ctx: &Context, p: &V, dst: &mut Api, token: u64) -> Result<()> {
+pub(super) fn reserve(
+    ctx: &Context,
+    p: &V,
+    dst: &mut Api,
+    token: u64,
+    epoch: Option<&V>,
+) -> Result<()> {
     let name = p.at("params").field("name")?;
     let guard = p.at("managed");
     let mut db = database::control(ctx)?;
@@ -123,6 +129,9 @@ pub(super) fn reserve(ctx: &Context, p: &V, dst: &mut Api, token: u64) -> Result
     spec.put("previous_decision", guard.at("expected").clone())?;
     let mut req = database::params(ctx);
     req.put("action", string("move"))?;
+    if let Some(e) = epoch {
+        req.put("controller_epoch", e.clone())?;
+    }
     req.put("vm", string(name))?;
     req.put("move_id", V::Int(token.into()))?;
     req.put("expected", guard.at("expected").clone())?;
