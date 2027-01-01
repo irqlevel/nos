@@ -252,35 +252,54 @@ fn header(reader: &mut impl BufRead) -> Result<Head> {
 impl Api {
     pub fn connect(ctx: &Context, h: &Host, end: Instant) -> Result<Self> {
         let (name, port) = h.address()?;
-        let cfg = credentials(ctx, &h.pin)?;
+        let cfg = Arc::new(credentials(ctx, &h.pin)?);
         let server_name =
             ServerName::try_from(name.to_owned()).map_err(|_| "invalid server name")?;
-        let mut conn =
-            ClientConnection::new(Arc::new(cfg), server_name).map_err(|e| e.to_string())?;
-        let mut last = io::Error::other("no addresses");
-        let mut connected = None;
-        for addr in (name, port).to_socket_addrs()? {
-            match TcpStream::connect_timeout(&addr, left(end)?) {
-                Ok(tcp) => {
-                    connected = Some(tcp);
-                    break;
+        // The listener resets excess concurrent handshakes. Stagger a
+        // bounded retry here, before any HTTP request can have been sent.
+        // Neither TLS verification errors nor failed writes are retried.
+        let mut retries = 0;
+        let io = 'dial: loop {
+            left(end)?;
+            let mut conn = ClientConnection::new(cfg.clone(), server_name.clone())
+                .map_err(|e| e.to_string())?;
+            let tcp = dial(name, port, end)?;
+            let mut sock = Socket { tcp, until: end };
+            while conn.is_handshaking() {
+                if let Err(e) = conn.complete_io(&mut sock) {
+                    if retries == 3
+                        || !matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                        )
+                    {
+                        return Err(e.into());
+                    }
+                    let delay =
+                        Duration::from_millis((80 << retries) + u64::from(random::<1>()?[0]) / 2);
+                    if left(end)? <= delay {
+                        return Err(e.into());
+                    }
+                    retries += 1;
+                    drop(sock);
+                    std::thread::sleep(delay);
+                    continue 'dial;
                 }
-                Err(e) => last = e,
             }
-        }
-        let tcp = connected.ok_or(last)?;
-        tcp.set_nodelay(true)?;
-        let mut sock = Socket { tcp, until: end };
-        while conn.is_handshaking() {
-            conn.complete_io(&mut sock)?;
-        }
+            break BufReader::new(StreamOwned::new(conn, sock));
+        };
         let mut api = Self {
-            io: BufReader::new(StreamOwned::new(conn, sock)),
+            io,
             authority: h.endpoint[8..].to_string(),
             host: V::Null,
             name: h.name.clone(),
         };
-        let host = api.get("/v1/host")?;
+        api.verify_host(h)?;
+        Ok(api)
+    }
+
+    fn verify_host(&mut self, h: &Host) -> Result<()> {
+        let host = self.get("/v1/host")?;
         let id = host.field("id")?;
         if host.at("api").as_u64() != Some(1)
             || host.field("key")? != h.pin
@@ -292,9 +311,24 @@ impl Api {
         if !matches!(host.at("client").field("role")?, "admin" | "read") {
             return Err("unknown API role".into());
         }
-        api.host = host;
-        Ok(api)
+        self.host = host;
+        Ok(())
     }
+}
+fn dial(name: &str, port: u16, end: Instant) -> Result<TcpStream> {
+    let mut last = io::Error::other("no addresses");
+    for addr in (name, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, left(end)?) {
+            Ok(tcp) => {
+                tcp.set_nodelay(true)?;
+                return Ok(tcp);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last.into())
+}
+impl Api {
     pub fn head(&mut self, request: &[u8]) -> Result<Head> {
         self.io.get_mut().write_all(request)?;
         self.io.get_mut().flush()?;

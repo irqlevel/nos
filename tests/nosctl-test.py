@@ -9,7 +9,9 @@ import os
 from pathlib import Path
 import pty
 import select
+import socket
 import ssl
+import struct
 import subprocess
 import tempfile
 import termios
@@ -643,6 +645,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(body)
 
 
+class Server(ThreadingHTTPServer):
+    busy = 0
+
+    def get_request(self):
+        conn, peer = super().get_request()
+        if self.busy:
+            self.busy -= 1
+            conn.settimeout(3)
+            conn.recv(1)  # Ensure TCP has connected and ClientHello is in flight.
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            conn.close()
+            raise ConnectionResetError()
+        return self.tls.wrap_socket(conn, server_side=True), peer
+
+
 def start(dirpath, name, index):
     wire.keygen(name, dirpath)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -650,8 +667,8 @@ def start(dirpath, name, index):
     tls.load_cert_chain(dirpath / (name + ".crt"), dirpath / (name + ".key"))
     tls.load_verify_locations(cafile=dirpath / "operator.crt")
     tls.verify_mode = ssl.CERT_REQUIRED
-    s = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    s.socket = tls.wrap_socket(s.socket, server_side=True)
+    s = Server(("127.0.0.1", 0), Handler)
+    s.tls = tls
     s.pin = wire.fingerprint(wire.pem_cert(dirpath / (name + ".crt")))
     s.ipc = ("%02x" % index) * 32
     s.cluster, s.name, s.index = CLUSTER, name, index
@@ -1718,7 +1735,11 @@ def test(d):
     assert json.loads(cli(*direct_flags, "host"))["id"] == a.identity
     assert json.loads(cli(*direct_flags, "describe", "vm"))["provider"] == "vm"
     assert json.loads(cli(*direct_flags, "call", "system", "info"))["cpus"] == 4
+    a.busy = 5
+    cli(*direct_flags, "host", code=2)
+    assert a.busy == 1
     cli(*direct_flags, "vm", "create", "legacy", "https://example.org/a.raw", '{"cpus":2}')
+    assert not a.busy and len(WRITES) == 1
     assert WRITES.pop() == ("a", "vm", "create", dict(name="legacy", url="https://example.org/a.raw", cpus=2))
     cli(*direct_flags, "vm", "clone", "legacy", "copy")
     assert WRITES.pop() == ("a", "vm", "clone", dict(name="legacy", to="copy"))
