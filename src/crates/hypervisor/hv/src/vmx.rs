@@ -682,6 +682,14 @@ impl Vcpu {
     }
 
     /// The guest's TSC from its next entry on: the host's plus `offset`.
+    pub fn set_tsc_scale(&mut self, scale: hvarch::x86::tsc::Scale) -> bool {
+        self.guest.set_tsc_scale(scale)
+    }
+
+    pub fn restrict_cr4(&mut self, allowed: u64) {
+        self.guest.restrict_cr4(allowed);
+    }
+
     pub fn set_tsc_offset(&mut self, offset: u64) {
         self.guest.set_tsc_offset(offset);
     }

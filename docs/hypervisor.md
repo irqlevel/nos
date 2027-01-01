@@ -1554,7 +1554,7 @@ the first vCPU on host CPU N.
 
 ```sh
 hv models
-hv models model=IvyBridge
+hv models model=IvyBridge tsc_hz=2600000000
 hv models model=IceLake-Server avx512=off
 hv models model=SapphireRapids amx=off
 hv start /bzImage cpus=4 model=SapphireRapids avx512=on amx=off
@@ -1588,15 +1588,36 @@ The named models set a guest brand and processor signature, including the
 AP start-up registers and the MP table's signature field. Each requires
 the matching vendor and a minimum instruction set on every online CPU.
 A newer CPU can host an older model when it meets those requirements.
-NOS filters out later instruction groups from CPUID. Hardware controls,
-mitigations, caches, timing, address widths and VM topology still follow
-the hypervisor's policy. The same model name alone cannot guarantee
-migration between different hosts. Restore and migration check the
-effective CPUID and MSR digest, including the model and enabled features.
-For example, two Intel hosts can admit `IvyBridge` but report different
-maximum basic CPUID leaves or architectural capabilities. A move also
-requires TSC rates within 250 ppm. Check a running VM against its
-destination with `nosctl vm migrate NAME --to HOST --dry-run`.
+Named models use fixed cache geometry, a 40-bit guest physical address
+width and the VM's own topology. They omit host clock leaves, PKRU and
+host-specific microcode and architectural capability reports. The
+hypervisor limits CR4 and XSETBV to the advertised set. Real mitigation
+controls and wide XSAVE layouts still have to match. The receiver checks
+the effective CPUID and MSR digest before accepting a move and again at
+restore. A different CPU policy can invalidate a saved state, including
+a named-model state from an older NOS version.
+
+A named model can specify `tsc_hz` in `vm.toml`, on the command line or
+in `vm.create` and `vm.capacity`. Omission uses the source host's
+calibrated rate. `hv info` and `vm.host` report the native rate and
+whether the local VT-x implementation supports TSC scaling. Use a
+common frequency close to any host that lacks hardware scaling. For
+example, `2600000000` works for 2.6 GHz Ivy Bridge EP hosts calibrated
+within 250 ppm. `host` retains its native clock policy.
+
+The VM state and migration offer carry the original guest frequency in
+Hz. State also stores the guest counter at the pause. A receiving Intel
+host with [VT-x TSC scaling](https://www.intel.com/content/www/us/en/developer/articles/technical/xeon-processor-scalable-family-technical-overview.html)
+computes a 16.48 fixed-point multiplier from the guest and local rates.
+The VMCS applies the multiplier before adding the offset. Software
+reads of IA32_TSC, local APIC deadlines, Hyper-V timers and the
+reference page use that same clock. The offset is computed again just
+before resuming so time spent transferring state is excluded. Without
+scaling the original 250 ppm limit applies, including on AMD-V.
+`nosctl vm migrate NAME --to HOST --dry-run` checks the running VM
+against that specific destination. Both endpoints must use compatible
+versions of the CPU policy.
+
 A switch hides the instruction from CPUID. Ordinary instructions such
 as AES-NI can still execute if software ignores CPUID.
 
@@ -4573,7 +4594,7 @@ APIC, the mailboxes, every device's. The VM part names Q35 or CloudHv. A
 firmware VM with Hv#1 also carries its reference-time epoch and overlay MSRs,
 crash state, and every VP's SynIC, stimers and VP-assist MSR; their deadlines
 are relative to the pause like the other timers'. Times are stored relative to
-the pause, the TSC carried by its offset, so the guest's clocks go on from where
+the pause, the TSC carried by its guest value and rate, so the guest's clocks go on from where
 they stood, the pause left out (`LinuxGuest::rebase`). Every field is checked
 as it is read: a state is another host's word. `hv save` writes it and the
 memory into a file on the one host (`save.rs`).
@@ -5927,9 +5948,9 @@ against the PIT, every read an exit, and gives up if one read takes ten
 times the fastest -- which a vCPU sharing its host CPU with the host's own
 work (sshd, the network stack; cpu 0's, on the AX41) did one boot in two,
 before SMP and after, and ran on jiffies. So every Linux guest's command
-line gets `tsc_early_khz=` with the host's TSC rate, which is the guest's:
-nothing offsets or scales the TSC a guest reads. Linux takes it as
-authoritative from 5.7 on; `hv` leaves one the command line gives alone.
+line gets `tsc_early_khz=` with the guest's TSC rate. Linux takes it as
+authoritative from 5.7 on. A supplied value must agree with an explicit
+`tsc_hz` request.
 
 **Two CPUs' TSCs agree.** Placed on two CCXs of the AX41 (0 and 13), Debian
 measured its CPUs' TSCs 2052 cycles apart -- "turning off TSC clock" -- where

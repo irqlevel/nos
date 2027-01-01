@@ -64,6 +64,7 @@ impl Model {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     pub model: Option<Model>,
+    pub tsc_hz: Option<u64>,
     pub avx2: Option<bool>,
     pub avx512: Option<bool>,
     pub amx: Option<bool>,
@@ -77,6 +78,7 @@ pub struct Request {
 pub struct Cpu {
     pub model: Model,
     pub simd: Simd,
+    pub tsc_hz: Option<u64>,
     pub avx2: Option<bool>,
     pub aes: Option<bool>,
     pub sha: Option<bool>,
@@ -84,7 +86,7 @@ pub struct Cpu {
 
 impl Cpu {
     pub const HOST: Self = Self {
-        model: Model::Host, simd: Simd::Legacy, avx2: None, aes: None, sha: None,
+        model: Model::Host, simd: Simd::Legacy, tsc_hz: None, avx2: None, aes: None, sha: None,
     };
 }
 
@@ -98,6 +100,11 @@ impl Request {
             "model" => {
                 if self.model.is_some() { return Err(duplicate); }
                 self.model = Some(Model::parse(value).ok_or("unknown CPU model (hv models)")?);
+                return Ok(true);
+            }
+            "tsc_hz" => {
+                if self.tsc_hz.is_some() { return Err(duplicate); }
+                self.tsc_hz = Some(value.parse().map_err(|_| "tsc_hz expects a frequency in Hz")?);
                 return Ok(true);
             }
             "avx2" => &mut self.avx2,
@@ -118,6 +125,11 @@ impl Request {
 
     pub fn resolve(self) -> Result<Cpu, &'static str> {
         let model = self.model.unwrap_or_default();
+        if let Some(hz) = self.tsc_hz {
+            use hvarch::x86::tsc::{MIN_HZ, MAX_HZ};
+            if model == Model::Host { return Err("tsc_hz needs a named CPU model"); }
+            if !(MIN_HZ..=MAX_HZ).contains(&hz) { return Err("invalid guest TSC frequency"); }
+        }
         let default = model.default_simd();
         // Turning a prerequisite off drops defaults below it. An
         // explicit request for a dependent feature must still fail.
@@ -140,7 +152,7 @@ impl Request {
         }
         let named = model != Model::Host;
         Ok(Cpu {
-            model, simd,
+            model, simd, tsc_hz: self.tsc_hz,
             avx2: self.avx2.or(named.then_some(model != Model::IvyBridge)),
             aes: self.aes.or(named.then_some(true)),
             sha: self.sha.or(named.then_some(!matches!(model, Model::IvyBridge | Model::Skylake))),

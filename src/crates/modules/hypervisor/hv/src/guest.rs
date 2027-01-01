@@ -310,21 +310,30 @@ pub fn words(args: &str, usage: &str) -> Result<Options, String> {
 /// the whole answer list in an interrupt would hold interrupts off for
 /// dozens of CPUIDs on a nested host.
 fn admit(shape: Shape) -> Result<(), String> {
+    admit_clock(shape, shape.cpu.tsc_hz)
+}
+
+pub(crate) fn admit_clock(shape: Shape, rate: Option<u64>) -> Result<(), String> {
     let c = shape.cpu;
     if hv::profile_size(c.simd).is_none() {
         return Err(alloc::format!("model={} requires {} support and compatible XSAVE layouts on all online CPUs (hv info)",
                                   c.model.name(), c.simd.name()));
     }
-    if c.model == hv::model::Model::Host && c.avx2.is_none() && c.aes.is_none() && c.sha.is_none() {
+    if rate.is_none() && c.model == hv::model::Model::Host && c.avx2.is_none() && c.aes.is_none() && c.sha.is_none() {
         return Ok(());
     }
 
     let digest = hv::policy::model_digest(shape);
+    let clock = rate.map(|hz| hv::run::clock_scale(shape, hz).map(|scale| (hz, scale)))
+        .transpose().map_err(String::from)?;
     let status = Mutex::new(None).map(Arc::new).ok_or_else(|| String::from("no memory for CPU check"))?;
     for cpu in kcore::cpu::online_mask().iter() {
         let mask = kcore::cpu::CpuSet::one(cpu as usize);
-        let task = kcore::task::spawn_on_with("hv/model", mask, (shape, digest, status.clone()), |(shape, digest, status)| {
+        let task = kcore::task::spawn_on_with("hv/model", mask, (shape, clock, digest, status.clone()), |(shape, clock, digest, status)| {
             let result = hv::policy::check_model(shape).and_then(|()| {
+                if let Some((hz, expected)) = clock {
+                    if hv::run::clock_scale(shape, hz)? != expected { return Err("different TSC multipliers"); }
+                }
                 if hv::policy::model_digest(shape) == digest { Ok(()) } else { Err("different guest CPUID or MSRs") }
             });
             *status.lock() = Some(result);
@@ -350,7 +359,7 @@ pub fn models(args: &str, out: &mut dyn Write) -> Result<(), String> {
             let _ = writeln!(out, "  {:18} avx512={} amx={} by default", model.name(),
                              on(level != Simd::Legacy), on(level == Simd::Amx));
         }
-        let _ = writeln!(out, "Check with hv models model=<name> [avx2=on|off] [avx512=on|off] [amx=on|off] [aes=on|off] [sha=on|off]");
+        let _ = writeln!(out, "Check with hv models model=<name> [tsc_hz=N] [avx2=on|off] [avx512=on|off] [amx=on|off] [aes=on|off] [sha=on|off]");
         return Ok(());
     }
     let mut request = Request::default();
@@ -373,6 +382,12 @@ pub fn models(args: &str, out: &mut dyn Write) -> Result<(), String> {
 /// The guest `o` describes: what it leaves out given its default, and the
 /// whole of it checked -- for words and for a vm.toml alike.
 pub fn spec(o: Options) -> Result<Spec, String> {
+    if let (Some(hz), Some(line)) = (o.processor.tsc_hz, &o.cmdline) {
+        if line.split_ascii_whitespace().filter_map(|w| w.strip_prefix(TSC_KHZ))
+            .any(|v| v.parse::<u64>().ok() != Some(hz / 1000)) {
+            return Err(String::from("tsc_early_khz conflicts with tsc_hz"));
+        }
+    }
     let processor = o.processor.resolve().map_err(String::from)?;
     if o.address.is_some() {
         return Err(String::from("address= is hv create's, on a network of the cluster's: its port keeps the address \
@@ -761,7 +776,7 @@ pub fn build(machine: &Machine, spec: &Spec, runner: &Runner, doorbells: Arc<Doo
         }
     }
 
-    let tsc_khz = kcore::time::cycle_counter_hz().map(|hz| hz / 1000).filter(|&khz| khz != 0);
+    let tsc_khz = spec.shape.cpu.tsc_hz.or_else(kcore::time::cycle_counter_hz).map(|hz| hz / 1000).filter(|&khz| khz != 0);
     let apic = spec.cpus > 1 || !spec.pci.is_empty();
     let cmdline = guest_cmdline(&spec.cmdline, apic && !spec.ioapic, tsc_khz)?;
     let bsp = cpus.first_mut().ok_or_else(|| String::from("no guest: no CPU"))?;
@@ -792,6 +807,7 @@ pub fn build_restored(machine: &Machine, spec: &Spec, runner: &Runner, doorbells
     if !spec.pci.is_empty() {
         return Err(String::from("a guest holding a host's function has no state to restore"));
     }
+    admit_clock(spec.shape, Some(state.vm.tsc_hz))?;
     let disks = open_disks(spec, runner)?;
     let (mut guest, mut cpus) = new_machine(machine, spec, doorbells)?;
     add_devices(&mut guest, spec, runner, disks)?;

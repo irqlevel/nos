@@ -382,7 +382,7 @@ impl FastMsr<'_> {
     /// once dropped here as no deadline at all -- refuses the entry after
     /// (`Kick::entering`), for the round to take.
     fn tsc_deadline(&mut self, value: u64) -> bool {
-        self.lapic.set_tsc_deadline(value, tsc_ns(value, self.guest.tsc_offset.load(Ordering::Relaxed)));
+        self.lapic.set_tsc_deadline(value, self.guest.deadline_ns(value));
         *self.asked = sooner(self.lapic.next_timer_ns(), *self.other_due);
         self.kick.arm_at(*self.asked);
         true
@@ -398,7 +398,7 @@ impl FastMsr<'_> {
             return false;
         }
         let now = time::boot_time_ns();
-        let tsc = time::cycle_counter().wrapping_add(self.guest.tsc_offset.load(Ordering::Relaxed));
+        let tsc = self.guest.tsc();
         let reference = hv.reference_time(tsc);
         let Some(edge) = self.vp.fast_timer(msr, value, reference) else { return false };
         if let Some(at) = edge {
@@ -1267,7 +1267,10 @@ pub struct LinuxGuest {
     /// reset in x2APIC mode: what a state of it says it was built with.
     vendor: hvarch::Vendor,
     x2apic: bool,
-    /// What its TSC is ahead of the host's: 0 for a guest that booted here,
+    /// Immutable while vCPUs can run. Software MSR and timer paths use
+    /// exactly the same 16.48 multiplier as the VMCS.
+    tsc_scale: Scale,
+    /// Offset added after scaling. Zero for a guest that booted here,
     /// and for one restored from a state what makes its TSC go on from the
     /// one it had (`restore`, `rebase`) -- the same for every CPU. Set before
     /// its CPUs run, and read by them.
@@ -1276,7 +1279,9 @@ pub struct LinuxGuest {
     /// its clocks on from, the time it took to start it left out. 0 for a
     /// guest that booted.
     restored_at: AtomicU64,
-    /// The TSC rate its guest was told, Hz: this host's for a guest that
+    /// Guest ticks at the pause, also used to re-anchor immediately before entry.
+    restored_tsc: u64,
+    /// TSC rate in Hz. The requested or native rate for a guest that
     /// booted here, the state's for one restored -- what it goes on
     /// counting its time by, and what a state taken of it says
     /// (`capture`): a guest moved twice is held to the rate it booted
@@ -1316,10 +1321,21 @@ pub const THROTTLE_MAX: u32 = 90;
 const DRAIN_NS: u64 = 30 * kcore::consts::NS_PER_SEC;
 /// How long a parked CPU waits for a ring before it looks again.
 const PARKED_WAIT_NS: u64 = 10 * kcore::consts::NS_PER_MS;
-/// The most two hosts' TSC rates may differ by for a guest to move between
-/// them, parts per million: KVM's `tsc_tolerance_ppm`. Past it a guest's
-/// clock, told one rate at its boot, would run off the other's.
-pub const TSC_TOLERANCE_PPM: u64 = 250;
+pub use hvarch::x86::tsc::{MIN_HZ, MAX_HZ, Scale};
+
+/// Check the requested rate against the CPU running this check. Only
+/// named models omit the host's raw clock leaves from the guest CPUID.
+pub fn clock_scale(shape: Shape, guest_hz: u64) -> core::result::Result<Scale, &'static str> {
+    if shape.cpu.tsc_hz.is_some_and(|hz| hz != guest_hz) {
+        return Err("guest TSC rate differs from vm.toml");
+    }
+    let host = time::cycle_counter_hz().ok_or("unknown host TSC frequency")?;
+    let named = shape.cpu.model != crate::model::Model::Host;
+    let (offset, scaling) = hvarch::x86::tsc_controls();
+    if !offset { return Err("TSC offsetting unavailable"); }
+    Scale::select(host, guest_hz, named && scaling)
+}
+
 /// The next pause's number.
 static NEXT_PAUSE: AtomicU64 = AtomicU64::new(1);
 
@@ -1446,7 +1462,7 @@ impl LinuxGuest {
         let (mut guest, mut cpus) = Self::build(machine, mem_bytes, huge, cpus, doorbells, true, true, linux::HOLE_RAM_END,
                                             node, HostBridge::CloudHv)?;
         let hz = time::cycle_counter_hz().ok_or(Error::NotImplemented)?;
-        let epoch = time::cycle_counter().wrapping_add(guest.tsc_offset());
+        let epoch = guest.tsc();
         let interface = hyperv::Hyperv::new(guest.vendor, epoch, hz)?;
         guest.memory.prepare_overlay(OverlaySlot::Hypercall, interface.code())?;
         guest.memory.prepare_overlay(OverlaySlot::ReferenceTsc, interface.reference_page())?;
@@ -1624,8 +1640,10 @@ impl LinuxGuest {
             identity: Identity { uuid: [0; 16], serial: String::new(), version: String::new() },
             vendor: machine.caps().vendor(),
             x2apic,
+            tsc_scale: Scale::ONE,
             tsc_offset: AtomicU64::new(0),
             restored_at: AtomicU64::new(0),
+            restored_tsc: 0,
             told_hz: AtomicU64::new(time::cycle_counter_hz().unwrap_or(0)),
             throttle: AtomicU32::new(0),
             pause: AtomicU64::new(0),
@@ -1647,9 +1665,29 @@ impl LinuxGuest {
         if shape.cpus() != self.cpus() || cpus.len() != self.cpus() as usize {
             return Err(Error::BadAddress);
         }
+        if let Some(hz) = shape.cpu.tsc_hz {
+            self.tsc_scale = clock_scale(shape, hz).map_err(|_| Error::HostState)?;
+            self.told_hz.store(hz, Ordering::Relaxed);
+            if self.hyperv.is_some() {
+                let hv = hyperv::Hyperv::new(self.vendor, self.tsc(), hz)?;
+                self.memory.prepare_overlay(OverlaySlot::ReferenceTsc, hv.reference_page())?;
+                self.hyperv = Some(hv);
+            }
+        }
+        let named = shape.cpu.model != crate::model::Model::Host;
+        if named {
+            self.cr4_allowed = crate::policy::cr4_for(shape);
+            if let Some((free, initial)) = &mut self.windows {
+                let top = 1u64 << crate::policy::MODEL_PHYS_BITS;
+                free.high_end = free.high_end.min(top);
+                initial.high_end = initial.high_end.min(top);
+            }
+        }
         let signature = crate::policy::signature(shape);
         for cpu in cpus {
+            if !cpu.backend_mut().set_tsc_scale(self.tsc_scale) { return Err(Error::HostState); }
             cpu.backend_mut().configure_simd(shape.cpu.simd)?;
+            if named { cpu.backend_mut().restrict_cpu(self.cr4_allowed, shape.xcr0_mask())?; }
             if cpu.index != 0 {
                 cpu.backend_mut().regs_mut().rdx = u64::from(signature.eax);
             }
@@ -2410,7 +2448,7 @@ impl LinuxGuest {
     fn park(&self, gc: &mut GuestCpu, bell: &Doorbell, pause: u64) {
         let at = time::boot_time_ns();
         let hyperv = self.hyperv.as_ref().map(|hyperv| {
-            let tsc = time::cycle_counter().wrapping_add(self.tsc_offset.load(Ordering::Relaxed));
+            let tsc = self.tsc();
             let now = hyperv.reference_time(tsc);
             (gc.hyperv.save(now), now)
         });
@@ -2532,7 +2570,7 @@ impl LinuxGuest {
         self.drain()?;
         let ioapic = self.has_ioapic();
         let at = time::boot_time_ns();
-        let tsc = time::cycle_counter().wrapping_add(self.tsc_offset.load(Ordering::Relaxed));
+        let tsc = self.tsc();
         let tsc_hz = Some(self.told_hz.load(Ordering::Relaxed)).filter(|&hz| hz != 0)
             .ok_or(vmstate::Error("this host's TSC rate is not known"))?;
         let reference_now = self.hyperv.as_ref().map(|hyperv| hyperv.reference_time(tsc));
@@ -2689,10 +2727,7 @@ impl LinuxGuest {
         if n != s.vm.ranges.len() || ranges[..n].iter().zip(&s.vm.ranges).any(|(a, b)| a.0 != b.base || a.1 != b.size) {
             return bad("a state of a guest whose memory is laid out otherwise");
         }
-        let hz = time::cycle_counter_hz().filter(|&hz| hz != 0).ok_or(vmstate::Error("this host's TSC rate is not known"))?;
-        if u128::from(hz.abs_diff(s.vm.tsc_hz)) * 1_000_000 > u128::from(TSC_TOLERANCE_PPM) * u128::from(s.vm.tsc_hz) {
-            return bad("a state of a guest whose TSC ran at another rate than this host's");
-        }
+        let scale = clock_scale(self.shape, s.vm.tsc_hz).map_err(vmstate::Error)?;
         let shape = Shape::from_parts(s.vm.shape.cpus, s.vm.shape.smt, s.vm.shape.llc).with_cpu(self.shape.cpu);
         if s.vm.model != crate::policy::model_digest(shape) {
             return bad("a state of a guest whose CPU this host's is not: its CPUID would change under it");
@@ -2703,8 +2738,10 @@ impl LinuxGuest {
         self.set_rx_moderation(s.vm.rx_moderation_ns);
         self.set_shape(shape);
         let now = time::boot_time_ns();
-        let tsc_offset = s.vm.tsc.wrapping_sub(time::cycle_counter());
+        self.tsc_scale = scale;
+        let tsc_offset = scale.offset_at(time::cycle_counter(), s.vm.tsc);
         self.tsc_offset.store(tsc_offset, Ordering::Relaxed);
+        self.restored_tsc = s.vm.tsc;
         self.restored_at.store(now, Ordering::Relaxed);
         self.told_hz.store(s.vm.tsc_hz, Ordering::Relaxed);
         if s.hyperv.as_ref().is_some_and(|hyperv| hyperv.vps.len() != cpus.len()) {
@@ -2749,10 +2786,18 @@ impl LinuxGuest {
         for (index, ((gc, c), shared)) in cpus.iter_mut().zip(&s.cpus).zip(&self.cpus).enumerate() {
             let b = gc.cpu.backend_mut();
             crate::state::restore_cpu(b, &c.regs, s.vm.vendor, index, c.activity)?;
-            if !c.regs.mtrrs.valid(crate::policy::phys_bits()) {
+            let bits = if shape.cpu.model == crate::model::Model::Host { crate::policy::phys_bits() }
+                else { crate::policy::MODEL_PHYS_BITS };
+            if c.regs.spec_ctrl != 0 && !crate::policy::spec_ctrl_takes(c.regs.spec_ctrl,
+                shape.cpu.model != crate::model::Model::Host) {
+                return bad("SPEC_CTRL exceeds the selected CPU profile");
+            }
+            if c.regs.cr4 & !self.cr4_allowed != 0 { return bad("CR4 exceeds the selected CPU profile"); }
+            if !c.regs.mtrrs.valid(bits) {
                 return bad("MTRRs with reserved bits or memory types this CPU would refuse");
             }
             gc.mtrrs = c.regs.mtrrs;
+            if !b.set_tsc_scale(scale) { return bad("cannot configure TSC multiplier before guest entry"); }
             b.set_tsc_offset(tsc_offset);
             if let (Some(now), Some(state)) = (reference_now, &s.hyperv) {
                 let vp = state.vps.get(index).ok_or(vmstate::Error("a missing Hyper-V VP state"))?;
@@ -2805,9 +2850,18 @@ impl LinuxGuest {
         }
     }
 
-    /// What its TSC is ahead of the host's (`restore`).
+    /// Offset from the scaled host counter.
     pub fn tsc_offset(&self) -> u64 {
         self.tsc_offset.load(Ordering::Relaxed)
+    }
+
+    fn tsc(&self) -> u64 {
+        self.tsc_scale.read(time::cycle_counter(), self.tsc_offset())
+    }
+
+    fn deadline_ns(&self, value: u64) -> u64 {
+        let ticks = self.tsc();
+        self.tsc_scale.deadline(time::boot_time_ns(), ticks, value, time::cycle_counter_hz().unwrap_or(0))
     }
 
     /// A guest of a state, its clocks moved on to now, just before its CPUs
@@ -2823,10 +2877,7 @@ impl LinuxGuest {
         }
         let now = time::boot_time_ns();
         let delta = now.saturating_sub(since);
-        let ticks = time::cycle_counter_hz().map_or(0, |hz| {
-            (u128::from(delta) * u128::from(hz) / u128::from(kcore::consts::NS_PER_SEC)) as u64
-        });
-        let offset = self.tsc_offset.load(Ordering::Relaxed).wrapping_sub(ticks);
+        let offset = self.tsc_scale.offset_at(time::cycle_counter(), self.restored_tsc);
         self.tsc_offset.store(offset, Ordering::Relaxed);
         {
             let mut p = self.platform.lock();
@@ -3122,7 +3173,7 @@ impl LinuxGuest {
                 }
             }
             let hyperv_due = if let Some(hyperv) = &self.hyperv {
-                let tsc = time::cycle_counter().wrapping_add(self.tsc_offset.load(Ordering::Relaxed));
+                let tsc = self.tsc();
                 let reference_now = hyperv.reference_time(tsc);
                 gc.hyperv.poll(reference_now, &mut gc.lapic, &self.memory).map(|due| {
                     now.saturating_add(due.saturating_sub(reference_now).saturating_mul(100))
@@ -5037,7 +5088,7 @@ impl LinuxGuest {
                     }
                     return None;
                 }
-                let tsc = time::cycle_counter().wrapping_add(self.tsc_offset.load(Ordering::Relaxed));
+                let tsc = self.tsc();
                 if let Some(ok) = gc.hyperv.write(msr, value, hyperv.reference_time(tsc), &self.memory) {
                     if ok {
                         gc.cpu.backend_mut().skip_msr();
@@ -5068,7 +5119,7 @@ impl LinuxGuest {
                     return None;
                 }
             } else {
-                let tsc = time::cycle_counter().wrapping_add(self.tsc_offset.load(Ordering::Relaxed));
+                let tsc = self.tsc();
                 let value = hyperv.read(msr, gc.index, tsc).or_else(|| gc.hyperv.read(msr));
                 let value = if value.is_some() {
                     value
@@ -5115,7 +5166,7 @@ impl LinuxGuest {
          * names is turned into the host's time as it is written. */
         if self.has_apic() && msr == lapic::MSR_TSC_DEADLINE && crate::policy::tsc_deadline() {
             if write {
-                gc.lapic.set_tsc_deadline(value, tsc_ns(value, self.tsc_offset.load(Ordering::Relaxed)));
+                gc.lapic.set_tsc_deadline(value, self.deadline_ns(value));
                 gc.cpu.backend_mut().skip_msr();
                 gc.fast = true;
             } else {
@@ -5170,6 +5221,8 @@ impl LinuxGuest {
 
         let v = gc.cpu.backend_mut();
         let mut own = v.own_msrs();
+        own.tsc_scale = self.tsc_scale;
+        own.named = self.shape.cpu.model != crate::model::Model::Host;
         own.mtrrs = gc.mtrrs;
         if write {
             if crate::policy::wrmsr(v.save_mut(), &mut own, msr, value) && v.set_own_msrs(&own) {
@@ -5275,15 +5328,6 @@ impl LinuxGuest {
             p.msr_faults.push((msr, value, write));
         }
     }
-}
-
-/// When the guest's TSC -- the host's plus `offset` -- reaches `tsc`, in host
-/// nanoseconds: now, if it has already, or if the TSC's rate is not known.
-fn tsc_ns(tsc: u64, offset: u64) -> u64 {
-    let (now_tsc, now) = (time::cycle_counter().wrapping_add(offset), time::boot_time_ns());
-    let Some(hz) = time::cycle_counter_hz() else { return now };
-    let ahead = u128::from(tsc.saturating_sub(now_tsc)) * u128::from(kcore::consts::NS_PER_SEC) / u128::from(hz);
-    now.saturating_add(u64::try_from(ahead).unwrap_or(u64::MAX))
 }
 
 /// The MSI-X table page of the device in PCI slot `slot`, made guest memory:

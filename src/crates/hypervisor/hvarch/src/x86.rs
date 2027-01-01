@@ -4,11 +4,21 @@ pub mod cpu;
 pub mod fast;
 pub mod fp;
 pub mod xstate;
+pub mod tsc;
 pub mod kick;
 pub mod msrs;
 pub mod spec;
 pub mod svm;
 pub mod vmx;
+
+/// Checked on each possible destination CPU before accepting a scaled VM.
+pub fn tsc_controls() -> (bool, bool) {
+    match Caps::probe().detail {
+        Detail::Vmx(c) => (c.tsc_offsetting(), c.tsc_scaling()),
+        Detail::Svm(_) => (true, false),
+        Detail::None => (false, false),
+    }
+}
 
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -157,6 +167,10 @@ pub struct Caps {
 }
 
 impl Caps {
+    pub fn tsc_scaling(&self) -> bool {
+        matches!(&self.detail, Detail::Vmx(caps) if caps.tsc_scaling())
+    }
+
     /// Ask the CPU. Safe from anywhere: CPUID has no side effects, and the
     /// MSRs behind each vendor's answer are read only once its CPUID bit
     /// says they are there.

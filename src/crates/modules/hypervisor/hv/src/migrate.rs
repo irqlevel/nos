@@ -1752,14 +1752,7 @@ fn destination(state: &State, offer: &Offer) -> Result<Destination, String> {
         return Err(alloc::format!("its CPU is not this host's: the CPUID it has read would change under it -- {}",
                                   model_difference(shape, &offer.cpuid, "there", "here")));
     }
-    let hz = kcore::time::cycle_counter_hz().filter(|&hz| hz != 0)
-        .ok_or_else(|| String::from("this host's TSC rate is not known"))?;
-    if u128::from(hz.abs_diff(offer.tsc_hz)) * 1_000_000
-        > u128::from(hv::run::TSC_TOLERANCE_PPM) * u128::from(offer.tsc_hz)
-    {
-        return Err(alloc::format!("its TSC ran at {} Hz, this host's at {}: more than {} ppm apart", offer.tsc_hz,
-                                  hz, hv::run::TSC_TOLERANCE_PPM));
-    }
+    crate::guest::admit_clock(shape, Some(offer.tsc_hz))?;
     if spec.mem_bytes != offer.mem_bytes || spec.cpus != offer.cpus {
         return Err(String::from("its vm.toml says other memory or CPUs than it has"));
     }
@@ -2025,6 +2018,11 @@ impl<'a> Incoming<'a> {
             return Ok(());
         }
         let s = vmstate::VmState::decode(&self.state_bytes).map_err(|e| alloc::format!("its state: {}", e))?;
+        if s.vm.tsc_hz != self.offer.tsc_hz || s.vm.model != self.offer.model
+            || s.vm.shape.smt != self.offer.smt || s.vm.shape.llc != self.offer.llc
+        {
+            return Err(String::from("CPU or TSC changed since migration preflight"));
+        }
         self.built.guest.restore(&s, &mut self.built.cpus).map_err(|e| alloc::format!("its state: {}", e))?;
         self.restored = true;
         self.state_bytes = Vec::new();

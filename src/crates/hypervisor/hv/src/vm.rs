@@ -61,6 +61,12 @@ impl Backend {
         match self { Backend::Svm(v) => v.fp_mut(), Backend::Vmx(v) => v.fp_mut() }
     }
 
+    pub fn restrict_cpu(&mut self, cr4: u64, xcr0: u64) -> Result<()> {
+        self.fp_mut().restrict(xcr0)?;
+        if let Backend::Vmx(cpu) = self { cpu.restrict_cr4(cr4); }
+        Ok(())
+    }
+
     pub fn configure_simd(&mut self, profile: crate::place::Simd) -> Result<()> {
         self.fp_mut().configure(profile)
     }
@@ -171,7 +177,7 @@ impl Backend {
     /// make the CPU's, and the IBPBs it asked for (`hvarch::x86::msrs`).
     pub fn own_msrs(&self) -> crate::policy::Own {
         let m = match self { Backend::Svm(v) => v.msrs(), Backend::Vmx(v) => v.msrs() };
-        crate::policy::Own { tsc_aux: m.tsc_aux(), spec_ctrl: m.spec_ctrl(), ibpbs: m.ibpbs(), tsc_offset: self.tsc_offset(),
+        crate::policy::Own { tsc_aux: m.tsc_aux(), spec_ctrl: m.spec_ctrl(), ibpbs: m.ibpbs(), tsc_scale: Default::default(), named: false, tsc_offset: self.tsc_offset(),
                              mtrrs: vmstate::Mtrrs::default() }
     }
     /// Make `own` the guest's, for a WRMSR the policy performed -- an IBPB
@@ -410,6 +416,13 @@ impl Backend {
         match self { Backend::Svm(v) => v.restore_regs(r), Backend::Vmx(v) => v.restore_regs(r) }
     }
     /// The guest's TSC from its next entry on: the host's plus `offset`.
+    pub fn set_tsc_scale(&mut self, scale: hvarch::x86::tsc::Scale) -> bool {
+        match self {
+            Backend::Vmx(v) => v.set_tsc_scale(scale),
+            Backend::Svm(_) => scale == hvarch::x86::tsc::Scale::ONE,
+        }
+    }
+
     pub fn set_tsc_offset(&mut self, offset: u64) {
         match self { Backend::Svm(v) => v.set_tsc_offset(offset), Backend::Vmx(v) => v.set_tsc_offset(offset) }
     }

@@ -8,10 +8,11 @@ use inventory::{member, parallel, registry, target, WORKERS};
 use std::cmp::{Ordering, Reverse};
 
 const SHORTLIST: usize = 2;
-const COMPUTE: &[&str] = &["cpus", "memory_mib", "node", "os", "cpu_model"];
+const COMPUTE: &[&str] = &["cpus", "memory_mib", "node", "os", "cpu_model", "tsc_hz"];
 
 pub fn custom_cpu(body: &V) -> bool {
     body.get("cpu_model").is_some()
+        || body.get("tsc_hz").is_some()
         || request::CPU_FEATURES
             .iter()
             .any(|key| body.get(key).is_some())

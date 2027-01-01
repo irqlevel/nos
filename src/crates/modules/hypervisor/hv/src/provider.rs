@@ -563,6 +563,7 @@ fn config_json(w: &mut Writer, c: &config::Config) {
     let o = &c.options;
     w.begin_object();
     w.field_str("cpu_model", o.processor.model.unwrap_or_default().name());
+    if let Some(hz) = o.processor.tsc_hz { w.field_uint("tsc_hz", hz); }
     for (name, value) in [("avx2", o.processor.avx2), ("avx512", o.processor.avx512),
                           ("amx", o.processor.amx), ("aes", o.processor.aes), ("sha", o.processor.sha)] {
         if let Some(value) = value { w.field_bool(name, value); }
@@ -928,6 +929,8 @@ fn host(state: &State, p: Params, call: &mut Call) -> Status {
         }
         let enabled = machine.hardware_mask();
         // Keep the low word for clients predating the full list.
+        w.field_uint("tsc_hz", kcore::time::cycle_counter_hz().unwrap_or(0));
+        w.field_bool("tsc_scaling", machine.caps().tsc_scaling());
         w.field_uint("on_cpu_mask", enabled.0[0]);
         w.key("on_cpus");
         w.begin_list();
@@ -1893,6 +1896,7 @@ fn dimensions(p: &mut Params, call: &mut Call) -> Result<(bool, Options), Status
         let model = p.opt_str("cpu_model", 32)?.map(|s| hv::model::Model::parse(s)
             .ok_or(Invalid { field: "cpu_model", why: "unknown CPU model" })).transpose()?;
         let processor = hv::model::Request {
+            tsc_hz: p.opt_uint("tsc_hz", hv::run::MIN_HZ, hv::run::MAX_HZ)?,
             model, avx2: p.opt_bool("avx2")?, avx512: p.opt_bool("avx512")?,
             amx: p.opt_bool("amx")?, aes: p.opt_bool("aes")?, sha: p.opt_bool("sha")?,
         };

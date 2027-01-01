@@ -148,13 +148,17 @@ impl Shape {
     pub fn with_cpu(mut self, cpu: Cpu) -> Self {
         self.cpu = cpu;
         let profile = cpu.simd;
-        self.xcr0_mask = if profile == Simd::Legacy { 0 }
-            else { hvarch::x86::fp::supported() | profile.extra() };
+        self.xcr0_mask = if cpu.model != crate::model::Model::Host {
+            // PKRU and its XSAVE offset vary across generations. Named
+            // profiles expose only the common x87, SSE, AVX and selected wide state.
+            7 | profile.extra()
+        } else if profile == Simd::Legacy { 0 }
+        else { hvarch::x86::fp::supported() | profile.extra() };
         self
     }
 
     pub fn xcr0_mask(self) -> u64 {
-        if self.cpu.simd == Simd::Legacy { hvarch::x86::fp::offered() } else { self.xcr0_mask }
+        if self.xcr0_mask == 0 { hvarch::x86::fp::offered() } else { self.xcr0_mask }
     }
 
     /// A guest of `cpus` CPUs, each a core of its own, sharing the cache:

@@ -221,10 +221,15 @@ fn in_guest(me: usize, now: bool) {
     }
 }
 
+#[path = "../../../../src/crates/hypervisor/hvarch/src/x86/tsc.rs"]
+pub mod tsc;
 #[path = "../../../../src/crates/hypervisor/hvarch/src/x86/xstate.rs"]
 pub mod xstate;
 
 pub mod x86 {
+    pub use crate::cpu::tsc;
+    pub fn tsc_controls() -> (bool, bool) { (true, cpu::has_multiplier()) }
+
     pub use crate::cpu::xstate;
     pub use crate::cpu::fast;
 
@@ -271,6 +276,8 @@ pub mod x86 {
         }
 
         /// Whether this input's host is an Intel CPU; an AMD one otherwise.
+        pub fn has_multiplier() -> bool { host() == TILE_HOST }
+
         pub fn host_is_intel() -> bool {
             host() & 1 != 0
         }
@@ -387,10 +394,21 @@ pub mod x86 {
                     _ => {}
                 }
             }
+            // Baseline features of the two Intel hosts match. The newer
+            // host has different address widths, mitigations and leaf ranges.
+            if host() == IVY_HOST || host() | 1 == TILE_HOST {
+                match (leaf, sub) {
+                    (1, _) => r.edx = !0,
+                    (0x8000_0001, _) => r.edx = (1 << 29) | (1 << 26) | (1 << 20) | (1 << 11),
+                    (0x8000_0007, _) => r.edx = 1 << 8,
+                    (0x8000_0008, _) => r.eax = if host() == IVY_HOST { 0x302e } else { 0x3934 },
+                    _ => {}
+                }
+            }
             if host() == IVY_HOST {
                 match (leaf, sub) {
-                    (1, _) => { r.eax = 0x306e4; r.ecx = 0x7698_2203; }
-                    (7, _) => r = CpuidResult { eax: 0, ebx: if sub == 0 { 0x281 } else { 0 }, ecx: 0, edx: 0 },
+                    (1, _) => { r.eax = 0x306e4; r.ecx = 0x769a_2203; }
+                    (7, _) => r = CpuidResult { eax: 0, ebx: if sub == 0 { 0x281 } else { 0 }, ecx: 0, edx: if sub == 0 { 0x8c00_0400 } else { 0 } },
                     (0xd, 0) => { r.eax = 7; r.edx = 0; }
                     (0xd, 1) => r.eax = 1,
                     (0x8000_0001, _) => r.ecx = 1,
@@ -833,6 +851,8 @@ pub mod vm {
     }
 
     impl Backend {
+        pub fn restrict_cpu(&mut self, _: u64, _: u64) -> crate::Result<()> { Ok(()) }
+
         pub fn configure_simd(&mut self, profile: crate::place::Simd) -> crate::Result<()> {
             if profile == crate::place::Simd::Legacy { Ok(()) } else { Err(crate::Error::HostState) }
         }
@@ -950,6 +970,8 @@ pub mod vm {
             self.stored = None;
             Ok(())
         }
+
+        pub fn set_tsc_scale(&mut self, _: crate::x86::tsc::Scale) -> bool { true }
 
         pub fn set_tsc_offset(&mut self, offset: u64) {
             self.tsc_offset = offset;
@@ -1182,7 +1204,7 @@ pub mod vm {
         /// As vm.rs's: the guest's MSRs its save area does not hold.
         pub fn own_msrs(&self) -> crate::policy::Own {
             crate::policy::Own { tsc_aux: self.tsc_aux, spec_ctrl: self.spec_ctrl, ibpbs: self.ibpbs,
-                                 tsc_offset: self.tsc_offset, mtrrs: vmstate::Mtrrs::default() }
+                                 tsc_scale: Default::default(), named: false, tsc_offset: self.tsc_offset, mtrrs: vmstate::Mtrrs::default() }
         }
         /// As vm.rs's, over hvarch's `GuestMsrs::set`: held to what the MSRs
         /// can hold -- a value the policy took that an entry's WRMSR of it

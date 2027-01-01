@@ -128,6 +128,7 @@ enum Key {
     Memory,
     Cpus,
     Model,
+    TscHz,
     Avx2,
     Avx512,
     Amx,
@@ -158,7 +159,7 @@ enum Key {
 }
 
 /// The keys there are, in the order `render` writes them.
-const KEYS: [(&str, Key); 35] = [
+const KEYS: [(&str, Key); 36] = [
     ("kernel", Key::Kernel),
     ("firmware", Key::Firmware),
     ("hyperv", Key::Hyperv),
@@ -168,6 +169,7 @@ const KEYS: [(&str, Key); 35] = [
     ("cpus", Key::Cpus),
     ("cpu", Key::Cpu),
     ("model", Key::Model),
+    ("tsc_hz", Key::TscHz),
     ("avx2", Key::Avx2),
     ("avx512", Key::Avx512),
     ("amx", Key::Amx),
@@ -303,6 +305,7 @@ fn assign(c: &mut Config, key: Key, name: &str, value: Value, line: usize) -> Re
         (Key::Aes, Value::Bool(b)) => o.processor.aes = Some(b),
         (Key::Sha, Value::Bool(b)) => o.processor.sha = Some(b),
         (Key::Input, Value::Str(s)) => o.input = s,
+        (Key::TscHz, Value::Int(n)) => o.processor.tsc_hz = Some(n),
         (Key::Memory, Value::Int(n)) => o.mem_mib = Some(n),
         (Key::Rxmod, Value::Int(n)) => o.rxmod_us = Some(n),
         (Key::Cpus | Key::Cpu | Key::Node | Key::Port, Value::Int(n)) => {
@@ -357,7 +360,7 @@ fn assign(c: &mut Config, key: Key, name: &str, value: Value, line: usize) -> Re
          | Key::Public, v) => {
             return Err(wrong("a string", &v));
         }
-        (Key::Memory | Key::Rxmod | Key::Cpus | Key::Cpu | Key::Node | Key::Port, v) => return Err(wrong("a number", &v)),
+        (Key::Memory | Key::TscHz | Key::Rxmod | Key::Cpus | Key::Cpu | Key::Node | Key::Port, v) => return Err(wrong("a number", &v)),
         (Key::Disks | Key::Pci | Key::Forward, v) => return Err(wrong("a list of strings", &v)),
         (_, v) => return Err(wrong("true or false", &v)),
     }
@@ -553,6 +556,10 @@ fn line(c: &Config, key: Key, name: &str) -> Result<Option<String>, String> {
         },
         Key::Cpu => match o.cpu {
             Some(v) => said(&mut s, &v),
+            None => return Ok(None),
+        },
+        Key::TscHz => match o.processor.tsc_hz {
+            Some(hz) => said(&mut s, &hz),
             None => return Ok(None),
         },
         Key::Model => match o.processor.model {

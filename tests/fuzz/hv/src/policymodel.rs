@@ -985,7 +985,39 @@ fn check_model(shape: Shape, r: &mut Input) {
     invariant!(named, "the difference named is not where the answer changed: at {} said {:?}", at, (there, here));
 }
 
+fn scaled_clocks() {
+    use crate::x86::tsc::Scale;
+    const GUEST: u64 = 2_600_000_000;
+    invariant!(Scale::select(2_600_040_000, GUEST, false) == Ok(Scale::ONE), "HPET tolerance");
+    invariant!(Scale::select(0, GUEST, true).is_err() && Scale::select(GUEST, 0, true).is_err()
+        && Scale::select(1, GUEST, true).is_err(), "invalid TSC accepted");
+    let mut saved = u64::MAX - 700;
+    for host in [2_000_000_000, 3_000_000_000, 2_600_000_000] {
+        let scale = Scale::select(host, GUEST, true).unwrap();
+        invariant!(Scale::select(host, GUEST, false).is_ok() == (host == GUEST), "wrong hardware gate");
+        let raw = host * 412340;
+        let offset = scale.offset_at(raw, saved);
+        invariant!(scale.read(raw, offset) == saved, "restored TSC discontinuity");
+        let next = scale.read(raw + host, offset);
+        invariant!(next.wrapping_sub(saved).abs_diff(GUEST) <= 1, "wrong TSC slope");
+        invariant!(scale.deadline(15, 200, GUEST + 200, host).abs_diff(1_000_000_015) <= 1,
+                   "APIC deadline used native rate");
+        invariant!(scale.deadline(15, 200, 190, host) == 15, "expired TSC deadline");
+        let interface = crate::hyperv::Hyperv::new(crate::Vendor::Vmx, saved, GUEST).unwrap();
+        invariant!(interface.reference_time(next).abs_diff(10_000_000) <= 1, "wrong Hyper-V reference time");
+        invariant!(interface.read(crate::hyperv::MSR_TSC_FREQUENCY, 0, next) == Some(GUEST), "host TSC leaked");
+        let s = interface.save();
+        let mem = crate::memory::GuestMemory::with_size(0x10000);
+        let mut dest = crate::hyperv::Hyperv::new(crate::Vendor::Vmx, 0, host).unwrap();
+        dest.restore(&s, GUEST, &mem).unwrap();
+        invariant!(dest.reference_time(next) == interface.reference_time(next)
+            && dest.reference_page() == interface.reference_page(), "Hyper-V clock changed after restore");
+        saved = next;
+    }
+}
+
 fn server_models() {
+    scaled_clocks();
     use crate::model::{Model, Request};
     use crate::place::Simd;
     use crate::x86::xstate::{TILES, ZMM};
@@ -1052,11 +1084,26 @@ fn server_models() {
     invariant!(no_tiles.cpu.simd == Simd::Avx512 && ask(no_tiles, 7, 0).edx & (7 << 22 | 1 << 25) == 1 << 23
         && ask(no_tiles, 0xd, 0).eax as u64 & TILES == 0, "tile bits after amx=off");
     let on_newer = model_digest(narrow(Model::IvyBridge));
+    let clock = crate::run::clock_scale(narrow(Model::IvyBridge), 2_600_000_000).unwrap();
+    invariant!(clock.ticks(1_000_000_000).abs_diff(2_600_000_000) <= 1, "wrong VT-x scale");
+    invariant!(crate::run::clock_scale(Shape::cores(2), 2_600_000_000).is_err(), "host profile was scaled");
+    let own = Own { tsc_scale: clock, tsc_offset: 123, named: true, ..Default::default() };
+    let save = blank_save();
+    let raw = cpu::rdtsc() + 1;
+    invariant!(policy::rdmsr(&save, &own, 0x10) == Some(clock.read(raw, 123)), "unscaled IA32_TSC");
+    invariant!(policy::rdmsr(&save, &own, 0x10a).is_none() && policy::rdmsr(&save, &own, 0x8b) == Some(0),
+               "architectural capabilities or microcode leaked");
+    let mut answers = Vec::new();
+    model_answers(narrow(Model::IvyBridge), &mut |a| answers.push(a));
+    let native = model_digest(Shape::cores(2));
     cpu::set_host(cpu::IVY_HOST);
     let ivy = narrow(Model::IvyBridge);
+    invariant!(crate::run::clock_scale(ivy, 2_600_000_000).is_err(), "missing VT-x multiplier accepted");
     invariant!(policy::check_model(ivy).is_ok(), "Ivy Bridge refused without later instructions");
-    // Both hosts admit this model, but the basic CPUID ranges still differ.
-    invariant!(model_digest(ivy) != on_newer, "admission alone allowed a change in guest-visible CPUID");
+    invariant!(model_digest(ivy) == on_newer, "IvyBridge changed on a newer host: {:?}", model_differs(ivy, &answers));
+    invariant!(model_digest(Shape::cores(2)) != native, "host profile lost its hardware identity");
+    invariant!(ask(ivy, 0, 0).eax == 13 && ask(ivy, 0x15, 0).eax == 0
+        && ask(ivy, 13, 0).eax == 7 && ask(ivy, 0x8000_0008, 0).eax == 0x3028, "IvyBridge leaks host shape");
     invariant!(policy::check_model(narrow(Model::Skylake)).is_err(), "Skylake admitted on Ivy Bridge");
     invariant!(model_digest(ivy) != model_digest(Shape::cores(2)), "Ivy Bridge confused with host");
     cpu::set_host(1);

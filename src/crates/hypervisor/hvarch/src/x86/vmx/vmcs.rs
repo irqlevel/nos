@@ -58,6 +58,7 @@ pub const VMEXIT_MSR_STORE_ADDR: u32 = 0x2006;
 pub const VMEXIT_MSR_LOAD_ADDR: u32 = 0x2008;
 pub const VMENTRY_MSR_LOAD_ADDR: u32 = 0x200A;
 pub const TSC_OFFSET: u32 = 0x2010;
+pub const TSC_MULTIPLIER: u32 = 0x2032;
 /// The page that holds the guest's virtual APIC under the TPR shadow:
 /// VTPR, and with virtual-interrupt delivery its VIRR and VISR too.
 pub const VIRTUAL_APIC_PAGE_ADDR: u32 = 0x2012;
@@ -250,6 +251,7 @@ pub const PROC_PAUSE_EXITING: u32 = 1 << 30;
 pub const PROC_SECONDARY_CTLS: u32 = 1 << 31;
 
 /* Secondary processor-based controls. */
+pub const PROC2_USE_TSC_SCALING: u32 = 1 << 25;
 pub const PROC2_ENABLE_EPT: u32 = 1 << 1;
 /// RDTSCP and RDPID run in the guest -- a #UD each without it -- reading
 /// the CPU's TSC_AUX, which nothing but `super::super::msrs` switches.

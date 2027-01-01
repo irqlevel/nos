@@ -216,6 +216,14 @@ impl Caps {
         self.basic & (1 << 48) != 0
     }
 
+    pub fn tsc_offsetting(&self) -> bool {
+        self.primary & vmcs::PROC_USE_TSC_OFFSETTING != 0
+    }
+
+    pub fn tsc_scaling(&self) -> bool {
+        self.tsc_offsetting() && self.has(vmcs::PROC2_USE_TSC_SCALING)
+    }
+
     #[inline]
     pub fn has(&self, control: u32) -> bool {
         self.secondary & control != 0
@@ -977,6 +985,7 @@ pub struct Guest {
     /// has it -- 0 but for a guest restored from a state, whose TSC goes on
     /// from the one it had -- and whether the next entry is to write it.
     tsc_offset: u64,
+    tsc_scale: super::tsc::Scale,
     tsc_offset_dirty: bool,
     /// Its debug exceptions pending, as `read_for_save` read them or a
     /// restore set them: written whole at the next full sync, over the BS
@@ -1156,6 +1165,7 @@ impl Guest {
             pending_bs: false,
             flush_vpid: false,
             tsc_offset: 0,
+            tsc_scale: super::tsc::Scale::ONE,
             tsc_offset_dirty: false,
             pending_dbg: 0,
             loaded_cpu: AtomicI32::new(-1),
@@ -1494,7 +1504,17 @@ impl Guest {
         true
     }
 
-    /// The guest's TSC from its next entry on the host's plus `offset`.
+    /// Only while the VMCS is private, before its first configuration.
+    pub fn set_tsc_scale(&mut self, scale: super::tsc::Scale) -> bool {
+        if self.configured { return false; }
+        self.tsc_scale = scale;
+        true
+    }
+
+    pub fn restrict_cr4(&mut self, allowed: u64) {
+        self.cr4_mask |= !allowed;
+    }
+
     pub fn set_tsc_offset(&mut self, offset: u64) {
         self.tsc_offset = offset;
         self.tsc_offset_dirty = true;
@@ -1720,6 +1740,9 @@ impl Guest {
             self.msr_bitmap.as_mut_slice().fill(0xFF);
         }
         let mut want2 = PROC2_ENABLE_EPT | PROC2_WBINVD_EXITING;
+        if self.tsc_scale != super::tsc::Scale::ONE {
+            want2 |= PROC2_USE_TSC_SCALING;
+        }
         if ple {
             want2 |= PROC2_PAUSE_LOOP_EXITING;
         }
@@ -1766,7 +1789,7 @@ impl Guest {
          * say it has them. */
         let promised2 =
             want2 & (PROC2_UNRESTRICTED_GUEST | PROC2_ENABLE_VPID | PROC2_ENABLE_RDTSCP | PROC2_ENABLE_INVPCID
-                | PROC2_ENABLE_XSAVES);
+                | PROC2_ENABLE_XSAVES | PROC2_USE_TSC_SCALING);
         /* With a virtual APIC: the TPR shadow, and the two controls its
          * x2APIC mode turns on, which the CPU said it had (`Caps::apicv`) --
          * asked again here, of the CPU the guest runs on. */
@@ -1787,7 +1810,7 @@ impl Guest {
         /* A guest whose TSC is not the host's -- one restored from a state --
          * runs only where the offset is applied: without it its clock would
          * jump to the host's uptime. */
-        let tsc_needed = if self.tsc_offset != 0 { PROC_USE_TSC_OFFSETTING } else { 0 };
+        let tsc_needed = if self.tsc_offset != 0 || self.tsc_scale != super::tsc::Scale::ONE { PROC_USE_TSC_OFFSETTING } else { 0 };
         let checks: [(&'static str, u32, u32); 10] = [
             ("pin-based", self.pin, PIN_REQUIRED),
             ("processor-based (TSC offsetting)", self.proc1, tsc_needed),
@@ -1861,6 +1884,9 @@ impl Guest {
             vmwrite(VMEXIT_MSR_STORE_ADDR, msr_phys + MSR_KERNEL_GS_BASE_ENTRY as u64);
             vmwrite(VMEXIT_MSR_STORE_COUNT, 1);
             vmwrite(TSC_OFFSET, self.tsc_offset);
+            if self.proc2 & PROC2_USE_TSC_SCALING != 0 {
+                vmwrite(TSC_MULTIPLIER, self.tsc_scale.multiplier());
+            }
             /* The guest owns CR0 but for the bits of `cr0_mask`, and CR4
              * but for those of `cr4_mask` -- MCE, kept set in the register,
              * and VMXE, forced set in hardware and read as 0 by a guest told

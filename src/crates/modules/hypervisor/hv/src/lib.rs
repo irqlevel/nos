@@ -158,7 +158,7 @@ hv start <kernel> [mem=MiB] [cpus=N] [cpu=N] [node=N] [xapic] [ioapic] [apicv|no
                                    judged by, default without (hv fw); port= its own port of
                                    the switch, forward= nos's ports relayed to its own;
                                    model=<name> (hv models, default host)
-                                   avx2=on|off avx512=on|off amx=on|off aes=on|off sha=on|off
+                                   avx2=on|off avx512=on|off amx=on|off aes=on|off sha=on|off tsc_hz=N
                                    node= the NUMA node its CPUs and memory are on (numa)
 hv start <name|folder>             the vm in the vms' folder of that name, or in that
                                    folder, as its vm.toml says: its console to console.log
@@ -621,7 +621,12 @@ fn command(state: &State, args: &str, out: &mut Output) {
         "info" => {
             let _ = machine.caps().report(out);
             #[cfg(target_arch = "x86_64")]
-            migrate::model_report(out);
+            {
+                migrate::model_report(out);
+                let _ = writeln!(out, "  TSC                {} Hz, scaling {}",
+                                 kcore::time::cycle_counter_hz().unwrap_or(0),
+                                 if machine.caps().tsc_scaling() { "yes" } else { "no" });
+            }
             pool_report(out);
             status(machine, out);
             #[cfg(target_arch = "x86_64")]

@@ -246,10 +246,13 @@ fn cpu_words() {
     invariant!(file.options.processor == cli, "CLI and vm.toml differ");
     round_trip(&file);
     invariant!(cli.word("amx=on").is_err() && cli.word("simd=amx") == Ok(false), "duplicate or obsolete word");
+    let ivy = parse("kernel = \"k\"\nmodel = \"IvyBridge\"\ntsc_hz = 2600000000\n").unwrap();
+    round_trip(&ivy);
+    invariant!(ivy.options.processor.resolve().unwrap().tsc_hz == Some(2_600_000_000), "lost TSC frequency");
     for bad in ["model=missing", "amx=1", "avx512=yes", "avx2=", "aes=OFF", "sha=offf"] {
         invariant!(Request::default().word(bad).is_err(), "bad option accepted {}", bad);
     }
-    for bad in ["model = \"bogus\"", "amx = \"on\"", "amx = true\navx512 = false", "avx2 = false\navx512 = true",
+    for bad in ["tsc_hz = 2600000000", "model = \"IvyBridge\"\ntsc_hz = 0", "model = \"bogus\"", "amx = \"on\"", "amx = true\navx512 = false", "avx2 = false\navx512 = true",
                 "model = \"IvyBridge\"\navx2 = true", "model = \"IvyBridge\"\nsha = true",
                 "model = \"IvyBridge\"\navx512 = true", "model = \"IvyBridge\"\namx = true",
                 "model = \"IceLake-Server\"\namx = true", "model = \"EPYC-Milan\"\navx512 = true", "simd = \"legacy\""] {

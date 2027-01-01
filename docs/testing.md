@@ -2176,6 +2176,16 @@ two opcodes swapped, 164.
 
 ### `hv-fuzz.py` -- everything a guest reaches, fuzzed
 
+The CPU policy cases compare an Ivy Bridge host with a wider Intel host
+using the same named guest. They check native CPU differences, disabled
+features, TSC multipliers above and below one, the no-scaling tolerance,
+counter wrap, APIC deadlines and Hyper-V reference time across restore.
+For a hardware check, use a VM with `model = "IvyBridge"` on the source
+and a destination with `tsc_scaling` enabled and a different native rate.
+Check the move with `nosctl vm migrate NAME --to HOST --dry-run`, then
+verify that the kernel keeps the same clocksource and that timers and
+the monotonic clock advance at the same rate after migration and return.
+
 A guest decides every value the hypervisor's devices are handed -- every
 port it writes and how wide, every MSR, every byte of its virtio rings and
 MSI-X tables, the instruction behind an MMIO fault, when it halts and with

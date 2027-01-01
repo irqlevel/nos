@@ -596,10 +596,23 @@ pub fn cpuid(leaf: u32, sub: u32, asker: &Asker) -> Cpuid {
     let profile = cpu_model.simd;
     let wide = profile != Simd::Legacy;
     let amx = profile == Simd::Amx;
-    let basic_top = if amx { LEAF_TMUL } else { LEAF_BASIC_TOP };
-    let top = if leaf >= LEAF_EXT { LEAF_EXT_TOP } else { basic_top };
+    let named = cpu_model.model != Model::Host;
+    let basic_top = if amx { LEAF_TMUL } else if named { LEAF_XSAVE } else { LEAF_BASIC_TOP };
+    let extended_top = if named { LEAF_EXT_ADDRESS } else { LEAF_EXT_TOP };
+    let top = if leaf >= LEAF_EXT { extended_top } else { basic_top };
     if leaf > top {
         return NONE;
+    }
+    if named {
+        match leaf {
+            // No host frequency hint, cache serial data or varying cache
+            // sharing geometry. The virtual APIC and topology stay intact.
+            LEAF_CACHE_DESCRIPTORS => return Cpuid { eax: 1, ..NONE },
+            LEAF_CACHE => return model_cache(asker.shape, sub),
+            LEAF_TSC | LEAF_FREQUENCY | LEAF_L1 | LEAF_L2 => return NONE,
+            LEAF_STRUCTURED if sub > 1 => return NONE,
+            _ => {}
+        }
     }
     let Some(host) = cpu::cpuid_count(leaf, sub) else { return NONE };
     let (eax, ebx, ecx, edx) = (host.eax, host.ebx, host.ecx, host.edx);
@@ -674,7 +687,7 @@ pub fn cpuid(leaf: u32, sub: u32, asker: &Asker) -> Cpuid {
         /* A guest with no APIC has no timer it counts: the leaf is the
          * host's TSC and crystal, which are the guest's too. */
         LEAF_TSC => Cpuid { eax, ebx, ecx, edx },
-        LEAF_EXT => Cpuid { eax: eax.min(LEAF_EXT_TOP), ebx, ecx, edx },
+        LEAF_EXT => Cpuid { eax: eax.min(extended_top), ebx, ecx, edx },
         LEAF_EXT_FEATURES => {
             let rdtscp = if runs.rdtscp { EXT1_EDX_RDTSCP } else { 0 };
             let mirror = if vendor() == Vendor::Amd { apic_edx } else { 0 };
@@ -775,6 +788,24 @@ fn isa(c: Cpu) -> Isa {
     bits
 }
 
+/// Fixed virtual cache geometry, using the VM's topology for sharing.
+fn model_cache(shape: Shape, sub: u32) -> Cpuid {
+    let (kind, level, ways, sets) = match sub {
+        0 => (1, 1, 8, 64), 1 => (2, 1, 8, 64),
+        2 => (3, 2, 8, 512), 3 => (3, 3, 16, 8192),
+        _ => return NONE,
+    };
+    let sharing = if level == 3 && shape.llc_shared() { 1 << shape.package_shift() } else { shape.threads() };
+    let cores = 1u32 << (shape.package_shift() - shape.smt_shift());
+    Cpuid {
+        eax: kind | (level << CACHE_LEVEL_SHIFT) | (1 << 8)
+            | ((sharing - 1) << CACHE_SHARING_SHIFT) | ((cores.min(64) - 1) << CACHE_CORES_SHIFT),
+        ebx: 63 | ((ways - 1) << 22), ecx: sets - 1, edx: 0,
+    }
+}
+
+pub const MODEL_PHYS_BITS: u32 = 40;
+
 /// Layered on the hypervisor's allowlist. Only identity fields are
 /// synthesized. A model or a switch can only subtract instruction bits.
 fn apply_model(c: Cpu, leaf: u32, sub: u32, a: &mut Cpuid) {
@@ -782,14 +813,22 @@ fn apply_model(c: Cpu, leaf: u32, sub: u32, a: &mut Cpuid) {
         match leaf {
             LEAF_FEATURES => {
                 a.eax = signature;
+                a.ebx = (a.ebx & !LEAF1_EBX_KEEP) | (8 << 8); // 64-byte cache lines
                 if c.model == Model::IvyBridge { a.ecx &= !(LEAF1_ECX_FMA | MOVBE); }
             }
-            LEAF_EXT_FEATURES if c.model == Model::IvyBridge => a.ecx &= 1, // LAHF/SAHF
-            LEAF_XSAVE if c.model == Model::IvyBridge && sub == 1 => {
+            LEAF_EXT_ADDRESS => {
+                a.eax = MODEL_PHYS_BITS | (LINEAR_BITS << EXT8_EAX_LINEAR_SHIFT);
+                if vendor == b"GenuineIntel" { a.ebx = 0; }
+            }
+            LEAF_EXT_FEATURES => {
+                a.eax = if vendor == b"AuthenticAMD" { signature } else { 0 };
+                a.ebx = 0;
+                a.ecx &= if c.model == Model::IvyBridge { 1 } else { 0x21 };
+            }
+            LEAF_XSAVE if c.simd == Simd::Legacy && sub == 1 => {
                 a.eax &= XSAVEOPT;
                 a.ebx = 0; // No compacted format without XSAVEC or XSAVES.
             }
-            LEAF_EXT_FEATURES if vendor == b"AuthenticAMD" => a.eax = signature,
             LEAF_BRAND_FIRST..=LEAF_BRAND_LAST => {
                 let start = (leaf - LEAF_BRAND_FIRST) as usize * 16;
                 let word = |i| u32::from_le_bytes(core::array::from_fn(|j|
@@ -798,14 +837,19 @@ fn apply_model(c: Cpu, leaf: u32, sub: u32, a: &mut Cpuid) {
             }
             LEAF_STRUCTURED if sub == 0 => {
                 let bits = isa(c);
+                a.eax = u32::from(bits.eax1 != 0);
+                // Retain genuine mitigation controls. Never claim an
+                // architectural exemption from a host vulnerability.
+                a.edx &= !(1 << 29);
+                a.ebx &= !((1 << 6) | (1 << 13));
+                a.ecx &= !(1 << 2); // UMIP is optional on later Intel CPUs.
                 a.ebx &= !AVX512_EBX | bits.ebx;
                 a.ecx &= !(AVX512_ECX | GFNI | LEAF7_ECX_AVX) | bits.ecx;
                 a.edx &= !(FP16 | FSRM | SERIALIZE | AMX_EDX) | bits.edx;
                 if c.model == Model::Skylake { a.ecx &= !LEAF7_ECX_RDPID; }
                 if c.model == Model::IvyBridge {
-                    // Keep the host's x87 pointer semantics and PKRU state policy.
-                    a.ebx &= IVY_EBX | (1 << 6) | (1 << 13);
-                    a.ecx &= LEAF7_ECX_PKU | LEAF7_ECX_OSPKE;
+                    a.ebx &= IVY_EBX;
+                    a.ecx = 0;
                 }
             }
             LEAF_STRUCTURED if sub == 1 => {
@@ -859,6 +903,7 @@ pub fn check_model(shape: Shape) -> Result<(), &'static str> {
     let base = signature(shape);
     let seven = ask(LEAF_STRUCTURED, 0);
     if let Some((vendor, _, _)) = c.model.identity() {
+        if phys_bits() < MODEL_PHYS_BITS { return Err("named profile requires 40-bit physical addresses"); }
         if &cpu::vendor_id() != vendor { return Err("wrong CPU vendor"); }
         if ask(LEAF_EXT, 0).eax < LEAF_EXT_ADDRESS { return Err("missing extended CPUID leaves"); }
         // SSE3, PCLMUL, SSSE3, CX16, SSE4.1/2, POPCNT, XSAVE, AVX, F16C, RDRAND.
@@ -887,7 +932,7 @@ pub fn check_model(shape: Shape) -> Result<(), &'static str> {
     if c.avx2 == Some(true) && seven.ebx & LEAF7_EBX_AVX == 0 { return Err("missing AVX2"); }
     if c.aes == Some(true) && base.ecx & AES == 0 { return Err("missing AES-NI"); }
     if c.sha == Some(true) && seven.ebx & SHA == 0 { return Err("missing SHA"); }
-    if shape.xcr0_mask() & !c.simd.extra() != fp::supported() {
+    if shape.xcr0_mask() & !c.simd.extra() & !fp::supported() != 0 {
         return Err("inconsistent XSAVE support");
     }
     Ok(())
@@ -1150,9 +1195,12 @@ const CR4_PCE: u64 = 1 << 8;
 /// and PKE, each where the host has its feature -- OSXSAVE where XSAVE's
 /// state is switched for a guest, PKE where its PKRU is; never LA57 or CET,
 /// whose features are not offered.
-pub fn cr4_allowed() -> u64 {
-    let features = cpuid(LEAF_FEATURES, 0, &Asker::RESET);
-    let structured = cpuid(LEAF_STRUCTURED, 0, &Asker::RESET);
+pub fn cr4_allowed() -> u64 { cr4_for(Asker::RESET.shape) }
+
+pub fn cr4_for(shape: Shape) -> u64 {
+    let asker = Asker { shape, ..Asker::RESET };
+    let features = cpuid(LEAF_FEATURES, 0, &asker);
+    let structured = cpuid(LEAF_STRUCTURED, 0, &asker);
     let mut allowed = CR4_PCE;
     for &(bit, leaf, word, feature) in CR4_FEATURES {
         let answer = if leaf == LEAF_FEATURES { &features } else { &structured };
@@ -1228,7 +1276,7 @@ pub fn model_answers(shape: Shape, out: &mut dyn FnMut(Answer)) {
     range(out, LEAF_BASIC, cpuid(LEAF_BASIC, 0, &asker).eax);
     range(out, LEAF_HYPERVISOR, cpuid(LEAF_HYPERVISOR, 0, &asker).eax.clamp(LEAF_HYPERVISOR, LEAF_HYPERVISOR + 0xFF));
     range(out, LEAF_EXT, cpuid(LEAF_EXT, 0, &asker).eax.clamp(LEAF_EXT, LEAF_EXT_TOP));
-    let arch = match constant(MSR_ARCH_CAPABILITIES) {
+    let arch = match model_constant(MSR_ARCH_CAPABILITIES, shape.cpu.model != Model::Host) {
         Some(Constant::ReadOnly(v)) => v,
         _ => 0,
     };
@@ -1347,9 +1395,10 @@ pub struct Own {
     /// How many IBPBs it asked for by IA32_PRED_CMD: one more for each write
     /// of it that asks for one.
     pub ibpbs: u64,
-    /// What its TSC is ahead of the host's (`run::LinuxGuest::restore`):
-    /// what its read of IA32_TSC adds, as its RDTSC does.
+    /// Offset applied after scaling for both IA32_TSC and RDTSC.
     pub tsc_offset: u64,
+    pub tsc_scale: hvarch::x86::tsc::Scale,
+    pub named: bool,
     /// Fixed and variable MTRRs and DEF_TYPE, per vCPU and never applied to
     /// the nested page table.
     pub mtrrs: vmstate::Mtrrs,
@@ -1372,14 +1421,22 @@ fn has_tsc_aux() -> bool {
 
 /// Whether IA32_SPEC_CTRL takes `value`: the MSR is there -- a control of it
 /// offered -- and no bit of it is one not offered.
-fn spec_ctrl_takes(value: u64) -> bool {
+fn spec_mask(named: bool) -> u64 {
     let offered = spec::guest_controls().spec_ctrl;
+    if !named { return offered; }
+    // Only the bits whose enumeration survived the named model filter.
+    let amd = if vendor() == Vendor::Amd { SPEC_CTRL_PSFD } else { 0 };
+    offered & (SPEC_CTRL_IBRS | SPEC_CTRL_STIBP | SPEC_CTRL_SSBD | amd)
+}
+
+pub fn spec_ctrl_takes(value: u64, named: bool) -> bool {
+    let offered = spec_mask(named);
     offered != 0 && value & !offered == 0
 }
 
 /// Whether IA32_PRED_CMD takes `value`: the same.
-fn pred_cmd_takes(value: u64) -> bool {
-    let offered = spec::guest_controls().pred_cmd;
+fn pred_cmd_takes(value: u64, named: bool) -> bool {
+    let offered = spec::guest_controls().pred_cmd & if named { PRED_CMD_IBPB } else { u64::MAX };
     offered != 0 && value & !offered == 0
 }
 
@@ -1500,6 +1557,19 @@ fn vendor() -> Vendor {
 
 /// The MSR `msr`, if it is one of the constant ones a guest of this host's
 /// vendor is answered.
+fn model_constant(msr: u32, named: bool) -> Option<Constant> {
+    if named {
+        match msr {
+            MSR_ARCH_CAPABILITIES => return None,
+            MSR_UCODE_REV => return Some(Constant::Revision(0)),
+            MSR_MISC_ENABLE if vendor() == Vendor::Intel =>
+                return Some(Constant::Fixed(MISC_ENABLE_BTS_UNAVAILABLE | MISC_ENABLE_PEBS_UNAVAILABLE)),
+            _ => {}
+        }
+    }
+    constant(msr)
+}
+
 fn constant(msr: u32) -> Option<Constant> {
     let vendor = vendor();
     Some(match msr {
@@ -1579,10 +1649,10 @@ pub fn rdmsr(save: &Save, own: &Own, msr: u32) -> Option<u64> {
         MSR_SYSENTER_CS => save.sysenter_cs,
         MSR_SYSENTER_ESP => save.sysenter_esp,
         MSR_SYSENTER_EIP => save.sysenter_eip,
-        MSR_TSC => cpu::rdtsc().wrapping_add(own.tsc_offset),
+        MSR_TSC => own.tsc_scale.read(cpu::rdtsc(), own.tsc_offset),
         MSR_TSC_AUX if has_tsc_aux() => own.tsc_aux,
-        MSR_SPEC_CTRL if spec::guest_controls().spec_ctrl != 0 => own.spec_ctrl,
-        _ => own.mtrrs.read(msr).or_else(|| match constant(msr)? {
+        MSR_SPEC_CTRL if spec_mask(own.named) != 0 => own.spec_ctrl,
+        _ => own.mtrrs.read(msr).or_else(|| match model_constant(msr, own.named)? {
             Constant::ReadOnly(v) | Constant::Fixed(v) | Constant::Revision(v) => Some(v),
         })?,
     };
@@ -1596,7 +1666,7 @@ pub fn rdmsr(save: &Save, own: &Own, msr: u32) -> Option<u64> {
 /// here -- is refused, and nothing a guest writes goes nowhere.
 pub fn wrmsr(save: &mut Save, own: &mut Own, msr: u32, value: u64) -> bool {
     if vmstate::Mtrrs::is_msr(msr) {
-        return own.mtrrs.write(msr, value, phys_bits());
+        return own.mtrrs.write(msr, value, if own.named { MODEL_PHYS_BITS } else { phys_bits() });
     }
     match msr {
         MSR_EFER => {
@@ -1633,13 +1703,13 @@ pub fn wrmsr(save: &mut Save, own: &mut Own, msr: u32, value: u64) -> bool {
         MSR_SYSENTER_EIP => save.sysenter_eip = value,
         /* Its low 32 bits: a write of another is the CPU's #GP. */
         MSR_TSC_AUX if has_tsc_aux() && value & !TSC_AUX_BITS == 0 => own.tsc_aux = value,
-        MSR_SPEC_CTRL if spec_ctrl_takes(value) => own.spec_ctrl = value,
-        MSR_PRED_CMD if pred_cmd_takes(value) => {
+        MSR_SPEC_CTRL if spec_ctrl_takes(value, own.named) => own.spec_ctrl = value,
+        MSR_PRED_CMD if pred_cmd_takes(value, own.named) => {
             if value != 0 {
                 own.ibpbs = own.ibpbs.wrapping_add(1);
             }
         }
-        _ => return match constant(msr) {
+        _ => return match model_constant(msr, own.named) {
             Some(Constant::Fixed(v)) => v == value,
             Some(Constant::Revision(v)) => value == 0 || value == v,
             _ => false,

@@ -750,12 +750,16 @@ def vm_checks(k, pin, port):
              and local.get("/images/raw.img", {}).get("size_bytes") == RAW_SIZE, (s, library))
 
     dims = {"memory_mib": 64, "cpus": 1}
+    s, _, clock = r.request("POST", "/v1/call/vm/host")
+    pt.check("the host reports its calibrated clock and scaling capability",
+             s == 200 and clock.get("tsc_hz", 0) > 0 and isinstance(clock.get("tsc_scaling"), bool), clock)
     s, _, models = r.request("POST", "/v1/call/vm/cpu_models")
     names = {row["name"]: row for row in models.get("models", [])}
     pt.check("the VM descriptor and host list the same models, with host available", s == 200 and
              "IvyBridge" in names and set(names) == set(d["methods"]["create"]["params"]["cpu_model"]["values"])
              and names["host"]["available"] and all(row["available"] or row["reason"] for row in names.values()), models)
     for fields in (dict(cpu_model="unknown"), dict(cpu_model="IceLake-Server", amx=True),
+                   dict(cpu_model="host", tsc_hz=2600000000), dict(cpu_model="IvyBridge", tsc_hz=0),
                    dict(cpu_model="IvyBridge", avx2=True), dict(cpu_model="IvyBridge", sha=True),
                    dict(cpu_model="host", avx2=False, avx512=True)):
         s, _, reply = r.request("POST", "/v1/call/vm/capacity", dict(dims, **fields))

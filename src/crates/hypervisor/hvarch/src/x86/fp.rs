@@ -460,6 +460,16 @@ impl GuestFp {
         Ok(())
     }
 
+    /// Further restrict XSETBV and state import to the bits CPUID exposes.
+    /// The host save and scrub mask is intentionally independent.
+    pub fn restrict(&mut self, mask: u64) -> Result<()> {
+        if self.loads != 0 || mask & !self.offered != 0 || self.xcr0 & !mask != 0 {
+            return Err(Error::HostState);
+        }
+        self.offered = mask;
+        Ok(())
+    }
+
     pub fn scrub_export(&self, area: &mut [u8]) {
         self.layout.scrub(self.profile, area);
     }

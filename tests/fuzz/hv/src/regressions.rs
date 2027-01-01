@@ -81,6 +81,27 @@ fn apic_clock() {
     }
 }
 
+/// Program the real VM creation path with a virtual clock first faster
+/// than the synthetic host, then slower, including the Hyper-V overlays.
+fn guest_clocks() {
+    use crate::model::{Model, Request};
+    use crate::place::Shape;
+    time::reset();
+    crate::x86::cpu::set_host(crate::x86::cpu::TILE_HOST);
+    for hz in [2_600_000_000, 800_000_000] {
+        let machine = Machine::new(Vendor::Vmx);
+        let bells = Arc::new(Doorbells::new(2).unwrap());
+        let (mut guest, mut cpus) = LinuxGuest::new_hyperv_on(&machine, RAM, false, 2, bells, None).unwrap();
+        let req = Request { model: Some(Model::IvyBridge), tsc_hz: Some(hz), ..Default::default() };
+        let shape = Shape::cores(2).with_cpu(req.resolve().unwrap());
+        guest.configure_shape(shape, &mut cpus).unwrap();
+        let (_, digest, rate, _) = guest.facts();
+        assert_eq!(rate, hz);
+        assert_eq!(digest, crate::policy::model_digest(shape));
+        assert!(crate::run::clock_scale(shape, hz + 1).is_err());
+    }
+}
+
 /// A two-CPU guest booted on its first CPU alone. Saving the unused
 /// processor must give a state that can be restored before its first SIPI.
 fn waiting_ap() {
@@ -271,7 +292,7 @@ fn timer_writes() {
 
 pub fn check(only: &[String]) {
     for (target, run) in [("pit", pit_clock as fn()), ("pm", pm_clock), ("lapic", apic_clock),
-                          ("vmstate", waiting_ap), ("hyperv", synic), ("hyperv", timer_writes),
+                          ("vmstate", waiting_ap), ("hyperv", guest_clocks), ("hyperv", synic), ("hyperv", timer_writes),
                           ("platform", halted_timer),
                           ("place", crate::placemodel::dense_host), ("switch", crate::guestnet::full_switch)] {
         if only.is_empty() || only.iter().any(|t| t == target) {

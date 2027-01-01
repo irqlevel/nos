@@ -1547,8 +1547,9 @@ def model_checks(a, b, c):
     cli(*cmd, "--model", "unknown", code=2)
     cli(*cmd, "--cpu-model", "host", "--model", "host", code=2)
     cli(*cmd, "--cpu-model", "IceLake-Server", "--node", "a", "--dry-run", code=1)
-    ivy = json.loads(cli(*cmd, "--cpu-model", "ivybridge", "--node", "b", "--dry-run"))
+    ivy = json.loads(cli(*cmd, "--cpu-model", "ivybridge", "--tsc-hz", "2600000000", "--node", "b", "--dry-run"))
     assert ivy["params"]["cpu_model"] == "IvyBridge" and "CPU admission" in ivy["checks"]
+    assert ivy["params"]["tsc_hz"] == 2_600_000_000 and PROBES[-1][1]["tsc_hz"] == 2_600_000_000
     PROBES.clear()
     plan = json.loads(cli(*cmd, "--cpu-model", "icelake-server", "--avx512", "off", "--no-amx", "--dry-run"))
     assert plan["node"] == "c" and PROBES
