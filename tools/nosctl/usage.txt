@@ -67,7 +67,7 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl vm describe|config|console VM [--node NAME]
   nosctl vm cpu-models --node NAME
   nosctl vm create VM [--node NAME | --placement spread|pack]
-            [--os linux|windows] [--cpu-model NAME] [--tsc-hz HZ] [--avx2 on|off] [--avx512 on|off]
+            [--os linux|windows] [--cpu-model NAME] [--tsc-mhz MHz] [--avx2 on|off] [--avx512 on|off]
             [--amx on|off] [--aes on|off] [--sha on|off]
             (--file /images/FILE | --url URL | --image nbs:IMAGE) [--dry-run]
             [--onto nbs:VOLUME] [--cpus N] [--memory 4GiB] [--size 16GiB]

@@ -227,7 +227,7 @@ nosctl vm create worker1 --file /images/debian.raw --cpus 4 --memory 8GiB --size
 nosctl vm create worker1 --file /images/debian.raw --cpus 4 --memory 8GiB --size 40GiB --start
 nosctl vm create worker2 --image nbs:debian --network vnet:app --placement pack --no-wait
 nosctl vm cpu-models --node a
-nosctl vm create worker3 --file /images/debian.raw --cpu-model IvyBridge --tsc-hz 2600000000 --dry-run
+nosctl vm create worker3 --file /images/debian.raw --cpu-model IvyBridge --tsc-mhz 2600 --dry-run
 ```
 
 The default CPU model is `host`. Use `--cpu-model NAME` (alias `--model`)
@@ -238,11 +238,13 @@ The switches `--avx2`, `--avx512`, `--amx`, `--aes` and `--sha` take
 disables tiles while retaining the other requirements of that model.
 See [Guest CPU models](hypervisor.md#guest-cpu-models).
 
-`--tsc-hz HZ` pins the guest counter rate for a named model. Read the
-native rate and scaling support with `nosctl vm host --node a`. The
-permitted range is 10,000,001 through 100,000,000,000 Hz. A host without
-scaling must already be within 250 ppm of the requested rate. Without
-this option the VM keeps the rate of the host where it booted.
+Omit `--tsc-mhz` to keep the TSC rate of the host where the VM boots.
+For a named CPU model, `--tsc-mhz 2600` selects 2.6 GHz. Values from
+10.000001 to 100000 MHz may have up to six decimal places. For example,
+`--tsc-mhz 2600.04` sends `tsc_hz = 2600040000`. The API, JSON input and
+`vm.toml` use Hz. Check the native rate and scaling support with
+`nosctl vm host --node a`. A host without scaling must be within
+250 ppm of the requested rate.
 
 Model selection and feature switches need an updated `hv.ko`. The client
 sends the CPU requirements directly to each candidate's `vm.capacity`

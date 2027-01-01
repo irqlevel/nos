@@ -62,6 +62,24 @@ fn file(path: &str) -> Result<V> {
     }
     Ok(V::Str(data))
 }
+// Six decimal places in MHz preserve the API's one-hertz resolution.
+fn tsc_hz(mhz: &str) -> Result<u64> {
+    let (whole, fraction) = mhz.split_once('.').unwrap_or((mhz, ""));
+    if whole.is_empty()
+        || mhz.ends_with('.')
+        || fraction.len() > 6
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return Err("--tsc-mhz expects MHz with up to six decimal places".into());
+    }
+    format!("{whole}{fraction:0<6}")
+        .parse()
+        .map_err(|_| "--tsc-mhz out of range".into())
+}
+
 fn typed(s: &str, key: &str, spec: &V) -> Result<V> {
     match key {
         "cpu_model" => {
@@ -78,11 +96,16 @@ fn typed(s: &str, key: &str, spec: &V) -> Result<V> {
     }
     match spec.text("type") {
         "int" | "port" | "bytes" => {
-            let n = number(s)?;
+            let n = if key == "tsc_hz" {
+                tsc_hz(s)?
+            } else {
+                number(s)?
+            };
             if spec.at("min").as_u64().is_some_and(|min| n < min)
                 || spec.at("max").as_u64().is_some_and(|max| n > max)
             {
-                return Err(format!("{key} out of range").into());
+                let label = if key == "tsc_hz" { "--tsc-mhz" } else { key };
+                return Err(format!("{label} out of range").into());
             }
             Ok(V::Int(n.into()))
         }
@@ -324,6 +347,7 @@ impl Request {
                 "node" => "--numa-node".into(),
                 "size_mib" | "size_bytes" => "--size".into(),
                 "memory_mib" => "--memory".into(),
+                "tsc_hz" => "--tsc-mhz".into(),
                 "host" => "--target-host".into(),
                 "password" => "--password-file".into(),
                 "user_data" => "--user-data-file".into(),
@@ -423,6 +447,35 @@ mod tests {
             assert!(size(bad, true).is_err())
         }
     }
+    #[test]
+    fn guest_clock_mhz() {
+        let vm = descriptor("vm").unwrap();
+        let spec = vm.at("methods").at("create").at("params").at("tsc_hz");
+        let hz = |s| typed(s, "tsc_hz", spec);
+        for (mhz, expected) in [
+            ("2600", 2_600_000_000),
+            ("2600.04", 2_600_040_000),
+            ("10.000001", 10_000_001),
+            ("100000", 100_000_000_000),
+        ] {
+            assert_eq!(hz(mhz).unwrap().as_u64(), Some(expected));
+        }
+        for bad in [
+            "",
+            "-1",
+            "10",
+            "0",
+            "1e3",
+            "2600.",
+            "2.5.0",
+            "2600.0000001",
+            "100000.000001",
+            "18446744073709551615",
+        ] {
+            assert!(hz(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn descriptors() {
         for name in ["system", "vm", "cluster", "nbs", "vnet", "fw"] {
