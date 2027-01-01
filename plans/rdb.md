@@ -404,6 +404,22 @@ members returned 33, every winning value and its modification revision.
 Both join records remained complete. Reproduce with
 `python3 tests/cluster-test.py --arch x86_64 --nosctl out/nosctl/debug/nosctl --rounds 32`.
 
+The universal macOS release build from `953f5e53` ran 256 rounds of
+the same test. The three clients made 768 attempts in 34.58 seconds
+(22.21 attempts/s, median 124.1 ms, p95 150.2 ms). Exactly 256
+two-key transactions won and 512 comparisons failed. The two remaining
+voters elected a leader and committed the 257th winner after host `a`
+stopped. After its restart, paged reads from every member returned all
+257 winning values and their original modification revisions. The
+counter was 257 everywhere and both admission records survived.
+These timings cover the emulated end-to-end path with one outstanding
+request per client. The leader change and recovery checks were untimed.
+
+```sh
+python3 tests/cluster-test.py --arch x86_64 \
+  --nosctl out/nosctl-macos/nosctl-macos-universal --rounds 256
+```
+
 The native API gate initializes two databases through pinned HTTPS, verifies
 independent keys and CAS, reads operations from a second client, checks
 VM admission release and VNet intent, and reboots the original disk.
