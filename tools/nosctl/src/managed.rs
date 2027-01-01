@@ -493,8 +493,8 @@ pub fn power_manifest(
     cmd: &str,
     name: &str,
     intent: Option<(&str, &str)>,
-    exit: bool,
-) -> Result<()> {
+    reviewed: Option<&V>,
+) -> Result<V> {
     if ctx.control.is_empty() {
         return Err("bind the control database first".into());
     }
@@ -520,10 +520,21 @@ pub fn power_manifest(
     let host = owner.field("name")?;
     let changed = wanted != current;
     let apply = changed && cmd == "apply" && !o.dry;
+    if (apply || (changed && cmd == "preflight"))
+        && wanted == "running"
+        && owner.at("maintenance") != &V::Bool(false)
+    {
+        return Err("owner in maintenance".into());
+    }
     let mut rev = uint(&d, "modified")?;
     if apply {
-        if wanted == "running" && owner.at("maintenance") != &V::Bool(false) {
-            return Err("owner in maintenance".into());
+        if let Some(old) = reviewed {
+            if old.at("change") != &V::Bool(true) {
+                return Err("resource changed since preflight".into());
+            }
+            if old.text("owner") != host || old.at("revision").as_u64() != Some(rev) {
+                return Err("managed decision changed since preflight".into());
+            }
         }
         let mut p = request(ctx, name, "power", rev)?;
         p.put("power", string(wanted))?;
@@ -563,11 +574,7 @@ pub fn power_manifest(
             std::thread::sleep(delay);
         }
     }
-    commands::show(result)?;
-    if exit && changed {
-        return Err(Error(5, "changes pending".into()));
-    }
-    Ok(())
+    Ok(result)
 }
 
 pub fn manual(

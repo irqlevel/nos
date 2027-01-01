@@ -847,6 +847,74 @@ images only. `get` aliases `describe`. Deletion checks the database group,
 the volume number and the image kind in the same NBS commit. A mutable
 volume, a snapshot or a new image under an old name fails that check.
 
+## Manifest directories
+
+A directory groups up to 32 regular `.toml` files, one `nos/v1alpha1`
+resource per file. Use names up to 64 ASCII characters containing
+letters, digits, `-`, `_` or `.`. Each document is limited to 16 KiB.
+The client skips other extensions, never descends into subdirectories
+and refuses symlinked manifests. Use a single VNet file for `--adopt`.
+
+```sh
+nosctl diff -f site/ --exit-code
+nosctl apply -f site/ --dry-run
+nosctl apply -f site/ --wait
+```
+
+Use `metadata.depends_on` to name files that must succeed first. For
+example, `site/worker.toml` can start an already managed VM after the
+volume in `site/data.toml` is ready when applying with `--wait`.
+
+```toml
+apiVersion = "nos/v1alpha1"
+kind = "ManagedVM"
+[metadata]
+name = "worker"
+uuid = "14000000-0000-4000-8000-0123456789ab"
+depends_on = ["data.toml"]
+[spec]
+power = "running"
+```
+
+The dependency orders the operations. The VM must already reference
+the volume. A directory cannot create or attach a VM's devices. The
+planner orders VNet creation and a referenced firewall before port
+edits, ports before power changes for the same VM UUID, and VM settings
+before TCP forwards for that VM. New NBS volumes in the same group
+need consecutive numbers starting at the confirmed `next_volume`.
+They run in allocation order even when filenames sort differently.
+
+The client reads and validates the whole directory and checks each
+target before writing. A duplicate target, missing dependency or cycle
+stops the run. Review `diff` in dependency order. A nonempty diff
+returns 5 with `--exit-code`. Up to two independent steps can run
+concurrently. Writes to the same host, VNet table or NBS group run
+serially. Each provider enforces its own preconditions at commit.
+Use `--wait` to include each provider's readiness checks.
+
+**Partial success.** Each step commits separately. An error stops
+dependent work and leaves independent results in place. Exit 4 reports
+an incomplete bundle. Inspect the parent ID printed by `apply`.
+
+```sh
+nosctl operation get ID
+nosctl operation resume ID -f site/
+```
+
+The journal stores filenames, an input digest, target identities and
+per-file results. In a context bound to `control`, another operator can
+resume from RDB with the same files and endpoint. Otherwise use the
+same local journal. The client rereads live state, checks completed
+steps for drift and reopens any unfinished resource operations by ID.
+For example, after a disk allocation fails for lack of space, add
+capacity and resume the parent. A lost creation response is checked
+against the original receipt. Recovery preserves earlier failures.
+
+Changing filenames, file contents or targets requires a fresh `diff`
+and `apply`. A failed dependency never causes a rollback. Deleting a
+file leaves the resource intact. Directory recovery requires the
+operator's files and an explicit `resume`.
+
 ## Declarative power and runtime settings
 
 `diff` and `apply` accept one TOML document per file. A `ManagedVM`

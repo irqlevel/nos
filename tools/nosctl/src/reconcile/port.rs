@@ -128,13 +128,7 @@ pub(super) fn status(
     observe(ctx, view, api, &row, uint(g, "revision")?, wait, end)
 }
 
-pub(super) fn command(
-    ctx: &Context,
-    o: &Options,
-    cmd: &str,
-    m: Manifest,
-    exit: bool,
-) -> Result<()> {
+pub(super) fn command(ctx: &Context, o: &Options, cmd: &str, m: Manifest) -> Result<V> {
     let gid = m.group_id.ok_or("missing group_id")?;
     config::check_hex(&gid, 32)?;
     let revision = m.revision.ok_or("missing revision")?;
@@ -162,17 +156,13 @@ pub(super) fn command(
     }
     hosts(&view, &g, &current, change)?;
     if cmd == "diff" || o.dry {
-        commands::show(
+        return Ok(
             obj!("kind"=>string("VNetPort"),"current"=>current,"desired"=>params,
             "change"=>V::Bool(change)),
-        )?;
-        if exit && change {
-            return Err(Error(5, "changes pending".into()));
-        }
-        return Ok(());
+        );
     }
     if !change {
-        return commands::show(observe(
+        return observe(
             ctx,
             &view,
             &mut api,
@@ -180,13 +170,13 @@ pub(super) fn command(
             actual,
             o.wait == Some(true),
             end,
-        )?);
+        );
     }
     groups::compatible(ctx, &view, &g, "vnet", "port_apply", end)?;
     let plan = obj!("kind"=>string("port_apply"),"via"=>identity(&view,&api.name)?,
         "params"=>params,"wait_ready"=>V::Bool(o.wait==Some(true)));
-    let mut record = Record::new(ctx, plan.clone())?;
-    commands::show(run(ctx, o, &mut record, &plan)?)
+    let mut record = Record::resource(ctx, o, plan.clone())?;
+    run(ctx, o, &mut record, &plan)
 }
 
 pub(crate) fn run(ctx: &Context, o: &Options, r: &mut Record, plan: &V) -> Result<V> {

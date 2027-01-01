@@ -22,8 +22,10 @@ with `--via`. Join, conditional invitation revocation and runtime log
 level diff/apply work. [RDB](rdb.md) provides the shared operation journal,
 temporary VM admission claims, durable reservations for managed VMs and
 [sharded transactions](../docs/nosctl.md#sharded-databases). NBS images,
-preflight on both hosts, guarded retirement and a first VNet manifest
-are available. The [controller](../docs/nosctl.md#background-observation)
+preflight on both hosts and guarded retirement are available.
+[Manifest directories](../docs/nosctl.md#manifest-directories) support
+guarded updates to volumes, VM settings, power, networking and runtime
+settings, with explicit recovery after a partial failure. The [controller](../docs/nosctl.md#background-observation)
 observes accepted jobs and completes pending distributed transactions.
 [Managed VMs](../docs/nosctl.md#managed-vms) opt into power reconciliation.
 Crash recovery on a prepared standby requires independent host fencing.

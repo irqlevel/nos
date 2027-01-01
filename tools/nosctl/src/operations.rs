@@ -43,6 +43,15 @@ enum Journal {
     Shared { context: Context, revision: u64 },
 }
 
+#[derive(Clone, Copy)]
+pub enum Resource {
+    Standalone,
+    // Pin each journaled resource to one operation across restarts.
+    Child { parent: u64, id: u64 },
+    // An unchanged manifest can wait for installation but never write.
+    Verify,
+}
+
 pub struct Record {
     pub data: V,
     journal: Journal,
@@ -55,6 +64,10 @@ impl Record {
     }
 
     fn open(ctx: &Context, id: u64, plan: Option<V>) -> Result<Self> {
+        Self::lookup(ctx, id, plan)?.ok_or_else(|| "operation not found".into())
+    }
+
+    fn lookup(ctx: &Context, id: u64, plan: Option<V>) -> Result<Option<Self>> {
         let fresh = plan
             .map(|plan| obj!("id"=>V::Int(id.into()),"cluster"=>string(&ctx.cluster),"plan"=>plan));
         let (data, journal) = if ctx.control.is_empty() {
@@ -71,6 +84,7 @@ impl Record {
             let data = match fresh {
                 Some(_) if path.try_exists()? => return Err("operation ID collision".into()),
                 Some(new) => new,
+                None if !path.try_exists()? => return Ok(None),
                 None => parse(&fs::read(&path)?, &LIMIT)?,
             };
             (data, Journal::Local { path, _lock: lock })
@@ -79,7 +93,10 @@ impl Record {
             // cross-workstation guard. No local file or lock is required.
             let (data, revision) = match fresh {
                 Some(new) => (new, 0),
-                None => database::checkpoint(ctx, id)?,
+                None => match database::find_checkpoint(ctx, id)? {
+                    Some(row) => row,
+                    None => return Ok(None),
+                },
             };
             (
                 data,
@@ -92,17 +109,52 @@ impl Record {
         if data.field("cluster")? != ctx.cluster || groups::uint(&data, "id")? != id {
             return Err("foreign operation".into());
         }
-        Ok(Self {
+        Ok(Some(Self {
             data,
             journal,
             checkpoint_guard: None,
-        })
+        }))
     }
+
+    pub fn child(ctx: &Context, parent: u64, id: u64) -> Result<Option<Self>> {
+        if id == parent {
+            return Err("invalid bundle operation ID".into());
+        }
+        let row = Self::lookup(ctx, id, None)?;
+        if let Some(record) = &row {
+            if groups::uint(record.data.at("plan"), "bundle_id")? != parent {
+                return Err("operation belongs to another bundle".into());
+            }
+        }
+        Ok(row)
+    }
+
+    pub fn resource(ctx: &Context, o: &Options, mut plan: V) -> Result<Self> {
+        match o.resource {
+            Resource::Standalone => Self::new(ctx, plan),
+            Resource::Child { parent, id } => {
+                plan.put("bundle_id", V::Int(parent.into()))?;
+                Self::start(ctx, id, plan)
+            }
+            Resource::Verify => Err("resource changed since preflight".into()),
+        }
+    }
+
     pub fn new(ctx: &Context, plan: V) -> Result<Self> {
-        let id = ticket()?;
+        Self::start(ctx, ticket()?, plan)
+    }
+
+    fn start(ctx: &Context, id: u64, plan: V) -> Result<Self> {
+        let directory = if plan.text("kind") == "bundle" {
+            " -f DIRECTORY"
+        } else {
+            ""
+        };
         let mut r = Self::open(ctx, id, Some(plan))?;
         r.save()?;
-        eprintln!("operation {id} (nosctl operation resume {id})");
+        if r.data.at("plan").get("bundle_id").is_none() {
+            eprintln!("operation {id} (nosctl operation resume {id}{directory})");
+        }
         Ok(r)
     }
     fn save(&mut self) -> Result<()> {
@@ -542,9 +594,27 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         a.done()?;
         return resolve(ctx, o, &mut Record::open(ctx, id, None)?, &confirm);
     }
+    let directory = if verb == "resume" { a.opt("-f")? } else { None };
     a.done()?;
     let mut r = Record::open(ctx, id, None)?;
+    if let Some(path) = directory {
+        if r.data.at("plan").text("kind") != "bundle" {
+            return Err("-f is for a bundle operation".into());
+        }
+        return reconcile::bundle::command(
+            ctx,
+            o,
+            "apply",
+            std::path::Path::new(&path),
+            false,
+            Some(&mut r),
+        );
+    }
     if verb == "get" {
+        if r.data.at("plan").text("kind") == "bundle" {
+            let items = reconcile::bundle::items(&r.data)?;
+            r.data.put("items", V::List(items))?;
+        }
         return commands::show(r.data);
     }
     if verb != "resume" {
@@ -579,19 +649,26 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         return commands::show(r.data);
     }
     let result = match plan.field("kind")? {
+        "bundle" => return Err("resume this bundle with -f DIRECTORY".into()),
         "job" => resume_job(ctx, o, &mut r, &plan)?,
         "migrate" => migration::run(ctx, o, &mut r, &plan)?,
         "drain" | "remove" => drain::run(ctx, o, &mut r, &plan)?,
         "join" => join::resume(ctx, o, &mut r, &plan)?,
-        "apply" => reconcile::run(ctx, o, &mut r, &plan)?,
-        "tcp_forward" => reconcile::forward::run(ctx, o, &mut r, &plan)?,
-        "host_firewall" => reconcile::local::run(ctx, o, &mut r, &plan)?,
-        "firewall_apply" => reconcile::policy::run(ctx, o, &mut r, &plan)?,
-        "port_apply" => reconcile::port::run(ctx, o, &mut r, &plan)?,
-        "vm_settings" => reconcile::settings::run(ctx, o, &mut r, &plan)?,
-        "volume_apply" => reconcile::volume::run(ctx, o, &mut r, &plan)?,
         "image" | "image_delete" => image::resume(ctx, o, &mut r, &plan)?,
-        _ => return Err("unknown operation".into()),
+        _ => resume_resource(ctx, o, &mut r, &plan)?,
     };
     commands::show(result)
+}
+
+pub fn resume_resource(ctx: &Context, o: &Options, r: &mut Record, plan: &V) -> Result<V> {
+    match plan.field("kind")? {
+        "apply" => reconcile::run(ctx, o, r, plan),
+        "tcp_forward" => reconcile::forward::run(ctx, o, r, plan),
+        "host_firewall" => reconcile::local::run(ctx, o, r, plan),
+        "firewall_apply" => reconcile::policy::run(ctx, o, r, plan),
+        "port_apply" => reconcile::port::run(ctx, o, r, plan),
+        "vm_settings" => reconcile::settings::run(ctx, o, r, plan),
+        "volume_apply" => reconcile::volume::run(ctx, o, r, plan),
+        _ => Err("unknown resource operation".into()),
+    }
 }

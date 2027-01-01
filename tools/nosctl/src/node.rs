@@ -49,7 +49,12 @@ pub fn settings(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         _ => return Err("expected get, diff or apply".into()),
     };
     a.done()?;
-    runtime(ctx, o, &verb, &name, desired, false)
+    let result = runtime(ctx, o, &verb, &name, desired, None)?;
+    if desired.is_none() && o.format != "json" {
+        println!("log_level = {}", groups::uint(&result, "log_level")?);
+        return Ok(());
+    }
+    commands::show(result)
 }
 
 pub fn runtime(
@@ -58,8 +63,8 @@ pub fn runtime(
     verb: &str,
     name: &str,
     desired: Option<u64>,
-    exit: bool,
-) -> Result<()> {
+    reviewed: Option<&V>,
+) -> Result<V> {
     let end = o.deadline();
     let (_, view) = registry(ctx, o.via.as_deref(), end)?;
     let mut api = target(ctx, name, &view, end)?;
@@ -67,17 +72,23 @@ pub fn runtime(
     let info = read(&mut api)?;
     let current = groups::uint(&info, "log_level")?;
     let Some(next) = desired else {
-        if o.format == "json" {
-            println!("{}", obj!("log_level"=>V::Int(current.into())).json())
-        } else {
-            println!("log_level = {current}")
-        }
-        return Ok(());
+        return Ok(obj!("log_level"=>V::Int(current.into())));
     };
     let change = next != current;
     let apply = change && verb == "apply" && !o.dry;
     if apply {
         let boot = info.field("boot_id")?;
+        if let Some(old) = reviewed {
+            if old.at("change") != &V::Bool(true) {
+                return Err("resource changed since preflight".into());
+            }
+            if old.text("boot_id") != boot
+                || old.at("current").as_u64() != Some(current)
+                || old.at("host_id") != api.host.at("id")
+            {
+                return Err("node or runtime setting changed since preflight".into());
+            }
+        }
         commands::ready(&mut api, "system", "set_log_level", "action")?;
         api.call(
             "system",
@@ -94,10 +105,9 @@ pub fn runtime(
             ));
         }
     }
-    println!("{}",obj!("node"=>string(name),"field"=>string("log_level"),"scope"=>string("runtime"),
-        "current"=>V::Int(current.into()),"desired"=>V::Int(next.into()),"change"=>V::Bool(change),"applied"=>V::Bool(apply)).json());
-    if exit && change {
-        return Err(Error(5, "changes pending".into()));
-    }
-    Ok(())
+    Ok(
+        obj!("node"=>string(name),"field"=>string("log_level"),"scope"=>string("runtime"),
+        "host_id"=>api.host.at("id").clone(),"boot_id"=>info.at("boot_id").clone(),
+        "current"=>V::Int(current.into()),"desired"=>V::Int(next.into()),"change"=>V::Bool(change),"applied"=>V::Bool(apply)),
+    )
 }

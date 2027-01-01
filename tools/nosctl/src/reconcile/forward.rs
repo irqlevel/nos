@@ -68,13 +68,7 @@ pub(super) fn status(ctx: &Context, o: &Options, name: &str, port: u64, wait: bo
     commands::show(row)
 }
 
-pub(super) fn command(
-    ctx: &Context,
-    o: &Options,
-    cmd: &str,
-    m: Manifest,
-    exit: bool,
-) -> Result<()> {
+pub(super) fn command(ctx: &Context, o: &Options, cmd: &str, m: Manifest) -> Result<V> {
     let host = m.host.ok_or("missing host")?;
     let id = m.host_id.ok_or("missing host ID")?;
     let pin = obj!("name"=>string(m.name),"uuid"=>string(m.uuid.ok_or("missing VM UUID")?),
@@ -89,22 +83,18 @@ pub(super) fn command(
     let old = read(&mut api, &pin)?;
     let change = !check(&old, &guest)?;
     if cmd == "diff" || o.dry {
-        commands::show(
+        return Ok(
             obj!("kind"=>string("TCPForward"),"current"=>old,"guest_port"=>guest,"change"=>V::Bool(change)),
-        )?;
-        if exit && change {
-            return Err(Error(5, "changes pending".into()));
-        }
-        return Ok(());
+        );
     }
     if !change {
-        return commands::show(old);
+        return Ok(old);
     }
     commands::ready(&mut api, "vmctl", "forward_apply", "action")?;
     let plan = obj!("kind"=>string("tcp_forward"),"owner"=>identity(&view,&host)?,"host_id"=>string(id),
         "pin"=>pin,"guest_port"=>guest,"config_sha256"=>old.at("config_sha256").clone());
-    let mut record = Record::new(ctx, plan.clone())?;
-    commands::show(run(ctx, o, &mut record, &plan)?)
+    let mut record = Record::resource(ctx, o, plan.clone())?;
+    run(ctx, o, &mut record, &plan)
 }
 
 pub(crate) fn run(ctx: &Context, o: &Options, r: &mut Record, plan: &V) -> Result<V> {

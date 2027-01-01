@@ -47,6 +47,8 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl vm relocate NAME --to STANDBY [--start] [--dry-run | --confirm NAME]
   nosctl vm unmanage NAME --confirm NAME
   nosctl diff -f app.toml [--exit-code] | apply -f app.toml [--adopt] [--dry-run] [--wait]
+  nosctl diff -f DIR [--exit-code] | apply -f DIR [--dry-run] [--wait]
+  nosctl operation resume ID -f DIR [--wait]
   nosctl status vnet|vnetfirewall|vm NAME | wait vnet|vnetfirewall|vm NAME --for ready
   nosctl status vmsettings VM --node HOST | wait vmsettings VM --node HOST --for ready
   nosctl status nbsvolume NAME | wait nbsvolume NAME --for ready

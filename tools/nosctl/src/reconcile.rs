@@ -1,4 +1,4 @@
-//! One explicit manifest at a time. Never prune or implicitly adopt resources.
+//! Typed single-resource and directory plans. Never prune or implicitly adopt resources.
 use super::*;
 use config::Context;
 use groups::{identity, uint, verify};
@@ -6,6 +6,7 @@ use inventory::{parallel, registry, target};
 use operations::Record;
 use std::net::Ipv4Addr;
 
+pub(crate) mod bundle;
 pub(crate) mod forward;
 pub(crate) mod local;
 pub(crate) mod policy;
@@ -13,7 +14,7 @@ pub(crate) mod port;
 pub(crate) mod settings;
 pub(crate) mod volume;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Manifest {
     section: String,
     api: String,
@@ -50,6 +51,8 @@ struct Manifest {
     cpus: Option<u64>,
     memory_mib: Option<u64>,
     fields: Vec<String>,
+    depends_on: Option<Vec<String>>,
+    earlier_allocations: u64,
 }
 impl conf::Keys for Manifest {
     fn table(&mut self, line: usize, name: &str, _: usize) -> std::result::Result<(), String> {
@@ -65,7 +68,8 @@ impl conf::Keys for Manifest {
             | (
                 "metadata",
                 "name" | "manager" | "uuid" | "group_id" | "id" | "revision" | "host" | "host_id"
-                | "file_sha256" | "generation" | "expected_mib" | "create_id" | "config_sha256",
+                | "file_sha256" | "generation" | "expected_mib" | "create_id" | "config_sha256"
+                | "depends_on",
             )
             | (
                 "spec",
@@ -91,6 +95,7 @@ impl conf::Keys for Manifest {
             ("config_sha256", Str(v)) => self.config_sha256 = Some(v),
             ("cpus", Int(v)) if v > 0 => self.cpus = Some(v),
             ("memory_mib", Int(v)) if v >= 64 => self.memory_mib = Some(v),
+            ("depends_on", List(v)) => self.depends_on = Some(v),
             ("manager", Str(v)) => self.manager = Some(v),
             ("host", Str(v)) => self.host = Some(v),
             ("host_id", Str(v)) => self.host_id = Some(v),
@@ -159,6 +164,7 @@ fn manifest(text: &str) -> Result<Manifest> {
                     k.as_str(),
                     "name"
                         | "kind"
+                        | "depends_on"
                         | "apiVersion"
                         | "uuid"
                         | "host"
@@ -571,7 +577,7 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
             return commands::show(volume::status(ctx, o, &name, cmd == "wait")?);
         }
         if kind == "vm" {
-            return managed::power_manifest(ctx, o, cmd, &name, None, false);
+            return commands::show(managed::power_manifest(ctx, o, cmd, &name, None, None)?);
         }
         let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
         let g = groups::read(&mut api, "vnet", None)?;
@@ -611,27 +617,55 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
     let adopt = a.flag("--adopt");
     let exit = cmd == "diff" && a.flag("--exit-code");
     a.done()?;
-    let m = manifest(&std::fs::read_to_string(file)?)?;
+    let path = std::path::Path::new(&file);
+    if path.is_dir() {
+        if adopt {
+            return Err("--adopt requires one explicit VNet".into());
+        }
+        return bundle::command(ctx, o, cmd, path, exit, None);
+    }
+    let m = manifest(&std::fs::read_to_string(path)?)?;
+    if m.depends_on.is_some() {
+        return Err("depends_on requires a manifest directory".into());
+    }
+    let result = execute(ctx, o, cmd, m, adopt, None)?;
+    let changed = result.at("change") == &V::Bool(true);
+    commands::show(result)?;
+    if exit && changed {
+        return Err(Error(5, "changes pending".into()));
+    }
+    Ok(())
+}
+
+fn execute(
+    ctx: &Context,
+    o: &Options,
+    cmd: &str,
+    m: Manifest,
+    adopt: bool,
+    reviewed: Option<&V>,
+) -> Result<V> {
+    let end = o.deadline();
     if adopt && m.kind != "VNet" {
         return Err("--adopt is only for VNet".into());
     }
     if m.kind == "VMSettings" {
-        return settings::command(ctx, o, cmd, m, exit);
+        return settings::command(ctx, o, cmd, m);
     }
     if m.kind == "NBSVolume" {
-        return volume::command(ctx, o, cmd, m, exit);
+        return volume::command(ctx, o, cmd, m);
     }
     if m.kind == "VNetPort" {
-        return port::command(ctx, o, cmd, m, exit);
+        return port::command(ctx, o, cmd, m);
     }
     if m.kind == "TCPForward" {
-        return forward::command(ctx, o, cmd, m, exit);
+        return forward::command(ctx, o, cmd, m);
     }
     if m.kind == "HostFirewall" {
-        return local::command(ctx, o, cmd, m, exit);
+        return local::command(ctx, o, cmd, m);
     }
     if m.kind == "VNetFirewall" {
-        return policy::command(ctx, o, cmd, m, exit);
+        return policy::command(ctx, o, cmd, m);
     }
     if m.kind == "ManagedVM" {
         return managed::power_manifest(
@@ -640,15 +674,23 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
             cmd,
             &m.name,
             m.uuid.as_deref().zip(m.power.as_deref()),
-            exit,
+            reviewed,
         );
     }
     if m.kind == "NodeSettings" {
-        return node::runtime(ctx, o, cmd, &m.name, m.log_level, exit);
+        return node::runtime(ctx, o, cmd, &m.name, m.log_level, reviewed);
     }
     let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
     let g = groups::read(&mut api, "vnet", None)?;
     let mut p = plan(&g, m, adopt)?;
+    if let Some(old) = reviewed {
+        let prior = old.at("params");
+        if prior.at("group_id") != p.at("params").at("group_id")
+            || (uint(prior, "vni")? != 0 && prior.at("vni") != p.at("params").at("vni"))
+        {
+            return Err("network changed since bundle preflight".into());
+        }
+    }
     p.put("via", identity(&view, &api.name)?)?;
     let action = p.field("action")?.to_owned();
     let mut record_existing = false;
@@ -680,7 +722,9 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
     }
     let changed = action != "unchanged" || record_existing;
     if !matches!(action.as_str(), "create" | "unchanged" | "adopt") {
-        commands::show(p)?;
+        if reviewed.is_none() && cmd != "preflight" {
+            commands::show(p)?;
+        }
         return Err(Error(1, format!("apply blocked ({action})")));
     }
     if cmd == "diff" || o.dry {
@@ -688,14 +732,11 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
             let s = status(ctx, &view, &g, p.at("current"), end)?;
             p.put("observed", s)?
         }
-        commands::show(p)?;
-        if exit && changed {
-            return Err(Error(5, "changes pending".into()));
-        }
-        return Ok(());
+        p.put("change", V::Bool(changed))?;
+        return Ok(p);
     }
     if !changed {
-        return commands::show(observe(
+        return observe(
             ctx,
             &view,
             &api.name,
@@ -703,9 +744,9 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
             p.at("params").field("name")?,
             o.wait.unwrap_or(false),
             end,
-        )?);
+        );
     }
     p.put("wait_ready", V::Bool(o.wait == Some(true)))?;
-    let mut r = Record::new(ctx, p.clone())?;
-    commands::show(run(ctx, o, &mut r, &p)?)
+    let mut r = Record::resource(ctx, o, p.clone())?;
+    run(ctx, o, &mut r, &p)
 }

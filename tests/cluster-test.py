@@ -248,6 +248,66 @@ def volume_checks(run, tmp, guids, shell):
     data = shell.run("nbs io read work 12582912 4096")
     need("a new session sees zeroes in the added space", "0x00x4096" in data, data)
     need("repeating growth has no effect", not json.loads(run("diff", "-f", path, "--exit-code"))["change"])
+    # New volumes in one directory take consecutive numbers in allocation
+    # order even when their filenames sort the other way.
+    bundle = os.path.join(tmp, "disks")
+    os.mkdir(bundle)
+    first = grown["next_volume"]
+    for i, name in enumerate(("logs", "cache")):
+        with open(os.path.join(bundle, name + ".toml"), "w") as f:
+            f.write('apiVersion = "nos/v1alpha1"\nkind = "NBSVolume"\n[metadata]\nname = "%s"\n'
+                    'group_id = "%s"\nid = %d\nexpected_mib = 0\ncreate_id = "%s"\n'
+                    '[spec]\npreferred_host = "b"\nsize_mib = 4\n' %
+                    (name, empty["group_id"], first+i, uuid.uuid4().hex))
+    plan = json.loads(run("apply", "-f", bundle, "--dry-run"))
+    need("the directory orders allocations before committing either",
+         [x["file"] for x in plan["items"]] == ["logs.toml", "cache.toml"] and
+         json.loads(run(*status))["next_volume"] == first, plan)
+    applied = json.loads(run("apply", "-f", bundle, "--wait"))
+    need("two consecutive guarded allocations completed",
+         applied["complete"] and all(item["state"] == "applied" for item in applied["items"]), applied)
+    journal = json.loads(run("operation", "get", str(applied["operation"])))
+    need("the shared bundle journal kept both results",
+         journal["complete"] and journal["items"] == applied["items"], journal)
+    need("a second directory apply consumes no numbers",
+         json.loads(run("apply", "-f", bundle))["complete"] and json.loads(run(*status))["next_volume"] == first + 2)
+    # All three first partitions are smaller than the next volume. Its
+    # failed proposal must neither consume an ID nor undo unrelated work.
+    retry = os.path.join(tmp, "retry")
+    os.mkdir(retry)
+    with open(os.path.join(retry, "disk.toml"), "w") as f:
+        f.write('apiVersion = "nos/v1alpha1"\nkind = "NBSVolume"\n[metadata]\nname = "large"\n'
+                'group_id = "%s"\nid = %d\nexpected_mib = 0\ncreate_id = "%s"\n'
+                '[spec]\npreferred_host = "a"\nsize_mib = 128\n' %
+                (empty["group_id"], first + 2, uuid.uuid4().hex))
+    levels = {}
+    for host in ("a", "c"):
+        current = json.loads(run("-o", "json", "node", "config", "get", host))["log_level"]
+        levels[host] = 0 if current else 1
+        with open(os.path.join(retry, host + ".toml"), "w") as f:
+            f.write('apiVersion = "nos/v1alpha1"\nkind = "NodeSettings"\n[metadata]\nname = "%s"\n' % host)
+            if host == "c":
+                f.write('depends_on = ["disk.toml"]\n')
+            f.write('[spec]\nlog_level = %d\n' % levels[host])
+    partial = json.loads(run("apply", "-f", retry, code=4))
+    need("the refused allocation blocks only its dependent",
+         [x["state"] for x in partial["items"]] == ["applied", "blocked", "failed"] and
+         json.loads(run(*status))["next_volume"] == first + 2, partial)
+    parent = str(partial["operation"])
+    saved = json.loads(run("operation", "get", parent))
+    child = str(saved["plan"]["children"][2])
+    need("the parent identifies the unfinished disk operation",
+         json.loads(run("operation", "get", child))["plan"]["bundle_id"] == partial["operation"])
+    for name, guid in zip(HOSTS, guids):
+        spare = uuid.uuid5(guid, "spare")
+        run("call", "nbs", "device_add", json.dumps(dict(device="part:" + str(spare))), "--node", name)
+    resumed = json.loads(run("operation", "resume", parent, "-f", retry))
+    record = json.loads(run("operation", "get", parent))
+    need("resume completes the original child and preserves evidence of the refusal",
+         resumed["complete"] and record["complete"] and "failed-2" in record and "blocked-1" in record and
+         json.loads(run("operation", "get", child))["accepted"] == first + 2, record)
+    need("the independent and dependent runtime settings are both installed",
+         all(json.loads(run("-o", "json", "node", "config", "get", h))["log_level"] == n for h, n in levels.items()))
     return create_id
 
 
@@ -256,8 +316,12 @@ def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed, guids, shel
     env = {k: v for k, v in os.environ.items() if not k.startswith("NOSCTL_")}
     command = [binary, "--config", os.path.join(tmp, "config.toml")]
 
-    def run(*args):
-        return subprocess.check_output([*command, "--timeout", "90", *args], env=env, text=True, timeout=100)
+    def run(*args, code=0):
+        result = subprocess.run([*command, "--timeout", "90", *args], env=env, text=True,
+                                stdout=subprocess.PIPE, timeout=100)
+        if result.returncode != code:
+            raise RuntimeError("nosctl %s exited %d, expected %d" % (args[0], result.returncode, code))
+        return result.stdout
 
     def ready(name, exclude=None):
         result = subprocess.run([*command, "--timeout", "8", "db", "status", "control", "--via", name],
@@ -304,8 +368,9 @@ def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed, guids, shel
     if guids:
         receipt = volume_checks(run, tmp, guids, shell)
         rows = json.loads(run("operation", "list"))["operations"]
-        need("only creation and growth added records", len(rows) == 4 and
-             sum(r["kind"] == "volume_apply" and r["complete"] for r in rows) == 2, rows)
+        need("four disks, one growth and two directories with no duplicate operations", len(rows) == 9 and
+             sum(r["kind"] == "volume_apply" and r["complete"] for r in rows) == 5 and
+             sum(r["kind"] == "bundle" and r["complete"] for r in rows) == 2, rows)
 
     # Competing clients arrive through different members. The winning
     # marker and the counter must both commit exactly once for each key.
@@ -405,8 +470,9 @@ def main():
     pools = []
     for guid in guids:
         path = os.path.join(tmp, str(guid) + ".img")
-        pt.gpt_image(path, size_mb=128, parts=[(2048, 120 * 2048 - 1)],
-                     unique=lambda i: guid.bytes_le, disk_guid=uuid.uuid4().bytes_le, marked=False)
+        ids = [guid, uuid.uuid5(guid, "spare")]
+        pt.gpt_image(path, size_mb=256, parts=[(2048, 120 * 2048 - 1), (128 * 2048, 248 * 2048 - 1)],
+                     unique=lambda i: ids[i].bytes_le, disk_guid=uuid.uuid4().bytes_le, marked=False)
         pools.append(path)
     n = len(HOSTS)
     hub = hubmod.Hub(n, HUB_BASE, shell_port=SHELL_PORT).start()

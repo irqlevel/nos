@@ -100,13 +100,16 @@ fn preferred(view: &V, g: &V, host: &str) -> Result<u64> {
 
 // Never turn a create into a grow, even if an unrelated disk was given
 // the very number we had reviewed. A lost create needs its own receipt.
-fn change(state: &V, b: &V) -> Result<bool> {
+fn change(state: &V, b: &V, earlier: u64) -> Result<bool> {
     let disk = state.at("volume");
     let id = uint(b, "volume")?;
     let size = uint(b, "size_mib")?;
     let old = uint(b, "expected_mib")?;
     if disk == &V::Null {
-        if old != 0 || id != uint(state, "next_volume")? || id >= u64::from(u32::MAX) {
+        if old != 0
+            || Some(id) != uint(state, "next_volume")?.checked_add(earlier)
+            || id >= u64::from(u32::MAX)
+        {
             return Err("volume missing or allocation cursor changed, review status".into());
         }
         return Ok(true);
@@ -137,7 +140,7 @@ fn observe(ctx: &Context, view: &V, api: &mut Api, b: &V, wait: bool, end: Insta
     loop {
         let g = groups::read(api, "nbs", Some(b.field("group_id")?))?;
         let mut state = read(ctx, view, api, &g, b.field("name")?, end)?;
-        if change(&state, b)? {
+        if change(&state, b, 0)? {
             return Err("committed volume size is not confirmed".into());
         }
         let old = uint(b, "expected_mib")?;
@@ -176,13 +179,7 @@ pub(super) fn status(ctx: &Context, o: &Options, name: &str, wait: bool) -> Resu
     observe(ctx, &view, &mut api, &b, true, end)
 }
 
-pub(super) fn command(
-    ctx: &Context,
-    o: &Options,
-    cmd: &str,
-    m: Manifest,
-    exit: bool,
-) -> Result<()> {
+pub(super) fn command(ctx: &Context, o: &Options, cmd: &str, m: Manifest) -> Result<V> {
     let end = o.deadline();
     let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
     let g = groups::read(&mut api, "nbs", m.group_id.as_deref())?;
@@ -203,7 +200,7 @@ pub(super) fn command(
             V::Int(m.generation.ok_or("missing generation")?.into()),
         )?;
     }
-    let pending = change(&current, &b)?;
+    let pending = change(&current, &b, m.earlier_allocations)?;
     let create = b.get("create_id").is_some();
     if pending && create {
         let member = preferred(&view, &g, b.field("host")?)?;
@@ -218,30 +215,19 @@ pub(super) fn command(
             "grow"
         };
         let check = pending && !create && current.at("attached") == &V::Bool(true);
-        commands::show(
+        return Ok(
             obj!("kind"=>string("NBSVolume"),"action"=>string(action),"change"=>V::Bool(pending),
             "current"=>current,"desired"=>b,"check_guest_size"=>V::Bool(check)),
-        )?;
-        if exit && pending {
-            return Err(Error(5, "changes pending".into()));
-        }
-        return Ok(());
+        );
     }
     if !pending {
-        return commands::show(observe(
-            ctx,
-            &view,
-            &mut api,
-            &b,
-            o.wait == Some(true),
-            end,
-        )?);
+        return observe(ctx, &view, &mut api, &b, o.wait == Some(true), end);
     }
     groups::compatible(ctx, &view, &g, "nbs", "volume_apply", end)?;
     let plan = obj!("kind"=>string("volume_apply"),"resource"=>string(&m.name),
         "via"=>identity(&view,&api.name)?,"params"=>b,"wait_ready"=>V::Bool(o.wait==Some(true)));
-    let mut record = Record::new(ctx, plan.clone())?;
-    commands::show(run(ctx, o, &mut record, &plan)?)
+    let mut record = Record::resource(ctx, o, plan.clone())?;
+    run(ctx, o, &mut record, &plan)
 }
 
 pub(crate) fn run(ctx: &Context, o: &Options, r: &mut Record, plan: &V) -> Result<V> {
@@ -253,7 +239,7 @@ pub(crate) fn run(ctx: &Context, o: &Options, r: &mut Record, plan: &V) -> Resul
     let g = groups::read(&mut api, "nbs", Some(b.field("group_id")?))?;
     let state = read(ctx, &view, &mut api, &g, b.field("name")?, end)?;
     let id = uint(b, "volume")?;
-    if change(&state, b)? {
+    if change(&state, b, 0)? {
         if r.observing() || r.data.get("accepted").is_some() {
             return Err("volume drifted after acceptance".into());
         }

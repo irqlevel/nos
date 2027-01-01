@@ -190,7 +190,9 @@ impl Args {
         }
     }
 }
+#[derive(Clone)]
 struct Options {
+    resource: operations::Resource,
     node: Option<String>,
     via: Option<String>,
     timeout: Duration,
@@ -255,6 +257,7 @@ fn run() -> Result<()> {
     let mut context = config.select(&mut args, resource_port)?;
     context.timeout = timeout;
     let opts = Options {
+        resource: operations::Resource::Standalone,
         node: args.opt("--node")?,
         via: args.opt("--via")?,
         timeout,

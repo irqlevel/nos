@@ -58,13 +58,7 @@ pub(super) fn status(ctx: &Context, o: &Options, name: &str, wait: bool) -> Resu
     commands::show(observe(&mut api, old, wait, end)?)
 }
 
-pub(super) fn command(
-    ctx: &Context,
-    o: &Options,
-    cmd: &str,
-    m: Manifest,
-    exit: bool,
-) -> Result<()> {
+pub(super) fn command(ctx: &Context, o: &Options, cmd: &str, m: Manifest) -> Result<V> {
     let host = m.host.ok_or("missing host")?;
     let id = m.host_id.ok_or("missing API host id")?;
     let sha = m.file_sha256.ok_or("missing file version")?;
@@ -95,21 +89,17 @@ pub(super) fn command(
         return Err("policy exceeds the control journal record limit".into());
     }
     if cmd == "diff" || o.dry {
-        commands::show(
+        return Ok(
             obj!("kind"=>string("HostFirewall"),"current"=>old,"desired"=>params,
             "change"=>V::Bool(change),"rewrite_file"=>V::Bool(write),"repair_installation"=>V::Bool(install)),
-        )?;
-        if exit && change {
-            return Err(Error(5, "changes pending".into()));
-        }
-        return Ok(());
+        );
     }
     if !change {
-        return commands::show(old);
+        return Ok(old);
     }
     commands::ready(&mut api, "fw", "replace", "action")?;
-    let mut record = Record::new(ctx, plan.clone())?;
-    commands::show(run(ctx, o, &mut record, &plan)?)
+    let mut record = Record::resource(ctx, o, plan.clone())?;
+    run(ctx, o, &mut record, &plan)
 }
 
 pub(crate) fn run(ctx: &Context, o: &Options, r: &mut Record, plan: &V) -> Result<V> {

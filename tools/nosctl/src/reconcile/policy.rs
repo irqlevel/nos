@@ -125,13 +125,7 @@ pub(super) fn validated(input: Option<Vec<String>>, max: usize) -> Result<Vec<V>
         .collect()
 }
 
-pub(super) fn command(
-    ctx: &Context,
-    o: &Options,
-    cmd: &str,
-    m: Manifest,
-    exit: bool,
-) -> Result<()> {
+pub(super) fn command(ctx: &Context, o: &Options, cmd: &str, m: Manifest) -> Result<V> {
     let gid = m.group_id.ok_or("missing group_id")?;
     config::check_hex(&gid, 32)?;
     let rules = validated(m.rules, 256)?;
@@ -157,29 +151,18 @@ pub(super) fn command(
         return Err("policy exceeds the control journal record limit".into());
     }
     if cmd == "diff" || o.dry {
-        commands::show(
+        return Ok(
             obj!("kind"=>string("VNetFirewall"),"current"=>old,"desired"=>body,
             "change"=>V::Bool(change),"ports"=>V::List(attached),
             "flow_effect"=>string(if change {"existing flows denied by the new rules close when installed"}else{"unchanged"})),
-        )?;
-        if exit && change {
-            return Err(Error(5, "changes pending".into()));
-        }
-        return Ok(());
+        );
     }
     if !change {
-        return commands::show(observe(
-            ctx,
-            &view,
-            &mut api,
-            &old,
-            o.wait == Some(true),
-            end,
-        )?);
+        return observe(ctx, &view, &mut api, &old, o.wait == Some(true), end);
     }
     groups::compatible(ctx, &view, &g, "vnet", "firewall_apply", end)?;
-    let mut r = Record::new(ctx, plan.clone())?;
-    commands::show(run(ctx, o, &mut r, &plan)?)
+    let mut r = Record::resource(ctx, o, plan.clone())?;
+    run(ctx, o, &mut r, &plan)
 }
 
 pub(crate) fn run(ctx: &Context, o: &Options, r: &mut Record, plan: &V) -> Result<V> {

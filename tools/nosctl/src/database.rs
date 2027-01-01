@@ -121,11 +121,16 @@ pub fn current(api: &mut Api, base: &V, key: &str) -> Result<Option<V>> {
 }
 
 pub fn checkpoint(ctx: &Context, id: u64) -> Result<(V, u64)> {
+    find_checkpoint(ctx, id)?.ok_or_else(|| "operation not found".into())
+}
+
+pub fn find_checkpoint(ctx: &Context, id: u64) -> Result<Option<(V, u64)>> {
     let mut api = control(ctx)?;
-    let entry = current(&mut api, &params(ctx), &format!("operations/{id}"))?
-        .ok_or("operation not found")?;
+    let Some(entry) = current(&mut api, &params(ctx), &format!("operations/{id}"))? else {
+        return Ok(None);
+    };
     let value = parse(entry.field("value")?.as_bytes(), &Limits::PARAMS)?;
-    Ok((value, groups::uint(&entry, "modified")?))
+    Ok(Some((value, groups::uint(&entry, "modified")?)))
 }
 
 // The control group reserves an alias before anyone initializes its

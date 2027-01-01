@@ -1562,6 +1562,25 @@ def placement_checks(tmp, k, pin):
     still = json.loads(run("status", "vnetport", str(port)))["binding"]
     pt.check("a stale table revision cannot reassign the port", stale.returncode != 0 and
              "port table changed" in stale.stderr and still == accepted, (stale.stderr, still))
+    network_dir = os.path.join(tmp, "network-rules")
+    os.mkdir(network_dir)
+    with open(os.path.join(network_dir, "policy.toml"), "w") as f:
+        f.write('apiVersion = "nos/v1alpha1"\nkind = "VNetFirewall"\n[metadata]\nname = "default"\n'
+                'group_id = "{group_id}"\nid = {id}\nrevision = {revision}\n'.format(**stable["firewall"]) +
+                '[spec]\ninbound = "deny"\noutbound = "allow"\nrules = []\n')
+    with open(os.path.join(network_dir, "binding.toml"), "w") as f:
+        f.write(header.replace('revision = %s' % binding["revision"], 'revision = %s' % accepted["revision"]) +
+                'firewall_id = %s\n' % binding["firewall_id"])
+    plans = json.loads(run("apply", "-f", network_dir, "--dry-run"))
+    pt.check("the bundle orders the policy before its port",
+             [x["file"] for x in plans["items"]] == ["policy.toml", "binding.toml"], plans)
+    published = json.loads(run("apply", "-f", network_dir))
+    current = json.loads(run("status", "vnetport", str(port)))["binding"]
+    pt.check("the port follows only the verified policy revision and preserves its address",
+             published["complete"] and current["firewall_id"] == binding["firewall_id"] and
+             current["public_ip"] == address and current["revision"] == accepted["revision"] + 2, current)
+    pt.check("a second network bundle diff is empty",
+             not json.loads(run("diff", "-f", network_dir, "--exit-code"))["change"])
     vnet("port_delete", port=port)
     vnet("public_remove", address=address)
     run("call", "fw", "create", '{"name":"host-edge"}', "--node", "compute")

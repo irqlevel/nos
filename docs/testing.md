@@ -976,12 +976,16 @@ races, default 3. Timing includes process startup and HTTPS. The
 two-way race during failover is outside the timed interval.
 
 Add `--volumes` to this command for three NBS metadata members and
-three fresh scratch partitions. The test creates a volume, writes
+two scratch partitions per host. The test creates a volume, writes
 through an active session and grows the disk without changing the
 attachment. It verifies the old bytes, a zero-filled added range and
-the original creation receipt after a reboot. The TLS fixtures cover
-lost creation responses, conflicting receipts, stale growth and
-pending replica health. The Raft scenario `nbsmeta_volume_apply` also
+the original creation receipt after a reboot. A directory creates two
+volumes in allocation order. Another exceeds the initial capacity and
+blocks a dependent step while an independent step succeeds. Adding the
+spare partitions and resuming completes the original operation. Check
+the journal on the new leader. The TLS fixtures cover lost responses
+during a disk create and a policy update before a port edit, conflicting
+receipts, stale growth, completed-step drift and pending replica health. The Raft scenario `nbsmeta_volume_apply` also
 checks snapshot recovery and rejection after deletion and name reuse.
 
 The single-host `api-test.py` gate exercises adoption, guarded power,

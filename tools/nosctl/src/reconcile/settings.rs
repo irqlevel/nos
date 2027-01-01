@@ -66,13 +66,7 @@ pub(super) fn status(ctx: &Context, o: &Options, name: &str, wait: bool) -> Resu
     observe(&mut api, &pin, row.at("config_sha256"), true, end)
 }
 
-pub(super) fn command(
-    ctx: &Context,
-    o: &Options,
-    cmd: &str,
-    m: Manifest,
-    exit: bool,
-) -> Result<()> {
+pub(super) fn command(ctx: &Context, o: &Options, cmd: &str, m: Manifest) -> Result<V> {
     let host = m.host.ok_or("missing host")?;
     let host_id = m.host_id.ok_or("missing host ID")?;
     let mut pin = obj!("name"=>string(&m.name),"uuid"=>string(m.uuid.ok_or("missing VM UUID")?));
@@ -106,23 +100,19 @@ pub(super) fn command(
         } else {
             "unchanged"
         };
-        commands::show(
+        return Ok(
             obj!("kind"=>string("VMSettings"),"action"=>string(action),"change"=>V::Bool(change),
             "blocked"=>V::Bool(blocked),"current"=>current,"desired"=>pin),
-        )?;
-        if exit && change {
-            return Err(Error(5, "changes pending".into()));
-        }
-        return Ok(());
+        );
     }
     if !change {
-        return commands::show(observe(
+        return observe(
             &mut api,
             &pin,
             current.at("config_sha256"),
             o.wait == Some(true),
             end,
-        )?);
+        );
     }
     if blocked {
         return Err(Error(
@@ -134,8 +124,8 @@ pub(super) fn command(
     let plan = obj!("kind"=>string("vm_settings"),"owner"=>identity(&view,&host)?,"host"=>string(&host),
         "host_id"=>string(host_id),"pin"=>pin,"resource"=>string(&m.name),"before"=>current.at("config_sha256").clone(),
         "after"=>current.at("proposed_sha256").clone(),"wait_ready"=>V::Bool(o.wait==Some(true)));
-    let mut record = Record::new(ctx, plan.clone())?;
-    commands::show(run(ctx, o, &mut record, &plan)?)
+    let mut record = Record::resource(ctx, o, plan.clone())?;
+    run(ctx, o, &mut record, &plan)
 }
 
 pub(crate) fn run(ctx: &Context, o: &Options, r: &mut Record, plan: &V) -> Result<V> {

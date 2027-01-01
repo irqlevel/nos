@@ -321,6 +321,11 @@ class Handler(BaseHTTPRequestHandler):
                     assert LEASE["name"] == "nosctl-observer" and LEASE["epoch"] == body["observer_epoch"]
                 if body["expected"] != JOURNAL.get(key, {}).get("modified", 0):
                     return self.send(dict(error="conflict"), 409)
+                if key in JOURNAL:
+                    old = json.loads(JOURNAL[key]["value"])
+                    if old["plan"]["kind"] == "bundle":
+                        next_record = json.loads(body["value"])
+                        assert "complete" not in old and all(next_record[k] == v for k, v in old.items())
                 CHECKPOINTS.append(body["value"])
                 JOURNAL[key] = dict(key=key, modified=len(CHECKPOINTS), value=body["value"])
                 self.send(dict(revision=len(CHECKPOINTS), matched=True, changed=1))
@@ -396,7 +401,7 @@ class Handler(BaseHTTPRequestHandler):
             if body["expected_mib"] == 0:
                 assert DISK["volume"] is None and DISK["next_volume"] == body["volume"]
                 assert body["host"] == "c" and body["member"] == 13
-                DISK.update(next_volume=10, create_id=body["create_id"],
+                DISK.update(next_volume=body["volume"] + 1, create_id=body["create_id"],
                             volume=dict(name="work", kind="volume", volume=body["volume"], health="ok", writer=None,
                                         host=body["host"], generation=0, readers=[], size=body["size_mib"] << 20))
             else:
@@ -480,6 +485,8 @@ class Handler(BaseHTTPRequestHandler):
         elif (p, m) == ("system", "info"):
             self.send(dict(boot_id=n.boot, cpus=4, log_level=n.level))
         elif (p, m) == ("system", "set_log_level"):
+            if getattr(n, "block_settings", False):
+                return self.send(dict(error="operator changed the setting"), 409)
             assert body["expected"] == n.level and body["boot_id"] == n.boot
             n.level = body["level"]
             WRITES.append((n.name, p, m, body))
@@ -919,6 +926,21 @@ def volume_checks(d, b):
     cli(*cmd, code=2)
     assert len(VOLUME_WRITES) == 2
 
+    folder = d / "disks"
+    folder.mkdir()
+    (folder / "work.toml").write_text(create.replace("id = 9", "id = 10").replace("11" * 16, "22" * 16))
+    b.lose_volume = True
+    failed = json.loads(cli("apply", "-f", folder, "--via", "b", code=4))
+    b.lose_volume = False
+    parent = str(failed["operation"])
+    child = str(json.loads(cli("operation", "get", parent))["plan"]["children"][0])
+    started = json.loads(cli("operation", "get", child))
+    assert started["plan"]["bundle_id"] == int(parent) and "complete" not in started
+    done = json.loads(cli("operation", "resume", parent, "-f", folder))
+    assert done["complete"] and done["items"][0]["state"] == "applied"
+    receipt = json.loads(cli("operation", "get", child))
+    assert receipt["complete"] and receipt["accepted"] == 10 and len(VOLUME_WRITES) == 3
+
 
 def admission_checks():
     assert not WRITES
@@ -991,6 +1013,25 @@ def port_checks(d, a, b):
     cli(*cmd, code=2)
     cli("operation", "resume", operation, "--wait", code=2)
     assert len(PORT_WRITES) == 2
+
+    # The policy advances the shared table but its reply never reaches
+    # the parent. Recover its exact revision before changing the port.
+    folder = d / "bindings"
+    folder.mkdir()
+    (folder / "a.toml").write_text((header % table_revision()).replace("generation = 4", "generation = 6") +
+                                   "firewall_id = 7\n")
+    (folder / "z.toml").write_text(
+        'apiVersion = "nos/v1alpha1"\nkind = "VNetFirewall"\n[metadata]\nname = "edge"\n'
+        'id = 7\ngroup_id = "' + FABRIC + '"\nrevision = 3\n[spec]\ninbound = "deny"\noutbound = "allow"\n'
+        'rules = ["deny in tcp 22"]\n')
+    a.lose_policy = True
+    failed = json.loads(cli("apply", "-f", folder, "--via", "a", code=4))
+    a.lose_policy = False
+    assert [s["state"] for s in failed["items"]] == ["blocked", "failed"]
+    assert len(POLICY_WRITES) == 3 and len(PORT_WRITES) == 2
+    resumed = json.loads(cli("operation", "resume", str(failed["operation"]), "-f", folder))
+    assert resumed["complete"] and all(s["table_change"] for s in resumed["items"])
+    assert len(POLICY_WRITES) == 3 and len(PORT_WRITES) == 3 and BINDING["firewall_id"] == 7
 
 
 def policy_checks(d, a, b):
@@ -1105,6 +1146,79 @@ def forward_checks(d, b):
     assert len(WRITES) == 1 and WRITES.pop()[2] == "forward_apply"
 
 
+def bundle_checks(d, b):
+    folder = d / "bundle"
+    folder.mkdir()
+    def entry(name, *deps):
+        return ('apiVersion = "nos/v1alpha1"\nkind = "NodeSettings"\n[metadata]\nname = "%s"\n' % name +
+                ('depends_on = %s\n' % json.dumps(deps) if deps else '') +
+                '[spec]\nlog_level = 4\n')
+    source, independent, dependent = [folder / x for x in ["b.toml", "a.toml", "c.toml"]]
+    cmd = ["apply", "-f", folder, "--via", "a"]
+    source.write_text(entry("b"))
+    before = len(CHECKPOINTS)
+    link = folder / "alias.toml"
+    independent.write_text(entry("a"))
+    standalone = d / "outside.toml"
+    standalone.write_text(entry("c"))
+    link.symlink_to(standalone)
+    cli(*cmd, code=2)
+    link.unlink()
+    for i in range(31):
+        (folder / ("%02d.toml" % i)).write_text(entry("member%d" % i))
+    cli(*cmd, code=2)
+    for i in range(31):
+        (folder / ("%02d.toml" % i)).unlink()
+    independent.write_text(entry("b"))
+    cli(*cmd, code=2)  # Duplicate identity.
+    independent.write_text(entry("a"))
+    dependent.write_text(entry("c", "missing.toml"))
+    cli(*cmd, code=2)
+    dependent.write_text(entry("c", source.name))
+    cli("apply", "-f", dependent, code=2)
+    source.write_text(entry("b", dependent.name))
+    cli(*cmd, code=2)
+    source.write_text(entry("b"))
+    dependent.write_text(entry("not-enrolled"))
+    cli(*cmd, code=2)  # All targets must resolve before the first write.
+    dependent.write_text(entry("c", source.name))
+    diff = json.loads(cli("diff", "-f", folder, "--exit-code", code=5))
+    assert diff["change"] and [s["file"] for s in diff["items"]] == ["a.toml", "b.toml", "c.toml"]
+    assert json.loads(cli(*cmd, "--dry-run"))["items"] == diff["items"]
+    assert not WRITES and before == len(CHECKPOINTS)
+    b.block_settings = True
+    result = json.loads(cli(*cmd, code=4))
+    assert not result["complete"] and [s["state"] for s in result["items"]] == ["applied", "failed", "blocked"]
+    assert [w[0] for w in WRITES] == ["a"]
+    op = str(result["operation"])
+    saved = json.loads(cli("operation", "get", op))
+    assert saved["items"] == result["items"] and "log_level" not in json.dumps(saved)
+    resume = ["operation", "resume", op, "-f", folder]
+    b.block_settings = False
+    cli("operation", "resume", op, code=2)
+    independent.write_text(entry("a") + "# reviewed differently\n")
+    cli(*resume, code=2)
+    independent.write_text(entry("a"))
+    assert [w[0] for w in WRITES] == ["a"]
+    NODES["a"].level = 2
+    cli(*resume, code=2)  # A completed step has drifted and cannot be replayed.
+    assert NODES["a"].level == 2 and len(WRITES) == 1
+    NODES["a"].level = 4
+    original, b.level = b.level, 5
+    cli(*resume, code=2)  # Preserve the pending node's original comparison too.
+    b.level = original
+    assert json.loads(cli(*resume))["complete"]
+    assert [w[0] for w in WRITES] == ["a", "b", "c"]
+    assert not json.loads(cli("diff", "-f", folder, "--exit-code"))["change"]
+    assert json.loads(cli(*cmd))["complete"]
+    independent.unlink()
+    assert json.loads(cli(*cmd))["complete"]
+    assert len(WRITES) == 3 and NODES["a"].level == 4
+    before = len(CHECKPOINTS)
+    assert json.loads(cli(*cmd, "--wait"))["complete"] and len(CHECKPOINTS) == before
+    WRITES.clear()
+
+
 def operations(d, a, b, c):
     manifest = d / "app.toml"
     manifest.write_text('apiVersion = "nos/v1alpha1"\nkind = "VNet"\n[metadata]\nname = "app"\n'
@@ -1164,6 +1278,7 @@ def operations(d, a, b, c):
     admission_checks()
     settings_checks(d, b)
     forward_checks(d, b)
+    bundle_checks(d, b)
     a.control = b.control = "00" * 16
     cli("operation", "list", code=2)  # cannot revert to the pre-binding journal
     b.control = CONTROL

@@ -5,7 +5,7 @@
 N3, N4, N6 and N7. The interfaces below are proposals. The first end-to-end
 test should work on one VNet across three nodes before we generalize.
 
-**Implementation status, 2026-12-31.** The [RDB branch](rdb.md) connects
+**Implementation status, 2027-01-01.** The [RDB branch](rdb.md) connects
 the CLI and panel to a common operation journal, guarded VM creation
 claims and accepted VNet manifests. The [operator guide](../docs/nosctl.md)
 covers the executable subset. An optional controller follows RDB changes
@@ -13,6 +13,8 @@ and records verified outcomes under a lease. Explicitly adopted VMs have
 [managed power and optional external fencing](vmctl.md#implemented-ownership-protocol).
 The planner accepts one NBSVolume, VNet, VNetPort, VNetFirewall, HostFirewall, TCPForward,
 VMSettings, ManagedVM or NodeSettings per document.
+[Manifest directories](../docs/nosctl.md#manifest-directories) group
+up to 32 documents with dependency checks and per-file recovery.
 [VNetPort](../docs/nosctl.md#declarative-vnet-port) can change a port's
 firewall and attach a free address in one VNet table revision. It checks
 the VM UUID, port generation, current gateway and drain holds. Moving
@@ -409,14 +411,14 @@ after the VNet slice.
   Block during migration, save, clone or removal. Initially modify only
   stopped VMs. Show `RestartRequired` for unapplied CPU or RAM changes
   on a running VM. Never initiate a restart from an ordinary diff.
-- [ ] **Multiple resources.** Add a directory of typed files after
+- [x] **[Multiple resources](../docs/nosctl.md#manifest-directories).** Add a directory of typed files after
   single-object apply passes. Resolve targets before planning. Reject
   duplicate identities, missing dependencies and cycles before writing.
   Order networks and firewall policies before VM attachment, volumes
   before use and forwards after the VM has a stable owner. Respect the
   provider that creates a VM's own volume or port. Avoid creating it
   twice. Execute in deterministic order with bounded parallelism.
-- [ ] **Partial success.** Persist per-object results. On failure stop
+- [x] **Partial success.** Persist per-object results. On failure stop
   dependent steps, report independent results and resume from a fresh
   read. Never roll back by deleting pre-existing or shared resources.
   Removing a file leaves its live resource intact. Keep delete, wipe,
