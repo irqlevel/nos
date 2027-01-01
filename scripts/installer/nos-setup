@@ -70,7 +70,7 @@ add_answer() {
     case "$k" in
         key) KEYS+=("$v") ;;
         key_url) KEY_URLS+=("$v") ;;
-        disk|raid1|raid0|data_raid|raid1_init|wipe|root_size|ip|gw|dns|netconsole|cmdline|panel|nbs|nbs_host|after) ANS[$k]=$v ;;
+        disk|raid1|raid0|data_raid|raid1_init|wipe|root_size|ip|gw|dns|netconsole|cmdline|panel|nbs|nbs_host|cluster|hostname|api|api_listen|api_allow|api_admin_key|after) ANS[$k]=$v ;;
         *) say "answers: there is no answer called $k -- left out" ;;
     esac
 }
@@ -535,6 +535,17 @@ run_install() {
     [ -z "$NETCONSOLE" ] || args+=(--netconsole "$NETCONSOLE")
     [ -z "$NOS_CMDLINE" ] || args+=(--cmdline "$NOS_CMDLINE")
     [ "$PANEL" = 0 ] || args+=(--panel)
+    if [ "${ANS[cluster]:-no}" = yes ]; then
+        args+=(--cluster --hostname "${ANS[hostname]:-}")
+    fi
+    if [ "${ANS[api]:-no}" = yes ]; then
+        if ! [[ "${ANS[api_admin_key]:-}" =~ ^[0-9a-fA-F]{64}$ ]] || [ -z "${ANS[api_allow]:-}" ]; then
+            say "FAILED: api=yes requires an operator fingerprint and an IPv4 allowlist"
+            return 1
+        fi
+        args+=(--api --api-allow "${ANS[api_allow]}" --api-admin-key "${ANS[api_admin_key]}")
+        [ -z "${ANS[api_listen]:-}" ] || args+=(--api-listen "${ANS[api_listen]}")
+    fi
     if [ "$NBS" = 1 ]; then
         args+=(--nbs --nbs-host "$NBS_HOST")
     fi
@@ -639,19 +650,38 @@ unattended() {
     NETCONSOLE=${ANS[netconsole]:-}
     NOS_CMDLINE=${ANS[cmdline]:-}
     [ "${ANS[panel]:-no}" != yes ] || PANEL=1
+    for key in cluster api; do
+        case "${ANS[$key]:-no}" in
+            yes|no) ;;
+            *) say "FAILED: $key must be yes or no"; return 1 ;;
+        esac
+    done
+    if [ "${ANS[cluster]:-no}" = yes ]; then
+        if ! [[ "${ANS[hostname]:-}" =~ ^[a-z0-9-]{1,63}$ ]]; then
+            say "FAILED: cluster=yes needs a unique hostname"
+            return 1
+        fi
+    elif [ -n "${ANS[hostname]:-}" ]; then
+        say "FAILED: hostname needs cluster=yes"
+        return 1
+    fi
+    if [ "${ANS[api]:-no}" != yes ] && [ -n "${ANS[api_listen]:-}${ANS[api_allow]:-}${ANS[api_admin_key]:-}" ]; then
+        say "FAILED: API settings need api=yes"
+        return 1
+    fi
     if [ "${ANS[nbs]:-no}" = yes ]; then
-        if [ "$PANEL" = 0 ]; then
-            say "FAILED: nbs=yes needs panel=yes -- NBS is prepared for the panel here"
+        if [ "$PANEL" = 0 ] && [ "${ANS[cluster]:-no}" != yes ]; then
+            say "FAILED: nbs=yes needs panel=yes or cluster=yes"
             return 1
         fi
         NBS=1
     fi
     if [ -n "${ANS[nbs_host]:-}" ] && [ "$NBS" = 0 ]; then
-        say "FAILED: nbs_host goes with nbs=yes and panel=yes"
+        say "FAILED: nbs_host goes with nbs=yes"
         return 1
     fi
     if [ "$NBS" = 1 ]; then
-        NBS_HOST=${ANS[nbs_host]:-$(nbs_host_default)}
+        NBS_HOST=${ANS[nbs_host]:-${ANS[hostname]:-$(nbs_host_default)}}
     fi
     wait_carrier || say "network: no card has a link"
     if [ -n "${ANS[ip]:-}" ]; then
@@ -1013,14 +1043,38 @@ ask_panel() {
     fi
 }
 
+# Reuse the unattended settings to pass exactly the same arguments on
+# preview and install. A cancelled attempt leaves no selections behind.
+ask_nosctl() {
+    local name nic allow key
+    unset 'ANS[cluster]' 'ANS[hostname]' 'ANS[api]' 'ANS[api_listen]' 'ANS[api_allow]' 'ANS[api_admin_key]'
+    if ! whiptail --title "$TITLE" --defaultno --yesno "Prepare a cluster host for nosctl?\n\nStart the registry, RDB, control, VNet, hv and the HTTPS API on every boot. Initialize or join the cluster from your workstation after boot." 14 76; then
+        return 0
+    fi
+    name=$(dialog_ --inputbox "Unique cluster host name (lowercase letters, digits and dashes)" 10 76 "$(nbs_host_default)") || return 1
+    nic=$(dialog_ --inputbox "Management NIC (ethN). Leave blank for the default route's NIC." 10 76) || return 1
+    allow=$(dialog_ --inputbox "Allow HTTPS from this workstation's IPv4 address or management subnet (CIDR)." 11 76) || return 1
+    key=$(dialog_ --inputbox "Operator public key fingerprint (64 hex digits).\nRun nosctl fingerprint on the workstation's operator.crt." 12 76) || return 1
+    ANS[cluster]=yes
+    ANS[hostname]=$name
+    ANS[api]=yes
+    ANS[api_listen]=$nic
+    ANS[api_allow]=$allow
+    ANS[api_admin_key]=$key
+}
+
 ask_nbs() {
     local v
-    [ "$PANEL" = 1 ] || return 0
-    if ! whiptail --title "$TITLE" --defaultno --yesno "Enable NBS (replicated block storage)?\n\nThe cluster and NBS modules will start at every boot. This does not create a cluster, format nos-data or add a device: after installing every host alike, do Cluster init/invite/join and Block storage init/add host/add device in the panel. Volumes take three hosts." 18 76; then
+    [ "$PANEL" = 1 ] || [ "${ANS[cluster]:-no}" = yes ] || return 0
+    if ! whiptail --title "$TITLE" --defaultno --yesno "Enable NBS (replicated block storage)?\n\nThe cluster and NBS modules will start at every boot. This does not create a cluster, format nos-data or add a device: use nosctl or the panel after boot. Volumes take three hosts." 18 76; then
         return 0
     fi
     NBS=1
     NBS_HOST=$(nbs_host_default)
+    if [ "${ANS[cluster]:-no}" = yes ]; then
+        NBS_HOST=${ANS[hostname]}
+        return 0
+    fi
     while :; do
         v=$(dialog_ --inputbox "This host's unique name in the cluster: lowercase letters, digits and -, up to 63 characters." 12 76 "$NBS_HOST") || return 1
         if [[ "$v" =~ ^[a-z0-9-]{1,63}$ ]]; then
@@ -1116,7 +1170,7 @@ interactive() {
         : > "$KEYS_FILE"
         chmod 600 "$KEYS_FILE"
         WIPE=1
-        if ask_disk && ask_root_size && ask_network && ask_keys && ask_netconsole && ask_panel && ask_nbs && confirm; then
+        if ask_disk && ask_root_size && ask_network && ask_keys && ask_netconsole && ask_panel && ask_nosctl && ask_nbs && confirm; then
             clear
             if run_install; then
                 the_end "$(done_text)" installed

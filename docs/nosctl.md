@@ -36,6 +36,47 @@ ad hoc signature and no notarization. The CLI has no dependency on
 Python, OpenSSL, curl or SSH. The [build guide](build.md#release-packaging)
 covers source builds and release checks.
 
+## First host and additional nodes
+
+Start with the [nosctl installer options](install.md#a-host-for-nosctl).
+Use the same operator fingerprint, a unique IPC hostname and an
+independent API identity per host. Retrieve each host's pin with
+`api cert` on its trusted console. On the workstation set `PIN_1`
+and `PIN_2` to the respective host fingerprints.
+
+```sh
+nosctl config create-context lab --cert ~/.config/nos/operator.crt --key ~/.config/nos/operator.key
+nosctl config use-context lab
+nosctl config add-host node1 --endpoint https://10.0.0.11:39234 --pin "$PIN_1" --seed
+nosctl cluster bootstrap lab --node node1 --dry-run
+nosctl cluster bootstrap lab --node node1
+nosctl nodes
+nosctl db status control --via node1
+```
+
+`bootstrap` checks the control slot and the host's identity, initializes
+the registry and `control` database, then saves both verified IDs in
+the context and marks the first host as a seed. These are separate
+commits. A lost response can be recovered by repeating the same command
+on this first node before adding other members. The command refuses a
+different name or binding, a cluster with multiple members, a retired
+host history or an active invitation. For an existing cluster follow
+[manual enrollment](#register-endpoints-and-join).
+
+On every additional host install the same profile with its own hostname,
+then use the existing context.
+
+```sh
+nosctl config add-host node2 --endpoint https://10.0.0.12:39234 --pin "$PIN_2" --seed
+nosctl node join node2 --via node1 --timeout 120
+nosctl nodes
+```
+
+After joining a third host in the same way, expand the existing control
+database with `nosctl db create control --nodes node1,node2,node3 --timeout 120`.
+Keep the original control member first. A single control replica cannot
+survive losing its host. NBS and VNet have their own membership.
+
 ## Set up the management interface
 
 Generate a workstation identity once. The command refuses to overwrite an
@@ -318,7 +359,7 @@ For replicated groups choose a known group member with `--via`. Select
 the writer for an attached volume's snapshot. The registry check does
 not establish group identity, writer generation or revision. Group
 operations currently have the existing providers' concurrency semantics.
-The client has no device initialization or wipe command.
+Storage registration uses the separate host-specific checks below.
 
 A migration needs an eligible running VM, including with `--cold`, which
 pauses it for the whole copy. Dry runs use the migration protocol to check
@@ -326,6 +367,45 @@ both hosts, including the CPU model, TSC, disk, network and destination
 limits. The check reserves nothing. On completion verify the UUID on the
 destination, absence on the source, changed writer generations and, when
 applicable, the VNet port generation.
+
+## Register an NBS device
+
+Use a matching nosctl and `nbs-mds.ko` with `device_check` and
+`device_register`. Install storage hosts with `--nbs`. After joining the registry, initialize
+NBS once and add the other hosts to the storage group. Skip these steps
+on an existing group.
+
+```sh
+nosctl nbs init storage --via node1
+nosctl nbs host add node2 --via node1 --wait
+nosctl nbs host add node3 --via node1 --wait
+nosctl node disks node1
+nosctl vm devices --node node1
+```
+
+Use the stable `part:` ID of a spare partition such as `nos-data` or
+the `disk:` ID of an unused whole disk. **NBS can format the device as
+soon as registration commits.** Verify its identity and contents first.
+Checking the headers cannot establish that every sector is unused.
+Repeat for each storage host, using its own device ID.
+
+```sh
+id=part:01234567-89ab-cdef-0123-456789abcdef
+nosctl nbs device add "$id" --node node1 --dry-run
+nosctl nbs device add "$id" --node node1 --confirm "$id"
+nosctl nbs device list --via node1
+nosctl nbs cs --via node1
+```
+
+`--node` selects the physical owner. The client confirms that host's
+NBS group and member number. To pin those values across separate runs
+also pass `--group-id HEX --member N` from the preview. The provider
+rechecks the identity, boot role, holder and signature on the node.
+After an interrupted registration repeat the preview. An active device
+of the same size on this member returns its original device number.
+The typed command cannot wipe a disk, resume a drain or reactivate
+a failed device. Registration alone does not confirm replica health.
+Wait for three storage hosts with free space before creating volumes.
 
 ## RDB deployment
 

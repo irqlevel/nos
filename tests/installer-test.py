@@ -26,6 +26,7 @@ scripts/build-image.sh, first.
 import argparse
 import hashlib
 import os
+import json
 import re
 import shutil
 import signal
@@ -84,6 +85,7 @@ class Machine:
         self.tmp = tmp
         self.key = key
         self.ssh_port = free_port()
+        self.api_port = free_port() if os.environ.get("NOSCTL_BIN") else None
         self.qemu = None
         self.log = None
 
@@ -107,7 +109,10 @@ class Machine:
             argv += ["-drive", "file=%s,format=raw,if=none,id=d%d%s" % (path, i, opts),
                      "-device", "virtio-blk-pci,drive=d%d,serial=%s,bootindex=%d,disable-legacy=on,disable-modern=off%s"
                      % (i, serial, i + 1, device)]
-        argv += ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:22" % self.ssh_port,
+        net = "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:22" % self.ssh_port
+        if self.api_port and iso is None:
+            net += ",hostfwd=tcp:127.0.0.1:%d-:39234" % self.api_port
+        argv += ["-netdev", net,
                  "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,disable-modern=off",
                  "-device", "virtio-rng-pci", "-serial", "file:" + self.log]
         if os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.W_OK):
@@ -446,7 +451,7 @@ sshd start 22 nic=eth1
 
 
 PANEL_FUNCTIONS = ("add_answer", "run_install", "install_output", "raid_diagnostics", "unattended",
-                   "ask_panel", "ask_nbs", "nbs_host_default", "interactive")
+                   "ask_panel", "ask_nosctl", "ask_nbs", "nbs_host_default", "interactive")
 
 
 def panel_choices(tmp):
@@ -494,7 +499,14 @@ KEY_URLS=()
 say() { printf '%s\n' "$*"; }
 kmsg() { :; }
 hostname() { echo Rescue_Node; }
-dialog_() { echo node1; }
+dialog_() {
+    case "$*" in
+        *"Management NIC"*) echo eth1 ;;
+        *"Allow HTTPS"*) echo 192.0.2.4 ;;
+        *"Operator public"*) printf "%064d\n" 42 ;;
+        *) echo node1 ;;
+    esac
+}
 image_version() { echo test; }
 wait_carrier() { :; }
 net_dhcp_chosen() { NOS_NET=(--dhcp); }
@@ -518,6 +530,7 @@ done_text() { echo done; }
 the_end() { exit 0; }
 whiptail() {
     case " $* " in
+        *" Prepare a cluster host "*) [ "$choice" = cluster ] ;;
         *" Enable NBS "*) [ "$nbs" = yes ] ;;
         *) [ "$choice" = yes ] ;;
     esac
@@ -534,7 +547,16 @@ if [ "$mode" = stalled ]; then
 elif [ "$mode" = dialog ]; then
     interactive
 else
-    [ "$choice" = default ] || add_answer panel "$choice"
+    if [ "$choice" = cluster ]; then
+        add_answer cluster yes
+        add_answer hostname node1
+        add_answer api yes
+        add_answer api_listen eth1
+        add_answer api_allow 192.0.2.4
+        add_answer api_admin_key "$(printf "%064d" 42)"
+    else
+        [ "$choice" = default ] || add_answer panel "$choice"
+    fi
     if [ "$nbs" != no ]; then
         add_answer nbs yes
         [ "$nbs" = default ] || add_answer nbs_host node1
@@ -550,6 +572,8 @@ fi
                         "bash /n/run.sh answers yes no && bash /n/run.sh answers yes yes && "
                         "bash /n/run.sh answers yes default && bash /n/run.sh answers no no && "
                         "bash /n/run.sh answers default no && (bash /n/run.sh answers no yes || true) && "
+                        "bash /n/run.sh dialog cluster no && bash /n/run.sh answers cluster no && "
+                        "bash /n/run.sh dialog cluster yes && bash /n/run.sh answers cluster default && "
                         "sh -c '. /n/lacks.sh; echo DIALOG=$(nos_lacks dialog 0); "
                         "echo PANEL=$(nos_lacks disk 1); echo PLAIN=$(nos_lacks disk 0)'"],
                        capture_output=True, text=True, timeout=600)
@@ -557,7 +581,12 @@ fi
           p.returncode == 0 and "creating data RAID1 on test disks still waiting after" in p.stdout
           and p.stdout.splitlines().count("mdadm: zeroing finished") == 1, p.stdout[:500] + p.stderr[-500:])
     got = [line for line in p.stdout.splitlines() if line.startswith("INSTALL ")]
+    legacy, managed = got[:8], got[8:]
     plain = "INSTALL disk /dev/test --root-size 10G --wipe --dhcp"
+    compute = plain + " --cluster --hostname node1 --api --api-allow 192.0.2.4 --api-admin-key %064d --api-listen eth1" % 42
+    check("nosctl works without a panel in the dialog and answers, with optional NBS on the same host",
+          p.returncode == 0 and managed == [compute] * 2 + [compute + " --nbs --nbs-host node1"] * 2, managed)
+    got = legacy
     enabled = plain + " --panel"
     with_nbs = enabled + " --nbs --nbs-host node1"
     check("the dialog's panel Yes and panel=yes pass --panel",
@@ -572,7 +601,7 @@ fi
     check("the dialog's No, panel=no and no answer leave both options out",
           p.returncode == 0 and len(got) == 8 and got[2] == plain and got[6] == plain and got[7] == plain,
           "rc %d, %r%s" % (p.returncode, got, p.stderr[-500:]))
-    check("nbs=yes without panel=yes is refused before an install runs",
+    check("nbs=yes without panel=yes or cluster=yes is refused before installation",
           p.returncode == 0 and "FAILED: nbs=yes needs panel=yes" in p.stdout and len(got) == 8,
           "rc %d, %r%s" % (p.returncode, p.stdout[-1000:], p.stderr[-500:]))
 
@@ -666,6 +695,17 @@ def run(tmp, image):
     panel_choices(tmp)
     key = os.path.join(tmp, "id_test")
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "installer-test", "-f", key], check=True)
+    client = os.environ.get("NOSCTL_BIN")
+    pin = "ab" * 32
+    if client:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("NOSCTL_")}
+        env["NOSCTL_CONFIG"] = os.path.join(tmp, "nosctl.toml")
+
+        def run_cli(*args):
+            return subprocess.check_output([client, *args], env=env, text=True, timeout=90)
+        pin = run_cli("keygen", "operator", tmp).split()[0]
+        run_cli("config", "create-context", "lab", "--cert", os.path.join(tmp, "operator.crt"),
+                "--key", os.path.join(tmp, "operator.key"))
     answers = os.path.join(tmp, "answers")
     with open(answers, "w") as f:
         f.write("# installer-test's\ndisk=%s\nwipe=yes\nroot_size=%dM\nkey=%s\nnetconsole=%s\nafter=poweroff\n"
@@ -676,6 +716,7 @@ def run(tmp, image):
         # A ten-byte word with 't' at offset eight once caused a watchdog
         # panic even on a single disk without a RAID boot generation.
         f.write("cmdline=bootctl=badvalueta\n")
+        f.write("cluster=yes\nhostname=node1\napi=yes\napi_allow=10.0.2.2\napi_admin_key=%s\n" % pin)
     iso = os.path.join(tmp, "installer.iso")
     print("--- build.sh --answers", flush=True)
     p = subprocess.run([os.path.join(ROOT, "scripts", "installer", "build.sh"), "--image", image,
@@ -728,6 +769,25 @@ def run(tmp, image):
         if version is not None:
             rc, out = m.ssh(["cat", "/proc/cmdline"])
             check("with the netconsole the answers asked for", rc == 0 and ("netconsole=" + NETCONSOLE) in out, out)
+            check("a compute-only install starts its host API", m.wait_log("api: serving port 39234", 60))
+            rc, clients = m.ssh(["api", "clients"])
+            check("the public fingerprint is enrolled exactly once", rc == 0 and "operator" in clients
+                  and clients.count(pin) == 1, clients)
+            rc, ipc = m.ssh(["ipcnet"])
+            check("the configured IPC host is serving", rc == 0 and "node1 in cluster" in ipc, ipc)
+            if client:
+                # The trusted console is the source of the server pin.
+                match = re.search(r"api: serving port 39234 .*?host key ([0-9a-f]{64})", m.text())
+                if check("installer boot reports the server SPKI", match is not None):
+                    run_cli("config", "add-host", "node1", "--endpoint", "https://127.0.0.1:%d" % m.api_port,
+                            "--pin", match.group(1))
+                    result = json.loads(run_cli("cluster", "bootstrap", "lab", "--node", "node1"))
+                    database = json.loads(run_cli("db", "status", "control", "--via", "node1"))
+                    check("the enrolled operator bootstraps the installed compute host",
+                          result["create_registry"] and result["create_control"] and database["stable"]
+                          and database["group_id"] == result["control_id"], result)
+                    run_cli("nodes")
+                    run_cli("vm", "list")
             timer_rc, timer = m.ssh(["deadman"])
             check("a malformed bootctl option leaves an ordinary boot usable",
                   rc == 0 and "bootctl=badvalueta" in out.split() and

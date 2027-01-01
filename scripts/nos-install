@@ -66,14 +66,21 @@
 #                         (docs/api.md). /etc/rc is given its lines
 #   --no-panel            /etc/rc without `api panel create`: the panel's VM
 #                         is neither made nor started at boot
-#   --nbs                 NBS prepared on every boot: ipcnet, the cluster
-#                         registry and both NBS modules. No cluster is made and
-#                         no device added: do that in the panel after the hosts
-#                         have joined; volumes take three hosts (docs/nbs.md)
+#   --cluster             prepare IPC, registry, RDB, control, VNet and hv
+#                         for nosctl. Use --hostname. No membership changes
+#   --hostname NAME       the unique IPC host name for --cluster or --nbs
+#   --api                 start the management API on TCP 39234. Requires
+#                         --api-allow and --api-admin-key
+#   --api-listen ethN     management NIC (default: the default route's NIC)
+#   --api-allow IP[/N]    IPv4 source address or subnet. Can be repeated
+#   --api-admin-key HEX   operator's 64 hex digit client SPKI fingerprint
+#                         from nosctl fingerprint, never a private key
+#   --nbs                 prepare the registry and NBS services. Add devices
+#                         explicitly after joining. Volumes take three hosts
 #   --nbs-host NAME       this host's name in the cluster: lowercase letters,
 #                         digits and -, up to 63 (this Linux's hostname,
 #                         sanitized, unless given). Only with --nbs
-#   --no-nbs              /etc/rc without NBS's lines; /etc/ipc is kept
+#   --no-nbs              remove NBS boot lines, keep --cluster and /etc/ipc
 #   --boot-once           boot nos once, the next time
 #   --reboot              and reboot now
 #
@@ -165,31 +172,23 @@ EXT4_FEATURES_OK=" has_journal ext_attr resize_inode dir_index filetype extent 6
 # carry, and goes with them
 SYSTEM="boot/kernel64.elf boot/nos.manifest lib/modules lib/hvboot lib/CLOUDHV.fd lib/panel lib/licenses lib/setup VERSION"
 LAYOUT=" $SYSTEM boot/grub/choose.cfg lib/panel/bundle lib/licenses/CRYPTOGAMS lib/licenses/CLOUDHV lib/licenses/MLX4 lib/licenses/MLX4-NOTICE lib/licenses/MLX5 lib/licenses/MLX5-NOTICE boot/grub/nos.cfg etc/rc etc/setup etc/setup/setup.nosh etc/setup/common.nosh etc/setup/cluster.nosh etc/setup/vnet.nosh etc/setup/nbs.nosh etc/setup/disks.nosh etc/setup/panel.nosh etc/setup/hosts.example nos-install nos-setup boot boot/grub etc lib "
-# The management panel's lines of /etc/rc (--panel): hv and the host API,
-# then the panel's VM -- made at the first boot, started at every one after
-PANEL_RC=(
-    "insmod /lib/modules/hv.ko"
-    "hv on"
-    "insmod /lib/modules/api.ko"
-    "api start"
-    "api panel create"
-)
-# root's password for the panel, as scrypt hashed it: what `api panel create`
-# hands the panel (panel/src/lib/auth.ts checks it), N=2^15, r=8, p=1
+# Keep one copy of each boot command. --nbs still prepares the registry
+# on its own and --panel still loads hv and the API without external access.
+HV_RC=("insmod /lib/modules/hv.ko" "hv on")
+API_RC=("insmod /lib/modules/api.ko" "api start")
+PANEL_RC=("${HV_RC[@]}" "${API_RC[@]}" "api panel create")
 PANEL_PASS=etc/api/panel.pass
 PANEL_PORT=39233
-# NBS's lines of /etc/rc (--nbs): every host prepared alike. hosts.toml has
-# this host's identity already, so nothing here is a one-shot init. Creating
-# or joining the registry and NBS clusters, and adding devices, is the panel's.
-NBS_RC=(
+REGISTRY_RC=(
     "insmod /lib/modules/ipcnet.ko"
     "ipcnet start"
     "insmod /lib/modules/cluster.ko"
     "insmod /lib/modules/rdb.ko"
     "insmod /lib/modules/control.ko"
-    "insmod /lib/modules/nbs-mds.ko"
-    "insmod /lib/modules/nbs-cs.ko"
 )
+CLUSTER_MARK="# nos-install --cluster"
+CLUSTER_RC=("insmod /lib/modules/vnet.ko" "${HV_RC[@]}")
+NBS_RC=("insmod /lib/modules/nbs-mds.ko" "insmod /lib/modules/nbs-cs.ko")
 # A disk of nos's own (disk): GPT's partition types
 GPT_BIOS_BOOT=21686148-6449-6E6F-744E-656564454649
 GPT_ESP=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
@@ -950,14 +949,42 @@ nbs_host_default() {
     printf '%s\n' "$name"
 }
 
-compose_nbs() {
+# Validate enrollment before opening an image, formatting a partition or
+# changing a RAID member. Match web::cidr's decimal IPv4 syntax.
+compose_management() {
+    local net ip bits
     if [ -n "$NBS_HOST" ] && [ "$NBS" != 1 ]; then
         die "--nbs-host goes with --nbs"
     fi
-    [ "$NBS" = 1 ] || return 0
-    [ -n "$NBS_HOST" ] || NBS_HOST=$(nbs_host_default)
-    [[ "$NBS_HOST" =~ ^[a-z0-9-]{1,63}$ ]] ||
-        die "--nbs-host: $NBS_HOST is not lowercase letters, digits and -, up to 63 characters"
+    if [ -n "$CLUSTER_HOST" ]; then
+        [ "$CLUSTER" = 1 ] || [ "$NBS" = 1 ] || die "--hostname needs --cluster or --nbs"
+        [ -z "$NBS_HOST" ] || [ "$NBS_HOST" = "$CLUSTER_HOST" ] || die "conflicting host names"
+        NBS_HOST=$CLUSTER_HOST
+    fi
+    if [ "$CLUSTER" = 1 ] || [ "$NBS" = 1 ]; then
+        [ "$CLUSTER" = 0 ] || [ -n "$NBS_HOST" ] || die "--cluster needs --hostname"
+        [ -n "$NBS_HOST" ] || NBS_HOST=$(nbs_host_default)
+        if [ "$CLUSTER" = 1 ] && [ "$NBS_HOST" = context ]; then
+            die "the host name context is reserved in nosctl"
+        fi
+        [[ "$NBS_HOST" =~ ^[a-z0-9-]{1,63}$ ]] || die "host name must be 1 to 63 lowercase letters, digits or dashes"
+    fi
+    if [ "$API" = 0 ]; then
+        [ -z "$API_LISTEN$API_KEY" ] && [ "${#API_ALLOW[@]}" = 0 ] || die "API options require --api"
+        return 0
+    fi
+    [ -z "$API_LISTEN" ] || [[ "$API_LISTEN" =~ ^eth(0|[1-9][0-9]{0,11})$ ]] || die "--api-listen expects ethN"
+    [[ "$API_KEY" =~ ^[0-9a-f]{64}$ && ! "$API_KEY" =~ ^0+$ ]] || die "--api-admin-key expects the operator's 64 hex digit SPKI fingerprint"
+    [ "${#API_ALLOW[@]}" -ge 1 ] && [ "${#API_ALLOW[@]}" -le 64 ] || die "--api needs 1 to 64 --api-allow entries"
+    for net in "${API_ALLOW[@]}"; do
+        ip=${net%/*}
+        bits=32
+        if [[ "$net" == */* ]]; then bits=${net#*/}; fi
+        if ! quad_value "$ip" >/dev/null || [[ "$ip" =~ (^|\.)0[0-9] ]] ||
+            ! [[ "$bits" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]]; then
+            die "--api-allow expects IPv4 or IPv4/1..32"
+        fi
+    done
 }
 
 # What the settings in NET_* come to, said
@@ -1276,7 +1303,8 @@ put_system() {
 
     put_ucode "$mnt"
     put_seed "$mnt"
-    put_nbs "$mnt"
+    put_cluster "$mnt"
+    put_api "$mnt"
     put_panel "$mnt"
 
     # The grubenv: what this machine boots nos with, and the one-shot flag
@@ -1292,6 +1320,23 @@ put_system() {
     put_network "$mnt" "$before"
 }
 
+# Honor a module an operator already loads with arguments (RDB slots,
+# compaction options, etc.). Never load the same module a second time.
+add_boot_lines() {
+    local rc=$1 line
+    shift
+    for line in "$@"; do
+        grep -qxF -- "$line" "$rc" && continue
+        if [[ "$line" == "insmod "* ]] && awk -v file="${line#insmod }" '
+            $1 == "insmod" && $2 == file { found=1 }
+            END { exit !found }
+        ' "$rc"; then continue; fi
+        if [ -s "$rc" ] && [ -n "$(tail -c 1 "$rc")" ]; then echo >> "$rc"; fi
+        echo "$line" >> "$rc"
+        say "/etc/rc: $line"
+    done
+}
+
 # The management panel (--panel, --no-panel): /etc/rc's lines, and root's
 # password -- made once, its hash kept, the password itself printed and
 # kept nowhere. An update with --panel keeps the password there is.
@@ -1299,14 +1344,7 @@ put_panel() {
     local mnt=$1 rc=$1/etc/rc line password addr
     case "$PANEL" in
         1)
-            for line in "${PANEL_RC[@]}"; do
-                grep -qxF -- "$line" "$rc" && continue
-                if [ -s "$rc" ] && [ -n "$(tail -c 1 "$rc")" ]; then
-                    echo >> "$rc"
-                fi
-                echo "$line" >> "$rc"
-                say "/etc/rc: $line"
-            done
+            add_boot_lines "$rc" "${PANEL_RC[@]}"
             if [ -f "$mnt/$PANEL_PASS" ]; then
                 say "the panel's password is the one made with it: /$PANEL_PASS has its hash"
                 return 0
@@ -1331,7 +1369,7 @@ put_panel() {
     esac
 }
 
-nbs_nic() {
+management_nic() {
     local mnt=$1 nic=eth0 configured
     if [ "$NET_MODE" = multi ]; then
         nic=$NET_DEFAULT
@@ -1340,54 +1378,132 @@ nbs_nic() {
             "$mnt/$NET_TOML" | head -n 1)
         [ -z "$configured" ] || nic=$configured
     fi
-    [[ "$nic" =~ ^eth[0-9]+$ ]] || die "NBS's interface $nic is not an ethN from $NET_TOML_PATH"
+    [[ "$nic" =~ ^eth[0-9]+$ ]] || die "the default interface $nic is not an ethN from $NET_TOML_PATH"
     printf '%s\n' "$nic"
 }
 
-# NBS prepared (--nbs), or its boot lines taken out (--no-nbs). The host's
-# identity, registry and NBS state are the machine's: no cluster is made or
-# joined here, and no storage device is formatted or added.
-put_nbs() {
-    local mnt=$1 rc=$1/etc/rc line file nic cluster
-    case "$NBS" in
-        1)
-            nic=$(nbs_nic "$mnt")
-            file=$mnt/etc/ipc/hosts.toml
-            if [ -e "$file" ]; then
-                say "/etc/ipc/hosts.toml kept as it is"
-            else
-                mkdir -p "$mnt/etc/ipc"
-                cluster=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-                [ "${#cluster}" = 32 ] || die "could not make ipcnet's cluster id"
-                {
-                    echo "# ipcnet's identity, made by nos-install --nbs; cluster init/invite/join is done in the panel"
-                    printf 'name = "%s"\n' "$NBS_HOST"
-                    printf 'cluster = "%s"\n' "$cluster"
-                    printf 'nic = "%s"\n' "$nic"
-                    echo "peers = []"
-                } > "$file.new"
-                sync -f "$mnt/etc/ipc"
-                mv -T "$file.new" "$file"
-                say "/etc/ipc/hosts.toml: $NBS_HOST on $nic, a fresh cluster id, no peers yet"
+# The IPC identity is written once. A join replaces the temporary group
+# ID, so a later install must preserve even the parts we generated.
+put_cluster() {
+    local mnt=$1 rc=$1/etc/rc file=$1/etc/ipc/hosts.toml nic cluster line
+    if [ "$CLUSTER" = 1 ] || [ "$NBS" = 1 ]; then
+        if [ ! -e "$file" ]; then
+            nic=$(management_nic "$mnt")
+            mkdir -p "$mnt/etc/ipc"
+            cluster=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+            [ "${#cluster}" = 32 ] || die "could not make ipcnet's cluster id"
+            {
+                echo "# IPC identity from nos-install. Initialize or join the registry after boot."
+                printf 'name = "%s"\ncluster = "%s"\nnic = "%s"\npeers = []\n' "$NBS_HOST" "$cluster" "$nic"
+            } > "$file.new"
+            sync -f "$mnt/etc/ipc"
+            mv -T "$file.new" "$file"
+            say "/etc/ipc/hosts.toml: $NBS_HOST on $nic, a fresh cluster id, no peers yet"
+        else
+            say "/etc/ipc/hosts.toml kept as it is"
+        fi
+        add_boot_lines "$rc" "${REGISTRY_RC[@]}"
+    fi
+    if [ "$NBS" = 1 ]; then
+        add_boot_lines "$rc" "${NBS_RC[@]}"
+        say "NBS prepared, no group created or storage device added"
+    elif [ "$NBS" = 0 ]; then
+        local remove=("${NBS_RC[@]}")
+        if [ "$CLUSTER" = 0 ] && ! grep -qxF "$CLUSTER_MARK" "$rc"; then
+            remove+=("${REGISTRY_RC[@]}")
+        fi
+        for line in "${remove[@]}"; do
+            if grep -qxF "$line" "$rc"; then
+                grep -vxF "$line" "$rc" > "$rc.new" || [ "$?" = 1 ]
+                mv -T "$rc.new" "$rc"
+                say "/etc/rc: $line taken out -- /etc/ipc and NBS's state are left as they are"
             fi
-            for line in "${NBS_RC[@]}"; do
-                grep -qxF -- "$line" "$rc" && continue
-                if [ -s "$rc" ] && [ -n "$(tail -c 1 "$rc")" ]; then
-                    echo >> "$rc"
-                fi
-                echo "$line" >> "$rc"
-                say "/etc/rc: $line"
-            done
-            say "NBS prepared, not initialized: in the panel, Cluster init/invite/join, then Block storage init, add host and add device; volumes take three hosts" ;;
-        0)
-            for line in "${NBS_RC[@]}"; do
-                if grep -qxF -- "$line" "$rc"; then
-                    grep -vxF -- "$line" "$rc" > "$rc.new" || true
-                    mv -T "$rc.new" "$rc"
-                    say "/etc/rc: $line taken out -- /etc/ipc and NBS's state are left as they are"
-                fi
-            done ;;
-    esac
+        done
+    fi
+    if [ "$CLUSTER" = 1 ]; then
+        add_boot_lines "$rc" "$CLUSTER_MARK" "${CLUSTER_RC[@]}"
+    fi
+}
+
+# Render both files before replacing the system. Keep the panel's hv0
+# allowlist. On an update refuse to rewrite a different operator, listener
+# or external policy. Without --api leave the machine's files alone.
+prepare_management() {
+    local mnt=$1 file=$1/etc/ipc/hosts.toml dir=$1/etc/api current net list= path
+    if [ "$CLUSTER" = 1 ] || [ "$NBS" = 1 ] || [ "$API" = 1 ]; then
+        for path in "$mnt/etc" "$mnt/etc/rc" "$mnt/etc/ipc" "$file" "$dir" "$dir/api.toml" "$dir/clients"; do
+            [ ! -L "$path" ] || die "refusing a symbolic link at $path"
+        done
+    fi
+    if [ -n "$CLUSTER_HOST" ] && [ -f "$file" ]; then
+        current=$(sed -n 's/^[[:space:]]*name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$file")
+        [ "$current" = "$CLUSTER_HOST" ] || die "IPC host already configured, cannot change it to $CLUSTER_HOST"
+    fi
+    [ "$API" = 1 ] || return 0
+    if [ -f "$mnt/etc/rc" ] && grep -Eq '^[[:space:]]*insmod[[:space:]]+/lib/modules/api\.ko[[:space:]].*conf=' "$mnt/etc/rc"; then
+        die "API uses a custom configuration directory, configure it separately"
+    fi
+    [ -n "$API_LISTEN" ] || API_LISTEN=$(management_nic "$mnt")
+    API_STAGE=$(mktemp -d /tmp/nos-api.XXXXXX)
+    TEMP_DIRS+=("$API_STAGE")
+    for net in "${API_ALLOW[@]}"; do
+        list="${list:+$list, }\"$net\""
+    done
+    local listen="listen = [\"hv0\", \"$API_LISTEN\"]" allow="allow_$API_LISTEN = [$list]"
+    file=$dir/api.toml
+    if [ -e "$file" ]; then
+        [ -f "$file" ] || die "expected a regular $file"
+        # Allow a panel-only file containing comments and allow_hv0.
+        # Leave all non-managed lines intact. Reject duplicate settings.
+        awk -v listen="$listen" -v allow="$allow" '
+            /^[[:space:]]*(#|$)/ { print; next }
+            /^[[:space:]]*allow_hv0[[:space:]]*=/ { hv++; print; next }
+            /^[[:space:]]*port[[:space:]]*=/ { if ($0 != "port = 39234" || port++) exit 1 }
+            /^[[:space:]]*listen[[:space:]]*=/ { if ($0 != listen || seen++) exit 1 }
+            /^[[:space:]]*allow_eth/ { if ($0 != allow || external++) exit 1 }
+            { print }
+            END {
+                if (hv > 1) exit 1
+                if (!port) print "port = 39234"
+                if (!seen) print listen
+                if (!external) print allow
+                if (!hv) print "allow_hv0 = []"
+            }
+        ' "$file" > "$API_STAGE/api.toml" || die "existing API settings differ, review /etc/api/api.toml"
+    else
+        printf '%s\n' "port = 39234" "$listen" "$allow" 'allow_hv0 = []' > "$API_STAGE/api.toml"
+    fi
+    [ "$(wc -c < "$API_STAGE/api.toml")" -le 16384 ] || die "api.toml exceeds the API limit"
+    file=$dir/clients
+    if [ -e "$file" ]; then
+        [ -f "$file" ] || die "expected a regular $file"
+        awk -v pin="$API_KEY" '
+            /^[[:space:]]*(#|$)/ { print; next }
+            { n++; if ($3 == "operator" || tolower($1) == pin) {
+                if ($3 != "operator" || $2 != "admin" || tolower($1) != pin || found++) exit 1
+              }
+              print
+            }
+            END { if (!found) { if (n >= 64) exit 1; print pin " admin operator" } }
+        ' "$file" > "$API_STAGE/clients" || die "conflicting operator or full client list in /etc/api/clients"
+    else
+        printf '%s admin operator\n' "$API_KEY" > "$API_STAGE/clients"
+    fi
+    [ "$(wc -c < "$API_STAGE/clients")" -le 65536 ] || die "clients exceeds the API limit"
+}
+
+put_api() {
+    local dir=$1/etc/api name tmp
+    [ "$API" = 1 ] || return 0
+    mkdir -p "$dir"
+    for name in api.toml clients; do
+        tmp=$(mktemp "$dir/.install.XXXXXX")
+        cat "$API_STAGE/$name" > "$tmp"
+        mv -T "$tmp" "$dir/$name"
+    done
+    sync -f "$dir"
+    add_boot_lines "$1/etc/rc" "${API_RC[@]}"
+    say "API on $API_LISTEN:39234. Verify the host key with 'api cert' on the NOS console after boot."
 }
 
 # This machine's address, as a route out has it: what nos's eth0 is given
@@ -2629,6 +2745,7 @@ raid_install() {
     check_fs "$PART" ext4
     SET_CMDLINE=1
     mount_partition "$PART" rw,noinit_itable
+    prepare_management "$MNT"
     put_system "$MNT"
     printf '%s\n# RAID%s %s\n' "$STANDALONE_MARK" "$RAID_LEVEL" "$RAID_UUID" > "$MNT/boot/grub/grub.cfg"
     if [ -n "$DATA_ID" ]; then
@@ -2776,6 +2893,12 @@ BOOT_ONCE=0
 REBOOT=0
 # --panel 1, --no-panel 0, neither: /etc/rc as it is
 PANEL=
+CLUSTER=0
+CLUSTER_HOST=
+API=0
+API_LISTEN=
+API_ALLOW=()
+API_KEY=
 # --nbs 1, --no-nbs 0, neither: /etc/rc and /etc/ipc as they are
 NBS=
 NBS_HOST=
@@ -2814,6 +2937,24 @@ parse_options() {
             --cmdline=*) EXTRA=${1#*=}; SET_CMDLINE=1 ;;
             --panel) PANEL=1 ;;
             --no-panel) PANEL=0 ;;
+            --cluster) CLUSTER=1 ;;
+            --api) API=1 ;;
+            --hostname|--hostname=*|--api-listen|--api-listen=*|--api-allow|--api-allow=*|--api-admin-key|--api-admin-key=*)
+                local flag=${1%%=*} value
+                if [[ "$1" == *=* ]]; then
+                    value=${1#*=}
+                else
+                    [ $# -ge 2 ] || usage
+                    value=$2
+                    shift
+                fi
+                [ -n "$value" ] || die "$flag requires a value"
+                case "$flag" in
+                    --hostname) [ -z "$CLUSTER_HOST" ] || die "duplicate $flag"; CLUSTER_HOST=$value ;;
+                    --api-listen) [ -z "$API_LISTEN" ] || die "duplicate $flag"; API_LISTEN=$value ;;
+                    --api-allow) API_ALLOW+=("$value") ;;
+                    --api-admin-key) [ -z "$API_KEY" ] || die "duplicate $flag"; API_KEY=${value,,} ;;
+                esac ;;
             --nbs) NBS=1 ;;
             --no-nbs) NBS=0 ;;
             --nbs-host) [ $# -ge 2 ] || usage; NBS_HOST=$2; shift ;;
@@ -2881,7 +3022,6 @@ cmd_install() {
     raid_existing
     compose_cmdline
     compose_network
-    compose_nbs
     open_image
     if [ -n "$RAID_LEVEL" ]; then raid_image "$IMG/VERSION"; fi
     check_partition "$PART"
@@ -2917,6 +3057,7 @@ cmd_install() {
 
     mount_partition "$PART"
     before=$(describe "$MNT/VERSION")
+    prepare_management "$MNT"
     raid_invalidate
     put_system "$MNT"
     if [ -n "$RAID_LEVEL" ]; then raid_publish update; fi
@@ -3132,8 +3273,11 @@ cmd_disk() {
     root=$(parse_root_size "$ROOT_SIZE")
     compose_cmdline
     compose_network
-    compose_nbs
     open_image
+    if [ "$DRY_RUN" = 1 ]; then
+        [ "$CLUSTER" = 0 ] || say "Cluster host $NBS_HOST on $NET_DEFAULT, registry, RDB, control, VNet and hv, no init or join"
+        [ "$API" = 0 ] || say "API ${API_LISTEN:-$NET_DEFAULT}:39234, allow ${API_ALLOW[*]}, operator admin $API_KEY"
+    fi
     grub_targets
     if [ -n "$RAID_LEVEL" ]; then
         raid_install "$root"
@@ -3177,6 +3321,7 @@ cmd_disk() {
     SET_CMDLINE=1
 
     mount_partition "$PART"
+    prepare_management "$MNT"
     put_system "$MNT"
     install_grub "$DISK" "$MNT" "$esp"
     uuid=$(blkid -p -o value -s UUID "$PART")
@@ -3222,14 +3367,17 @@ case "$COMMAND" in
 esac
 [ "$(id -u)" = 0 ] || die "run as root"
 parse_options "$@"
+compose_management
 case "$COMMAND" in
     install|update)
         only_options --image --format --ssh-key --udpshell --netconsole --cmdline --network-here --ip --gw \
-            --dns --dhcp --panel --no-panel --nbs --nbs-host --no-nbs --boot-once --reboot
+            --dns --dhcp --panel --no-panel --nbs --nbs-host --no-nbs \
+            --cluster --hostname --api --api-listen --api-allow --api-admin-key --boot-once --reboot
         cmd_install "$COMMAND" ;;
     disk)
         only_options --image --ssh-key --udpshell --netconsole --cmdline --network-here --ip --gw --dns \
-            --dhcp --panel --no-panel --nbs --nbs-host --no-nbs --root-size --wipe --dry-run --keep-boot-order --reboot --raid1 --raid0 --data-raid --raid1-init --md-mirror
+            --dhcp --panel --no-panel --nbs --nbs-host --no-nbs \
+            --cluster --hostname --api --api-listen --api-allow --api-admin-key --root-size --wipe --dry-run --keep-boot-order --reboot --raid1 --raid0 --data-raid --raid1-init --md-mirror
         cmd_disk ;;
     replace) only_options --new-disk --dry-run --wipe --keep-boot-order; cmd_replace ;;
     disks)

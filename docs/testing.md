@@ -946,7 +946,9 @@ metadata service on every voter and learner.
 1. [Provision the management API](nosctl.md#set-up-the-management-interface),
    check each host key at its console and [enroll all three
    endpoints](nosctl.md#register-endpoints-and-join). Use at least two
-   seeds. Initialize the registry once and join the other two hosts.
+   seeds. On a new installation you can instead use the [installer
+   profile](install.md#a-host-for-nosctl) and [bootstrap the first
+   node](nosctl.md#first-host-and-additional-nodes) before the two joins.
 2. [Create and bind the control database](nosctl.md#rdb-deployment).
    Check each slot's snapshot budget and confirm three stable voters.
    Test a create-only write through one member and read it through
@@ -1028,7 +1030,10 @@ races, default 3. Timing includes process startup and HTTPS. The
 two-way race during failover is outside the timed interval.
 
 Add `--volumes` to this command for three NBS metadata members and
-two scratch partitions per host. The test creates a volume, writes
+two scratch partitions per host. This path previews `cluster bootstrap`,
+performs it twice, checks the pinned group IDs and refuses to start
+another registry. Each `nbs device add` previews the device, rejects
+a different member at the provider and checks idempotent registration. The test creates a volume, writes
 through an active session and grows the disk without changing the
 attachment. It verifies the old bytes, a zero-filled added range and
 the original creation receipt after a reboot. A directory creates two
@@ -1276,6 +1281,12 @@ test waits for, and are counted among the refusals it looks for (18 where it
 wants 2). A run that fails anything else is a regression.
 
 ### `image-test.py` -- the system image, poured and booted as on a server
+
+The two-NIC update also exercises `--cluster` and `--api`. It checks
+that malformed options, a renamed member and conflicting credentials or
+allowlists are refused, the IPC identity and a second client survive a
+repeat install, and the API starts on the selected interface.
+
 
 What a release's `nos-x86_64.squashfs` has to do on a server
 ([Install](install.md)), which nothing else here tries. The disk is an MBR
@@ -1572,7 +1583,13 @@ and sshd on eth1; the old one-line summary is unchanged. The panel and NBS choic
 `whiptail`, the other dialog steps and `nos-install` stood in for: interactive
 Yes and `panel=yes` must pass `--panel`; NBS Yes and `nbs=yes` add `--nbs` and
 the host's name; interactive No, `panel=no` and no answer leave both out, and
-`nbs=yes` without the panel is refused before an install. The rescue installer's dependencies must include
+`nbs=yes` requires either `panel=yes` or `cluster=yes`. The nosctl
+path exercises both choices for storage on a host without a panel.
+Set `NOSCTL_BIN` to an absolute path for the full check of the installed
+operator. The test generates a workstation identity, passes its public
+fingerprint in the answers, reads the server pin from the virtual
+console and initializes the registry and control database over HTTPS.
+The rescue installer's dependencies must include
 python3 for the dialog and `--panel`, not for a plain disk install, and the
 ISO must carry python3 for the panel's password. A clean Arch Linux container
 (`quay.io/archlinux/archlinux:latest`) runs the rescue installer's package setup: pacman must install its

@@ -212,11 +212,68 @@ The server's default boot entry does not change.
 | `--dhcp` | nos's address by DHCP, at every boot: what `/etc/net.toml` says when no option of the network is given |
 | `--network-here` | the address, gateway and DNS server this Linux has (below) |
 | `--panel` | the management panel (below); `--no-panel` takes `api panel create` out of `/etc/rc` again |
+| `--cluster --hostname NAME` | prepare an IPC identity and the registry, RDB, control, VNet and hypervisor services |
+| `--api --api-allow IP[/N] --api-admin-key HEX` | start the management API on TCP 39234 and enroll the operator by public SPKI fingerprint |
+| `--api-listen ethN` | choose an external management NIC instead of the default route's NIC |
 | `--nbs` | NBS prepared at every boot (below); `--no-nbs` takes its lines out of `/etc/rc`, keeping `/etc/ipc` and NBS's state |
 | `--nbs-host NAME` | this host's unique name in the cluster, with `--nbs`: lowercase letters, digits and `-`, up to 63 characters; without it, this Linux's hostname, sanitized |
 | `--format` | a new filesystem on the partition, even over one there |
 | `--boot-once`, `--reboot` | boot nos once, the next time -- and reboot now |
 | `--image FILE` | the image, when this `nos-install` is not the one inside it |
+
+### A host for nosctl
+
+Use the same image and flags for the first host and each additional
+host. Assign a unique `--hostname` to each. Choose 1 to 63 lowercase
+letters, digits or dashes. The name `context` is reserved by nosctl.
+The name is the host's IPC identity. The installer refuses a different
+`--hostname` on a configured root. Keep the same disks and the same
+IPC and API identities on updates. Never copy a booted host's root to
+a new member.
+
+On the workstation generate an operator identity once and print the
+public fingerprint. Reuse an existing identity if available.
+
+```sh
+nosctl keygen operator ~/.config/nos
+nosctl fingerprint ~/.config/nos/operator.crt
+```
+
+On the target's rescue Linux set `PIN` to the 64 hex digits above.
+Use the address the host sees for your workstation. The example uses
+the rescue system's network and a dedicated disk. Review the disk ID,
+network and API settings in the preview.
+
+```sh
+/mnt/nos-install disk "/dev/disk/by-id/${DISK_ID:?choose the target disk}" --dry-run --wipe \
+  --network-here --ssh-key /root/.ssh/authorized_keys \
+  --cluster --hostname node1 \
+  --api --api-listen eth0 --api-allow 10.0.0.100 --api-admin-key "$PIN"
+```
+
+Here `/mnt` holds the mounted system image. The [rescue
+installer](#from-a-providers-rescue-system) takes the same arguments
+starting at `disk`. **Dropping `--dry-run` erases the entire selected
+disk.** Keep console access and check that the SSH file contains your
+Ed25519 public key. Never send the operator's private key to the host.
+
+`--cluster` prepares `ipcnet`, `cluster`, `rdb`, `control`, `vnet` and
+`hv`. Add `--nbs` for storage services or `--panel` for the panel VM.
+Cluster creation, joining, storage membership, device registration and
+enabling automatic power management are separate operator actions.
+
+`--api` requires both an explicit IPv4 address or subnet and the operator
+fingerprint. Repeat `--api-allow` for up to 64 sources (prefixes 1 to
+32). Omit `--api-listen` to use the default route's interface. The API
+keeps `hv0` for the panel, initially with an empty allowlist on fresh
+installs. Panel creation adds the panel address. An update without
+`--api` leaves API access unchanged. An explicit enrollment retains other
+clients and refuses a conflicting `operator`, port, listener or external
+allowlist. Review custom configurations on the host.
+
+On first boot verify the **host** fingerprint with `api cert` on
+the trusted console. [Enroll the host](nosctl.md#first-host-and-additional-nodes)
+and bootstrap only the first member. The panel VM is optional.
 
 ### The management panel
 
@@ -248,13 +305,14 @@ installs it with the other missing packages where apt-get or pacman is available
 
 ### NBS alongside the panel
 
-After **Install the management panel?** is answered **Yes**, the interactive
-installer asks **Enable NBS (replicated block storage)?**, again with **No**
-the default. **Yes** also asks this host's unique name in the cluster. An ISO
-built with answers takes `nbs=yes` (only with `panel=yes`) and `nbs_host=node1`;
-without the latter, the Linux hostname, made lowercase and stripped of
-characters a host's name cannot have, is used. The direct equivalent is
-`--nbs [--nbs-host NAME]`, on `install`, `disk` and `update`.
+The dialog offers **Prepare a cluster host for nosctl?** independently
+of **Install the management panel?**. Selecting either path offers
+**Enable NBS (replicated block storage)?**. A compute host can skip NBS.
+In the [ISO answers](../scripts/installer/answers.example), `nbs=yes`
+requires `cluster=yes` or `panel=yes`. Use the same `hostname` for NBS
+when preparing a cluster host. Older `panel=yes` installations may use
+`nbs_host` or the sanitized Linux hostname. Direct invocations accept
+`--nbs [--nbs-host NAME]` on `install`, `disk` and `update`.
 
 Install every host alike. The option writes `/etc/ipc/hosts.toml` once, with
 the host's name, a fresh random cluster id and the default route's `ethN` from
@@ -266,13 +324,16 @@ host joins, for example to a private network's NIC. `/etc/rc` is given:
 insmod /lib/modules/ipcnet.ko
 ipcnet start
 insmod /lib/modules/cluster.ko
+insmod /lib/modules/rdb.ko
+insmod /lib/modules/control.ko
 insmod /lib/modules/nbs-mds.ko
 insmod /lib/modules/nbs-cs.ko
 ```
 
-The installer **creates no cluster and adds no storage device**. At the first
-boot the panel already has **Cluster** and **Block storage** pages, but this
-host is not a member yet. In the panel:
+The installer **creates no cluster and adds no storage device**. With
+nosctl follow [device registration](nosctl.md#register-an-nbs-device).
+When using the panel instead, follow these steps on its Cluster and
+Block storage pages.
 
 1. On the first host, **Cluster → Init**. Invite each other host, and answer
    **Join** on that host ([The cluster's registry](cluster.md#using-it)).
@@ -877,7 +938,7 @@ The dialog asks which disk or pair -- every one Linux sees, each said with its
 model, serial and size, what it holds and whether nos can read it -- how big
 nos's root is to be, the network, the keys sshd is to let in (pasted, or
 fetched by URL or as a GitHub user's `https://github.com/<user>.keys`, their
-fingerprints shown), whether to install the management panel and, with it, whether to enable NBS. Then what
+fingerprints shown), whether to prepare nosctl access, install the management panel and enable NBS. Then what
 `nos-install disk --dry-run` would write, and the disk's name typed to erase
 it. When it is done: take the ISO out of the virtual media and reboot --
 under UEFI the firmware is told to boot the
@@ -914,7 +975,7 @@ scripts/installer/build.sh --answers answers    # one that asks nothing
 An ISO built with answers ([`answers.example`](../scripts/installer/answers.example))
 installs with no questions, as a fleet's is: the disk by its
 `/dev/disk/by-id` name, `wipe=yes`, the root's size, the keys or their URLs,
-a static address, netconsole, kernel parameters, `panel=yes` and `nbs=yes` with a unique `nbs_host` where wanted,
+a static address, netconsole, kernel parameters, optional [nosctl access](#a-host-for-nosctl), panel and storage services,
 and what to do after --
 `poweroff` unless told, `reboot` (the virtual CD ejected first where the BMC
 lets it be), or stay. What it does goes to the screen and, at the level
@@ -1086,8 +1147,8 @@ On the partition, which is nos's root:
 | `/etc/rc` | the image, the first time | the boot script: the machine's after that (`rc` edits it) |
 | `/etc/ssh/authorized_keys` | `--ssh-key` | the keys sshd lets in (`sshd allow` adds one from inside) |
 | `/etc/ssh/ssh_host_ed25519_key` | sshd, at its first start | nos's host key |
-| `/etc/api/` | `--panel`, and the host API at its first start | `panel.pass`, root's password's hash for the panel; the host API's key, its clients, api.toml ([The host API](api.md#the-folder)) |
-| `/etc/ipc/` | `--nbs`, and ipcnet at its first start | `hosts.toml`: this host's name, cluster id and interface, then its peers; its key and certificate ([ipcnet](ipc.md#between-hosts-ipcnet)) |
+| `/etc/api/` | `--api`, `--panel`, and the host API at its first start | `panel.pass`, root's password's hash for the panel; the host API's key, its clients, api.toml ([The host API](api.md#the-folder)) |
+| `/etc/ipc/` | `--cluster` or `--nbs`, and ipcnet at its first start | `hosts.toml`: this host's name, cluster id and interface, then its peers; its key and certificate ([ipcnet](ipc.md#between-hosts-ipcnet)) |
 
 On the server's Linux there is one file, `/etc/grub.d/42_nos`, which holds
 the partition's UUID and nothing else of the machine's. It is run by

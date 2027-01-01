@@ -129,6 +129,12 @@ each host and passes `cluster=<id>` to `nbs devices add`. A mismatch
 stops registration before the device is opened. The command accepts
 one of `cluster=<id>` and `wipe` at a time.
 
+With [nosctl](nosctl.md#register-an-nbs-device), preview a spare
+device with `nosctl nbs device add "$id" --node a --dry-run` and
+confirm it with `--confirm "$id"` in place of `--dry-run`. This path
+checks the local member and NBS group at both calls. It refuses to wipe,
+reactivate a draining device or adopt an unregistered NBS format.
+
 A device added again as it is -- the one its cs holds -- is answered with its
 number, nothing read or written.
 

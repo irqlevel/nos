@@ -17,8 +17,10 @@ for current commands. The native client, release workflow, confirmed
 inventory and guarded VM lifecycle are implemented. The boot ID is in
 `system.info` so API module reloads preserve it. For existing clusters use
 the current client with updated kernel, cluster and hv modules. Fresh
-clusters need `config bind` after init. Group commands select an endpoint
-with `--via`. Join, conditional invitation revocation and runtime log
+hosts can use [installer enrollment](../docs/install.md#a-host-for-nosctl)
+and [cluster bootstrap](../docs/nosctl.md#first-host-and-additional-nodes)
+to initialize and bind the registry and control database together. Group
+commands select an endpoint with `--via`. Join, conditional invitation revocation and runtime log
 level diff/apply work. [RDB](rdb.md) provides the shared operation journal,
 temporary VM admission claims, durable reservations for managed VMs and
 [sharded transactions](../docs/nosctl.md#sharded-databases). NBS images,
@@ -369,13 +371,13 @@ nosctl nbs alerts
   explicit targets and typed confirmation for destructive writes.
   `--force` has the narrow meaning of a specific provider parameter.
 
-For `nbs device add`, require a stable disk or partition ID, explicit
-confirmation and the expected NBS group and member IDs. Carry the
-group check into the provider. The current [device action](../src/crates/modules/storage/nbs-mds/src/provider.rs)
-calls `store::device_add` with no expected group. Reuse the
-[deployment checks](../docs/deploy.md#services). Show holders and
-existing signatures before any write. Never imply wipe from membership,
-apply or confirmation. Expose wipe only as a separate destructive request.
+**Implemented.** [NBS device registration](../docs/nosctl.md#register-an-nbs-device)
+requires a stable ID, an explicit owner and matching confirmation. The
+provider checks group and member IDs on preview and registration.
+The guarded calls `device_check` and `device_register` refuse a wipe.
+The earlier `device_add` remains available for existing callers.
+Use `vm devices` to inspect holders and contents. Device registration
+is separate from joining, installing and applying a manifest.
 
 ### Inventory and failures
 

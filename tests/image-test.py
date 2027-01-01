@@ -641,7 +641,29 @@ EOF
 sed -i -E 's/^sshd start( 22 nic=eth[0-9]+)?$/sshd start 22 nic=eth1/' root/etc/rc
 unmount_last
 # With no network option, NBS takes the default interface the root already has.
-disk_install update --nbs --nbs-host disk-test > disk-nbs.out 2>&1 || { cat disk-nbs.out; exit 1; }
+pin=$(printf '%064d' 42)
+profile=(--cluster --hostname disk-test --nbs --api --api-allow 198.51.100.2 --api-allow=10.1.0.0/16 --api-admin-key "$pin")
+for bad in '--cluster' '--hostname a' '--cluster --hostname Bad' '--api' '--api-listen eth0' \
+           "--api --api-admin-key $pin" "--api --api-admin-key $pin --api-allow 10.1.2.333" \
+           "--api --api-admin-key $pin --api-allow 192.0.2.0/33" '--api --api-allow 10.0.0.1 --api-admin-key 42' \
+           "--api --api-admin-key $pin --api-allow 10.0.0.1 --api-listen eth0,eth1"; do
+    if disk_install update $bad > disk-invalid.out 2>&1; then
+        echo "accepted invalid options: $bad"; exit 1
+    fi
+done
+disk_install update "${profile[@]}" > disk-nbs.out 2>&1 || { cat disk-nbs.out; exit 1; }
+debugfs -R 'cat /etc/ipc/hosts.toml' "${WHOLE}p3" 2>/dev/null > disk-first-host.out
+mount_at "${WHOLE}p3" root
+echo "$(printf '%064d' 43) read observer" >> root/etc/api/clients
+unmount_last
+disk_install update "${profile[@]}" > disk-retry.out 2>&1 || { cat disk-retry.out; exit 1; }
+if disk_install update --cluster --hostname wrong > disk-conflict.out 2>&1; then exit 1; fi
+if disk_install update --api --api-allow 198.51.100.2 --api-allow 10.1.0.0/16 \
+    --api-admin-key "$(printf '%064d' 44)" > disk-conflict.out 2>&1; then exit 1; fi
+if disk_install update --api --api-allow 10.1.0.0/16 --api-admin-key "$pin" > disk-conflict.out 2>&1; then exit 1; fi
+debugfs -R 'cat /etc/api/clients' "${WHOLE}p3" 2>/dev/null > disk-clients.out
+debugfs -R 'cat /etc/api/api.toml' "${WHOLE}p3" 2>/dev/null > disk-api.out
+debugfs -R 'cat /etc/rc' "${WHOLE}p3" 2>/dev/null > disk-rc.out
 debugfs -R 'cat /etc/ipc/hosts.toml' "${WHOLE}p3" 2>/dev/null > disk-ipchosts.out
 if disk_install uninstall > disk-uninstall.out 2>&1; then
     echo "uninstall: done"
@@ -1078,6 +1100,18 @@ def run_disk(tmp, linux, key, want):
     check("NBS takes the existing multi-interface configuration's default NIC",
           'name = "disk-test"' in linux.read("disk-ipchosts.out") and
           'nic = "eth1"' in linux.read("disk-ipchosts.out"), linux.read("disk-ipchosts.out"))
+    check("the installed identity survives retries and a conflicting hostname",
+          linux.read("disk-first-host.out") == linux.read("disk-ipchosts.out"))
+    clients = linux.read("disk-clients.out").splitlines()
+    check("the original operator and observer survive restarts and conflicting settings",
+          clients == ["%064d admin operator" % 42, "%064d read observer" % 43], clients)
+    policy = linux.read("disk-api.out")
+    check("API inherits eth1 with both explicit sources",
+          'listen = ["hv0", "eth1"]' in policy and 'allow_eth1 = ["198.51.100.2", "10.1.0.0/16"]' in policy, policy)
+    lines = linux.read("disk-rc.out").splitlines()
+    commands = NBS_RC + ["insmod /lib/modules/vnet.ko"] + PANEL_RC[:-1]
+    check("one copy of each boot command and no panel VM",
+          in_order(lines, commands) and all(lines.count(c) == 1 for c in commands) and "api panel create" not in lines, lines)
     check("uninstall has nothing to take out", "uninstall: done" not in out, linux.read("disk-uninstall.out"))
     check("an install over its root is refused: update is what renews it",
           "install over it: done" not in out and "nos-install update" in linux.read("disk-install.out"),
@@ -1107,6 +1141,9 @@ def run_disk(tmp, linux, key, want):
                 time.sleep(1)
             check("NBS's ipcnet listens on that interface too",
                   rc == 0 and "disk-test in cluster " in out and "on eth1 port 39240" in out, out)
+            check("the installed API starts with both clients", m.wait_log("api: serving port 39234", 60))
+            rc, out = m.ssh(["api", "clients"])
+            check("the running API loaded both clients", rc == 0 and "admin operator" in out and "read observer" in out, out)
         m.ssh(["poweroff"], timeout=60)
         check("nos powers off with two NICs", m.wait_exit(120))
     finally:

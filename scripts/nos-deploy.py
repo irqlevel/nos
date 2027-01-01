@@ -21,12 +21,15 @@ Options:
   --ssh-key FILE|LINE   a key nos's sshd lets in -- a .pub file here, or the
                         line itself; may be given more than once
   --udpshell[=PORT], --netconsole IP:PORT, --cmdline ARGS, --format
+  --network-here, --cluster, --hostname NAME, --nbs, --api,
+  --api-listen ethN, --api-allow IP[/N], --api-admin-key FINGERPRINT
                         nos-install's own (scripts/nos-install --help)
 """
 
 import argparse
 import hashlib
 import os
+import re
 import shlex
 import socket
 import subprocess
@@ -108,6 +111,13 @@ def main():
     p.add_argument("--netconsole")
     p.add_argument("--cmdline")
     p.add_argument("--format", action="store_true")
+    switches = ("--network-here", "--cluster", "--nbs", "--api")
+    for flag in switches:
+        p.add_argument(flag, action="store_true")
+    p.add_argument("--hostname")
+    p.add_argument("--api-listen")
+    p.add_argument("--api-allow", action="append", default=[])
+    p.add_argument("--api-admin-key")
     args = p.parse_args()
     if args.command == "install" and not args.partition:
         die("install onto which partition of %s?" % args.host)
@@ -128,6 +138,17 @@ def main():
         install += ["--cmdline", args.cmdline]
     if args.format:
         install.append("--format")
+    if args.api_admin_key is not None and not re.fullmatch(r"[a-fA-F0-9]{64}", args.api_admin_key):
+        die("--api-admin-key takes a public SPKI fingerprint")
+    for flag in switches:
+        if getattr(args, flag[2:].replace("-", "_")):
+            install.append(flag)
+    for flag, value in (("hostname", args.hostname), ("api-listen", args.api_listen),
+                        ("api-admin-key", args.api_admin_key)):
+        if value is not None:
+            install.append("--%s=%s" % (flag, value))
+    for value in args.api_allow:
+        install.append("--api-allow=" + value)
     if not args.no_boot:
         install.append("--boot-once")
 

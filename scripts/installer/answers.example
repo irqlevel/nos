@@ -29,13 +29,19 @@ root_size=10G
 # browser at https://<server>:39233. Left out, no panel is installed.
 #panel=yes
 
-# NBS prepared alongside the panel: ipcnet, the cluster registry and both NBS
-# modules start at every boot. This creates no cluster and adds no device.
-# After every host is installed alike, use the panel's Cluster init/invite/join,
-# then Block storage init/add host/add device. Volumes take three hosts.
-# nbs=yes takes panel=yes too. nbs_host is this host's unique name in the
-# cluster: lowercase letters, digits and -, up to 63; left out, the Linux
-# hostname, sanitized.
+# A compute host with nosctl access, independently of the panel. Give
+# every host a unique name. Use the public SPKI fingerprint printed by
+# nosctl fingerprint operator.crt and the address seen by the host.
+#cluster=yes
+#hostname=node1
+#api=yes
+#api_listen=eth0
+#api_allow=10.0.0.100
+#api_admin_key=REPLACE_WITH_64_HEX_DIGITS
+
+# NBS storage services need cluster=yes or panel=yes. With cluster=yes
+# the name above also serves as nbs_host. This prepares the services
+# without joining a group or registering a device.
 #nbs=yes
 #nbs_host=node1
 
