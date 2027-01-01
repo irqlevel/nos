@@ -33,6 +33,9 @@ VOLUMES = [dict(name="root", volume=1, kind="volume", health="ok", generation=3,
            dict(name="snap", volume=2, kind="snapshot", readers=[], size=64)]
 NETWORKS = []
 FABRIC = "f1" * 16
+STORAGE = "ab" * 16
+DISK = {"next_volume": 9, "volume": None}
+VOLUME_WRITES = []
 POLICY = {"id": 7, "name": "edge", "in": "deny", "out": "allow", "revision": 1, "rules": []}
 POLICY_WRITES = []
 CONTROL = "a1" * 16
@@ -351,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(dict(id=43), 202)
         elif p in GROUPS and m == "inventory":
             g = GROUPS[p]
-            self.send(dict(confirmed=True, applied=32, stable=True, group_id=FABRIC if p == "vnet" else p, member=n.index + 10, holds=g["holds"],
+            self.send(dict(confirmed=True, applied=32, stable=True, group_id=FABRIC if p == "vnet" else STORAGE, member=n.index + 10, holds=g["holds"],
                            networks=NETWORKS, revision=table_revision(), instance=n.index, hosts_digest=5,
                            storage=[], gateways=[], ports=[dict(PORT, firewall_id=BINDING["firewall_id"])], hosts=[
                                dict(host=x.name, member=x.index + 10, vote="voter", leader=x.name == "a")
@@ -370,6 +373,27 @@ class Handler(BaseHTTPRequestHandler):
                 assert not g["holds"]
                 g["holds"].append(dict(**body, evacuated=True))
             self.send(body)
+        elif (p, m) == ("nbs", "volume_state"):
+            assert body == {"name": "work"}
+            self.send(dict(DISK, name="work", confirmed=True, group_id=STORAGE, leader=n.name == "a"))
+        elif (p, m) == ("nbs", "volume_apply"):
+            assert body["group_id"] == STORAGE and body["name"] == "work"
+            VOLUME_WRITES.append(body)
+            if body["expected_mib"] == 0:
+                assert DISK["volume"] is None and DISK["next_volume"] == body["volume"]
+                assert body["host"] == "c" and body["member"] == 13
+                DISK.update(next_volume=10, create_id=body["create_id"],
+                            volume=dict(name="work", kind="volume", volume=body["volume"], health="ok", writer=None,
+                                        host=body["host"], generation=0, readers=[], size=body["size_mib"] << 20))
+            else:
+                disk = DISK["volume"]
+                assert body["volume"] == disk["volume"] and body["expected_mib"] == disk["size"] >> 20
+                assert body["generation"] == disk["generation"]
+                disk.update(size=body["size_mib"] << 20, health="degraded")
+            if getattr(n, "lose_volume", False):
+                self.close_connection = True
+                return
+            self.send(dict(volume=body["volume"]))
         elif (p, m) == ("nbs", "volumes"):
             assert body["confirmed"]
             page = [v for v in VOLUMES if v["volume"] >= body["from"]]
@@ -378,7 +402,7 @@ class Handler(BaseHTTPRequestHandler):
             assert body["confirmed"]
             self.send(next(v for v in VOLUMES if v["name"] == body["name"]))
         elif (p, m) == ("nbs", "image_delete"):
-            assert body == dict(group_id="nbs", name="base", volume=8)
+            assert body == dict(group_id=STORAGE, name="base", volume=8)
             WRITES.append((n.name, p, m, body))
             VOLUMES.pop()
             self.send(body)
@@ -685,7 +709,7 @@ print(json.dumps(dict(challenge=q, powered_off=True, held=True, receipt='indepen
     c.api_down = False
     b.vms.pop()
     WRITES.clear()
-    spec.update(nbs="nbs", volumes=[dict(name="root", volume=1)], config_sha256="ab"*32)
+    spec.update(nbs=STORAGE, volumes=[dict(name="root", volume=1)], config_sha256="ab"*32)
     JOURNAL["resources/vm/ha"]["value"] = json.dumps(spec)
     JOURNAL["desired/ha"].update(modified=32, value="stopped")
     for x in (b, c):
@@ -823,6 +847,63 @@ def shard_checks(d, second):
         reply = json.loads(cli(*shard, "txn", "bank", "-f", file, "--id", "fresh", "--epoch", "1"))
         assert reply["committed"] and reply["replayed"] == replay
     print("wide deltas, replacement member and independent recovery", flush=True)
+
+
+def volume_checks(d, b):
+    file = d / "volume.toml"
+    header = ('apiVersion = "nos/v1alpha1"\nkind = "NBSVolume"\n[metadata]\nname = "work"\n'
+              'id = 9\ngroup_id = "' + STORAGE + '"\n')
+    create = (header + 'expected_mib = 0\ncreate_id = "' + "11" * 16 +
+              '"\n[spec]\nsize_mib = 8\npreferred_host = "c"\n')
+    grow = header + 'expected_mib = 8\ngeneration = 4\n[spec]\nsize_mib = 16\n'
+    cmd = ["apply", "-f", file, "--via", "b"]
+    status = ["status", "nbsvolume", "work", "--via", "b"]
+    before = json.loads(cli(*status))
+    assert before["next_volume"] == 9 and before["volume"] is None and not before["ready"]
+    for bad in [create.replace("id = 9", "id = 10"), create.replace("11" * 16, "00" * 16),
+                create.replace(STORAGE, "ff" * 16), create.replace("NBSVolume", "VNetPort"),
+                create + 'guest_port = 80\n', grow.replace("16\n", "4\n"), grow]:
+        file.write_text(bad)
+        cli(*cmd, code=2)
+    file.write_text(create)
+    assert json.loads(cli(*cmd, "--dry-run"))["action"] == "create" and not VOLUME_WRITES
+    b.lose_volume = True
+    cli(*cmd, code=4)
+    b.lose_volume = False
+    operation = str(json.loads(CHECKPOINTS[-1])["id"])
+    own = DISK.pop("create_id")
+    cli("operation", "resume", operation, code=2)  # A regular disk has no receipt.
+    DISK["create_id"] = "33" * 16
+    cli(*cmd, code=2)
+    DISK["create_id"] = own
+    assert json.loads(cli("operation", "resume", operation, "--wait"))["committed_mib"] == 8
+    assert json.loads(cli("diff", "-f", file, "--exit-code"))["action"] == "unchanged"
+    assert len(VOLUME_WRITES) == 1
+    disk = DISK["volume"]
+    disk.update(generation=4, writer="a")
+    for bad in [grow.replace("generation = 4", "generation = 2"), grow.replace("mib = 8", "mib = 6")]:
+        file.write_text(bad)
+        cli(*cmd, code=2)
+    file.write_text(grow)
+    assert json.loads(cli("diff", "-f", file, "--exit-code", code=5))["check_guest_size"]
+    cli(*cmd, "--timeout", "2", "--wait", code=4)
+    assert not json.loads(cli(*status))["ready"]
+    assert json.loads(cli("controller", "run", "--once"))["pending"] == 1
+    disk["health"] = "ok"
+    assert json.loads(cli("controller", "run", "--once"))["completed"] == 1
+    again = json.loads(cli(*cmd, "--wait"))
+    assert again["ready"] and again["committed_mib"] == 16 and again["check_guest_size"]
+    assert json.loads(cli("wait", "nbsvolume", "work", "--for", "ready"))["volume"]["generation"] == 4
+    disk["kind"] = "image"
+    cli("wait", "nbsvolume", "work", "--for", "ready", code=2)
+    cli(*cmd, code=2)
+    disk["kind"] = "volume"
+    disk["volume"] += 1
+    cli(*cmd, code=2)
+    DISK["volume"] = None
+    file.write_text(create)
+    cli(*cmd, code=2)
+    assert len(VOLUME_WRITES) == 2
 
 
 def admission_checks():
@@ -1031,6 +1112,7 @@ def operations(d, a, b, c):
     assert json.loads(cli("operation", "resume", apply_id, "--wait"))["ready"]
     policy_checks(d, a, b)
     port_checks(d, a, b)
+    volume_checks(d, b)
     admission_checks()
     forward_checks(d, b)
     a.control = b.control = "00" * 16

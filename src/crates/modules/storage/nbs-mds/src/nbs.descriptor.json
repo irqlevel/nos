@@ -8,6 +8,18 @@
   },
   "ui": {"section": "storage", "order": 20, "icon": "database"},
   "methods": {
+    "volume_state": {"kind":"read","title":{"en":"Confirmed disk","ru":"Подтверждённое состояние тома"},"params":{
+      "name":{"type":"string","required":true,"title":{"en":"Volume","ru":"Том"}}}},
+    "volume_apply": {"kind":"action","title":{"en":"Create or grow a volume","ru":"Создать или увеличить том"},"params":{
+      "group_id":{"type":"string","required":true,"title":{"en":"Group ID","ru":"ID группы"}},
+      "name":{"type":"string","required":true,"title":{"en":"Name","ru":"Имя"}},
+      "volume":{"type":"int","required":true,"title":{"en":"Volume number","ru":"Номер тома"}},
+      "expected_mib":{"type":"int","required":true,"title":{"en":"Current MiB (0 to create)","ru":"Сейчас МиБ (0 для создания)"}},
+      "size_mib":{"type":"int","required":true,"title":{"en":"Desired MiB","ru":"Новый размер, МиБ"}},
+      "generation":{"type":"int","required":false,"title":{"en":"Writer generation for growth","ru":"Поколение записи при расширении"}},
+      "create_id":{"type":"string","required":false,"title":{"en":"Creation ID","ru":"ID создания"}},
+      "host":{"type":"string","required":false,"title":{"en":"Preferred host on creation","ru":"Предпочтительный хост при создании"}},
+      "member":{"type":"int","required":false,"title":{"en":"NBS member ID","ru":"ID участника NBS"}}}},
     "image_import": {"kind":"action","title":{"en":"Reserve or finish import","ru":"Начать или завершить импорт"},"params":{"name":{"type":"string","required":true,"title":{"en":"Name","ru":"Имя"}},"group_id":{"type":"string","required":false,"title":{"en":"Group ID","ru":"ID группы"}},"size_mib":{"type":"int","required":false,"title":{"en":"Size in MiB","ru":"Размер в МиБ"}},"volume":{"type":"int","required":false,"title":{"en":"Volume","ru":"Номер тома"}},"freeze":{"type":"bool","required":false,"title":{"en":"Freeze","ru":"Заморозить"}}}},
     "inventory": {"kind":"read","title":{"en":"Confirmed inventory","ru":"Подтверждённый состав"}},
     "drain": {"kind":"action","title":{"en":"Drain or retire","ru":"Освободить или исключить"},"params":{"group_id":{"type":"string","required":true,"title":{"en":"Group ID","ru":"ID группы"}},"host":{"type":"string","required":true,"title":{"en":"Host","ru":"Хост"}},"node":{"type":"int","required":true,"title":{"en":"Node","ru":"Узел"}},"member":{"type":"int","required":true,"title":{"en":"Member","ru":"Участник"}},"ticket":{"type":"int","required":true,"title":{"en":"Ticket","ru":"Номер операции"}},"retire":{"type":"bool","required":true,"title":{"en":"Retire","ru":"Исключить"}}}},

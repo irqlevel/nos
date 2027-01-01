@@ -124,7 +124,8 @@ fn say(s: &State, index: u64, c: &Command, a: &Answer) {
         (Command::DeviceFormatted { device, format }, _) => {
             kcore::flog!(NBS, "device {}'s format recorded: {:016x}", device, format);
         }
-        (Command::VolumeCreate { name, size_mib, host }, Answer::Volume { id }) => {
+        (Command::VolumeCreate { name, size_mib, host }
+         | Command::VolumeProvision { name, size_mib, host, .. }, Answer::Volume { id }) => {
             kcore::flog!(NBS, "volume {} ({}) made, {} MiB, for {}", name, id, size_mib, host);
         }
         (Command::VolumeDelete { name }, Answer::Volume { id: 0 }) => {
@@ -133,7 +134,7 @@ fn say(s: &State, index: u64, c: &Command, a: &Answer) {
         (Command::VolumeDelete { name }, Answer::Volume { id }) => {
             kcore::flog!(NBS, "volume {} ({}) deleted", name, id);
         }
-        (Command::VolumeResize { name, size_mib }, _) => {
+        (Command::VolumeResize { name, size_mib } | Command::VolumeGrow { name, size_mib, .. }, _) => {
             kcore::flog!(NBS, "volume {} grown to {} MiB", name, size_mib);
         }
         (Command::Attach { name, host, writable: true, force, .. }, Answer::Attached { generation, .. }) => {
@@ -215,9 +216,9 @@ impl core::fmt::Display for Asked<'_> {
             Command::DeviceAdd { host, ident, .. } => write!(f, "device {} of {} added", ident, host),
             Command::DeviceDrain { host, ident } => write!(f, "device {} of {} drained", ident, host),
             Command::DeviceFormatted { device, .. } => write!(f, "device {}'s format recorded", device),
-            Command::VolumeCreate { name, .. } => write!(f, "volume {} made", name),
+            Command::VolumeCreate { name, .. } | Command::VolumeProvision { name, .. } => write!(f, "volume {} made", name),
             Command::VolumeDelete { name } => write!(f, "volume {} deleted", name),
-            Command::VolumeResize { name, .. } => write!(f, "volume {} grown", name),
+            Command::VolumeResize { name, .. } | Command::VolumeGrow { name, .. } => write!(f, "volume {} grown", name),
             Command::Attach { name, host, .. } => write!(f, "volume {} attached on {}", name, host),
             Command::Detach { name, host, .. } => write!(f, "volume {} let go of on {}", name, host),
             Command::Reattach { name, host, .. } => write!(f, "volume {} attached anew on {}", name, host),

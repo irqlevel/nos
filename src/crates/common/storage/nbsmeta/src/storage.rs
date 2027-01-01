@@ -268,6 +268,9 @@ pub struct Attach {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Volume {
+    /// Identifies a provision request on this number. Plain volumes and
+    /// new copies have no receipt. A receipt never transfers to a clone.
+    pub create_id: [u8; 16],
     /// Its number, never taken again.
     pub id: u32,
     pub name: String,
@@ -304,7 +307,28 @@ impl State {
                 self.device_formatted(*device, *format).map(|id| Answer::Device { id })
             }
             Command::VolumeCreate { name, size_mib, host } => {
-                self.volume_create(name, *size_mib, host).map(|id| Answer::Volume { id })
+                self.volume_create(name, *size_mib, host, [0; 16]).map(|id| Answer::Volume { id })
+            }
+            Command::VolumeProvision { group, name, id, create_id, size_mib, host, member } => {
+                if self.cluster().is_none_or(|c| c.id != *group) || self.next_volume != *id
+                    || self.volume(name).is_some() || *create_id == [0; 16]
+                    || self.member(host).is_none_or(|m| m.id != *member) {
+                    Err(Refusal::Stale)
+                } else {
+                    self.volume_create(name, *size_mib, host, *create_id).map(|id| Answer::Volume { id })
+                }
+            }
+            Command::VolumeGrow { group, name, id, expected_mib, generation, size_mib } => {
+                if self.cluster().is_none_or(|c| c.id != *group)
+                    || self.volume(name).is_none_or(|v| v.id != *id || v.size_mib != *expected_mib
+                        // The preferred placement host may have retired
+                        // long ago. Only a current writer can be moving.
+                        || v.generation != *generation
+                        || v.writer.as_ref().is_some_and(|a| self.hold(&a.host).is_some())) {
+                    Err(Refusal::Stale)
+                } else {
+                    self.volume_resize(name, *size_mib).map(|id| Answer::Volume { id })
+                }
             }
             // Unlike an idempotent volume_create, an import must never
             // acquire a same-size disk another host created during download.
@@ -312,7 +336,7 @@ impl State {
                 if self.cluster().is_none_or(|c| c.id != *group) || self.volume(name).is_some() {
                     Err(Refusal::Stale)
                 } else {
-                    self.volume_create(name, *size_mib, host).map(|id| Answer::Volume { id })
+                    self.volume_create(name, *size_mib, host, [0; 16]).map(|id| Answer::Volume { id })
                 }
             }
             Command::ImageFinish { group, name, id, freeze } => {
@@ -483,7 +507,9 @@ impl State {
         Ok(d.id)
     }
 
-    fn volume_create(&mut self, name: &str, size_mib: u64, host: &str) -> Result<u32, Refusal> {
+    fn volume_create(&mut self, name: &str, size_mib: u64, host: &str, create_id: [u8; 16])
+        -> Result<u32, Refusal>
+    {
         self.ready()?;
         if !valid_volume(name) || size_mib == 0 || size_mib > VOLUME_MIB_MAX {
             return Err(Refusal::BadVolume);
@@ -506,6 +532,7 @@ impl State {
         self.place_chunks(id, host, 0, n, &mut map)?;
         self.next_volume = next;
         self.volumes.push(Volume {
+            create_id,
             id,
             name: String::from(name),
             size_mib,
@@ -663,6 +690,7 @@ impl State {
         }
         self.next_volume = next;
         self.volumes.push(Volume {
+            create_id: [0; 16],
             id,
             name: String::from(name),
             size_mib,

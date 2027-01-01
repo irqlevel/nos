@@ -62,6 +62,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -105,7 +106,7 @@ def need(name, ok, detail=""):
         raise Stop(name)
 
 
-def rootfs(tmp, arch, name, cluster, tag="", port=None, admin=None):
+def rootfs(tmp, arch, name, cluster, tag="", port=None, admin=None, storage=False):
     """A root for host `name`: both modules, and hosts.toml naming this host
     alone, in a cluster of its own until it joins one -- listening on `port`
     where one is given -- `tag` telling one install of a host from another."""
@@ -134,6 +135,11 @@ def rootfs(tmp, arch, name, cluster, tag="", port=None, admin=None):
             f.write('port = 39234\nlisten = ["eth1"]\nallow_eth1 = ["10.0.2.2"]\n')
         with open(os.path.join(rootdir, "etc", "rc"), "a") as f:
             f.write("insmod /rdb.ko db=control\ninsmod /api.ko\napi start\n")
+    if storage:
+        for module in ("nbs-mds", "nbs-cs"):
+            shutil.copy(pt.module_path(arch, module), rootdir)
+        with open(os.path.join(rootdir, "etc", "rc"), "a") as f:
+            f.write("insmod /nbs-mds.ko compact=4096\ninsmod /nbs-cs.ko\n")
     image = os.path.join(tmp, "root-%s%s.img" % (name, tag))
     subprocess.run([os.path.join(ROOT, "scripts", "mkrootfs.sh"), image, "64", rootdir, "1024"], cwd=ROOT, check=True,
                    stdout=subprocess.DEVNULL)
@@ -199,7 +205,53 @@ def all_up(pairs):
     return all(ipct.peer_up(s, o) for s, o in pairs)
 
 
-def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed):
+def volume_checks(run, tmp, guids, shell):
+    """Use a fresh scratch partition on each of the three NOS hosts."""
+    run("nbs", "init", "storage", "--via", "a")
+    for host in HOSTS[1:]:
+        run("nbs", "host", "add", host, "--via", "a", "--wait")
+    for name, guid in zip(HOSTS, guids):
+        run("call", "nbs", "device_add", json.dumps(dict(device="part:" + str(guid))), "--node", name)
+    path = os.path.join(tmp, "volume.toml")
+    status = ["status", "nbsvolume", "work", "--via", "b"]
+    empty = json.loads(run(*status))
+    need("the missing disk has a confirmed allocation cursor", empty["volume"] is None and empty["next_volume"] > 0)
+    header = ('apiVersion = "nos/v1alpha1"\nkind = "NBSVolume"\n[metadata]\nname = "work"\n'
+              'group_id = "{group_id}"\nid = {next_volume}\n').format(**empty)
+    create_id = uuid.uuid4().hex
+    with open(path, "w") as f:
+        f.write(header + 'expected_mib = 0\ncreate_id = "' + create_id +
+                '"\n[spec]\npreferred_host = "a"\nsize_mib = 8\n')
+    cmd = ["apply", "-f", path, "--via", "c"]
+    plan = json.loads(run(*cmd, "--dry-run"))
+    need("volume preview leaves allocation untouched", plan["action"] == "create" and
+         json.loads(run(*status))["volume"] is None)
+    made = json.loads(run(*cmd, "--wait"))
+    again = json.loads(run(*cmd))
+    need("reapply finds the same healthy disk", made["ready"] and made["create_id"] == create_id and
+         again["volume"]["volume"] == empty["next_volume"] and again["committed_mib"] == 8, again)
+    data = shell.run("nbs io write work 0 65536 0x5a")
+    need("a writes to the original disk", "65536 bytes of 0x5a written" in data, data)
+    active = json.loads(run(*status))["volume"]
+    with open(path, "w") as f:
+        f.write(header + 'expected_mib = 8\ngeneration = %s\n[spec]\nsize_mib = 16\n' % active["generation"])
+    plan = json.loads(run("diff", "-f", path, "--via", "b"))
+    need("diff warns about the live attachment", plan["action"] == "grow" and plan["check_guest_size"], plan)
+    grown = json.loads(run(*cmd, "--wait"))
+    disk = grown["volume"]
+    need("one expansion preserves the writer and generation", grown["ready"] and grown["check_guest_size"] and
+         grown["committed_mib"] == 16 and disk["writer"] == "a" and disk["generation"] == active["generation"] and
+         disk["writer_stamp"] == active["writer_stamp"] and disk["volume"] == active["volume"], grown)
+    data = shell.run("nbs io read work 0 65536")
+    need("the existing session still reads its data", "0x5ax65536" in data, data)
+    shell.run("nbs io detach work")
+    data = shell.run("nbs io read work 12582912 4096")
+    need("a new session sees zeroes in the added space", "0x00x4096" in data, data)
+    need("repeating growth has no effect", not json.loads(run("diff", "-f", path, "--exit-code"))["change"])
+    return create_id
+
+
+def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed, guids, shell):
     """Use a separate user-mode NIC for HTTPS. All consensus traffic goes over the LAN."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("NOSCTL_")}
     command = [binary, "--config", os.path.join(tmp, "config.toml")]
@@ -248,6 +300,12 @@ def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed):
         need("no invitation token in the shared journal", "nos1-" not in record and '"token"' not in record)
         host = json.loads(run("operation", "resume", str(r["id"]), "--via", "a", "--wait"))
         need("a completed admission verifies against its original node", host["node"] == json.loads(record)["admitted"])
+
+    if guids:
+        receipt = volume_checks(run, tmp, guids, shell)
+        rows = json.loads(run("operation", "list"))["operations"]
+        need("only creation and growth added records", len(rows) == 4 and
+             sum(r["kind"] == "volume_apply" and r["complete"] for r in rows) == 2, rows)
 
     # Competing clients arrive through different members. The winning
     # marker and the counter must both commit exactly once for each key.
@@ -310,12 +368,17 @@ def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed):
         need(name + " kept every winner and revision", actual == winners, actual)
     recovered = json.loads(run("operation", "list"))["operations"]
     need("the join journal survived leader loss", recovered == rows, recovered)
+    if guids:
+        disk = json.loads(run("wait", "nbsvolume", "work", "--for", "ready", "--via", leader))
+        need("the rebooted member confirms the original creation and new size",
+             disk["create_id"] == receipt and disk["committed_mib"] == 16, disk)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], default="aarch64")
     ap.add_argument("--nosctl", help="x86-64: run the HTTPS admission and RDB scenario with this binary")
+    ap.add_argument("--volumes", action="store_true", help="with --nosctl, grow a disk on three NBS replicas")
     ap.add_argument("--rounds", type=int, default=3, help="three-client CAS rounds with --nosctl")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--iso", default=os.path.join(ROOT, "nos-test.iso"),
@@ -323,6 +386,8 @@ def main():
     args = ap.parse_args()
     if not 1 <= args.rounds <= 256:
         ap.error("expected 1 to 256 rounds")
+    if args.volumes and not args.nosctl:
+        ap.error("--volumes needs --nosctl")
     if args.nosctl and args.arch != "x86_64":
         ap.error("--nosctl uses two PCI NICs, pass --arch x86_64")
     accel = ipct.accel_of(args.arch)
@@ -335,7 +400,14 @@ def main():
     if args.nosctl:
         admin = subprocess.check_output([args.nosctl, "keygen", "operator", tmp], text=True).split()[0]
     images = [rootfs(tmp, args.arch, h, os.urandom(16).hex(), port=C_PORT if h == "c" else None,
-                     admin=admin) for h in HOSTS]
+                     admin=admin, storage=args.volumes) for h in HOSTS]
+    guids = [uuid.uuid4() for _ in HOSTS] if args.volumes else []
+    pools = []
+    for guid in guids:
+        path = os.path.join(tmp, str(guid) + ".img")
+        pt.gpt_image(path, size_mb=128, parts=[(2048, 120 * 2048 - 1)],
+                     unique=lambda i: guid.bytes_le, disk_guid=uuid.uuid4().bytes_le, marked=False)
+        pools.append(path)
     n = len(HOSTS)
     hub = hubmod.Hub(n, HUB_BASE, shell_port=SHELL_PORT).start()
     procs, logs = [None] * n, []
@@ -343,7 +415,7 @@ def main():
     def boot(i):
         log = os.path.join(tmp, "serial-%s-%d.log" % (HOSTS[i], len(logs)))
         logs.append(log)
-        cmd = ipct.qemu(args.arch, accel, images[i], log, hub, i, args.iso)
+        cmd = ipct.qemu(args.arch, accel, images[i], log, hub, i, args.iso, disks=pools[i:i+1])
         if args.nosctl:
             cmd += ["-device", "virtio-net-pci,netdev=api,disable-legacy=on,disable-modern=off",
                     "-netdev", "user,id=api,restrict=on,hostfwd=tcp:127.0.0.1:%d-:39234" % (API_BASE + i)]
@@ -379,7 +451,7 @@ def main():
                   "-- serving" in out and not re.search(r"^  \S", out, re.M), out)
 
         if args.nosctl:
-            return nosctl_cluster(args.nosctl, tmp, boot_logs, args.rounds, kill, boot, addressed)
+            return nosctl_cluster(args.nosctl, tmp, boot_logs, args.rounds, kill, boot, addressed, guids, a)
 
         # -- a cluster of a alone, made through the bus as the panel makes it --
         out = a.run('mgmt call cluster init {"name":"test"}')

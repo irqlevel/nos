@@ -36,7 +36,7 @@ use crate::{member_view, view, ModState};
 
 const DESCRIPTOR: &str = include_str!("nbs.descriptor.json");
 
-const METHODS: [Method; 24] = [
+const METHODS: [Method; 26] = [
     Method { name: "image_import", kind: MethodKind::Action },
     Method { name: "inventory", kind: MethodKind::Read },
     Method { name: "drain", kind: MethodKind::Action },
@@ -46,6 +46,8 @@ const METHODS: [Method; 24] = [
     Method { name: "cs", kind: MethodKind::Read },
     Method { name: "volumes", kind: MethodKind::Read },
     Method { name: "volume", kind: MethodKind::Read },
+    Method { name: "volume_state", kind: MethodKind::Read },
+    Method { name: "volume_apply", kind: MethodKind::Action },
     Method { name: "volume_create", kind: MethodKind::Action },
     Method { name: "volume_delete", kind: MethodKind::Action },
     Method { name: "volume_resize", kind: MethodKind::Action },
@@ -95,7 +97,7 @@ fn failed(call: &mut Call, f: Failure) -> Status {
         Failure::Refused(Refusal::BadVolume | Refusal::Shrink | Refusal::BadDevice) => Status::Invalid,
         Failure::Refused(Refusal::NameTaken | Refusal::Attached | Refusal::AttachedElsewhere
                          | Refusal::ReadersAttached | Refusal::Writing | Refusal::ReadOnly | Refusal::NotFrozen
-                         | Refusal::NotTheWriter) => Status::Conflict,
+                         | Refusal::NotTheWriter | Refusal::Stale) => Status::Conflict,
         Failure::Other(why) if why.starts_with("this host is in no NBS cluster") => Status::Conflict,
         /* A snapshot of a volume attached elsewhere: asked on its writer's
            host, where it can be paused (member.rs's `take`) */
@@ -133,6 +135,8 @@ fn provide(state: &Arc<ModState>, method: &str, params: &[u8], call: &mut Call) 
         "volumes" => volumes(state, p, call),
         "alerts" => alerts(state, p, call),
         "volume" => volume(state, p, call),
+        "volume_state" => volume_state(state, p, call),
+        "volume_apply" => volume_apply(state, p, call),
         "volume_create" => volume_create(state, p, call),
         "volume_delete" => volume_delete(state, p, call),
         "volume_resize" => volume_resize(state, p, call),
@@ -936,6 +940,78 @@ fn volume(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status {
     };
     let unlike = unlike_now(state, &v.state);
     answer(call, |w| volume_json(w, &v.state, vol, true, &unlike))
+}
+
+/// Read the disk and the allocation cursor at one quorum barrier. A
+/// missing name is a positive result only in this confirmed view.
+fn volume_state(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status {
+    let name = match name_param(&mut p, call) {
+        Ok(n) => n,
+        Err(s) => return s,
+    };
+    if let Err(e) = p.finish() { return invalid(call, e); }
+    let v = match state.group.confirmed(crate::NO_MEMBER) {
+        Ok(v) => v,
+        Err(why) => return failed(call, Failure::Other(why)),
+    };
+    let Some(group) = v.state.cluster() else { return failed(call, Failure::Other(String::from(crate::NO_MEMBER))) };
+    let volume = v.state.volume(name);
+    let unlike = unlike_now(state, &v.state);
+    answer(call, |w| {
+        w.begin_object();
+        w.field_str("group_id", &codec::hex(&group.id));
+        w.field_bool("confirmed", true);
+        w.field_bool("leader", v.leader == v.node);
+        w.field_str("name", name);
+        w.field_uint("next_volume", u64::from(v.state.next_volume()));
+        if let Some(vol) = volume {
+            if vol.create_id != [0; 16] { w.field_str("create_id", &codec::hex(&vol.create_id)); }
+            w.key("volume");
+            volume_json(w, &v.state, vol, true, &unlike);
+        } else {
+            w.key("volume");
+            w.null();
+        }
+        w.end_object();
+    })
+}
+
+fn volume_command(mut p: Params<'_>, call: &mut Call) -> Result<nbsmeta::Command, Status> {
+    let name = String::from(name_param(&mut p, call)?);
+    let group = codec::unhex(p.str("group_id", 32).map_err(|e| invalid(call, e))?)
+        .ok_or_else(|| refuse(call, Status::Invalid, "invalid group ID", Some("group_id")))?;
+    let id = p.uint("volume", 1, u64::from(u32::MAX)).map_err(|e| invalid(call, e))? as u32;
+    let size_mib = p.uint("size_mib", 1, VOLUME_MIB_MAX).map_err(|e| invalid(call, e))?;
+    let expected_mib = p.uint("expected_mib", 0, VOLUME_MIB_MAX).map_err(|e| invalid(call, e))?;
+    let cmd = if expected_mib == 0 {
+        let host = String::from(host_param(&mut p, call)?);
+        let member = p.uint("member", 1, u64::MAX).map_err(|e| invalid(call, e))?;
+        let create_id = codec::unhex(p.str("create_id", 32).map_err(|e| invalid(call, e))?)
+            .filter(|id| *id != [0; 16])
+            .ok_or_else(|| refuse(call, Status::Invalid, "invalid creation ID", Some("create_id")))?;
+        nbsmeta::Command::VolumeProvision { group, name, id, create_id, size_mib, host, member }
+    } else {
+        let generation = p.uint("generation", 0, u64::MAX).map_err(|e| invalid(call, e))?;
+        nbsmeta::Command::VolumeGrow { group, name, id, expected_mib, generation, size_mib }
+    };
+    p.finish().map_err(|e| invalid(call, e))?;
+    Ok(cmd)
+}
+
+fn volume_apply(state: &ModState, p: Params<'_>, call: &mut Call) -> Status {
+    let cmd = match volume_command(p, call) {
+        Ok(cmd) => cmd,
+        Err(s) => return s,
+    };
+    match store::ask(state, &cmd) {
+        Ok(nbsmeta::Answer::Volume { id }) => answer(call, |w| {
+            w.begin_object();
+            w.field_uint("volume", u64::from(id));
+            w.end_object();
+        }),
+        Ok(_) => failed(call, Failure::Other(String::from("unexpected volume response"))),
+        Err(f) => failed(call, f),
+    }
 }
 
 fn volume_create(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status {

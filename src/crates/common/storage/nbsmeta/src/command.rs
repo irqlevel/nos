@@ -45,6 +45,11 @@ pub enum Command {
     /// its own host, where it is made and attached from -- where that has
     /// room. Made again with the same size, it is answered as it is.
     VolumeCreate { name: String, size_mib: u64, host: String },
+    /// A reviewed creation owns the next number only if the name is still free.
+    VolumeProvision { group: [u8; 16], name: String, id: u32, create_id: [u8; 16],
+                      size_mib: u64, host: String, member: u64 },
+    /// Grow the reviewed writable disk without changing any attachments.
+    VolumeGrow { group: [u8; 16], name: String, id: u32, expected_mib: u64, generation: u64, size_mib: u64 },
     /// Volume `name` gone, its chunks counted down. Done where it is gone.
     VolumeDelete { name: String },
     ImageBegin { group: [u8; 16], name: String, host: String, size_mib: u64 },
@@ -169,6 +174,8 @@ const VOLUME_CREATE: u8 = 6;
 const IMAGE_DELETE: u8 = 31;
 const IMAGE_BEGIN: u8 = 32;
 const IMAGE_FINISH: u8 = 33;
+const VOLUME_PROVISION: u8 = 34;
+const VOLUME_GROW: u8 = 35;
 const VOLUME_DELETE: u8 = 7;
 const VOLUME_RESIZE: u8 = 8;
 const ATTACH: u8 = 9;
@@ -252,6 +259,25 @@ impl Command {
                 w.str(name);
                 w.u64(*size_mib);
                 w.str(host);
+            }
+            Command::VolumeProvision { group, name, id, create_id, size_mib, host, member } => {
+                w.u8(VOLUME_PROVISION);
+                w.fixed(group);
+                w.str(name);
+                w.u32(*id);
+                w.fixed(create_id);
+                w.u64(*size_mib);
+                w.str(host);
+                w.u64(*member);
+            }
+            Command::VolumeGrow { group, name, id, expected_mib, generation, size_mib } => {
+                w.u8(VOLUME_GROW);
+                w.fixed(group);
+                w.str(name);
+                w.u32(*id);
+                w.u64(*expected_mib);
+                w.u64(*generation);
+                w.u64(*size_mib);
             }
             Command::ImageBegin { group, name, host, size_mib } => {
                 w.u8(IMAGE_BEGIN);
@@ -447,6 +473,10 @@ impl Command {
                 let size_mib = r.u64()?;
                 Command::VolumeCreate { name, size_mib, host: host(&mut r)? }
             }
+            VOLUME_PROVISION => Command::VolumeProvision { group: r.fixed()?, name: volume(&mut r)?, id: r.u32()?,
+                create_id: r.fixed()?, size_mib: r.u64()?, host: host(&mut r)?, member: r.u64()? },
+            VOLUME_GROW => Command::VolumeGrow { group: r.fixed()?, name: volume(&mut r)?, id: r.u32()?,
+                expected_mib: r.u64()?, generation: r.u64()?, size_mib: r.u64()? },
             IMAGE_BEGIN => Command::ImageBegin { group: r.fixed()?, name: volume(&mut r)?, host: host(&mut r)?, size_mib: r.u64()? },
             IMAGE_FINISH => Command::ImageFinish { group: r.fixed()?, name: volume(&mut r)?, id: r.u32()?,
                 freeze: match r.u8()? { 0 => false, 1 => true, _ => return None } },

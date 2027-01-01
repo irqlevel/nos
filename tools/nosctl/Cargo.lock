@@ -429,6 +429,17 @@ name = "mgmtwire"
 version = "0.1.0"
 
 [[package]]
+name = "nbsmeta"
+version = "0.1.0"
+dependencies = [
+ "codec",
+ "ipcwire",
+ "members",
+ "raft",
+ "rsmkit",
+]
+
+[[package]]
 name = "netwire"
 version = "0.1.0"
 
@@ -443,6 +454,7 @@ dependencies = [
  "getrandom",
  "libc",
  "mgmtwire",
+ "nbsmeta",
  "rustls",
  "rustls-rustcrypto",
  "rustls-webpki 0.103.15",

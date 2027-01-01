@@ -891,6 +891,69 @@ name = "b"
 log_level = 2
 ```
 
+## Declarative NBS volumes
+
+Upgrade the metadata service on all NBS members, including learners.
+Use `nosctl status nbsvolume work --via a` to obtain the confirmed
+`group_id` and `next_volume`. For a missing volume, copy `next_volume`
+into `metadata.id`, set `expected_mib = 0` and generate a fresh 128-bit
+`create_id` once, for example with `uuidgen | tr -d '-'`. Keep that ID
+in the manifest for retries. The preferred host must be an active NBS
+member. NBS chooses the actual replicas.
+
+```toml
+apiVersion = "nos/v1alpha1"
+kind = "NBSVolume"
+[metadata]
+name = "work"
+group_id = "0123456789abcdef0123456789abcdef"
+id = 9
+expected_mib = 0
+create_id = "71bc084cc15042b1859b1206c540bfe1"
+[spec]
+preferred_host = "a"
+size_mib = 8192
+```
+
+```sh
+nosctl diff -f work.toml --exit-code --via a
+nosctl apply -f work.toml --via a --wait
+nosctl wait nbsvolume work --via a --for ready
+```
+
+A concurrent allocation, including a new snapshot, can advance the
+cursor. If the name is still free, inspect status and deliberately
+update the number before trying again. A repeated create must find
+its receipt on the same number, host and size. An unrelated disk of
+the same name and size cannot satisfy it. A deleted disk stays deleted
+on replay. The controller only observes accepted operations.
+
+For growth, use `volume.volume` for the immutable disk number,
+`committed_mib` for the size and `volume.generation` for the last writer
+generation. Replace the creation fields with these checks.
+
+```toml
+apiVersion = "nos/v1alpha1"
+kind = "NBSVolume"
+[metadata]
+name = "work"
+group_id = "0123456789abcdef0123456789abcdef"
+id = 9
+expected_mib = 8192
+generation = 4
+[spec]
+size_mib = 16384
+```
+
+An edit compares the group, disk number, previous size and writer
+generation in the metadata log. It cannot shrink a disk, edit a snapshot
+or image, change an attachment or take over a writer. After a lost
+response use `nosctl operation resume ID`. `--wait` requires the committed
+size and healthy replicas confirmed by the metadata leader. The result
+reports `volume.health` and `attached` separately. If `check_guest_size`
+is true after growth, check whether the active guest sees the added
+space. Any guest rescan and filesystem expansion remain separate.
+
 ## Declarative TCP forwarding
 
 Inspect an existing VM with `nosctl status tcpforward web --node b --port 8443`.

@@ -971,6 +971,15 @@ revisions and operation records. `--rounds` selects 1 to 256 three-way
 races, default 3. Timing includes process startup and HTTPS. The
 two-way race during failover is outside the timed interval.
 
+Add `--volumes` to this command for three NBS metadata members and
+three fresh scratch partitions. The test creates a volume, writes
+through an active session and grows the disk without changing the
+attachment. It verifies the old bytes, a zero-filled added range and
+the original creation receipt after a reboot. The TLS fixtures cover
+lost creation responses, conflicting receipts, stale growth and
+pending replica health. The Raft scenario `nbsmeta_volume_apply` also
+checks snapshot recovery and rejection after deletion and name reuse.
+
 The single-host `api-test.py` gate exercises adoption, guarded power,
 release and a transfer between two independent single-voter RDB groups
 on one x86-64 guest.

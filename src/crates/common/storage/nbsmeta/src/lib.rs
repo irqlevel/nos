@@ -210,6 +210,11 @@ impl State {
         &self.volumes
     }
 
+    /// The next volume number is also a fence against delete and recreate.
+    pub fn next_volume(&self) -> u32 {
+        self.next_volume
+    }
+
     /// The chunks in use.
     pub fn live_chunks(&self) -> u64 {
         self.chunks.len() as u64 - u64::from(self.free_count)
@@ -338,6 +343,7 @@ impl State {
             }
             Command::Add { host, .. } | Command::Remove { host }
             | Command::DeviceAdd { host, .. } | Command::VolumeCreate { host, .. }
+            | Command::VolumeProvision { host, .. }
             | Command::ImageBegin { host, .. }
             | Command::Clone { host, .. } | Command::Attach { host, .. }
                 if self.hold(host).is_some() => return Answer::Refused(Refusal::Stale),

@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 firewall = { path = "../../src/crates/common/net/firewall" }
 vnetmeta = { path = "../../src/crates/common/net/vnetmeta" }
+nbsmeta = { path = "../../src/crates/common/storage/nbsmeta" }
 codec = { path = "../../src/crates/common/codec" }
 conf = { path = "../../src/crates/common/text/conf" }
 mgmtwire = { path = "../../src/crates/common/ipc/mgmtwire" }

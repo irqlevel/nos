@@ -149,6 +149,7 @@ impl MSet {
 
 #[derive(Clone)]
 struct MVol {
+    create_id: [u8; 16],
     id: u32,
     size_mib: u64,
     host: String,
@@ -344,7 +345,7 @@ impl Model {
         }
         let id = self.next_volume;
         self.next_volume += 1;
-        self.vols.insert(String::from(name), MVol { id, size_mib: of.size_mib, host: String::from(host), generation: 0,
+        self.vols.insert(String::from(name), MVol { id, create_id: [0; 16], size_mib: of.size_mib, host: String::from(host), generation: 0,
                                                    writer: None, readers: Vec::new(), chunks: of.chunks.clone(),
                                                    kind, origin: of.id, keys: of.keys.clone(), released: Vec::new() });
         Ok(Answer::Volume { id })
@@ -782,13 +783,31 @@ impl Model {
                 let chunks = self.take(&placed);
                 let keys = chunks.iter().map(|&set| self.key_for(set)).collect();
                 self.next_volume += 1;
-                self.vols.insert(name.clone(), MVol { id, size_mib: *size_mib, host: host.clone(), generation: 0,
+                self.vols.insert(name.clone(), MVol { id, create_id: [0; 16], size_mib: *size_mib, host: host.clone(), generation: 0,
                                                       writer: None, readers: Vec::new(), chunks, kind: Kind::Volume,
                                                       origin: 0, keys, released: Vec::new() });
                 Ok(Answer::Volume { id })
             }
             // Group retirement is modeled separately in raft-fuzz's nbsmeta_drain.
             Command::Drain { .. } => unreachable!("not issued by the storage workload"),
+            Command::VolumeProvision { group, name, id, create_id, size_mib, host, member } => {
+                if !self.init || self.cluster != *group || self.vols.contains_key(name)
+                    || self.next_volume != *id || *create_id == [0; 16]
+                    || !self.members.iter().any(|(h, i)| h == host && i == member) {
+                    return Err(Stale);
+                }
+                let cmd = Command::VolumeCreate { name: name.clone(), size_mib: *size_mib, host: host.clone() };
+                let result = self.change(&cmd, unfair)?;
+                self.vols.get_mut(name).expect("created").create_id = *create_id;
+                Ok(result)
+            }
+            Command::VolumeGrow { group, name, id, expected_mib, generation, size_mib } => {
+                let v = self.vols.get(name).ok_or(Stale)?;
+                if self.cluster != *group || (v.id, v.size_mib, v.generation) != (*id, *expected_mib, *generation) {
+                    return Err(Stale);
+                }
+                self.change(&Command::VolumeResize { name: name.clone(), size_mib: *size_mib }, unfair)
+            }
             Command::ImageBegin { group, name, host, size_mib } => {
                 if *group != self.cluster || self.vols.contains_key(name) { return Err(Stale); }
                 self.change(&Command::VolumeCreate { name: name.clone(), host: host.clone(), size_mib: *size_mib }, unfair)
@@ -1321,7 +1340,7 @@ fn differs(s: &State, m: &Model) -> Option<String> {
     for (name, mv) in &m.vols {
         let Some(v) = s.volume(name) else { return Some(format!("no volume {}", name)) };
         let writer = v.writer.as_ref().map(|w| (w.host.clone(), w.generation, w.token));
-        if v.id != mv.id || v.size_mib != mv.size_mib || v.host != mv.host || v.generation != mv.generation
+        if v.id != mv.id || v.create_id != mv.create_id || v.size_mib != mv.size_mib || v.host != mv.host || v.generation != mv.generation
             || writer != mv.writer || v.readers != mv.readers || v.map.len() != mv.chunks.len()
             || v.kind != mv.kind || v.origin != mv.origin
         {
@@ -1906,7 +1925,14 @@ fn command(r: &mut Rng, s: &State, m: &Model, fresh: &mut u64) -> Command {
             } else {
                 volume(r)
             };
-            Command::VolumeCreate { name, size_mib, host: member(r) }
+            let host = member(r);
+            if let Some((_, member)) = m.members.iter().find(|(h, _)| h == &host && m.next_volume % 2 == 0
+                && !m.vols.contains_key(&name)) {
+                Command::VolumeProvision { group: m.cluster, name, host, id: m.next_volume,
+                    size_mib, member: *member, create_id: u128::from(m.next_volume).to_le_bytes() }
+            } else {
+                Command::VolumeCreate { name, size_mib, host }
+            }
         }
         50..=59 => {
             let name = match (pending_volume(r, s, m), sharing_volume(r, s, m)) {
@@ -1929,7 +1955,12 @@ fn command(r: &mut Rng, s: &State, m: &Model, fresh: &mut u64) -> Command {
                 1 => base,
                 _ => base + r.pick(&[1u64, 3, 4, 16, 128]).unwrap_or(4),
             };
-            Command::VolumeResize { name, size_mib }
+            if let Some(v) = m.vols.get(&name).filter(|v| v.id % 2 == 0) {
+                Command::VolumeGrow { group: m.cluster, name, id: v.id, expected_mib: base,
+                    generation: v.generation, size_mib }
+            } else {
+                Command::VolumeResize { name, size_mib }
+            }
         }
         68..=79 => {
             let name = volume(r);

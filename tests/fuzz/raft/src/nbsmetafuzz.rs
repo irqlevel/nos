@@ -400,8 +400,66 @@ fn nbsmeta_bounds() -> Result<(), String> {
     Ok(())
 }
 
-/// A snapshot that breaks a rule -- a member twice, a member removed, a
-/// member of no cluster -- refused, though its bytes are well formed.
+/// Refuse a stale allocation, a replaced volume and a resize racing a
+/// new attachment. A receipt must survive a snapshot without affecting
+/// the writer or being inherited by a copy.
+fn nbsmeta_volume_apply() -> Result<(), String> {
+    let mut s = made();
+    add(&mut s, 2, "b", 22);
+    add(&mut s, 3, "c", 33);
+    for (i, h) in ["a", "b", "c"].iter().enumerate() {
+        s.apply_command(4 + i as u64, &Command::DeviceAdd { host: String::from(*h), ident: format!("disk:{}", h), slots: 100 });
+    }
+    let id = s.next_volume();
+    let create = |group, id, member, create_id| Command::VolumeProvision {
+        group, name: "data".into(), id, create_id, size_mib: 8, host: "a".into(), member };
+    let stale = Answer::Refused(Refusal::Stale);
+    for (i, cmd) in [create([0; 16], id, 11, [1; 16]), create(CLUSTER, id + 1, 11, [1; 16]),
+                     create(CLUSTER, id, 12, [1; 16]), create(CLUSTER, id, 11, [0; 16])].iter().enumerate() {
+        expect("reject stale create", s.apply_command(7 + i as u64, cmd), stale.clone())?;
+        assert_eq!(s.next_volume(), id);
+        assert!(s.volume("data").is_none());
+    }
+    let plan = create(CLUSTER, id, 11, [1; 16]);
+    assert_eq!(Command::decode(&plan.encode()), Some(plan.clone()));
+    expect("create once", s.apply_command(11, &plan), Answer::Volume { id })?;
+    expect("no implicit adoption", s.apply_command(12, &create(CLUSTER, id + 1, 11, [2; 16])), stale.clone())?;
+    let bytes = s.encode();
+    assert_eq!(&bytes[..4], b"NBMA");
+    let mut s = State::decode(&bytes).map_err(|e| format!("{:?}", e))?;
+    assert_eq!(s.volume("data").unwrap().create_id, [1; 16]);
+    let attach = Command::Attach { name: "data".into(), host: "a".into(), writable: true,
+                                   force: false, token: 42, expect: 0 };
+    let Answer::Attached { generation, .. } = s.apply_command(13, &attach) else { return Err("writer".into()) };
+    let writer = s.volume("data").unwrap().writer.clone();
+    let grow = |group, id, generation, expected_mib, size_mib| Command::VolumeGrow {
+        group, name: "data".into(), id, generation, expected_mib, size_mib };
+    for (i, cmd) in [grow([0; 16], id, generation, 8, 12), grow(CLUSTER, id + 1, generation, 8, 12),
+                     grow(CLUSTER, id, generation, 4, 12), grow(CLUSTER, id, 0, 8, 12)].iter().enumerate() {
+        expect("reject stale resize", s.apply_command(14 + i as u64, cmd), stale.clone())?;
+        assert_eq!(s.volume("data").unwrap().size_mib, 8);
+    }
+    let cmd = grow(CLUSTER, id, generation, 8, 12);
+    assert_eq!(Command::decode(&cmd.encode()), Some(cmd.clone()));
+    expect("shrink", s.apply_command(18, &grow(CLUSTER, id, generation, 8, 1)), Answer::Refused(Refusal::Shrink))?;
+    expect("grow", s.apply_command(19, &cmd), Answer::Volume { id })?;
+    assert_eq!(s.volume("data").unwrap().writer, writer);
+    assert_eq!(s.volume("data").unwrap().size_mib, 12);
+    expect("no repeated growth", s.apply_command(20, &cmd), stale.clone())?;
+    s.apply_command(21, &Command::Detach { name: "data".into(), host: "a".into(), generation, token: 42 });
+    s.apply_command(22, &Command::Snapshot { volume: "data".into(), name: "snap".into(), generation: 0 });
+    assert_eq!(s.volume("snap").unwrap().create_id, [0; 16]);
+    s.apply_command(23, &Command::VolumeDelete { name: "data".into() });
+    expect("never recreate after delete", s.apply_command(24, &plan), stale.clone())?;
+    let replacement = Command::VolumeCreate { name: "data".into(), host: "a".into(), size_mib: 8 };
+    s.apply_command(25, &replacement);
+    expect("never grow a replacement", s.apply_command(26, &grow(CLUSTER, id, 0, 8, 12)), stale)?;
+    assert_eq!(s.volume("data").unwrap().size_mib, 8);
+    assert_eq!(&s.encode()[..4], b"NBM8");
+    Ok(())
+}
+
+/// Refuse to retire a member before its replicas and attachments have moved.
 fn nbsmeta_drain() -> Result<(), String> {
     let mut s = made();
     add(&mut s, 2, "b", 22);
@@ -433,6 +491,8 @@ fn nbsmeta_drain() -> Result<(), String> {
     Ok(())
 }
 
+/// A snapshot that breaks a rule -- a member twice, a member removed, a
+/// member of no cluster -- refused, though its bytes are well formed.
 fn nbsmeta_snapshot_rules() -> Result<(), String> {
     let mut s = made();
     add(&mut s, 2, "b", 22);
@@ -466,6 +526,7 @@ pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("nbsmeta_replace", nbsmeta_replace),
     ("nbsmeta_voters", nbsmeta_voters),
     ("nbsmeta_bounds", nbsmeta_bounds),
+    ("nbsmeta_volume_apply", nbsmeta_volume_apply),
     ("nbsmeta_drain", nbsmeta_drain),
     ("nbsmeta_snapshot_rules", nbsmeta_snapshot_rules),
 ];

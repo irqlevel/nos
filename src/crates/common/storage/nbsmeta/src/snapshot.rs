@@ -23,6 +23,9 @@ use members::Members;
    versions (N9); NBM6: the copy-ups pending (N10); NBM7: the next attach
    generation, the cluster's, and the tokens of the sessions that let each
    volume go (the review of 2026-11); NBM8: traffic encryption on or off */
+// NBMA extends NBM9 with a per-volume provision receipt. Keep the
+// existing snapshot and digest byte-for-byte until one is needed.
+const PROVISION_MAGIC: [u8; 4] = *b"NBMA";
 const DRAIN_MAGIC: [u8; 4] = *b"NBM9";
 const MAGIC: [u8; 4] = *b"NBM8";
 /* NBM7 is NBM8 without the `encrypt` byte right after the magic: read with
@@ -49,6 +52,7 @@ enum At {
 /// A state frozen -- its tables' pieces held as they were -- and written out
 /// a record at a time.
 pub struct FrozenState {
+    receipts: bool,
     state: State,
     at: At,
     /// The record under way, and how much of it is out.
@@ -58,7 +62,7 @@ pub struct FrozenState {
 
 impl FrozenState {
     pub(crate) fn new(state: State) -> FrozenState {
-        FrozenState { state, at: At::Header, pending: Vec::new(), sent: 0 }
+        FrozenState { state, receipts: false, at: At::Header, pending: Vec::new(), sent: 0 }
     }
 
     /// The next record's bytes into `pending`: false once there are none,
@@ -70,8 +74,9 @@ impl FrozenState {
         w.buf.clear();
         self.at = match self.at {
             At::Header => {
-                let extended = !s.drains.is_empty();
-                w.fixed(if extended { &DRAIN_MAGIC } else { &MAGIC });
+                self.receipts = s.volumes.iter().any(|v| v.create_id != [0; 16]);
+                let extended = self.receipts || !s.drains.is_empty();
+                w.fixed(if self.receipts { &PROVISION_MAGIC } else if extended { &DRAIN_MAGIC } else { &MAGIC });
                 if extended {
                     w.u32(s.drains.len() as u32);
                     for d in &s.drains {
@@ -188,6 +193,7 @@ impl FrozenState {
             At::Volume(i) => match s.volumes.get(i) {
                 Some(v) => {
                     w.u32(v.id);
+                    if self.receipts { w.fixed(&v.create_id); }
                     w.str(&v.name);
                     w.u64(v.size_mib);
                     w.u8(kind_code(v.kind));
@@ -338,7 +344,8 @@ const BAD: RestoreError = RestoreError("not NBS's metadata");
 pub(crate) fn read<S: Source>(r: &mut Stream<S>) -> Result<State, RestoreError> {
     let magic = r.fixed::<4>().ok_or(BAD)?;
     let mut drains = Vec::new();
-    if magic == DRAIN_MAGIC {
+    let receipts = magic == PROVISION_MAGIC;
+    if receipts || magic == DRAIN_MAGIC {
         let count = r.u32().ok_or(BAD)? as usize;
         if count > members::REMOVED_MAX {
             return Err(RestoreError("too many drain holds"));
@@ -352,7 +359,7 @@ pub(crate) fn read<S: Source>(r: &mut Stream<S>) -> Result<State, RestoreError> 
             drains.push(d);
         }
     }
-    let encrypt = if magic == MAGIC || magic == DRAIN_MAGIC {
+    let encrypt = if receipts || magic == MAGIC || magic == DRAIN_MAGIC {
         match r.u8().ok_or(BAD)? {
             0 => false,
             1 => true,
@@ -482,6 +489,7 @@ pub(crate) fn read<S: Source>(r: &mut Stream<S>) -> Result<State, RestoreError> 
     let mut places = 0u64;
     for _ in 0..n {
         let id = r.u32().ok_or(BAD)?;
+        let create_id = if receipts { r.fixed().ok_or(BAD)? } else { [0; 16] };
         let name = r.str(VOLUME_NAME_MAX).ok_or(BAD)?;
         let size_mib = r.u64().ok_or(BAD)?;
         let kind = kind(r.u8().ok_or(BAD)?).ok_or(BAD)?;
@@ -521,7 +529,7 @@ pub(crate) fn read<S: Source>(r: &mut Stream<S>) -> Result<State, RestoreError> 
         for _ in 0..k {
             map.push(r.u32().ok_or(BAD)?);
         }
-        s.volumes.push(Volume { id, name, size_mib, kind, origin, host, generation, writer, readers, released, map });
+        s.volumes.push(Volume { id, create_id, name, size_mib, kind, origin, host, generation, writer, readers, released, map });
     }
     let n = r.u32().ok_or(BAD)? as usize;
     if n > COPYING_MAX {
@@ -712,6 +720,9 @@ impl State {
         let mut ids: Vec<u32> = Vec::new();
         let mut names: Vec<&str> = Vec::new();
         for v in self.volumes.iter() {
+            if v.create_id != [0; 16] && (v.kind == Kind::Snapshot || v.origin != 0) {
+                return Err(RestoreError("creation receipt on a copied volume"));
+            }
             if !valid_volume(&v.name) || v.size_mib == 0 || v.size_mib > VOLUME_MIB_MAX || v.id == 0
                 || v.id >= self.next_volume || !crate::valid_name(&v.host)
             {

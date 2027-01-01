@@ -11,7 +11,7 @@ claims and accepted VNet manifests. The [operator guide](../docs/nosctl.md)
 covers the executable subset. An optional controller follows RDB changes
 and records verified outcomes under a lease. Explicitly adopted VMs have
 [managed power and optional external fencing](vmctl.md#implemented-ownership-protocol).
-The planner accepts one VNet, VNetPort, VNetFirewall, HostFirewall, TCPForward,
+The planner accepts one NBSVolume, VNet, VNetPort, VNetFirewall, HostFirewall, TCPForward,
 ManagedVM or NodeSettings per document.
 [VNetPort](../docs/nosctl.md#declarative-vnet-port) can change a port's
 firewall and attach a free address in one VNet table revision. It checks
@@ -395,7 +395,7 @@ after the VNet slice.
 
 ### R6. Volumes, VM configuration and bundles
 
-- [ ] **Volumes.** Guard create against name reuse within the NBS group.
+- [x] **[Volumes](../docs/nosctl.md#declarative-nbs-volumes).** Guard create against name reuse within the NBS group.
   Compare immutable volume ID and current size for growth. Preserve the
   writer generation. Show committed size, replica health and whether a
   guest rescan is needed separately. Leave replica placement to NBS.

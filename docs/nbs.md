@@ -191,6 +191,24 @@ Reads are this member's view, at the entry it has applied. Every change is a
 command through the leader, answered once this member has applied it too:
 what is read next on the same host holds it.
 
+### Conditional volume updates
+
+`volume_state` reads a name and the next volume number together after
+a quorum barrier. The [NBSVolume manifest](nosctl.md#declarative-nbs-volumes)
+uses `volume_apply`. Log command 34 checks the next number, a free name
+and the preferred host's incarnation before placement. The new volume
+keeps a 16-byte creation ID scoped to that group and number. Clones and
+snapshots receive no creation receipt of their source. Command 35
+requires the original volume number, size and generation before growth.
+Both use the same chunk allocator as ordinary create and resize.
+
+A snapshot with receipts uses `NBMA`. It includes the `NBM9` drain list,
+possibly empty, and a 16-byte ID after each volume number. All zeroes
+mean that volume has no receipt. States without receipts retain their
+earlier format and digest. Readers accept `NBM7`, `NBM8` and `NBM9`.
+Upgrade every metadata member before using the new commands. An older
+binary cannot replay these entries or restore `NBMA`.
+
 ### Traffic encryption (`encrypt`)
 
 NBS's traffic between hosts is **encrypted by default** (`State::encrypt`
