@@ -16,6 +16,7 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl cluster bootstrap CLUSTER --node NAME [--dry-run]
   nosctl cluster init CLUSTER --node NAME | cluster status | cluster hosts
   nosctl node join NAME [--via MEMBER] | node maintenance NAME on|off
+  nosctl node maintenance NAME on --evacuate [--to HOST] [--dry-run] [--wait]
   nosctl node config get NAME | node config diff|apply NAME -f settings.toml
   nosctl node drain NAME [--auto | --to DESTINATION] [--dry-run] [--wait]
   nosctl node remove NAME (--dry-run | --confirm NAME)

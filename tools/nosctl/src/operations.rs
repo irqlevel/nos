@@ -652,6 +652,7 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         "bundle" => return Err("resume this bundle with -f DIRECTORY".into()),
         "job" => resume_job(ctx, o, &mut r, &plan)?,
         "migrate" => migration::run(ctx, o, &mut r, &plan)?,
+        "evacuate" => drain::evacuate(ctx, o, &mut r, &plan)?,
         "drain" | "remove" => drain::run(ctx, o, &mut r, &plan)?,
         "join" => join::resume(ctx, o, &mut r, &plan)?,
         "image" | "image_delete" => image::resume(ctx, o, &mut r, &plan)?,

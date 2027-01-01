@@ -349,6 +349,15 @@ class Handler(BaseHTTPRequestHandler):
                 rows = [JOURNAL[k] for k in sorted(JOURNAL) if
                         (k == body["key"] if m == "get" else k.startswith(body.get("prefix", "")) and k > body.get("after", ""))]
                 self.send(dict(entries=rows[:2], revision=len(CHECKPOINTS), more=len(rows) > 2))
+        elif (p, m) == ("cluster", "maintenance"):
+            victim = NODES[body["host"]]
+            WRITES.append((n.name, p, m, body))
+            victim.maintenance = body["on"]
+            if getattr(victim, "lost_maintenance", False):
+                victim.lost_maintenance = False
+                self.close_connection = True
+                return
+            self.send(dict(host=victim.name, maintenance=body["on"]))
         elif (p, m) == ("cluster", "drain"):
             WRITES.append((n.name, p, m, body))
             victim = NODES[body["host"]]
@@ -1405,6 +1414,10 @@ def operations(d, a, b, c):
     cli("node", "drain", "c", "--to", "a", "--dry-run")
     cli("node", "drain", "c", "--auto", "--to", "a", "--dry-run", code=2)
     a.ram = b.ram = 128
+    evacuate = ("node", "maintenance", "c", "on", "--evacuate")
+    cli(*evacuate, code=2)
+    cli("node", "maintenance", "c", "off", "--evacuate", code=2)
+    assert not c.maintenance and not WRITES
     blocked = json.loads(cli("node", "drain", "c", "--auto", "--dry-run", code=1))
     assert "no eligible destination" in blocked["blockers"][0]
     a.ram = b.ram = 512
@@ -1419,6 +1432,28 @@ def operations(d, a, b, c):
     preview = json.loads(cli("node", "drain", "c", "--auto", "--dry-run"))
     assert preview["automatic"] and preview["moves"][0]["destination"]["name"] == "a"
     assert not WRITES
+    c.vms.insert(0, dict(c.vms[0], name="parked", uuid="uuid-off", state="off"))
+    planned = json.loads(cli(*evacuate, "--dry-run"))
+    assert planned["moves"] == preview["moves"] and not WRITES
+    old_volume, old_port = VOLUMES[0].copy(), PORT.copy()
+    c.lost_maintenance = True
+    cli(*evacuate, "--to", "a", code=4)
+    op = str(json.loads(CHECKPOINTS[-1])["id"])
+    assert c.maintenance and len(WRITES) == 1
+    c.maintenance = False
+    cli("operation", "resume", op, code=2)
+    assert len(WRITES) == 1
+    c.maintenance = True
+    result = json.loads(cli("operation", "resume", op, "--wait", env=second))
+    assert result["complete"] and result["compute_empty"] and c.maintenance
+    assert len(c.vms) == 1 and c.vms[0]["name"] == "parked" and not c.ticket and not c.seal
+    cli("node", "maintenance", "c", "off")
+    assert not c.maintenance and c.member
+    assert [m for _, _, m, _ in WRITES] == ["maintenance", "migrate", "maintenance"]
+    WRITES.clear()
+    c.vms[:] = [a.vms.pop()]
+    VOLUMES[0].update(old_volume)
+    PORT.update(old_port)
     c.lost_seal = True
     cli("node", "drain", "c", "--auto", "--wait", code=4)
     drain = str(json.loads(CHECKPOINTS[-1])["id"])

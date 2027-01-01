@@ -1431,6 +1431,33 @@ keeps the operation pending until the accepted VNI and version are
 installed. `operation resume ID --wait` checks current readiness even
 when a previous observation had already completed the operation.
 
+## Temporary maintenance
+
+Use the following commands when a machine will return with its original
+identity and disks.
+
+```sh
+nosctl node maintenance a on --evacuate --dry-run
+nosctl node maintenance a on --evacuate --wait --timeout 1800
+nosctl vm list --node a --wide
+nosctl node maintenance a off
+```
+
+By default the planner finds destinations for the running guests. Use
+`--to b` to constrain all moves to one target. It checks every move
+before enabling maintenance. It leaves powered-off definitions alone.
+Blocked migrations, a pending create or a managed reservation need
+operator attention. The client records the destinations and checks
+UUID, disk writers and VNet ownership before reporting success. Resume
+an interrupted operation with `nosctl operation resume ID --wait`.
+Clearing maintenance blocks further moves in a resumed operation.
+
+Maintenance excludes the node from automatic placement. It does not
+seal manual admission at the hypervisor or change group membership.
+Check for new work, remaining quorums and replica health before a reboot.
+Turn maintenance off after verifying the host. Guests stay on their
+current owners. Without `--evacuate` the command only changes the flag.
+
 ## Planned retirement
 
 ```sh

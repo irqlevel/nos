@@ -1,5 +1,5 @@
-//! Planned retirement. Keep the registry reachable until the other groups
-//! have acknowledged removal. Each retry starts from confirmed membership.
+//! Temporary compute evacuation and permanent retirement. Only retirement
+//! seals admission and removes members. Each retry uses confirmed membership.
 use super::*;
 use config::Context;
 use groups::{identity, uint, verify};
@@ -309,9 +309,15 @@ fn inspect(
     auto: bool,
 ) -> Result<V> {
     let end = o.deadline();
-    let (seed, view) = registry(ctx, o.via.as_deref(), end)?;
-    check_registry(ctx, &view, name, end)?;
-    let via = if seed.name != name {
+    let (mut seed, view) = registry(ctx, o.via.as_deref(), end)?;
+    let temporary = kind == "evacuate";
+    if temporary {
+        stable(&view)?;
+        commands::ready(&mut seed, "cluster", "maintenance", "action")?;
+    } else {
+        check_registry(ctx, &view, name, end)?;
+    }
+    let via = if temporary || seed.name != name {
         seed.name
     } else {
         view.list("hosts")?
@@ -324,7 +330,9 @@ fn inspect(
     unreserved(ctx, name)?;
     let owner = identity(&view, name)?;
     let mut api = target(ctx, name, &view, end)?;
-    commands::ready(&mut api, "vm", "drain", "action")?;
+    if !temporary {
+        commands::ready(&mut api, "vm", "drain", "action")?;
+    }
     let status = api.call("vm", "host", &obj!(), "read")?;
     let previous = uint(member(&view, name)?, "drain_ticket")?;
     let ticket = if previous == 0 {
@@ -336,6 +344,9 @@ fn inspect(
     let remove = kind == "remove";
     if remove && (previous == 0 || local != ticket) {
         return Err("run node drain first".into());
+    }
+    if temporary && (previous != 0 || local != 0) {
+        return Err("cannot evacuate a host undergoing permanent retirement".into());
     }
     if (local != 0 && local != ticket) || uint(&status, "pending")? != 0 {
         return Err("conflicting seal or pending VM operation".into());
@@ -357,22 +368,31 @@ fn inspect(
         });
     }
     for vm in guests {
+        if temporary && vm.text("state") == "off" {
+            continue;
+        }
         if remove
             || vm.at("folder") != &V::Bool(true)
             || vm.text("state") != "running"
             || vm.at("protected") != &V::Bool(false)
         {
             return Err(
-                format!("resolve VM or folder {} before retirement", vm.text("name")).into(),
+                format!("resolve VM or folder {} before evacuation", vm.text("name")).into(),
             );
         }
         if auto {
-            moves.push(allocation.choose(ctx, &view, name, vm, None, end)?);
+            moves.push(allocation.choose(ctx, &view, name, vm, to, end)?);
             continue;
         }
         let params = obj!("name"=>string(vm.field("name")?),"expected_uuid"=>string(vm.field("uuid")?),
             "host"=>string(to.ok_or("choose --to or --auto for VM evacuation")?));
         moves.push(migration::plan(ctx, &view, name, params, end)?)
+    }
+    if temporary {
+        return Ok(
+            obj!("kind"=>string(kind),"owner"=>owner,"automatic"=>V::Bool(true),
+            "moves"=>V::List(moves),"maintenance"=>member(&view,name)?.at("maintenance").clone()),
+        );
     }
     let mut p = obj!("kind"=>string(kind),"owner"=>owner,"seed"=>identity(&view,&via)?,
         "ticket"=>V::Int(ticket.into()),"moves"=>V::List(moves),"safeToRemove"=>V::Bool(remove),"blockers"=>V::List(vec![]));
@@ -614,6 +634,93 @@ pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
     r.finish()?;
     Ok(r.data.clone())
 }
+/// Maintenance excludes automatic placements. It does not seal a host, stop
+/// VMs, retire storage or authorize a power cut. A new guest blocks completion.
+pub fn evacuate(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
+    let end = o.deadline();
+    let name = p.at("owner").field("name")?;
+    let checked = || -> Result<_> {
+        let (api, view) = registry(ctx, o.via.as_deref(), end)?;
+        stable(&view)?;
+        verify(&view, p.at("owner"))?;
+        let h = member(&view, name)?;
+        if uint(h, "drain_ticket")? != 0 {
+            return Err("node is retiring".into());
+        }
+        unreserved(ctx, name)?;
+        Ok((api, view))
+    };
+    let (mut api, view) = checked()?;
+    if member(&view, name)?.at("maintenance") != &V::Bool(true) {
+        if p.at("maintenance") != &V::Bool(false) || r.data.get("requested").is_some() {
+            return Err("maintenance not confirmed, inspect the node before resuming".into());
+        }
+        confirm(r, "requested")?;
+        api.call(
+            "cluster",
+            "maintenance",
+            &obj!("host"=>string(name),"on"=>V::Bool(true)),
+            "action",
+        )?;
+    }
+    let current = || -> Result<V> {
+        let (_, view) = checked()?;
+        if member(&view, name)?.at("maintenance") != &V::Bool(true) {
+            return Err("maintenance ended during evacuation".into());
+        }
+        Ok(view)
+    };
+    // Never re-enable maintenance on resume after an operator cleared it.
+    confirm(r, "requested")?;
+    for (i, m) in p.list("moves")?.iter().enumerate() {
+        let fresh = current()?;
+        if m.at("source") != p.at("owner") {
+            return Err("unexpected evacuation source".into());
+        }
+        migration::step(ctx, &fresh, r, m, &format!("move{i}"), end, true)?;
+    }
+    let mut owner = target(ctx, name, &current()?, end)?;
+    let host = owner.call("vm", "host", &obj!(), "read")?;
+    if uint(&host, "pending")? != 0
+        || uint(&host, "drain_ticket")? != 0
+        || owner
+            .call("vm", "list", &obj!(), "read")?
+            .list("vms")?
+            .iter()
+            .any(|v| v.text("state") != "off")
+    {
+        return Err("new or pending work on host, recheck evacuation".into());
+    }
+    current()?;
+    confirm(r, "compute_empty")?;
+    r.finish()?;
+    Ok(r.data.clone())
+}
+
+pub fn maintenance(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
+    a.pop()?;
+    let name = a.pop()?;
+    if ctx.direct
+        || o.node.is_some()
+        || a.pop()? != "on"
+        || !a.flag("--evacuate")
+        || o.wait == Some(false)
+    {
+        return Err("use node maintenance NAME on --evacuate [--to HOST] [--wait]".into());
+    }
+    let to = a.opt("--to")?;
+    a.done()?;
+    if to.as_ref() == Some(&name) {
+        return Err("choose a different destination".into());
+    }
+    let p = inspect(ctx, o, &name, "evacuate", to.as_deref(), true)?;
+    if o.dry {
+        return commands::show(p);
+    }
+    let mut r = Record::new(ctx, p.clone())?;
+    commands::show(evacuate(ctx, o, &mut r, &p)?)
+}
+
 pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     let kind = a.pop()?;
     let name = a.pop()?;

@@ -312,6 +312,9 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
     }
     if cmd == "node" {
         match verb {
+            Some("maintenance") if a.0.iter().any(|arg| arg == "--evacuate") => {
+                return drain::maintenance(ctx, o, a);
+            }
             Some("join") => {
                 a.pop()?;
                 return join::command(ctx, o, a);
