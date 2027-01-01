@@ -43,6 +43,18 @@ firewall scopes, TCP forwarding and [VNet port bindings](../docs/nosctl.md#decla
 membership from both endpoints and can use the shared operation journal.
 An ambiguous external action still needs operator review.
 
+**Lifecycle update, 2027-01-02.** The following stages are implemented
+in the native client and the corresponding NOS providers.
+
+| Stage | Available | Boundary |
+|---|---|---|
+| P0 | [Temporary maintenance and evacuation](../docs/nosctl.md#temporary-maintenance) | Membership and disks stay in place. Resolve managed reservations before evacuation. |
+| P1 | [VirtualMachine](../docs/nosctl.md#provisioning-a-vm-from-a-manifest) | Shared NBS images and VNet. Adoption checks identity and the configuration digest. |
+| P2 | [Stored intents](../docs/nosctl.md#persistent-resource-reconciliation) | Repair is opt-in and limited to guarded operations. VM power has a separate owner. |
+| P3 | [Managed migration](../docs/nosctl.md#moving-a-managed-guest) | Live handover for local restart policies. Resume an interrupted move explicitly. |
+| P4 | [Standby selection and preparation](../docs/nosctl.md#fenced-cold-restart) | Select before failure. Crash recovery requires independent persistent fencing. |
+| P5 | [Capacity and balancing](../docs/nosctl.md#capacity-and-balancing) | Placement occupancy drives the planner. Continuous balancing is opt-in and scoped to eligible managed guests. |
+
 ## What an operator does
 
 With the `lab` context selected, `nosctl nodes` and `nosctl vm list`

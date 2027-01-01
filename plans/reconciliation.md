@@ -12,7 +12,7 @@ covers the executable subset. An optional controller follows RDB changes
 and records verified outcomes under a lease. Explicitly adopted VMs have
 [managed power and optional external fencing](vmctl.md#implemented-ownership-protocol).
 The planner accepts one NBSVolume, VNet, VNetPort, VNetFirewall, HostFirewall, TCPForward,
-VMSettings, ManagedVM or NodeSettings per document.
+VMSettings, VirtualMachine, ManagedVM or NodeSettings per document.
 [Manifest directories](../docs/nosctl.md#manifest-directories) group
 up to 32 documents with dependency checks and per-file recovery.
 [VNetPort](../docs/nosctl.md#declarative-vnet-port) can change a port's
@@ -26,6 +26,16 @@ replaces an existing policy using a replicated identity and revision check.
 ManagedVM controls desired power with a UUID pin. NodeSettings covers
 runtime log level with a boot ID and old-value check. Scope below
 includes future work.
+
+**Update, 2027-01-02.** [Registered intents](../docs/nosctl.md#persistent-resource-reconciliation)
+use conditional revisions in the control database. Registration defaults
+to observation. The elected external controller with `--reconcile` can
+repair explicitly enforced runtime log levels, firewall rules, forwarding,
+port bindings and volume growth. Provider identity and revision checks
+remain mandatory after the lease check. Guest creation, deletion and
+replacement require an explicit operator action. Power reconciliation
+uses the managed VM record. [Balancing](../docs/nosctl.md#capacity-and-balancing)
+has a separate opt-in and uses the managed migration protocol.
 
 ## What to build first
 

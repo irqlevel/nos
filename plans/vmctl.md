@@ -30,7 +30,12 @@ guide](../docs/nosctl.md#managed-vms) for commands and deployment limits.
   durable bindings and controller lease. Only a new power decision resets
   the persistent attempt budget. The host suppresses autonomous guest
   reset recovery while managed.
-* A backup is prepared at adoption. A lost API never transfers ownership.
+* For `restart=anywhere`, prepare a backup at adoption. The client can
+  select a healthy host with available capacity. The primary can send
+  the configuration and seed directly to that reserved host over IPC.
+  The standby verifies both digests before acknowledging the binding.
+  The `standby` phase of `nbs-test.py` exercises this path in QEMU.
+  A lost API never transfers ownership.
   An independently verified persistent power cut allows freezing the
   original decision. Fresh evidence against that freeze permits a
   one-way transfer. The host checks volume IDs and uses generation-bound
@@ -49,6 +54,13 @@ guide](../docs/nosctl.md#managed-vms) for commands and deployment limits.
   transaction. The target can only open idle disks or its own previous
   session after reboot. `nbs-test.py --phase relocate` checks the guest
   heartbeat, old permit refusal and disk and port generations.
+* [Live migration](../docs/nosctl.md#moving-a-managed-guest) for local
+  restart policies keeps both capacity reservations during handover.
+  A moving decision prevents power reconciliation. Settlement requires
+  proof of the running UUID under the destination slot lock. The
+  `live` phase covers stale attempts and successful ownership transfer.
+  The [balancer](../docs/nosctl.md#capacity-and-balancing) uses the same
+  protocol when the operator opts in.
 * The four-guest `nbs-test.py --phase ha --arch x86_64` test runs a guest
   emitting serial pulses. The harness kills its owning QEMU process,
   verifies termination, transfers ownership and reboots the original
@@ -150,7 +162,7 @@ the agent says no, and the VM goes to the next host.
 - The panel's hosts page shows each host's room and its VMs, from the
   controller rather than from asking every host.
 
-## Later: live migration
+## Original live migration proposal
 
 A running VM moved to another host, its memory copied while it runs. Its
 disk on NBS and its network across hosts need not move. Live migration is

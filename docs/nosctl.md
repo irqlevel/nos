@@ -869,8 +869,9 @@ nosctl controller run --fence-agent /opt/nos/verify-power
 
 Here `anywhere` selects one pre-authorized standby. Use at least three
 voters in independent failure domains for the registry, control, NBS
-and VNet. Before adoption provision the same stopped VM folder on both
-hosts with identical `vm.toml` and UUID, compatible CPU and boot assets,
+and VNet. With an explicit standby and no `--prepare`, provision the
+same stopped VM folder on both hosts before adoption. Both preparation
+methods require identical `vm.toml` and UUID, compatible CPU and boot assets,
 one to sixteen idle writable NBS volumes and no PCI passthrough. If
 networked, use VNet with an existing port on the primary. A final
 read-only `seed.iso` is supported when the digest matches on both hosts.
@@ -1161,8 +1162,9 @@ four resources per pass and waits ten seconds between scans.
 Repair is supported for NodeSettings, HostFirewall, VNetFirewall,
 TCPForward, VNetPort and growth of existing NBS volumes. Other manifests
 can be observed. VM power follows the separate managed decision so an
-operator's stop takes precedence. Unattended reconciliation never creates
+operator's stop takes precedence. Resource reconciliation never creates
 a replacement VM, removes a live resource or performs a migration.
+Only the separate `--balance` option enables automatic migration.
 The full controller uses the power lease and cannot run alongside a
 native power leader. The operations-only worker cannot apply repairs.
 
