@@ -1000,6 +1000,62 @@ to check cross-host preparation with a 64 KiB seed, refusal on another
 host, replay after the first copy and recovery after killing the
 primary QEMU process. The old VM must stay off on restart.
 
+### VNet and NBS at high VM density
+
+Use [cluster-load.py](../tests/cluster-load.py) only on an otherwise
+empty lab with a bound control database, healthy NBS and VNet groups,
+and two to eight hosts. List every host, in ring order. Choose a new
+short prefix and a private directory on the workstation. The image
+must boot Ubuntu with cloud-init, systemd, Python 3 and COM1. Its
+minimum disk size must fit an 8 GiB NBS clone. The script creates an
+encrypted network on `10.232.47.0/24` with no outbound access. Only
+other guests on that subnet can connect to TCP port 29831. Each VM
+uses the serial port for the [worker](../tests/cluster-load-guest.py)
+in place of its login prompt. No guest SSH credentials are needed.
+
+```sh
+bench() {
+    python3 tests/cluster-load.py --context lab --directory out/density "$@"
+}
+bench init --nodes a,b,c,d --prefix load01 --image ubuntu2404 --model IvyBridge
+bench grow --per-host 1
+bench probe
+bench measure --seconds 20 net read write read4 sync4 mixed
+bench grow --per-host 6
+bench status
+bench measure --seconds 20 net read write read4 sync4 mixed
+bench grow --per-host 12
+bench measure --repeat 2 --seconds 20 net read write read4 sync4 mixed
+bench cleanup --confirm load01
+```
+
+Default guests have two vCPUs and 8192 MiB. On a 32-thread, 128 GiB
+host, twelve guests request 75% of each resource. Choose the count
+and `grow --memory-mib` for the actual host and leave room for NOS,
+replication and any live move. This sets placement occupancy. The JSON
+also records actual CPU busy time from two `system.cpus` samples during
+tests of ten seconds or longer. Check `node capacity` before each increase.
+
+Each TCP sender connects to the next guest on another host, counts
+application bytes and verifies the receiver's byte count. The sum of
+sender rates counts each stream once. Network counters also include
+replication and host traffic. Each guest first writes a private 128 MiB
+file. Disk tests use Linux `O_DIRECT`, one request at a time per guest.
+`read` and `write` use sequential 256 KiB blocks with a final data sync
+for writes. `read4` uses random 4 KiB reads. `sync4` writes random 4 KiB
+blocks with a data sync after each operation. `mixed` runs TCP and
+`sync4` together. The worker samples the file after each disk test.
+This working set can fit in host caches. The reported p99 is the median
+of per-guest p99s, in milliseconds. Use the per-guest JSON for outliers,
+retransmissions, elapsed time and guest boot identities.
+
+Keep the run directory until cleanup. The harness pins the cluster,
+network and VM identities and rechecks the writable disk path before
+deletion. If provisioning lost a reply, inspect the operation journal
+and the VM UUID before resuming. Cleanup refuses unrelated guests.
+After a manual migration restore the even placement before the next
+network run. The harness never reboots a physical machine.
+
 ### Native nosctl
 
 Build using `scripts/nosctl version --client` and run
