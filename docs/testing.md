@@ -988,6 +988,13 @@ retirement with a fourth storage host and enough free space for three
 healthy copies after evacuation. Keep automatic failover disabled until
 [external fencing](nosctl.md#fenced-cold-restart) has been verified.
 
+For managed migration run
+`python3 tests/nbs-test.py --phase live --arch x86_64 --tcg` with
+the UDP shell ISO. It checks a stale transfer, pre-dispatch cancellation,
+a conflicting power request, live arrival on a compute-only host and
+release of the old reservation. The TLS fixture loses the final reply
+and uses another client to verify the result without sending another move.
+
 ### Native nosctl
 
 Build using `scripts/nosctl version --client` and run

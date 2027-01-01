@@ -64,7 +64,7 @@ fn definition(api: &mut Api, name: &str) -> Result<V> {
     api.call("vm", "get", &obj!("name"=>string(name)), "read")
 }
 
-fn limit(ctx: &Context, api: &mut Api, vm: &V) -> Result<V> {
+pub fn limit(ctx: &Context, api: &mut Api, vm: &V) -> Result<V> {
     let ask = obj!("budget_group"=>string(&ctx.control),"cpus"=>vm.at("cpus").clone(),"memory_mib"=>vm.at("memory_mib").clone());
     let c = api.call("vm", "capacity", &ask, "read")?;
     if uint(&c, "available_cpus")? < uint(vm, "cpus")?
@@ -658,6 +658,9 @@ pub fn manual(
         return Err("managed owner differs".into());
     }
     let power = match verb {
+        "migrate" if spec.text("restart") != "anywhere" && d.text("value") == "running" => {
+            return Ok(false)
+        }
         "start" => "running",
         "stop" => "stopped",
         _ => return Err("release managed VM first".into()),
@@ -784,6 +787,9 @@ pub fn reconcile(
     let h = endpoint(&view, &spec, standby)?;
     if state == "fencing" {
         return failover(ctx, db, &spec, &d, epoch, agent);
+    }
+    if state == "moving" {
+        return Ok(());
     }
     let start = state.ends_with("running");
     if start && h.at("maintenance") != &V::Bool(false) {

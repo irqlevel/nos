@@ -233,7 +233,7 @@ fn validate(sender: &str, name: &str, group: &str, method: &str, body: &[u8]) ->
     match method {
         "get" | "scan" | "watch" | "txn" | "put" | "delete" => Ok(()),
         "placement" if name == "control" && text(&v,"host")? == sender &&
-            matches!(text(&v,"action")?, "permit" | "bound" | "unbound" | "quiesce") => Ok(()),
+            matches!(text(&v,"action")?, "permit" | "bound" | "unbound" | "quiesce" | "settle") => Ok(()),
         _ => Err(String::from("unsupported peer operation")),
     }
 }

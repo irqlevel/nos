@@ -526,7 +526,9 @@ pub fn observe(
             resume_job(ctx, o, &mut r, &p)
         }
         "image" if r.data.get("job-import").is_some() => image::resume(ctx, o, &mut r, &p),
-        "migrate" if r.data.get("sent-move").is_some() => migration::run(ctx, o, &mut r, &p),
+        "migrate" if p.get("managed").is_none() && r.data.get("sent-move").is_some() => {
+            migration::run(ctx, o, &mut r, &p)
+        }
         "join" if r.data.get("job-join").is_some() => join::resume(ctx, o, &mut r, &p),
         "apply" if r.data.get("accepted").is_some() => reconcile::run(ctx, o, &mut r, &p),
         "tcp_forward" if r.data.get("accepted").is_some() => {

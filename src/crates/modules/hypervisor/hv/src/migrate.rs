@@ -53,6 +53,8 @@ use crate::work::{self, Work};
 use crate::State;
 
 pub const USAGE: &str = "hv migrate <vm> <host> [cold]";
+// An old receiver must never accept a managed offer as an ordinary VM.
+const MANAGED_OFFER: u32 = 0x6d69_676d;
 
 /// How long S waits for D's answer to its offer: D takes and zeroes the
 /// guest's memory before it answers.
@@ -229,7 +231,7 @@ pub fn command(state: &State, args: &str, out: &mut kcore::cmd::Output) {
         }
     };
     let mut shell = work::Shell { out, unloading: &state.unloading };
-    if let Err(e) = migrate(state, word, host, cold, &mut shell) {
+    if let Err(e) = migrate(state, word, host, cold, None, &mut shell) {
         kcore::task::set_exit_code(1);
         let _ = writeln!(shell, "hv: {}", e);
     }
@@ -280,17 +282,18 @@ struct Plan {
 
 /// Why `taken` does not move, or what moving it takes: its folder read, its
 /// disks, NIC and files looked at, the offer made of them.
-fn plan(state: &State, taken: &StateHold<'_>, me: &str) -> Result<Plan, String> {
+fn plan(state: &State, taken: &StateHold<'_>, me: &str, host: &str,
+        probe: bool, transfer: Option<u64>) -> Result<Plan, String> {
     let oom = || String::from("out of memory");
     let folder = Folder { name: taken.name.clone(), path: taken.folder.clone() };
     let (text, config) = store::load_text(&folder)?;
-    store::unmanaged(&text)?;
     let o = store::options(&folder, &config)?;
     if o.disks.len() != taken.disks.len() || o.disks.iter().zip(&taken.disks).any(|((p, _), q)| p != q) {
         return Err(String::from("its vm.toml names other disks than it runs with -- hv restart it first"));
     }
     let raw: Vec<String> = config.options.disks.iter().map(|(w, _)| w.clone()).collect();
-    let spec = crate::guest::spec(o)?;
+    let mut spec = crate::guest::spec(o)?;
+    crate::managed::migration(&folder.name, &text, &mut spec, me, host, probe, transfer)?;
     if !spec.forwards.is_empty() {
         return Err(String::from("its vm.toml has forward=: a port of this host's address is this host's -- take \
                                  them out first"));
@@ -410,7 +413,8 @@ fn plan(state: &State, taken: &StateHold<'_>, me: &str) -> Result<Plan, String> 
     listed.try_reserve_exact(files.len()).map_err(|_| oom())?;
     listed.extend(files.iter().map(|(n, _, s)| (n.clone(), *s)));
     let offer = Offer {
-        id: random_nonzero()?, name: taken.name.clone(), from: String::from(me), mem_bytes: spec.mem_bytes,
+        id: match transfer { Some(id) => id, None => random_nonzero()? },
+        name: taken.name.clone(), from: String::from(me), mem_bytes: spec.mem_bytes,
         cpus: spec.cpus, vendor: vendor.code(), model, tsc_hz, smt, llc, config: text, cpuid, disks, nics,
         files: listed, pages,
     };
@@ -776,8 +780,9 @@ fn state_bytes(guest: &LinuxGuest) -> Result<Vec<u8>, String> {
 
 /// The VM `word` names moved to `host` -- `cold`, paused for all of it, or
 /// live, its memory copied as it runs -- or left running here and why not.
-pub fn migrate(state: &State, word: &str, host: &str, cold: bool, work: &mut dyn Work) -> Result<Moved, String> {
-    let moved = send_away(state, word, host, cold, work);
+pub fn migrate(state: &State, word: &str, host: &str, cold: bool, transfer: Option<u64>,
+               work: &mut dyn Work) -> Result<Moved, String> {
+    let moved = send_away(state, word, host, cold, transfer, work);
     let how = if cold { "cold" } else { "live" };
     match &moved {
         Ok(m) => kcore::flog!(crate::HV, "migrate: vm {} moved to {} ({}) -- {} round{}, paused {} ms, {} MiB sent",
@@ -802,7 +807,7 @@ pub fn check(state: &State, word: &str, host: &str, work: &dyn Work) -> Result<(
     let me = nbsdrive::this_host()?;
     if host == me || host.is_empty() || host.contains('@') { return Err(String::from("invalid destination")); }
     let taken = state.vms.inspect_state(word)?;
-    let p = plan(state, &taken, &me)?;
+    let p = plan(state, &taken, &me, host, true, None)?;
     let mb = Mailbox::new(S_LIMITS).map_err(|e| String::from(e.name()))?;
     let to = alloc::format!("{}@{}", migwire::MAILBOX, host);
     let from = offer(&mb, &to, host, &p.offer, state, work, true)?;
@@ -817,7 +822,8 @@ pub fn check(state: &State, word: &str, host: &str, work: &dyn Work) -> Result<(
     Ok((names, !p.offer.nics.is_empty()))
 }
 
-fn send_away(state: &State, word: &str, host: &str, cold: bool, work: &mut dyn Work) -> Result<Moved, String> {
+fn send_away(state: &State, word: &str, host: &str, cold: bool, transfer: Option<u64>,
+             work: &mut dyn Work) -> Result<Moved, String> {
     let me = nbsdrive::this_host()?;
     if host == me {
         return Err(alloc::format!("{} is this host", host));
@@ -826,7 +832,7 @@ fn send_away(state: &State, word: &str, host: &str, cold: bool, work: &mut dyn W
         return Err(alloc::format!("\"{}\" names no host", host));
     }
     let taken = state.vms.take_for_state(word, Held::Move)?;
-    let p = match plan(state, &taken, &me) {
+    let p = match plan(state, &taken, &me, host, false, transfer) {
         Ok(p) => p,
         Err(e) => {
             let name = taken.name.clone();
@@ -1119,7 +1125,8 @@ fn offer(mb: &Mailbox, to: &str, host: &str, o: &Offer, state: &State, work: &dy
 {
     let msg = if probe { Msg::Check(o.clone()) } else { Msg::Offer(o.clone()) };
     let bytes = msg.encode().ok_or_else(|| String::from("its offer is past a message's bound"))?;
-    mb.send_to(to, migwire::TAG, 0, &bytes).map_err(|e| alloc::format!("{} not reached: {}", to, e.name()))?;
+    let tag = if o.config.starts_with(store::MANAGED) { MANAGED_OFFER } else { migwire::TAG };
+    mb.send_to(to, tag, 0, &bytes).map_err(|e| alloc::format!("{} not reached: {}", to, e.name()))?;
     let until = now_ms() + OFFER_MS;
     loop {
         if state.unloading.load(Ordering::Acquire) || work.cancelled() {
@@ -1513,7 +1520,7 @@ fn serve(state: Arc<State>) {
     }
     while !kcore::task::stopping() {
         let Some(m) = mb.recv(Duration::from_millis(TURN_MS)) else { continue };
-        if m.is_system() || m.tag != migwire::TAG {
+        if m.is_system() || !matches!(m.tag, migwire::TAG | MANAGED_OFFER) {
             continue;
         }
         match Msg::decode(&m.data) {
@@ -1522,7 +1529,7 @@ fn serve(state: Arc<State>) {
                 let reply = if kcore::ipc::peer_name(m.from).as_deref() != Some(&o.from) {
                     Msg::Refuse { id, why: String::from("wrong sender") }
                 } else {
-                    match destination(&state, &o) {
+                    match destination(&state, &o, true) {
                         Ok(_) => Msg::Accept { id },
                         Err(why) => Msg::Refuse { id, why: clip(&why) },
                     }
@@ -1732,7 +1739,7 @@ struct Destination {
     read_disks: Vec<(usize, String)>,
 }
 
-fn destination(state: &State, offer: &Offer) -> Result<Destination, String> {
+fn destination(state: &State, offer: &Offer, probe: bool) -> Result<Destination, String> {
     let oom = || String::from("out of memory");
     if let Some(why) = store::name_refused(&offer.name) {
         return Err(why);
@@ -1746,7 +1753,11 @@ fn destination(state: &State, offer: &Offer) -> Result<Destination, String> {
     }
     let folder = Folder { name: offer.name.clone(), path };
     let config = crate::config::parse(&offer.config).map_err(|e| alloc::format!("its vm.toml: {}", e))?;
-    let spec = crate::guest::spec(store::options(&folder, &config)?)?;
+    let mut spec = crate::guest::spec(store::options(&folder, &config)?)?;
+    if offer.config.starts_with(store::MANAGED) {
+        crate::managed::migration(&offer.name, &offer.config, &mut spec, &offer.from, &nbsdrive::this_host()?,
+                                  probe, Some(offer.id))?;
+    }
     let shape = hv::place::Shape::from_parts(offer.cpus, offer.smt, offer.llc).with_cpu(spec.shape.cpu);
     if hv::policy::model_digest(shape) != offer.model {
         return Err(alloc::format!("its CPU is not this host's: the CPUID it has read would change under it -- {}",
@@ -1830,7 +1841,7 @@ impl<'a> Incoming<'a> {
     /// made with the offered files in it, empty.
     fn new(state: &'a State, mb: &'a Mailbox, s: Addr, offer: Offer) -> Result<Incoming<'a>, String> {
         let oom = || String::from("out of memory");
-        let Destination { folder, spec, shape, shapes, logged, written_disks, read_disks } = destination(state, &offer)?;
+        let Destination { folder, spec, shape, shapes, logged, written_disks, read_disks } = destination(state, &offer, false)?;
         let mut written = Vec::new();
         written.try_reserve_exact(offer.files.len()).map_err(|_| oom())?;
         written.resize(offer.files.len(), 0);

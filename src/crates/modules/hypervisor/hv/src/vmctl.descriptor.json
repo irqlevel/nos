@@ -6,6 +6,12 @@
     "ru": "Управляемые ВМ"
   },
   "methods": {
+    "settle":{"kind":"action","title":{"en":"Confirm managed migration","ru":"Подтвердить миграцию"},"params":{
+      "name":{"type":"string","required":true,"title":{"en":"VM","ru":"ВМ"}},
+      "group_id":{"type":"string","required":true,"title":{"en":"Control UUID","ru":"UUID базы"}},
+      "uuid":{"type":"string","required":true,"title":{"en":"VM UUID","ru":"UUID ВМ"}},
+      "expected":{"type":"int","required":true,"title":{"en":"Decision","ru":"Ревизия"}},
+      "move_id":{"type":"int","required":true,"title":{"en":"Transfer ID","ru":"ID переноса"}}}},
     "settings_check": {"kind":"read","title":{"en":"Preview VM settings","ru":"Проверить настройки ВМ"},"params":{
       "name":{"type":"string","required":true,"title":{"en":"VM","ru":"ВМ"}},
       "uuid":{"type":"string","title":{"en":"VM UUID","ru":"UUID ВМ"}},

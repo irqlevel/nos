@@ -143,7 +143,7 @@ pub(super) fn program(state: &rdb::State, p: &mut Params) -> ResultOf<Transactio
         .ok_or_else(|| conflict("placement changed"))?;
     let old = core::str::from_utf8(&want.value).map_err(|_| bad("bad decision"))?;
     let spare = old.starts_with("standby-");
-    let mut tx = Transaction { db: state.id(), compare: alloc::vec![Compare::Modified(key, row.modified)],
+    let mut tx = Transaction { db: state.id(), compare: alloc::vec![Compare::Modified(key.clone(), row.modified)],
                                success: Vec::new(), failure: Vec::new() };
     if matches!(action, "permit" | "freeze" | "transfer") {
         let epoch = p.uint("controller_epoch", 1, u64::MAX)?;
@@ -151,6 +151,10 @@ pub(super) fn program(state: &rdb::State, p: &mut Params) -> ResultOf<Transactio
     }
     let binding = |host: &str| alloc::format!("bindings/{}/{}", name, host).into_bytes();
     let quiet = |host: &str| alloc::format!("quiesced/{}/{}", name, host).into_bytes();
+    let moving = alloc::format!("moving/{}", name).into_bytes();
+    if old == "moving" && action != "settle" {
+        return Err(conflict("placement has an unresolved migration"));
+    }
     if matches!(action, "permit" | "transfer" | "freeze" | "relocate") {
         for k in ["host", "standby"] {
             if k == "standby" && field(&doc, "restart")? != "anywhere" { break; }
@@ -158,6 +162,55 @@ pub(super) fn program(state: &rdb::State, p: &mut Params) -> ResultOf<Transactio
         }
     }
     match action {
+        "move" if old == "running" && field(&doc, "restart")? != "anywhere" => {
+            // Hold both budgets until one hypervisor proves execution.
+            let value = p.text("value", 4096)?;
+            let next = spec(value.as_bytes())?;
+            let target = member(&next, false)?;
+            let from = field(&doc, "host")?;
+            let preserves = |a: &Value, b: &Value| a.as_object().is_some_and(|fields|
+                fields.iter().all(|(k, v)| matches!(k.as_str(), "host" | "node" | "limit" | "last_move" | "previous_decision")
+                                  || b.get(k) == Some(v)));
+            if from == target || !preserves(&doc, &next) || !preserves(&next, &doc)
+                || number(&next, "last_move")? != p.uint("move_id", 1, u64::MAX)?
+                || number(&next, "previous_decision")? != expected
+                || doc.get("last_move") == next.get("last_move") {
+                return Err(conflict("invalid live migration target"));
+            }
+            tx.compare.push(Compare::Value(binding(from), row.created.to_le_bytes().to_vec()));
+            tx.compare.push(Compare::Modified(binding(target), 0));
+            tx.compare.push(Compare::Modified(moving.clone(), 0));
+            account(state, &mut tx, &next, true)?;
+            tx.success.push(Mutation::Put(moving, value.as_bytes().to_vec()));
+            tx.success.push(Mutation::Put(decision.clone(), b"moving".to_vec()));
+        }
+        "settle" if old == "moving" => {
+            let e = state.get(&moving).filter(|e| e.modified == expected)
+                .ok_or_else(|| conflict("no active transfer"))?;
+            let next = spec(&e.value)?;
+            if number(&next, "last_move")? != p.uint("move_id", 1, u64::MAX)?
+                || field(&doc, "uuid")? != p.str("uuid", 36)? {
+                return Err(conflict("stale migration receipt"));
+            }
+            let from = field(&doc, "host")?;
+            let to = field(&next, "host")?;
+            let host = p.str("host", 63)?;
+            let arrived = host == to;
+            if !arrived && host != from { return Err(conflict("foreign migration receipt")); }
+            if number(if arrived { &next } else { &doc }, "node")? != p.uint("node", 1, u64::MAX)? {
+                return Err(conflict("different host incarnation"));
+            }
+            tx.compare.push(Compare::Modified(moving.clone(), expected));
+            tx.compare.push(Compare::Value(binding(from), row.created.to_le_bytes().to_vec()));
+            if arrived {
+                tx.success.push(Mutation::Put(key, e.value.to_vec()));
+                tx.success.push(Mutation::Delete(binding(from)));
+                tx.success.push(Mutation::Put(binding(to), row.created.to_le_bytes().to_vec()));
+            }
+            account(state, &mut tx, if arrived { &doc } else { &next }, false)?;
+            tx.success.push(Mutation::Delete(moving));
+            tx.success.push(Mutation::Put(decision.clone(), b"running".to_vec()));
+        }
         "bound" | "quiesce" => {
             let host = p.str("host", 63)?;
             if field(&doc, "host")? != host && doc.get("standby").and_then(Value::as_str) != Some(host) {

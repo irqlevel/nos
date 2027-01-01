@@ -6,6 +6,8 @@ use groups::{identity, read, uint, verify, volume};
 use inventory::{member, registry, target};
 use operations::Record;
 
+mod transfer;
+
 fn matching(api: &mut Api, params: &V) -> Result<Vec<V>> {
     let rows = api.call("vm", "list", &obj!(), "read")?;
     Ok(rows
@@ -85,6 +87,10 @@ pub fn plan(ctx: &Context, view: &V, from: &str, mut params: V, end: Instant) ->
     }
     let mut plan = obj!("kind"=>string("migrate"),"source"=>identity(view,from)?,"destination"=>identity(view,&to)?,
         "params"=>params.clone(),"nbs"=>string(group),"volumes"=>V::List(volumes));
+    if row.get("control_group").is_some() {
+        let guard = transfer::check(ctx, view, &mut src, &mut dst, &row, end)?;
+        plan.put("managed", guard)?;
+    }
     if proof.at("network").as_bool().ok_or("missing NIC check")? {
         let net = read(&mut src, "vnet", None)?;
         let gid = net.field("group_id")?;
@@ -139,8 +145,14 @@ pub fn step(
     verify(view, p.at("destination"))?;
     let mut src = target(ctx, from, view, end)?;
     let mut dst = target(ctx, to, view, end)?;
-    if r.data.get(&format!("sent-{key}")).is_some() {
+    let sent = r.data.get(&format!("sent-{key}")).is_some();
+    let managed = p.get("managed").is_some();
+    let token = uint(&r.data, "id")?;
+    if sent {
         if arrived(&mut src, &mut dst, p)? {
+            if managed {
+                transfer::settle(ctx, r, p, &mut dst, true)?;
+            }
             return Ok(obj!("verified"=>V::Bool(true),"host"=>string(to)));
         }
     } else {
@@ -166,12 +178,37 @@ pub fn step(
             return Err("migration preconditions changed".into());
         }
     }
-    let reply = r.job(&mut src, key, "migrate", p.at("params"), wait)?;
+    let mut params = p.at("params").clone();
+    if managed {
+        if !sent {
+            transfer::reserve(ctx, p, &mut dst, token)?;
+        }
+        params.put("move_id", V::Int(token.into()))?;
+    }
+    let reply = match r.job(&mut src, key, "migrate", &params, wait) {
+        Err(e) if managed && !r.observing() => {
+            // A final failure or an explicit retry can only give the
+            // reservation back to a source that still executes the VM.
+            if (e.0 == 1 || (sent && r.data.get(&format!("job-{key}")).is_none()))
+                && running(&matching(&mut src, &params)?, &params)
+                && matching(&mut dst, &params)?.is_empty()
+            {
+                transfer::settle(ctx, r, p, &mut src, false)?;
+                r.mark("outcome", string("source_retained"))?;
+                r.finish()?;
+            }
+            return Err(e);
+        }
+        result => result?,
+    };
     if wait && !arrived(&mut src, &mut dst, p).map_err(|e| Error(4, e.1))? {
         return Err(Error(
             4,
             "move reported success, VM or ownership transfer still unconfirmed".into(),
         ));
+    }
+    if wait && managed {
+        transfer::settle(ctx, r, p, &mut dst, true)?;
     }
     Ok(reply)
 }

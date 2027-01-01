@@ -340,7 +340,7 @@ impl Request {
             }
         }
         for (k, p) in params.as_object().unwrap_or_default() {
-            if matches!(k.as_str(), "expected_uuid" | "check_capacity") {
+            if matches!(k.as_str(), "expected_uuid" | "check_capacity" | "move_id") {
                 continue;
             }
             let flag = match k.as_str() {

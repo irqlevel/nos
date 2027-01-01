@@ -9,7 +9,8 @@ use rdbclient::Database;
 use mgmtwire::{Limits, Params, Value};
 use crate::{config, guest::Spec, provider, store::{self, Folder}, State};
 
-const METHODS: [Method; 11] = [
+const METHODS: [Method; 12] = [
+    Method { name: "settle", kind: Kind::Action },
     Method { name: "control", kind: Kind::Read },
     Method { name: "settings_check", kind: Kind::Read },
     Method { name: "settings_apply", kind: Kind::Action },
@@ -256,6 +257,36 @@ fn portable(doc: &Value, spec: &mut Spec, uuid: &str, node: u64, fenced: Option<
     Ok(None)
 }
 
+/// The immutable marker travels with vm.toml. A probe cannot open an
+/// incoming VM. Both ends of a real transfer must see the same RDB ticket.
+pub fn migration(name: &str, raw: &str, spec: &mut Spec, from: &str, to: &str,
+                 probe: bool, transfer: Option<u64>) -> Result<(), String> {
+    let Some(rest) = raw.strip_prefix(store::MANAGED) else {
+        return if transfer.is_none() { Ok(()) } else { Err(String::from("missing managed VM marker")) };
+    };
+    let (group, _) = rest.split_once('\n').ok_or("bad managed VM marker")?;
+    let db = Database::open("control", group)?;
+    let doc = record(&db, "resources/vm", name)?.ok_or("missing managed placement")?;
+    let uuid = config::uuid_text(&spec.uuid.ok_or("missing managed UUID")?);
+    if text(&doc, "cluster")? != codec::hex(&db.registry.id) ||
+        text(&doc, "uuid")? != uuid || text(&doc, "host")? != from ||
+        !db.registry.contains(from, num(&doc, "node")?) || text(&doc, "restart")? == "anywhere" ||
+        text(&doc, "config_sha256")? != store::fingerprint(raw) {
+        return Err(String::from("placement does not allow this managed migration"));
+    }
+    if !probe {
+        let next = record(&db, "moving", name)?.ok_or("missing migration ticket")?;
+        if transfer != Some(num(&next, "last_move")?) || text(&next, "host")? != to ||
+            text(&next, "uuid")? != uuid || !db.registry.contains(to, num(&next, "node")?) ||
+            text(&next, "config_sha256")? != store::fingerprint(raw) {
+            return Err(String::from("different migration ticket or target"));
+        }
+    }
+    spec.managed_group = Some(codec::unhex(group).ok_or("invalid control UUID")?);
+    spec.restart = false;
+    Ok(())
+}
+
 pub fn register(state: Arc<State>) -> Result<Provider, Status> {
     Provider::register("vmctl", &METHODS, include_str!("vmctl.descriptor.json"), move |m, data, call| {
         if m == "control" {
@@ -308,6 +339,33 @@ fn handle(state: &State, method: &str, data: &[u8], call: &mut Call) -> Result<u
     let uuid = config::uuid(p.str("uuid", 36).map_err(invalid)?).ok_or("bad VM UUID")?;
     if !store::valid_name(name) || codec::unhex::<16>(group).is_none() { return Err(String::from("invalid identity")); }
     let folder = store::folder_of(&state.vms_root, name)?;
+    if method == "settle" {
+        let expected = p.uint("expected", 1, u64::MAX).map_err(invalid)?;
+        let transfer = p.uint("move_id", 1, u64::MAX).map_err(invalid)?;
+        p.finish().map_err(invalid)?;
+        // The source holds this slot until handover, or until it resumes
+        // after abort. A delayed job must revalidate its ticket under it.
+        let taken = state.vms.take_for_state(name, crate::vms::Held::Check)?;
+        let (raw, cfg) = store::load_text(&folder)?;
+        let db = Database::open("control", group)?;
+        let next = record(&db, "moving", name)?.ok_or("no migration to settle")?;
+        if taken.name != name || taken.folder != folder.path || cfg.options.uuid != Some(uuid) ||
+            !raw.starts_with(&format!("{}{}\n", store::MANAGED, group)) ||
+            text(&next, "config_sha256")? != store::fingerprint(&raw) ||
+            text(&next, "cluster")? != codec::hex(&db.registry.id) {
+            return Err(String::from("migration owner or configuration changed"));
+        }
+        db.request("placement", |w| {
+            w.field_str("vm", name);
+            w.field_str("action", "settle");
+            w.field_str("uuid", &config::uuid_text(&uuid));
+            w.field_str("host", &db.registry.name);
+            w.field_uint("node", db.registry.node);
+            w.field_uint("expected", expected);
+            w.field_uint("move_id", transfer);
+        })?;
+        return Ok(taken.id);
+    }
     if method != "power" {
         let revision = p.opt_uint("expected", 1, u64::MAX).map_err(invalid)?;
         p.finish().map_err(invalid)?;

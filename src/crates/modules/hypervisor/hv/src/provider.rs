@@ -2241,6 +2241,9 @@ fn migrate_check(state: &State, mut p: Params, call: &mut Call) -> Status {
 }
 
 fn migrate(state: &State, mut p: Params, call: &mut Call) -> Status {
+    let move_id = match p.opt_uint("move_id", 1, u64::MAX) {
+        Ok(v) => v, Err(e) => return invalid(call, e),
+    };
     let name = match name_param(&mut p, "name", call) {
         Ok(n) => n,
         Err(s) => return s,
@@ -2258,7 +2261,7 @@ fn migrate(state: &State, mut p: Params, call: &mut Call) -> Status {
     }
     let moved = {
         let mut job = Job::new(call, &state.unloading);
-        crate::migrate::migrate(state, &word, host, cold, &mut job)
+        crate::migrate::migrate(state, &word, host, cold, move_id, &mut job)
     };
     match moved {
         Ok(m) => answer(call, |w| {

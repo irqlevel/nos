@@ -651,7 +651,7 @@ def compute_phase(a, b, d, call, inventory, route):
     need("remote release acknowledged", call(d, "vmctl", "unbind", identity))
 
 
-def managed_phase(a, b, c, call, inventory, route, fence, planned):
+def managed_phase(a, b, c, call, inventory, route, fence, planned, d):
     """Cold restart with an independent, persistent power interlock."""
     enc = lambda v: json.dumps(v, separators=(",", ":"))
     reg = inventory("cluster")
@@ -672,6 +672,48 @@ def managed_phase(a, b, c, call, inventory, route, fence, planned):
                volumes=[dict(name="disk1", volume=disk["volume"])], vnet=inventory("vnet")["group_id"],
                port=dict(id=port["port"], vni=port["vni"], generation=port["generation"]))
     req = dict(route, vm="ha")
+    if planned == "live":
+        doc = {k: v for k, v in doc.items() if k not in
+               ("standby", "standby_limit", "standby_id", "nbs", "volumes", "vnet", "port")}
+        doc["restart"] = "here"
+        placed = call(c, "rdb", "placement", dict(req, action="adopt", power="running", expected=0, value=enc(doc)))
+        ident = dict(name="ha", uuid=HA_UUID, group_id=route["group_id"])
+        need("binding for live transfer", call(a, "vmctl", "bind", dict(ident, expected=placed["revision"])))
+        lease = call(b, "rdb", "lease", dict(route, action="grant", lease="nosctl-controller", owner="live-test", ttl=600))
+        permit = dict(ident, start=True, expected=placed["revision"], attempt=0, controller_epoch=lease["epoch"])
+        need("live source runs", job_ok(job_done(a, a.run("mgmt start vmctl power " + enc(permit))), "vmctl.power"))
+        start = call(a, "nbs", "volume", dict(name="disk1", confirmed=True))
+        check = dict(name="ha", host="d", expected_uuid=HA_UUID)
+        need("managed source and receiver agree", call(a, "vm", "migrate_check", check))
+        def reserve(move_id, rev):
+            target = dict(doc, host="d", node=nodes["d"], last_move=move_id, previous_decision=rev)
+            return call(b, "rdb", "placement", dict(req, action="move", value=enc(target), expected=rev, move_id=move_id))
+        first = reserve(701, placed["revision"])
+        need("a prepared move freezes conflicting power", "error" in call(b, "rdb", "placement",
+             dict(req, action="power", power="stopped", expected=first["revision"]), include_error=True))
+        need("an idle destination cannot confirm the handover", "error" in call(d, "vmctl", "settle",
+             dict(ident, expected=first["revision"], move_id=701), include_error=True))
+        need("running source can cancel before dispatch", call(a, "vmctl", "settle", dict(ident,
+             expected=first["revision"], move_id=701)))
+        rev = call(b, "rdb", "get", dict(route, key="desired/ha"))["entries"][0]["modified"]
+        second = reserve(702, rev)
+        late = job_done(a, a.run("mgmt start vm migrate " + enc(dict(check, move_id=701))))
+        need("an old transfer cannot consume the next ticket", not job_ok(late, "vm.migrate"), late)
+        moved = job_done(a, a.run("mgmt start vm migrate " + enc(dict(check, move_id=702))))
+        need("live transfer of managed guest", job_ok(moved, "vm.migrate"), moved)
+        end = call(b, "nbs", "volume", dict(name="disk1", confirmed=True))
+        need("disk writer moved to the compute-only host", end["writer"] == "d" and
+             end["generation"] > start["generation"], end)
+        nic = next(v for v in inventory("vnet")["ports"] if v["id"] == port["port"])
+        need("VNet followed the live guest", nic["node"] == nodes["d"] and nic["generation"] > port["generation"], nic)
+        need("target settles its running VM", call(d, "vmctl", "settle", dict(ident, expected=second["revision"], move_id=702)))
+        row = call(b, "rdb", "get", dict(route, key="resources/vm/ha"))["entries"][0]
+        need("new owner recorded without unbinding", json.loads(row["value"])["host"] == "d")
+        status = call(d, "vm", "get", dict(name="ha"))
+        need("VM still running with the control marker", status.get("control_group") == route["group_id"] and
+             status["vm"]["state"] == "running" and status["vm"]["uuid"] == HA_UUID, status)
+        need("old owner budget released", not call(c, "rdb", "get", dict(route, key="capacity/a"))["entries"])
+        return
     placed = call(c, "rdb", "placement", dict(req, action="adopt", power="running", expected=0, value=enc(doc)))
     need("one atomic placement for both nodes", placed and placed["matched"], placed)
     duplicate = dict(doc, name="alias", uuid="14000000-0000-4000-8000-0123456789ac")
@@ -861,7 +903,7 @@ def retire_phase(shells, ids, fence=None, planned=False):
         len(rdb_status(h).get("hosts", [])) == 3 and rdb_status(h).get("stable") for h in shells[:3]), 60, 1))
     if fence:
         compute_phase(a, b, d, call, inventory, route)
-        return managed_phase(a, b, c, call, inventory, route, fence, planned)
+        return managed_phase(a, b, c, call, inventory, route, fence, planned, d)
     write = dict(route, key="user/owner", value="b", expected=0)
     wrote = call(c, "rdb", "put", write)
     need("RDB write through follower", wrote and wrote.get("changed") == 1, wrote)
@@ -970,7 +1012,7 @@ def main():
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], default="aarch64")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--tcg", action="store_true", help="use emulation even when an accelerator is available")
-    ap.add_argument("--phase", choices=["all", "plain", "retire", "ha", "relocate"], default="all")
+    ap.add_argument("--phase", choices=["all", "plain", "retire", "ha", "relocate", "live"], default="all")
     ap.add_argument("--iso", default=os.path.join(ROOT, "nos-test.iso"),
                     help="x86-64: an ISO whose command line has udpshell=%d" % SHELL_PORT)
     args = ap.parse_args()
@@ -980,7 +1022,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix="nos-nbs-")
     print("nbs-test: %s, %s, scratch in %s" % (args.arch, accel, tmp), flush=True)
     ip = hubmod.Hub.ip
-    ha = args.phase in ("ha", "relocate")
+    ha = args.phase in ("ha", "relocate", "live")
     retiring = args.phase == "retire" or ha
     if retiring and args.arch != "x86_64":
         sys.exit("retirement checks use hv.ko on x86_64")
@@ -1145,7 +1187,7 @@ def main():
                     process = procs[0]
                     kill(0)
                     need("power fence witnessed by the hypervisor", process.poll() is not None)
-            retire_phase(sh, ids, fence if ha else None, args.phase == "relocate")
+            retire_phase(sh, ids, fence if ha else None, "live" if args.phase == "live" else args.phase == "relocate")
             raise PlainDone
         out = b.run("nbs volume create disk1 64")
         check("made again with the same size: the same volume", ("volume disk1 (%d)" % vol1) in out, out)

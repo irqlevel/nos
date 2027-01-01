@@ -191,6 +191,24 @@ class Handler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     return
                 self.send(dict(member=body["member"]))
+        elif (p, m) == ("rdb", "placement") and body["action"] == "move":
+            name = body["vm"]
+            state = JOURNAL["desired/" + name]
+            assert state["modified"] == body["expected"] and state["value"] == "running"
+            state.update(modified=62, value="moving")
+            JOURNAL["moving/" + name] = dict(key="moving/" + name, value=body["value"], modified=62)
+            WRITES.append((n.name, p, m, body))
+            self.send(dict(revision=62, matched=True))
+        elif (p, m) == ("vmctl", "settle"):
+            name = body["name"]
+            next_doc = JOURNAL.pop("moving/" + name)
+            assert body["expected"] == 62 and json.loads(next_doc["value"])["last_move"] == body["move_id"]
+            assert json.loads(next_doc["value"])["host"] == n.name
+            JOURNAL["resources/vm/" + name].update(value=next_doc["value"], modified=63)
+            JOURNAL["desired/" + name].update(value="running", modified=63)
+            WRITES.append((n.name, p, m, body))
+            self.close_connection = True
+            return
         elif (p, m) == ("rdb", "placement"):
             decision = JOURNAL["desired/ha"]
             assert body["expected"] == decision["modified"]
@@ -589,6 +607,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(dict(vm=next(v for v in n.vms if v["name"] == "ha"), config_sha256="ab" * 32,
                                       control_group=CONTROL, config=dict(has_pci=False), disks=[dict(path="nbs:root", read_only=False)]))
             row = next(v for v in n.vms if v["name"] == body["name"])
+            if "resources/vm/" + body["name"] in JOURNAL:
+                return self.send(dict(vm=row, control_group=CONTROL, config_sha256="ab" * 32))
             self.send(dict(vm=dict(row, uuid="replaced") if getattr(n, "replace_uuid", False) else row))
         elif (p, m) == ("cluster", "invite"):
             WRITES.append((n.name, p, m, body))
@@ -1411,6 +1431,29 @@ def operations(d, a, b, c):
     shard_checks(d, second)
     power_checks(d, b, c, second)
     c.vms[0].update(folder=True, protected=False, state="running")
+    # Lose the final placement reply after a live handover. The second
+    # client can verify the new owner without starting another transfer.
+    guest = c.vms[0]
+    saved_root, saved_port = VOLUMES[0].copy(), PORT.copy()
+    spec = dict(name=guest["name"], uuid=guest["uuid"], host="c", node=c.index, cluster=CLUSTER,
+                restart="here", config_sha256="ab" * 32, cpus=guest["cpus"], memory_mib=guest["memory_mib"])
+    key = "resources/vm/" + guest["name"]
+    decision = "desired/" + guest["name"]
+    JOURNAL[key] = dict(key=key, created=61, modified=61, value=json.dumps(spec))
+    JOURNAL[decision] = dict(key=decision, created=61, modified=61, value="running")
+    move = ("vm", "migrate", guest["name"], "--from", "c", "--to", "a")
+    assert json.loads(cli(*move, "--dry-run"))["managed"]["expected"] == 61
+    assert not WRITES
+    cli(*move, "--wait", code=4)
+    ticket = str(json.loads(CHECKPOINTS[-1])["id"])
+    assert json.loads(cli("operation", "resume", ticket, "--wait", env=second))["verified"]
+    assert [step for _, _, step, _ in WRITES] == ["placement", "migrate", "settle"]
+    assert json.loads(JOURNAL[key]["value"])["host"] == "a"
+    del JOURNAL[key], JOURNAL[decision]
+    WRITES.clear()
+    c.vms.append(a.vms.pop())
+    VOLUMES[0].update(saved_root)
+    PORT.update(saved_port)
     cli("node", "drain", "c", "--to", "a", "--dry-run")
     cli("node", "drain", "c", "--auto", "--to", "a", "--dry-run", code=2)
     a.ram = b.ram = 128

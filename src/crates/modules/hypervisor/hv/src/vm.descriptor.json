@@ -143,6 +143,7 @@
                  "name": {"type": "string", "required": true, "title": {"en": "Name", "ru": "Имя"}},
         "host": {"type": "string", "required": true, "title": {"en": "Host", "ru": "Хост"},
           "choices": {"provider": "cluster", "method": "hosts", "items": "hosts", "key": "name"}},
+        "move_id":{"type":"int","title":{"en":"Managed transfer ID","ru":"ID управляемого переноса"}},
         "cold": {"type": "bool", "title": {"en": "Paused for the whole copy", "ru": "Остановить на всё копирование"}}}}
   },
   "resources": {

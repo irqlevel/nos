@@ -822,7 +822,31 @@ bound. `never` permits one start per running decision. `here` permits
 five attempts on that host. Attempts survive controller replacement.
 After exhausting the limit inspect the guest, request `stopped`, wait
 for shutdown and explicitly request `running` again. Changing policy
-or using ordinary live migration requires releasing management first.
+requires releasing management first.
+
+### Moving a managed guest
+
+After upgrading every RDB member and both hypervisors, an explicitly
+managed guest with a local restart policy (`here` or `never`) can move
+without dropping its management marker.
+
+```sh
+nosctl vm migrate worker --to b --dry-run
+nosctl vm migrate worker --to b --wait --timeout 600
+nosctl vm desired worker
+```
+
+The client reserves the target while keeping the original budget and
+changes desired power to `moving`. Both ends check the ticket against
+the placement. Generation checks on the writable volumes decide the
+handover. The CLI confirms the running UUID, absence from the source,
+disk writers and port before the receiving hypervisor confirms the
+new placement under its VM slot lock. Conflicting power requests are
+blocked in the meantime. An interrupted or asynchronous move requires
+`nosctl operation resume ID --wait`. A timeout cannot settle a transfer.
+If neither host can prove execution, leave the transfer pending for
+operator inspection. The prepared `anywhere` policy uses its own
+standby and the cold relocation protocol below.
 
 ```sh
 nosctl vm desired worker stopped

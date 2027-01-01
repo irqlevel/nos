@@ -530,6 +530,8 @@
         "ru": "Размещение ВМ"
       },
       "params": {
+        "move_id":{"type":"int","title":{"en":"Transfer ID","ru":"ID переноса"}},
+        "node":{"type":"int","title":{"en":"Node number","ru":"Номер узла"}},
         "name": {
           "type": "string",
           "required": true,
