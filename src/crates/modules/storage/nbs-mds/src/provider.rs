@@ -36,7 +36,7 @@ use crate::{member_view, view, ModState};
 
 const DESCRIPTOR: &str = include_str!("nbs.descriptor.json");
 
-const METHODS: [Method; 28] = [
+const METHODS: [Method; 29] = [
     Method { name: "image_import", kind: MethodKind::Action },
     Method { name: "inventory", kind: MethodKind::Read },
     Method { name: "drain", kind: MethodKind::Action },
@@ -54,6 +54,7 @@ const METHODS: [Method; 28] = [
     Method { name: "volume_snapshot", kind: MethodKind::Action },
     Method { name: "volume_freeze", kind: MethodKind::Action },
     Method { name: "volume_clone", kind: MethodKind::Action },
+    Method { name: "volume_clone_fresh", kind: MethodKind::Action },
     Method { name: "init", kind: MethodKind::Action },
     Method { name: "set_encrypt", kind: MethodKind::Action },
     Method { name: "host_add", kind: MethodKind::Job },
@@ -144,7 +145,8 @@ fn provide(state: &Arc<ModState>, method: &str, params: &[u8], call: &mut Call) 
         "volume_resize" => volume_resize(state, p, call),
         "volume_snapshot" => volume_snapshot(state, p, call),
         "volume_freeze" => volume_freeze(state, p, call),
-        "volume_clone" => volume_clone(state, p, call),
+        "volume_clone" => volume_clone(state, p, call, false),
+        "volume_clone_fresh" => volume_clone(state, p, call, true),
         "init" => init(state, p, call),
         "set_encrypt" => set_encrypt(state, p, call),
         "host_add" => host_add(state, p, call),
@@ -1168,7 +1170,7 @@ fn volume_freeze(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status
 /// A volume `name` cloned from image or snapshot `from` (N10d), its own
 /// host `host` -- this one where none is given. Made again of the same
 /// origin, answered as it is.
-fn volume_clone(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status {
+fn volume_clone(state: &ModState, mut p: Params<'_>, call: &mut Call, exclusive: bool) -> Status {
     let from = match volume_param(&mut p, call, "from") {
         Ok(n) => n,
         Err(s) => return s,
@@ -1177,12 +1179,38 @@ fn volume_clone(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Status 
         Ok(n) => n,
         Err(s) => return s,
     };
-    let host = match p.opt_str("host", HOST_MAX) {
-        Ok(h) => h,
-        Err(e) => return invalid(call, e),
+    let host = if exclusive { None } else {
+        match p.opt_str("host", HOST_MAX) {
+            Ok(h) => h,
+            Err(e) => return invalid(call, e),
+        }
     };
     if let Err(e) = p.finish() {
         return invalid(call, e);
     }
-    made(call, store::volume_clone(state, from, name, host))
+    if !exclusive { return made(call, store::volume_clone(state, from, name, host)); }
+    let v = match state.group.confirmed(crate::NO_MEMBER) {
+        Ok(v) => v,
+        Err(why) => return failed(call, Failure::Other(why)),
+    };
+    let Some(cluster) = v.state.cluster() else { return failed(call, Failure::Other(String::from(crate::NO_MEMBER))) };
+    let Some(source) = v.state.volume(from) else { return failed(call, Failure::Refused(Refusal::NoSuchVolume)) };
+    let group = cluster.id;
+    let host = match store::this_host(&v) {
+        Ok(host) => host,
+        Err(why) => return failed(call, Failure::Other(why)),
+    };
+    let cmd = nbsmeta::Command::CloneFresh { group, origin: source.id, from: String::from(from),
+                                              name: String::from(name), host };
+    drop(v);
+    match store::ask(state, &cmd) {
+        Ok(nbsmeta::Answer::Volume { id }) => answer(call, |w| {
+            w.begin_object();
+            w.field_uint("volume", u64::from(id));
+            w.field_str("group_id", &codec::hex(&group));
+            w.end_object();
+        }),
+        Ok(_) => failed(call, Failure::Other(String::from("unexpected clone response"))),
+        Err(f) => failed(call, f),
+    }
 }

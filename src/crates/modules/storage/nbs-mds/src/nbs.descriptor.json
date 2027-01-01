@@ -106,6 +106,14 @@
         "name": {"type": "string", "required": true, "title": {"en": "Name", "ru": "Имя"}}
       }
     },
+    "volume_clone_fresh": {
+      "kind": "action",
+      "title": {"en": "Create a private VM root", "ru": "Создать отдельный диск ВМ"},
+      "params": {
+        "from": {"type": "string", "required": true, "title": {"en": "Image or snapshot", "ru": "Образ или снимок"}},
+        "name": {"type": "string", "required": true, "title": {"en": "Name", "ru": "Имя"}}
+      }
+    },
     "volume_clone": {
       "kind": "action",
       "title": {"en": "Clone", "ru": "Клонировать"},

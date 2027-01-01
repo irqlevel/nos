@@ -389,6 +389,14 @@ impl State {
                 self.snapshot(volume, name, *generation).map(|id| Answer::Volume { id })
             }
             Command::Freeze { name } => self.freeze(name).map(|id| Answer::Volume { id }),
+            Command::CloneFresh { group, origin, from, name, host } => {
+                if self.cluster().is_none_or(|c| c.id != *group) || self.volume(name).is_some()
+                    || self.volume(from).is_none_or(|v| v.id != *origin) {
+                    Err(Refusal::Stale)
+                } else {
+                    self.clone_of(from, name, host).map(|id| Answer::Volume { id })
+                }
+            }
             Command::Clone { from, name, host } => self.clone_of(from, name, host).map(|id| Answer::Volume { id }),
             Command::CopyUp { name, place, generation } => {
                 self.copy_up(name, *place, *generation).map(|(chunk, incarnation)| Answer::Chunk { chunk, incarnation })

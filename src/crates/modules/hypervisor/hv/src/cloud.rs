@@ -212,7 +212,7 @@ pub struct Made {
     pub files: Vec<String>,
     pub folder: Option<String>,
     /// A volume of NBS's made -- a clone of an image (N10d3): deleted.
-    pub volume: Option<String>,
+    pub volume: Option<crate::nbs::Root>,
 }
 
 impl Made {
@@ -253,7 +253,8 @@ impl Made {
             }
         }
         if let Some(volume) = &self.volume {
-            if let Err(e) = crate::nbs::delete(volume) {
+            if let Err(e) = volume.discard() {
+                let volume = &volume.name;
                 kcore::flog!(crate::HV, "nbs:{} could not be taken away -- left behind: {}", volume, e);
                 if left.try_reserve(1).is_ok() {
                     left.push(alloc::format!("nbs:{}", volume));
@@ -670,7 +671,7 @@ fn fill(folder: &Folder, recipe: &Recipe, onto: Option<Onto<'_>>, text: &str, fi
     let seed_path = join(SEED)?;
     let user_path = join(USER_DATA)?;
     let size = match (recipe.source, onto) {
-        (Source::Image(image), Some(Onto::Clone(volume))) => clone_image(image, volume, recipe.size, made, work)?,
+        (Source::Image(image), Some(Onto::Clone(volume))) => clone_image(image, volume, recipe.size, !recipe.windows, made, work)?,
         (source @ (Source::Url(_) | Source::File(_)), onto) => {
             let (download, temporary) = match source {
                 Source::Url(url) => {
@@ -781,14 +782,17 @@ pub fn clone_size(image: &str, volume: &str, size: Option<u64>) -> Result<u64, S
 /// Image `image` of NBS's cloned into volume `volume` -- one that is not
 /// there yet: a VM's disk is its own -- kept in `made` as it is made, and
 /// grown to `size` where it is given, never under the image's: its size.
-fn clone_image(image: &str, volume: &str, size: Option<u64>, made: &mut Made, work: &mut dyn Work)
+fn clone_image(image: &str, volume: &str, size: Option<u64>, seed: bool, made: &mut Made, work: &mut dyn Work)
                -> Result<u64, String> {
     let original = clone_size(image, volume, size)?;
-    crate::nbs::clone(image, volume)?;
-    made.volume = Some(String::from(volume));
+    let root = crate::nbs::clone(image, volume, seed)?;
+    let id = root.id;
+    made.volume = Some(root);
     let size = match size {
         Some(s) if s > original => {
-            crate::nbs::resize(volume, s)?;
+            if crate::nbs::resize(volume, s)? != id {
+                return Err(String::from("new NBS clone was replaced while resizing"));
+            }
             s.div_ceil(MIB) * MIB
         }
         _ => original,
@@ -855,6 +859,13 @@ fn finish(folder: &Folder, recipe: &Recipe, text: &str, file: &str, user_path: &
         kcore::fs::create(&seed_path, &seed).map_err(|e| alloc::format!("{} could not be written -- {}", seed_path, e))?;
         made.files.push(seed_path);
     }
+    let owned;
+    let text = if let Some(root) = &made.volume {
+        let uuid = config::parse(text)?.options.uuid.ok_or("VM root requires a UUID")?;
+        owned = root.record(&uuid) + text;
+        if owned.len() > config::MAX_BYTES { return Err(String::from("VM configuration too large")); }
+        owned.as_str()
+    } else { text };
     kcore::fs::create(file, text.as_bytes()).map_err(|e| alloc::format!("{} could not be written -- {}", file, e))?;
     made.files.push(String::from(file));
 

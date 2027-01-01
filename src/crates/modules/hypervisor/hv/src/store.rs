@@ -791,8 +791,8 @@ pub(crate) fn port_for(root: &str, vms: &Vms, asked: Option<u32>) -> Result<u32,
 /// What `delete` did: how many files and folders it took away, and the
 /// disks it kept.
 pub struct Deleted {
-    /// Its devices of nos's and its volumes of NBS's, which a delete never
-    /// touches.
+    pub removed_volume: Option<String>,
+    /// Raw devices, external volumes and explicitly preserved roots.
     pub devices: Vec<String>,
     pub removed: usize,
     /// The disks kept, by the paths the folder has them at.
@@ -815,7 +815,7 @@ pub fn delete_command(root: &str, vms: &Vms, args: &str, out: &mut dyn Write) {
     let (mut keep, mut force) = (false, false);
     for word in words {
         match word {
-            "keep-disks" if !keep => keep = true,
+            "keep-disks" | "preserve-disks" if !keep => keep = true,
             "force" if !force => force = true,
             _ => {
                 kcore::task::set_exit_code(2);
@@ -827,6 +827,9 @@ pub fn delete_command(root: &str, vms: &Vms, args: &str, out: &mut dyn Write) {
     match delete(root, vms, name, keep, force, None) {
         Ok(d) => {
             let _ = writeln!(out, "hv: {} deleted -- {} files and folders taken away", name, d.removed);
+            if let Some(volume) = &d.removed_volume {
+                let _ = writeln!(out, "hv: nbs:{} deleted", volume);
+            }
             for disk in &d.kept {
                 let _ = writeln!(out, "hv: {} kept", disk);
             }
@@ -845,7 +848,7 @@ pub fn delete_command(root: &str, vms: &Vms, args: &str, out: &mut dyn Write) {
                     crate::devices::Source::Volume(_) => "a volume of NBS's",
                     _ => "a device of nos's",
                 };
-                let _ = writeln!(out, "hv: {} left as it is -- {}, which a delete never touches", device, what);
+                let _ = writeln!(out, "hv: {} kept -- {}", device, what);
             }
         }
         Err(e) => {
@@ -892,8 +895,8 @@ fn take_away(root: &str, vms: &Vms, name: &str, keep: bool, force: bool,
     if raw.as_ref().is_ok_and(|(_, bytes)| bytes.starts_with(MANAGED.as_bytes())) {
         return Err(String::from("release managed VM before deleting"));
     }
-    let (protected, disks) = match raw.and_then(parse_config) {
-        Ok((_, c)) => {
+    let (protected, disks, owned) = match raw.and_then(parse_config) {
+        Ok((text, c)) => {
             if expected.is_some() && c.options.uuid != expected {
                 return Err(String::from("VM identity changed"));
             }
@@ -903,11 +906,13 @@ fn take_away(root: &str, vms: &Vms, name: &str, keep: bool, force: bool,
             if let (Some(_), Some(uuid)) = (network, c.options.uuid) {
                 cluster = Some(uuid);
             }
-            (c.protected, options(&folder, &c)?.disks)
+            let disks = options(&folder, &c)?.disks;
+            let owned = crate::nbs::Root::owned(&text, c.options.uuid, &disks);
+            (c.protected, disks, owned)
         }
         Err(e) if force && !keep && expected.is_none() => {
             let _ = e;
-            (false, Vec::new())
+            (false, Vec::new(), None)
         }
         Err(e) if keep => return Err(alloc::format!("{} -- which files are its disks is not known", e)),
         Err(e) => return Err(alloc::format!("{} -- force deletes it all the same", e)),
@@ -916,7 +921,7 @@ fn take_away(root: &str, vms: &Vms, name: &str, keep: bool, force: bool,
         return Err(alloc::format!("{} is protected -- force deletes it all the same", name));
     }
     let config = join(&folder.path, CONFIG).ok_or_else(oom)?;
-    let devices: Vec<String> = disks.iter().map(|(p, _)| p).filter(|p| !crate::devices::is_file(p)).cloned().collect();
+    let mut devices: Vec<String> = disks.iter().map(|(p, _)| p).filter(|p| !crate::devices::is_file(p)).cloned().collect();
     /* The disks to keep, as files: which a file of the folder's is, is told
      * by the file, not by how the vm.toml spells its path -- the VFS reads
      * `./root.img`, `sub/../root.img` and a doubled slash as the file the
@@ -927,7 +932,12 @@ fn take_away(root: &str, vms: &Vms, name: &str, keep: bool, force: bool,
      * outside the folder, is in no walk and keeps nothing. */
     let mut keeping: Vec<(kcore::fs::File, kcore::fs::FileId)> = Vec::new();
     if keep {
-        for (path, _) in disks.iter().filter(|(p, _)| crate::devices::is_file(p)) {
+        let seed = join(&folder.path, crate::cloud::SEED).ok_or_else(oom)?;
+        for (i, (path, ro)) in disks.iter().enumerate() {
+            if !crate::devices::is_file(path) { continue; }
+            // Only a cloud-created root carries this receipt. Its generated
+            // NoCloud seed is disposable and would prevent reusing the name.
+            if i == 1 && *ro && path == &seed && owned.as_ref().is_some_and(|r| r.seed) { continue; }
             let Ok(file) = kcore::fs::File::open(path, false) else { continue };
             if let Some(id) = file.identity() {
                 keeping.try_reserve(1).map_err(|_| oom())?;
@@ -972,6 +982,14 @@ fn take_away(root: &str, vms: &Vms, name: &str, keep: bool, force: bool,
     }
     let left = |what: &str| alloc::format!("{} could not be taken away -- open, or held as a disk? {} is left, for a \
                                             delete again", what, config);
+    // Fail before removing local data if NBS refuses. A retry can
+    // finish the folder cleanup using the same immutable ownership record.
+    let mut removed_volume = None;
+    if let Some(root) = owned.filter(|_| !keep) {
+        root.discard()?;
+        devices.retain(|d| d.strip_prefix("nbs:") != Some(root.name.as_str()));
+        removed_volume = Some(root.name);
+    }
     let mut removed = 0;
     for f in &files {
         kcore::fs::remove(f).map_err(|_| left(f))?;
@@ -993,7 +1011,7 @@ fn take_away(root: &str, vms: &Vms, name: &str, keep: bool, force: bool,
         kcore::fs::remove(&folder.path).map_err(|_| alloc::format!("{} could not be taken away", folder.path))?;
         removed += 1;
     }
-    Ok(Deleted { devices, removed, kept, port })
+    Ok(Deleted { devices, removed, kept, port, removed_volume })
 }
 
 /// `hv vms`: the folders under `root`, and of each what its vm.toml says

@@ -140,6 +140,12 @@ def rootfs(tmp, arch, name, cluster, tag="", port=None, admin=None, storage=Fals
             shutil.copy(pt.module_path(arch, module), rootdir)
         with open(os.path.join(rootdir, "etc", "rc"), "a") as f:
             f.write("insmod /nbs-mds.ko compact=4096\ninsmod /nbs-cs.ko\n")
+        if name == "a":
+            os.makedirs(os.path.join(rootdir, "lib"), exist_ok=True)
+            shutil.copy(pt.module_path(arch, "hv"), rootdir)
+            shutil.copy(os.path.join(ROOT, "out", arch, "hvboot"), os.path.join(rootdir, "lib"))
+            with open(os.path.join(rootdir, "etc", "rc"), "a") as f:
+                f.write("insmod /hv.ko\nhv on\n")
     if retirement:
         for module in ("nbs-mds", "vnet", "hv"):
             shutil.copy(pt.module_path(arch, module), rootdir)
@@ -333,6 +339,49 @@ def volume_checks(run, tmp, guids, shell):
     return create_id
 
 
+def root_disk_checks(run, tmp, shell):
+    """The VM owns only the exact clone it allocated."""
+    def volumes():
+        return {v["name"]: v for v in json.loads(run("nbs", "volume", "list"))["volumes"]}
+
+    run("nbs", "volume", "create", "base", "--size", "4MiB")
+    run("nbs", "volume", "freeze", "base", "--confirm", "base")
+    create = ["vm", "create", "own", "--node", "a", "--image", "nbs:base", "--memory", "64MiB", "--cpus", "1"]
+    delete = ["vm", "delete", "own", "--node", "a", "--confirm", "own"]
+    data = os.path.join(tmp, "user-data.yaml")
+    with open(data, "w") as f:
+        f.write("#cloud-config\nhostname: disk-test\n")
+    run(*create, "--user-data-file", data)
+    need("cloud-init data reaches the VM folder", "hostname: disk-test" in shell.run("cat /vms/own/user-data"))
+    before = volumes()["own"]["volume"]
+    run("vm", "delete", "own", "--node", "a", "--dry-run")
+    need("vm delete preview preserves its NBS clone", volumes()["own"]["volume"] == before)
+    attached = shell.run("nbs io write own 0 4096 0x31")
+    need("another writer holds the VM disk", "4096 bytes" in attached, attached)
+    run(*delete, code=1)
+    need("delete refuses an attached root before local cleanup",
+         volumes()["own"]["volume"] == before and "hostname: disk-test" in shell.run("cat /vms/own/user-data"))
+    shell.run("nbs io detach own")
+    run(*delete)
+    need("only the owned root was removed", "own" not in volumes() and volumes()["base"]["kind"] == "image")
+    run(*create)
+    run(*delete, "--preserve-disks")
+    need("a preserved root survives and reuse allocated a fresh ID", volumes()["own"]["volume"] != before)
+    shell.run("hv create external /lib/hvboot mem=64 disk=nbs:own")
+    run("vm", "delete", "external", "--node", "a", "--confirm", "external")
+    need("an externally attached disk survives VM deletion", "own" in volumes())
+    run(*create, "--onto", "nbs:custom")
+    run(*delete)
+    need("a custom clone name is handled independently", "custom" not in volumes() and "own" in volumes())
+    run(*create, "--onto", "nbs:changed")
+    run("nbs", "volume", "delete", "changed", "--confirm", "changed")
+    run("nbs", "volume", "create", "changed", "--size", "4MiB")
+    replacement = volumes()["changed"]["volume"]
+    run(*delete, code=1)
+    run(*delete, "--preserve-disks")
+    need("a replacement volume with the same name survives", volumes()["changed"]["volume"] == replacement)
+
+
 def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed, guids, shell, retirement):
     """Use a separate user-mode NIC for HTTPS. All consensus traffic goes over the LAN."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("NOSCTL_")}
@@ -407,6 +456,8 @@ def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed, guids, shel
         need("four disks, one growth and two directories with no duplicate operations", len(rows) == 9 and
              sum(r["kind"] == "volume_apply" and r["complete"] for r in rows) == 5 and
              sum(r["kind"] == "bundle" and r["complete"] for r in rows) == 2, rows)
+        root_disk_checks(run, tmp, shell)
+        rows = json.loads(run("operation", "list"))["operations"]
 
     # Competing clients arrive through different members. The winning
     # marker and the counter must both commit exactly once for each key.

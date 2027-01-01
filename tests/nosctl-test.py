@@ -94,7 +94,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/v1/providers":
             self.send(dict(providers=[
                 dict(name=p, methods=[dict(name=k, kind=v["kind"]) for k, v in desc["methods"].items()
-                                      if node.role == "admin" or v["kind"] == "read"])
+                                      if (node.role == "admin" or v["kind"] == "read")
+                                      and not (k == "volume_clone_fresh" and getattr(node, "old_mds", False))])
                 for p, desc in DESCRIPTORS.items() if p != "vm" or node.compute]))
         elif self.path.startswith("/v1/providers/"):
             self.send(DESCRIPTORS[self.path.split("/")[-1]])
@@ -365,7 +366,7 @@ class Handler(BaseHTTPRequestHandler):
                 victim.ticket, victim.maintenance = body["ticket"], True
             self.send(dict(node=victim.index))
         elif (p, m) == ("vm", "host"):
-            self.send(dict(drain_ticket=n.seal, pending=0, vnet_active=True, instance=n.index, hosts_digest=5,
+            self.send(dict(drain_ticket=n.seal, pending=0, owned_nbs_roots=True, vnet_active=True, instance=n.index, hosts_digest=5,
                            revision=0 if n.stale else table_revision()))
         elif (p, m) == ("vm", "drain"):
             WRITES.append((n.name, p, m, body))
@@ -1719,6 +1720,10 @@ def test(d):
     cli("vm", "stop", "shared", "--node", "b", code=1)
     b.role = "admin"
     cli("vm", "delete", "shared", "--node", "a", "--confirm", "other", code=2)
+    delete = ["vm", "delete", "shared", "--node", "a", "--dry-run"]
+    assert json.loads(cli(*delete, "--preserve-disks"))["params"]["keep_disks"] is True
+    assert "keep_disks" not in json.loads(cli(*delete))["params"]
+    cli(*delete, "--keep-disks", "--preserve-disks", code=2)
     cli("vm", "create", "guest", "--node", "a", "--file", "/images/raw.img", "--url", "http://example.org", code=2)
     cli("vm", "create", "guest", "--node", "a", "--file", "/images/raw.img", "--dry-run")
     assert not WRITES
@@ -1728,6 +1733,10 @@ def test(d):
     c.boot = "later"
     cli("cancel", r["handle"], code=2)
     assert not WRITES
+    c.old_mds = True
+    cli("vm", "create", "guest", "--node", "a", "--image", "nbs:debian", code=2)
+    assert not WRITES
+    c.old_mds = False
     cli("vm", "create", "guest", "--node", "a", "--image", "nbs:debian", "--onto", "nbs:root",
         "--memory", "8GiB", "--cpus", "4", "--numa-node", "0", "--start")
     assert not PROBES

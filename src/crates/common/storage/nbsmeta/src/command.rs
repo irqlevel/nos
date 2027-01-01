@@ -144,6 +144,8 @@ pub enum Command {
     /// none of them -- a write to one copies it up. Made again of the same
     /// origin, it is answered as it is.
     Clone { from: String, name: String, host: String },
+    /// Private VM root. Only the request creating the disk may own it.
+    CloneFresh { group: [u8; 16], origin: u32, from: String, name: String, host: String },
     /// A copy-up's first step (N10): chunk `place` of volume `name`'s map --
     /// shared, and to be written by its writer at `generation` -- given a
     /// new chunk in the same set, its room taken on the set's cs's, refused
@@ -176,6 +178,7 @@ const IMAGE_BEGIN: u8 = 32;
 const IMAGE_FINISH: u8 = 33;
 const VOLUME_PROVISION: u8 = 34;
 const VOLUME_GROW: u8 = 35;
+const CLONE_FRESH: u8 = 36;
 const VOLUME_DELETE: u8 = 7;
 const VOLUME_RESIZE: u8 = 8;
 const ATTACH: u8 = 9;
@@ -391,6 +394,14 @@ impl Command {
                 w.u8(FREEZE);
                 w.str(name);
             }
+            Command::CloneFresh { group, origin, from, name, host } => {
+                w.u8(CLONE_FRESH);
+                w.fixed(group);
+                w.u32(*origin);
+                w.str(from);
+                w.str(name);
+                w.str(host);
+            }
             Command::Clone { from, name, host } => {
                 w.u8(CLONE);
                 w.str(from);
@@ -548,6 +559,10 @@ impl Command {
                 Command::Snapshot { volume, name, generation: r.u64()? }
             }
             FREEZE => Command::Freeze { name: volume(&mut r)? },
+            CLONE_FRESH => Command::CloneFresh {
+                group: r.fixed()?, origin: r.u32()?, from: volume(&mut r)?,
+                name: String::from(r.str(crate::VOLUME_NAME_MAX)?), host: host(&mut r)?,
+            },
             CLONE => {
                 let from = volume(&mut r)?;
                 let name = String::from(r.str(crate::VOLUME_NAME_MAX)?);

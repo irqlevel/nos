@@ -72,8 +72,9 @@ nosctl — manage NOS hosts over pinned HTTPS
             (--file /images/FILE | --url URL | --image nbs:IMAGE) [--dry-run]
             [--onto nbs:VOLUME] [--cpus N] [--memory 4GiB] [--size 16GiB]
             [--numa-node N] [--network NAME] [--firewall NAME] [--start]
+            [--user-data-file PATH | --password-file PATH]
   nosctl vm start|stop|restart VM [--node NAME] [--wait|--no-wait]
-  nosctl vm clone VM COPY | vm delete VM --node NAME --confirm VM
+  nosctl vm clone VM COPY | vm delete VM --node NAME --confirm VM [--preserve-disks]
   nosctl vm migrate VM [--from SOURCE] --to DESTINATION [--cold] [--dry-run]
   nosctl vm disk list|io|add|grow|attach|detach VM | vm snapshot VM --snapshot NAME
   nosctl vm pci list --node NAME | vm image import NAME --from SOURCE --node NAME

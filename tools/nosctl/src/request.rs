@@ -278,6 +278,9 @@ impl Request {
             }
             body.put("host", string(dest))?;
         }
+        if provider == "vm" && method == "delete" && a.flag("--preserve-disks") {
+            a.0.push("--keep-disks".into());
+        }
         let positional = |a: &Args| a.0.first().is_some_and(|v| !v.starts_with("--"));
         if provider == "vm" && method == "create" && positional(&a) {
             body.put("url", string(a.pop()?))?

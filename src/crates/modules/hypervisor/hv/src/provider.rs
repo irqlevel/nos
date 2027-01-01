@@ -931,6 +931,7 @@ fn host(state: &State, p: Params, call: &mut Call) -> Status {
         // Keep the low word for clients predating the full list.
         w.field_uint("tsc_hz", kcore::time::cycle_counter_hz().unwrap_or(0));
         w.field_bool("tsc_scaling", machine.caps().tsc_scaling());
+        w.field_bool("owned_nbs_roots", true);
         w.field_uint("on_cpu_mask", enabled.0[0]);
         w.key("on_cpus");
         w.begin_list();
@@ -2424,6 +2425,7 @@ fn delete(state: &State, mut p: Params, call: &mut Call) -> Status {
     match deleted {
         Ok(d) => answer(call, |w| {
             w.begin_object();
+            if let Some(volume) = &d.removed_volume { w.field_str("removed_volume", volume); }
             w.field_uint("removed", d.removed as u64);
             w.key("kept");
             w.begin_list();

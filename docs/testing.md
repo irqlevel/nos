@@ -1710,6 +1710,11 @@ a switch in Python.
 
 ### `cluster-test.py` -- the cluster's registry, three kernels on a LAN
 
+With `--volumes` and `--nosctl` the gate also loads hv and hvboot on
+host a. It checks user data, fresh VM root allocation, deletion preview,
+default cleanup, disk preservation, custom names and refusal to delete
+a replacement NBS volume with the same name.
+
 Three nos on `tests/hub.py`'s LAN as `ipc-test.py` runs them -- on x86-64
 from `nos-test.iso` with the UDP shell -- but with no key made by the test
 and no peer pinned by hand: each root has ipcnet.ko and cluster.ko and a

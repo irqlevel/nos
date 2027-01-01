@@ -345,7 +345,7 @@ impl State {
             | Command::DeviceAdd { host, .. } | Command::VolumeCreate { host, .. }
             | Command::VolumeProvision { host, .. }
             | Command::ImageBegin { host, .. }
-            | Command::Clone { host, .. } | Command::Attach { host, .. }
+            | Command::Clone { host, .. } | Command::CloneFresh { host, .. } | Command::Attach { host, .. }
                 if self.hold(host).is_some() => return Answer::Refused(Refusal::Stale),
             _ => {}
         }

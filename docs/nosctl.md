@@ -329,6 +329,39 @@ RAM and NBS sizes default to MiB, VM disk sizes to bytes. Binary suffixes
 KiB through TiB are accepted without rounding. `--node` selects a host.
 `--numa-node` chooses placement within it. Ctrl-] detaches the console.
 
+For Linux, `--user-data-file ./cloud-init.yaml` reads a local file on
+the computer running nosctl. It replaces the automatically generated
+user data. Include SSH public keys explicitly and omit `--password-file`.
+Use Control and the right bracket key in an English keyboard layout to
+leave the console. Ctrl-C is sent to the guest.
+
+### Deleting a VM
+
+Stop the VM and check the owner and disks before confirming deletion.
+
+```sh
+nosctl vm disk list web01 --node a
+nosctl vm delete web01 --node a --dry-run
+nosctl vm delete web01 --node a --confirm web01 --preserve-disks
+```
+
+Omitting `--preserve-disks` deletes the local VM folder and its private
+NBS root, including a clone given a custom name with `--onto`. The
+original image or snapshot, raw devices and volumes supplied by the
+operator stay in place. `--keep-disks` is an alias. When preserving an
+NBS root, the generated cloud-init seed is removed. To start fresh with
+the same VM name, use `--onto nbs:NEW_VOLUME` for the new clone.
+
+Older VMs have no ownership record. Their NBS disks survive deletion.
+The VM list can therefore be empty even if `nosctl nbs volume list`
+shows a volume of the same name. The client never reuses it implicitly.
+A missing, busy or replaced storage group cannot authorize deletion.
+Upgrade `nbs-mds.ko` on **all** NBS members before using the new `hv.ko`
+to create image clones. The new Raft command requires every decoder.
+Cluster-mode nosctl verifies this on submission.
+
+### Wide inventory
+
 `vm list --wide` (also `-o wide`) adds the guest IP, public IP, TCP
 forwards and UUID. Each mapping reads `host-port->guest-port`. A stopped
 VM can still have a VNet port and saved rules. The client marks those

@@ -2311,9 +2311,9 @@ by `hv convert`, and the unload or the poweroff behind it, for good.
 
 **What the folder's commands do with a device.** `hv clone` refuses a VM
 with one: the clone would share it, and two machines on one disk wreck it.
-`hv delete` takes away the folder and leaves the device as it is, saying
-so (`hv: part:...-000000000002 left as it is -- a device of nos's, which a
-delete never touches`; a volume of NBS's likewise). The `vm` provider's `devices`, `disk_attach` and
+`hv delete` removes the folder and retains physical devices and
+externally supplied volumes. It also removes a private NBS root allocated
+by `hv create` unless `keep-disks` was requested. The `vm` provider's `devices`, `disk_attach` and
 `disk_detach`, and `create`'s `onto` and `force`, are the same functions
 ([On the management bus](#on-the-management-bus)), and the panel's
 "Create" offers the devices that may be given, saying why a refused one
@@ -4185,8 +4185,16 @@ of a URL, each a click from a VM of it), a Snapshot on a VM's page and the
 VM's snapshots listed there, and a create that offers NBS's images and
 snapshots to make a VM of, and its volumes to pour onto.
 
-What it does not do yet: `hv delete` leaves the VM's clone, as it leaves
-any `nbs:` disk -- `nbs volume delete` takes it away. `tests/hv-nbs-test.py`
+A VM created from an NBS image or snapshot records its private clone's
+group UUID, numeric volume ID, name and owning VM UUID in the first
+comment of `vm.toml`. Keep this line when editing by hand. It travels
+with the VM. Deletion without `keep-disks` checks this receipt against
+the VM and its writable first disk. NBS atomically refuses a different
+group, a replaced or frozen disk, or any disk with readers or a writer.
+A missing disk in the same group permits a retry after partial cleanup.
+External disks, images, snapshots and older VMs without a receipt retain
+their volumes. `keep-disks` preserves the clone and removes the generated
+NoCloud seed. `tests/hv-nbs-test.py`
 makes an image of a disk hvboot boots and two VMs of it on two hosts -- one
 by `hv create`, the other by the vm provider's create, as the panel makes
 one -- each booted by its name off a clone of its own, one written over a
@@ -4272,7 +4280,8 @@ spelling: a vm.toml's `./root.img` or `sub/../root.img` is the file the
 folder lists as `root.img`, which a comparison of strings once took away
 and said it kept -- its vm.toml last, so that a delete that
 fails part way (a file open, a disk another VM holds) leaves the VM there
-for another. Disks its vm.toml names outside the folder are not touched.
+for another. Files outside the folder are retained. The private NBS
+root follows the ownership rules above.
 It is refused while the VM is on the list, and for a VM whose vm.toml says
 `protected = true` -- or cannot be read -- unless told `force`. `hv vms`
 lists no folder without a vm.toml: what a delete that kept the disks left.

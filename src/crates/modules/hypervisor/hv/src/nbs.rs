@@ -1,8 +1,8 @@
 //! NBS as hv asks it (N10d3): through the management bus, as the host API
 //! and the panel ask it -- nbs-mds is a module of its own, and a module
 //! reaches another's only so. Its `nbs` provider's `volume`, and its
-//! `volume_create`, `volume_resize`, `volume_freeze`, `volume_clone`,
-//! `volume_snapshot` and `volume_delete`: a refusal said back as the
+//! `volume_create`, `volume_resize`, `volume_freeze`, `volume_clone_fresh`,
+//! `volume_snapshot`, `volume_state` and guarded `image_import`: a refusal said back as the
 //! provider says it.
 
 use alloc::string::String;
@@ -112,7 +112,8 @@ pub fn resize(name: &str, bytes: u64) -> Result<u32, String> {
     }).map_err(|(_, why)| of(name, why))?)
 }
 
-/// Volume `name` made an image: read-only for good.
+/// Finish an import, or conditionally discard an owned writable volume.
+/// Raft compares the group and volume number before applying either action.
 pub fn finish_import(name: &str, group: &str, id: u32, freeze: bool) -> Result<u32, String> {
     number(call("image_import", &|w| {
         w.begin_object();
@@ -124,14 +125,74 @@ pub fn finish_import(name: &str, group: &str, id: u32, freeze: bool) -> Result<u
     }).map_err(|(_, why)| of(name, why))?)
 }
 
-/// Volume `name` cloned from image `from`, its own host this one.
-pub fn clone(from: &str, name: &str) -> Result<u32, String> {
-    number(call("volume_clone", &|w| {
+/// A committed, exclusive clone. A later disk can have the same name.
+pub struct Root {
+    pub name: String,
+    pub group: String,
+    pub id: u32,
+    pub seed: bool,
+}
+
+impl Root {
+    /// Only this VM's newly allocated, writable first disk is disposable.
+    /// The record lives inside vm.toml and travels with a moved VM.
+    pub fn record(&self, uuid: &[u8; 16]) -> String {
+        alloc::format!("# nos-nbs-root {} {} {} {} {}\n", crate::config::uuid_text(uuid), self.group, self.id, self.name,
+                       if self.seed { "seed" } else { "none" })
+    }
+
+    pub fn owned(text: &str, uuid: Option<[u8; 16]>, disks: &[(String, bool)]) -> Option<Self> {
+        let line = text.lines().next()?.strip_prefix("# nos-nbs-root ")?;
+        let mut words = line.split_ascii_whitespace();
+        let owner = crate::config::uuid(words.next()?)?;
+        let group = words.next()?;
+        let id = words.next()?.parse::<u32>().ok()?;
+        let name = words.next()?;
+        let seed = match words.next()? { "seed" => true, "none" => false, _ => return None };
+        let (disk, ro) = disks.first()?;
+        if uuid != Some(owner) || id == 0 || !nbsmeta::valid_volume(name) || group.len() != 32
+            || !group.bytes().all(|b| b.is_ascii_hexdigit()) || words.next().is_some()
+            || *ro || disk.strip_prefix("nbs:") != Some(name) {
+            return None;
+        }
+        Some(Self { name: String::from(name), group: String::from(group), id, seed })
+    }
+
+    /// The same conditional discard as an abandoned image import. Raft
+    /// checks the group, numeric ID, writable kind and absence of readers
+    /// and writers together. Never retry by name after a lost response.
+    pub fn discard(&self) -> Result<(), String> {
+        let status = call("volume_state", &|w| {
+            w.begin_object();
+            w.field_str("name", &self.name);
+            w.end_object();
+        }).map_err(|(_, why)| of(&self.name, why))?;
+        if status.get("confirmed").and_then(Value::as_bool) != Some(true)
+            || status.get("group_id").and_then(Value::as_str) != Some(self.group.as_str()) {
+            return Err(of(&self.name, String::from("storage group changed")));
+        }
+        match status.get("volume") {
+            Some(Value::Null) => return Ok(()), // a retry after the disk was removed
+            Some(v) if v.get("volume").and_then(Value::as_u64) == Some(u64::from(self.id))
+                && v.get("kind").and_then(Value::as_str) == Some("volume") => {}
+            _ => return Err(of(&self.name, String::from("disk replaced or frozen, use --preserve-disks"))),
+        }
+        if finish_import(&self.name, &self.group, self.id, false)? != self.id {
+            return Err(of(&self.name, String::from("unexpected disk number")));
+        }
+        Ok(())
+    }
+}
+
+pub fn clone(from: &str, name: &str, seed: bool) -> Result<Root, String> {
+    let v = call("volume_clone_fresh", &|w| {
         w.begin_object();
         w.field_str("from", from);
         w.field_str("name", name);
         w.end_object();
-    }).map_err(|(_, why)| alloc::format!("nbs:{} of nbs:{}: {}", name, from, why))?)
+    }).map_err(|(_, why)| alloc::format!("nbs:{} of nbs:{}: {}", name, from, why))?;
+    let group = String::from(v.get("group_id").and_then(Value::as_str).ok_or("missing group ID")?);
+    Ok(Root { name: String::from(name), group, id: number(v)?, seed })
 }
 
 /// Snapshot `name` of volume `volume` taken: of one with no writer as it
@@ -145,13 +206,4 @@ pub fn snapshot(volume: &str, name: &str) -> Result<u32, String> {
         w.field_str("name", name);
         w.end_object();
     }).map_err(|(_, why)| alloc::format!("nbs:{} of nbs:{}: {}", name, volume, why))?)
-}
-
-/// Volume `name` deleted: what a make that failed leaves taken away.
-pub fn delete(name: &str) -> Result<(), String> {
-    call("volume_delete", &|w| {
-        w.begin_object();
-        w.field_str("name", name);
-        w.end_object();
-    }).map(|_| ()).map_err(|(_, why)| of(name, why))
 }

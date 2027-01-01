@@ -188,7 +188,7 @@ fn say(s: &State, index: u64, c: &Command, a: &Answer) {
             kcore::flog!(NBS, "snapshot {} of volume {} taken", name, volume);
         }
         (Command::Freeze { name }, _) => kcore::flog!(NBS, "volume {} made an image: read-only, to be cloned", name),
-        (Command::Clone { from, name, host }, _) => {
+        (Command::Clone { from, name, host } | Command::CloneFresh { from, name, host, .. }, _) => {
             kcore::flog!(NBS, "volume {} made, a clone of {}, for {}", name, from, host);
         }
         (Command::SetEncrypt { on }, _) => {
@@ -234,7 +234,7 @@ impl core::fmt::Display for Asked<'_> {
             Command::ReplicaBad { set, cs, .. } => write!(f, "cs {} of set {} taken down as bad", cs, set),
             Command::Snapshot { volume, name, .. } => write!(f, "snapshot {} of volume {}", name, volume),
             Command::Freeze { name } => write!(f, "volume {} made an image", name),
-            Command::Clone { from, name, .. } => write!(f, "volume {} cloned from {}", name, from),
+            Command::Clone { from, name, .. } | Command::CloneFresh { from, name, .. } => write!(f, "volume {} cloned from {}", name, from),
             Command::Digest { .. } => write!(f, "a digest"),
             Command::CopyUp { name, place, .. } | Command::CopyDone { name, place, .. } => {
                 write!(f, "volume {}'s place {} copied up", name, place)

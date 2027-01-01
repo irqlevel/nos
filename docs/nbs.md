@@ -172,6 +172,12 @@ The same is on the management bus as the `nbs` provider (`provider.rs`,
 - to change: `volume_create`, `volume_delete`, `volume_resize`, and
   `volume_snapshot`, `volume_freeze`, `volume_clone` (N10d) -- a snapshot of
   an attached volume asked on its writer's host, as the command is;
+- `volume_clone_fresh` for a private VM root. Upgrade every metadata
+  replica, including learners, before using it. The `CloneFresh` entry
+  checks the storage group, source volume number and name availability
+  when it commits. Only one concurrent creator can acquire the disk.
+  The VM stores the returned group and volume number and uses the
+  guarded discard operation on deletion or failed creation.
 - the cluster itself, as `nbs init` and `nbs host` make it: `init` with
   `name` and optional `encrypt` (bool, default `true`, answered as
   `encrypt`), `set_encrypt` with `encrypt` (bool, answered as `encrypt`)

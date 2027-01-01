@@ -20,6 +20,25 @@ pub fn boot(api: &mut Api) -> Result<String> {
         .field("boot_id")?
         .into())
 }
+// CloneFresh is a new Raft entry. Verify decoder support in the NBS
+// group of the chosen host before submitting the creation job.
+fn check_root_clone(ctx: &Context, api: &mut Api, body: &V, end: Instant) -> Result<()> {
+    if body.get("image").is_none() || ctx.direct {
+        return Ok(());
+    }
+    let capabilities = api.call("vm", "host", &obj!(), "read")?;
+    if capabilities.at("owned_nbs_roots") != &V::Bool(true) {
+        eprintln!(
+            "{} uses the old VM provider. NBS disks will need separate cleanup.",
+            api.name
+        );
+        return Ok(());
+    }
+    let view = registry(ctx, Some(&api.name), end)?.1;
+    let group = groups::read(api, "nbs", None)?;
+    groups::compatible(ctx, &view, &group, "nbs", "volume_clone_fresh", end)
+}
+
 pub fn ready(api: &mut Api, p: &str, m: &str, kind: &str) -> Result<()> {
     if kind != "read" && api.host.at("client").text("role") != "admin" {
         return Err(Error(1, "administrator role required".into()));
@@ -330,6 +349,7 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         if o.dry {
             return show(plan);
         }
+        check_root_clone(ctx, &mut owner, &r.body, end)?;
         // Exactly one submission. A lost response must never move a
         // possibly successful request to a second host.
         r.body.put("check_capacity", V::Bool(true))?;
@@ -470,6 +490,9 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         );
     }
     let wait = o.wait.unwrap_or(true);
+    if p == "vm" && m == "create" {
+        check_root_clone(ctx, &mut api, &r.body, end)?;
+    }
     let response = if p == "vm" && r.kind == "job" {
         operations::submit(ctx, &mut api, m, &r.body, wait)?
     } else if r.kind == "job" {

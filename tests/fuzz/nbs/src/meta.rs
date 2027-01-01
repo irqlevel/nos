@@ -1203,6 +1203,11 @@ impl Model {
                 self.vols.get_mut(name).expect("there").kind = Kind::Image;
                 Ok(Answer::Volume { id })
             }
+            Command::CloneFresh { group, origin, from, name, host } => {
+                if !self.init || self.cluster != *group || self.vols.contains_key(name)
+                    || self.vols.get(from).is_none_or(|v| v.id != *origin) { return Err(Stale); }
+                self.change(&Command::Clone { from: from.clone(), name: name.clone(), host: host.clone() }, unfair)
+            }
             Command::Clone { from, name, host } => {
                 if !self.init {
                     return Err(NotInitialized);
@@ -2140,7 +2145,12 @@ fn command(r: &mut Rng, s: &State, m: &Model, fresh: &mut u64) -> Command {
                 _ => volume(r),
             };
             let name = if r.chance(3) { String::from("Bad_Name") } else { CLONES[r.below(CLONES.len() as u64) as usize].to_string() };
-            Command::Clone { from, name, host: member(r) }
+            if r.chance(50) {
+                let origin = m.vols.get(&from).map_or(0, |v| v.id);
+                Command::CloneFresh { group: m.cluster, origin, from, name, host: member(r) }
+            } else {
+                Command::Clone { from, name, host: member(r) }
+            }
         }
         /* A copy-up's first step: mostly of a volume with a writer, at its
            generation, of a place of its map -- mostly one it shares */
