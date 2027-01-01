@@ -301,7 +301,7 @@ swallowing panic messages whole.
 | `ipc-test.py [--arch aarch64\|x86_64] [--keep]` | both | the channel between hosts: `modules/cluster/ipcnet`, the router's side of `ipc` (`remote.rs`, bounces, a message received in pieces), `ipcwire` as two kernels speak it, TCP's allowlist and a link's floor as ipcnet uses them, `tls::pinned` both ways -- three nos on `tests/hub.py`'s LAN, which answers their DHCP, relays the test's UDP shell to each, and drops, delays and cuts between them |
 | `nosh-test.py` | host, CI | Compile the language with `rustc` alone and exercise arbitrary record and list inputs, execution policy, imports, exit codes and limits. |
 | `deploy-test.py` | x86-64 | Two disposable guests, a coordinator with `nosh.ko` and `deploy.ko`, a peer with neither, a temporary SSH agent, quoted commands, `nosh run` and `nosh check`, menu overrides, static and DHCP management, private addressing and conflict checks, nested includes, function scopes, captured command results, recipe overrides, host and device loops, nested conditions, explicit status checks after commands and functions, saved exit codes, failed cleanup over SSH, registry, NBS device selection and confirmation, VNet probes and a second boot. Run after `make nocheck` with OpenSSH and QEMU. |
-| `cluster-test.py [--arch aarch64\|x86_64] [--keep]` | both | the cluster's registry between kernels: `modules/cluster/cluster` (the member, raft over ipc, its folder, init, invite, join, remove), ipcnet's control mailbox (`ipcnet.ctl`) and hosts.toml as the registry writes it, the channel's word on which host sent a message (`kernel_ipc_peer_name`) -- three nos on `tests/hub.py`'s LAN, as `ipc-test.py` runs them |
+| `cluster-test.py [--arch aarch64\|x86_64] [--keep] [--nosctl BINARY]` | both | the cluster's registry between kernels: `modules/cluster/cluster` (the member, raft over ipc, its folder, init, invite, join, remove), ipcnet's control mailbox (`ipcnet.ctl`) and hosts.toml as the registry writes it, the channel's word on which host sent a message (`kernel_ipc_peer_name`) -- three nos on `tests/hub.py`'s LAN, as `ipc-test.py` runs them |
 | `usb-test.py` | x86-64 | `drivers/usb/`; what a keyboard sends the shell's line editor |
 | `hv-device-test.py [--tcg] [--keep]` | x86-64 | a guest's disk on a device of nos's: the devices' ids (`layers/block/src/table.rs`, the NVMe's identity), the claims and their holders, `layers/block/src/devq.rs` and `kcore::block::DiskQueue`, `diskimage::contents`, `modules/hypervisor/hv/src/devices.rs`, a device disk in `modules/hypervisor/hv/src/disk.rs`, the pour onto a device |
 | `hv-test.py [--arch x86_64\|aarch64]` | both | `hv`, `hvarch`, `modules/hypervisor/hv` -- the hypervisor; on x86-64 PVH images too, hvboot started at its 32-bit entry and CloudHv through its Boot Manager to a UEFI Shell command and a save/restore back to a working Shell, `hv create` of VMs from a web server's images and local `/images` qcow2/raw files, their sources left unchanged, `hv clone` and `hv delete`, and the `vm` provider's actions through `mgmt`; on both, `hv convert` |
@@ -949,8 +949,31 @@ checks real CPU, memory, image and disk refusals, admission during a slow
 download and release after cancellation. With `NOSCTL_BIN` it also boots
 ipcnet and the registry, enrolls the guest, and runs an automatic dry run,
 create, inventory and cleanup against the real guest API.
-The same gate exercises adoption, guarded power, release and a transfer
-between two independent single-voter RDB groups on one x86-64 guest.
+The same gate checks a guarded VNet port update and its RDB checkpoint.
+A lost join reply, a pending invitation, a key mismatch and a reboot
+during admission are also exercised by the TLS fixtures.
+
+For three real kernels, build `nos-test.iso` with `TEST_ISO_ARGS=udpshell=9100`
+and run the following command with a native client.
+
+```sh
+python3 tests/cluster-test.py --arch x86_64 --nosctl out/nosctl/debug/nosctl --rounds 8
+```
+
+This variant uses a separate NIC for each pinned HTTPS API on loopback
+ports 47930 through 47932. Raft traffic stays on the test LAN. The
+client joins two members, checks the admission journal and expands
+`control` to three voters. Three clients race to create the same key
+and increment a shared counter in one transaction. Each uses a different
+member. The test stops the leader, commits through the two survivors,
+reboots the old disk and checks the counter, winning values, modification
+revisions and operation records. `--rounds` selects 1 to 256 three-way
+races, default 3. Timing includes process startup and HTTPS. The
+two-way race during failover is outside the timed interval.
+
+The single-host `api-test.py` gate exercises adoption, guarded power,
+release and a transfer between two independent single-voter RDB groups
+on one x86-64 guest.
 It checks both balances and the transaction sequence again after reboot.
 A delayed create after explicit closure is refused. Repeating an
 accepted submission returns the same job even after eviction. Rebooting before the client

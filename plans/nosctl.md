@@ -12,7 +12,7 @@ in stages as the safety checks become available. Start [reconciliation](#resourc
 with explicit comparisons and changes. Continuous VM management needs
 its own owner and fencing. See the [milestones](#delivery-order-and-acceptance).
 
-**Implementation, 2026-12-31.** See the [operator guide](../docs/nosctl.md)
+**Implementation, 2027-01-01.** See the [operator guide](../docs/nosctl.md)
 for current commands. The native client, release workflow, confirmed
 inventory and guarded VM lifecycle are implemented. The boot ID is in
 `system.info` so API module reloads preserve it. For existing clusters use
@@ -31,7 +31,10 @@ An explicit cold relocation requires stopped acknowledgements from both
 hosts instead. The native scheduler filters by CPU and memory over IPC.
 Ordinary running VMs can use automatic evacuation during retirement.
 The [manifest interface](../docs/nosctl.md#declarative-power-and-runtime-settings)
-also handles power for adopted VMs and the runtime node log level.
+also handles power for adopted VMs, the runtime node log level, both
+firewall scopes, TCP forwarding and [VNet port bindings](../docs/nosctl.md#declarative-vnet-port).
+[Join recovery](../docs/nosctl.md#register-endpoints-and-join) confirms
+membership from both endpoints and can use the shared operation journal.
 An ambiguous external action still needs operator review.
 
 ## What an operator does
@@ -788,8 +791,10 @@ once a new CLI can identify a server that supports it.
 
 - [x] Add invitation IDs and conditional revoke, [node join](#join-an-already-installed-node)
   and the first typed node setting with a read-only diff.
-- [ ] Recover a partially admitted member after a lost response and
-  persist enough progress to resume a multi-step operation.
+- [x] Recover a partially admitted member after a lost response and
+  persist enough progress to resume a multi-step operation. A lost
+  invitation before token delivery or missing local Raft log requires
+  manual inspection. Never repeat credential delivery.
 - [ ] Implement host and group selectors separately. Add read commands
   for both firewall scopes, forwards, ports, gateways, chunk servers,
   volumes and devices before enabling their mutations. Check group

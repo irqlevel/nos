@@ -388,6 +388,22 @@ per round and no lost writes.
 This closed-loop test includes UDP shell polling, virtual disks, IPC and
 consensus. It measures the complete test path under emulation.
 
+On 2027-01-01, the [three-host HTTPS gate](../docs/testing.md#native-nosctl)
+ran on macOS ARM64 with three x86-64 QEMU TCG guests and the native
+debug client. In 32 rounds, three processes each sent a two-key
+transaction to a different voting member. The winning transaction
+wrote the member name and incremented one shared counter. There were
+32 wins and 64 conflicts in 4.60 seconds (20.89 attempts/s, median
+134.3 ms and p95 157.6 ms). This includes CLI startup, fresh TLS sessions
+and quorum reads. Other tests were active on the same machine.
+
+After the timed rounds the gate stopped the current leader, elected a
+new leader and committed one more winning transaction through the two
+survivors. The original host restarted on its existing disk. All three
+members returned 33, every winning value and its modification revision.
+Both join records remained complete. Reproduce with
+`python3 tests/cluster-test.py --arch x86_64 --nosctl out/nosctl/debug/nosctl --rounds 32`.
+
 The native API gate initializes two databases through pinned HTTPS, verifies
 independent keys and CAS, reads operations from a second client, checks
 VM admission release and VNet intent, and reboots the original disk.

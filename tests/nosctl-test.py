@@ -133,8 +133,9 @@ class Handler(BaseHTTPRequestHandler):
             if not n.quorum:
                 self.send(dict(error="no quorum"), 503)
                 return
-            self.send(dict(cluster_id=n.cluster, applied=3, confirmed=True, stable=True, retired=RETIRED, invitations=[], hosts=[
-                dict(name=x.name, node=x.index, vote="voter", leader=x.index == 1, maintenance=x.maintenance, key=x.ipc,
+            self.send(dict(cluster_id=n.cluster, applied=getattr(n, "applied", 3), confirmed=True, stable=True,
+                           retired=RETIRED, invitations=getattr(n, "invitations", []), hosts=[
+                dict(name=x.name, node=x.index, vote=getattr(x, "vote", "voter"), leader=x.index == 1, maintenance=x.maintenance, key=x.ipc,
                      drain_ticket=x.ticket)
                 for x in NODES.values() if x.member]))
         elif (p, m) == ("rdb", "list"):
@@ -492,11 +493,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send(dict(vm=next(v for v in n.vms if v["name"] == body["name"])))
         elif (p, m) == ("cluster", "invite"):
             WRITES.append((n.name, p, m, body))
+            if getattr(n, "lose_invitation", False):
+                n.invitations = [dict(id="18446744073709551614", host=body["host"])]
+                self.close_connection = True
+                return
             self.send(dict(id="18446744073709551614", token="opaque"))
         elif (p, m) == ("cluster", "join"):
             assert body == {"token": "opaque"}
             n.member = True
             WRITES.append((n.name, p, m, {}))
+            if getattr(n, "lose_join", False):
+                self.close_connection = True
+                return
             self.send(dict(id=23), 202)
         elif p in ("nbs", "vnet") and m == "status":
             self.send(dict(member=True, stopped=None))
@@ -817,6 +825,34 @@ def shard_checks(d, second):
     print("wide deltas, replacement member and independent recovery", flush=True)
 
 
+def admission_checks():
+    assert not WRITES
+    n = NODES["d"]
+    n.lose_join, n.quorum = True, False
+    cli("node", "join", "d", "--via", "a", code=4)
+    record = json.loads(CHECKPOINTS[-1])
+    assert record["plan"]["kind"] == "join" and record["job-join"] is None
+    assert record["invitation"] == "18446744073709551614"
+    assert all("opaque" not in x for x in CHECKPOINTS)
+    cli("operation", "resume", str(record["id"]), "--via", "d", code=2)
+    resume = ["operation", "resume", str(record["id"]), "--via", "b"]
+    cli(*resume, code=4)  # One side has admitted the host, the other cannot yet confirm.
+    n.lose_join, n.quorum = False, True
+    key, n.ipc = n.ipc, "cc" * 32
+    cli(*resume, code=2)
+    n.ipc, n.vote, n.boot = key, "joining", "new-boot"
+    assert json.loads(cli("controller", "run", "--once"))["pending"] == 1
+    n.vote, n.applied = "learner", 2
+    assert json.loads(cli("controller", "run", "--once"))["pending"] == 1
+    n.applied = 3
+    assert json.loads(cli("controller", "run", "--once"))["completed"] == 1
+    assert json.loads(CHECKPOINTS[-1])["admitted"] == n.index
+    assert json.loads(cli(*resume, "--wait"))["vote"] == "learner"
+    assert [w[2] for w in WRITES] == ["invite", "join"]
+    n.member = False
+    WRITES.clear()
+
+
 def port_checks(d, a, b):
     file = d / "port.toml"
     header = ('apiVersion = "nos/v1alpha1"\nkind = "VNetPort"\n[metadata]\nname = "29"\n'
@@ -995,6 +1031,7 @@ def operations(d, a, b, c):
     assert json.loads(cli("operation", "resume", apply_id, "--wait"))["ready"]
     policy_checks(d, a, b)
     port_checks(d, a, b)
+    admission_checks()
     forward_checks(d, b)
     a.control = b.control = "00" * 16
     cli("operation", "list", code=2)  # cannot revert to the pre-binding journal
@@ -1146,9 +1183,22 @@ def test(d):
     assert (d / "config.toml").stat().st_mode & 0o077 == 0
     cli("node", "join", "c", "--via", "a", "--dry-run")
     assert not WRITES
+    a.lose_invitation = True
+    cli("node", "join", "c", "--via", "a", code=4)
+    op, = json.loads(cli("operation", "list"))["operations"]
+    assert op["kind"] == "join" and not op["complete"]
+    cli("operation", "resume", str(op["id"]), code=4)
+    cli("node", "join", "c", "--via", "a", code=2)
+    assert [w[2] for w in WRITES] == ["invite"]
+    a.lose_invitation, a.invitations = False, []
+    WRITES.clear()
     for _ in range(2):
         cli("node", "join", "c", "--via", "a")
     assert [w[2] for w in WRITES] == ["invite", "join"]
+    completed, = [r for r in json.loads(cli("operation", "list"))["operations"] if r["complete"]]
+    record = json.loads(cli("operation", "get", str(completed["id"])))
+    assert record["job-join"] == 23 and record["admitted"] == 3 and "opaque" not in str(record)
+    cli("operation", "resume", str(op["id"]), code=4)  # Cannot attribute a later join to the lost invite.
     WRITES.clear()
     placement(d, a, b, c)
     a.quorum = False

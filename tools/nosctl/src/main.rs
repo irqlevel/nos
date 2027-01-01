@@ -20,6 +20,7 @@ mod drain;
 mod groups;
 mod image;
 mod inventory;
+mod join;
 mod managed;
 mod migration;
 mod node;

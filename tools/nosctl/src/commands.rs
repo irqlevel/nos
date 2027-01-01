@@ -190,7 +190,7 @@ fn list(ctx: &Context, o: &Options, vms: bool, mut args: Args) -> Result<()> {
         std::thread::sleep(Duration::from_secs(2));
     }
 }
-fn candidate(api: &mut Api) -> Result<V> {
+pub(crate) fn candidate(api: &mut Api) -> Result<V> {
     let status = api.call("cluster", "status", &obj!(), "read")?;
     let me = status.at("this_host");
     if status.at("member") != &V::Bool(false)
@@ -201,55 +201,6 @@ fn candidate(api: &mut Api) -> Result<V> {
         return Err("expected a nonmember with ipcnet serving under its enrolled name".into());
     }
     Ok(me.clone())
-}
-fn join(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
-    let name = a.pop()?;
-    a.done()?;
-    if ctx.direct || o.node.is_some() || o.via.is_none() || o.wait == Some(false) {
-        return Err("use node join NAME --via MEMBER in a context".into());
-    }
-    let end = o.deadline();
-    let (mut source, view) = registry(ctx, o.via.as_deref(), end)?;
-    let mut dest = ctx.one(Some(&name), end)?;
-    if member(&view, &name).is_ok() {
-        inventory::verify(&mut dest, &view)?;
-        return show(member(&view, &name)?.clone());
-    }
-    if view
-        .list("invitations")?
-        .iter()
-        .any(|i| i.text("host") == name)
-    {
-        return Err("pending invitation, inspect cluster hosts before revoking by ID".into());
-    }
-    let me = candidate(&mut dest)?;
-    config::check_hex(me.field("key")?, 64)?;
-    let mut params =
-        obj!("host"=>string(&name),"key"=>me.at("key").clone(),"ip"=>string(me.field("ip")?));
-    if let Some(port) = me.at("port").as_u64() {
-        params.put("port", V::Int(port.into()))?
-    }
-    ready(&mut source, "cluster", "invite", "action")?;
-    ready(&mut dest, "cluster", "join", "job")?;
-    boot(&mut dest)?;
-    if o.dry {
-        return show(params);
-    }
-    let invitation = source.call("cluster", "invite", &params, "action")?;
-    eprintln!("invitation {} for {name}", invitation.at("id").json());
-    let token = invitation
-        .field("token")
-        .map_err(|_| Error(4, "check cluster hosts for the pending invitation".into()))?;
-    let body = obj!("token"=>string(token));
-    job(&mut dest, "cluster", "join", &body, true, false).map_err(|e| {
-        Error(
-            e.0,
-            "join interrupted or refused, inspect cluster hosts and candidate jobs".into(),
-        )
-    })?;
-    let (_, next) = registry(ctx, o.via.as_deref(), end).map_err(|e| Error(4, e.1))?;
-    inventory::verify(&mut dest, &next).map_err(|e| Error(4, e.1))?;
-    show(member(&next, &name)?.clone())
 }
 fn node_read(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     let (p, m) = match a.pop()?.as_str() {
@@ -335,7 +286,7 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         match verb {
             Some("join") => {
                 a.pop()?;
-                return join(ctx, o, a);
+                return join::command(ctx, o, a);
             }
             Some("remove" | "drain") => return drain::command(ctx, o, a),
             Some("config") => {

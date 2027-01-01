@@ -43,6 +43,7 @@ every host's ipcnet pinning every other's key from the registry alone.
 
     tests/cluster-test.py                  arm64: HVF on an Apple Silicon Mac, TCG otherwise
     tests/cluster-test.py --arch x86_64    KVM where the host has it, from nos-test.iso
+    tests/cluster-test.py --arch x86_64 --nosctl out/nosctl/debug/nosctl    HTTPS admission and replicated control
     tests/cluster-test.py --keep           keep the logs and images
 
 Needs a built tree: nos-arm64.img, or for x86-64 an ISO whose command line
@@ -51,6 +52,7 @@ out/<arch>/modules/{ipcnet,cluster}.ko.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -81,6 +83,7 @@ HOSTS = ["a", "b", "c"]
 C_PORT = 39250
 SHELL_PORT = ipct.SHELL_PORT
 HUB_BASE = 47800
+API_BASE = 47930
 FAILED = []
 # An address the hub gives nobody: c's public one, as the registry has it
 PUBLIC = "198.51.100.7"
@@ -102,7 +105,7 @@ def need(name, ok, detail=""):
         raise Stop(name)
 
 
-def rootfs(tmp, arch, name, cluster, tag="", port=None):
+def rootfs(tmp, arch, name, cluster, tag="", port=None, admin=None):
     """A root for host `name`: both modules, and hosts.toml naming this host
     alone, in a cluster of its own until it joins one -- listening on `port`
     where one is given -- `tag` telling one install of a host from another."""
@@ -119,6 +122,18 @@ def rootfs(tmp, arch, name, cluster, tag="", port=None):
             f.write("port = %d\n" % port)
     with open(os.path.join(rootdir, "etc", "rc"), "w") as f:
         f.write("# cluster-test.py\ninsmod /ipcnet.ko\nipcnet start\nipc echo start\ninsmod /cluster.ko\n")
+    if admin:
+        for module in ("api", "rdb"):
+            shutil.copy(pt.module_path(arch, module), rootdir)
+        os.makedirs(os.path.join(rootdir, "etc", "api"))
+        with open(os.path.join(rootdir, "etc", "net.toml"), "w") as f:
+            f.write('dhcp_eth0 = true\nip_eth1 = "10.0.2.15/24"\ndefault = "eth0"\n')
+        with open(os.path.join(rootdir, "etc", "api", "clients"), "w") as f:
+            f.write("%s admin operator\n" % admin)
+        with open(os.path.join(rootdir, "etc", "api", "api.toml"), "w") as f:
+            f.write('port = 39234\nlisten = ["eth1"]\nallow_eth1 = ["10.0.2.2"]\n')
+        with open(os.path.join(rootdir, "etc", "rc"), "a") as f:
+            f.write("insmod /rdb.ko db=control\ninsmod /api.ko\napi start\n")
     image = os.path.join(tmp, "root-%s%s.img" % (name, tag))
     subprocess.run([os.path.join(ROOT, "scripts", "mkrootfs.sh"), image, "64", rootdir, "1024"], cwd=ROOT, check=True,
                    stdout=subprocess.DEVNULL)
@@ -184,20 +199,143 @@ def all_up(pairs):
     return all(ipct.peer_up(s, o) for s, o in pairs)
 
 
+def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed):
+    """Use a separate user-mode NIC for HTTPS. All consensus traffic goes over the LAN."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NOSCTL_")}
+    command = [binary, "--config", os.path.join(tmp, "config.toml")]
+
+    def run(*args):
+        return subprocess.check_output([*command, "--timeout", "90", *args], env=env, text=True, timeout=100)
+
+    def ready(name, exclude=None):
+        result = subprocess.run([*command, "--timeout", "8", "db", "status", "control", "--via", name],
+                                env=env, capture_output=True, text=True, timeout=15)
+        if result.returncode:
+            return False
+        state = json.loads(result.stdout)
+        return (state["group_id"] == group["group_id"] and state["stable"] and
+                any(h["leader"] and h["host"] != exclude for h in state["hosts"]))
+
+    run("config", "create-context", "lab", "--cert", os.path.join(tmp, "operator.crt"),
+        "--key", os.path.join(tmp, "operator.key"))
+    for i, name in enumerate(HOSTS):
+        need("API listening on " + name, pt.wait_log(logs[i], "api: serving port", 30))
+        with open(logs[i], errors="replace") as f:
+            pin = re.search(r"api: serving port \d+ .*?host key ([0-9a-f]{64})", f.read())
+        need("API identity on " + name, pin)
+        run("config", "add-host", name, "--endpoint", "https://127.0.0.1:%d" % (API_BASE + i),
+            "--pin", pin.group(1), "--seed")
+    run("cluster", "init", "lab", "--node", "a")
+    run("config", "bind", "a")
+    run("db", "init", "control", "--via", "a")
+    run("config", "bind-db", "a")
+    for number, name, via in ((2, "b", "a"), (3, "c", "b")):
+        row = json.loads(run("node", "join", name, "--via", via))
+        need(name + " confirmed locally and through " + via, row["name"] == name and row["node"] == number, row)
+        again = json.loads(run("node", "join", name, "--via", "a"))
+        need(name + " retained its node number on repeat", again["node"] == number, again)
+    rows = json.loads(run("operation", "list"))["operations"]
+    need("two completed join records", len(rows) == 2 and all(r["kind"] == "join" and r["complete"] for r in rows), rows)
+    group = json.loads(run("db", "create", "control", "--nodes", "a,b,c"))
+    need("three stable control replicas", group["stable"] and len(group["hosts"]) == 3 and
+         all(h["vote"] == "voter" for h in group["hosts"]), group)
+    run("db", "put", "control", "user/probe", "replicated", "--expected", "0", "--via", "b")
+    for name in HOSTS:
+        row = json.loads(run("db", "get", "control", "user/probe", "--via", name))
+        need(name + " confirms the replicated value", row["value"] == "replicated", row)
+    for r in rows:
+        record = run("operation", "get", str(r["id"]))
+        need("no invitation token in the shared journal", "nos1-" not in record and '"token"' not in record)
+        host = json.loads(run("operation", "resume", str(r["id"]), "--via", "a", "--wait"))
+        need("a completed admission verifies against its original node", host["node"] == json.loads(record)["admitted"])
+
+    # Competing clients arrive through different members. The winning
+    # marker and the counter must both commit exactly once for each key.
+    winners = {}
+    files = {name: os.path.join(tmp, "race-" + name + ".json") for name in HOSTS}
+
+    def txn(name):
+        start = time.monotonic()
+        result = json.loads(run("db", "txn", "control", "-f", files[name], "--via", name))
+        return result, time.monotonic() - start
+
+    with open(files["a"], "w") as f:
+        json.dump(dict(compare=[], success=[dict(op="counter", key="user/wins", value=0)], failure=[]), f)
+    txn("a")
+
+    def race(index, hosts):
+        key = "user/round/%d" % index
+        for name in hosts:
+            with open(files[name], "w") as f:
+                json.dump(dict(compare=[dict(op="modified", key=key, revision=0)],
+                               success=[dict(op="put", key=key, value=name),
+                                        dict(op="add", key="user/wins", delta=1, min=0, max=rounds + 1)],
+                               failure=[]), f)
+        with ThreadPoolExecutor(len(hosts)) as workers:
+            attempts = list(workers.map(txn, hosts))
+        effects = sorted((r["matched"], r["changed"]) for r, _ in attempts)
+        need("one two-key commit in round %d" % index,
+             effects == [(False, 0)] * (len(hosts) - 1) + [(True, 2)], attempts)
+        winners[key] = next((name, r["revision"]) for name, (r, _) in zip(hosts, attempts) if r["matched"])
+        return [duration for _, duration in attempts]
+
+    samples = []
+    start = time.monotonic()
+    for i in range(rounds):
+        samples.extend(race(i, HOSTS))
+    elapsed = time.monotonic() - start
+    samples.sort()
+    size = len(samples)
+    print("RDB CAS: %d attempts, %d winning commits, %.2f s, %.2f attempts/s, p50 %.1f ms, p95 %.1f ms" %
+          (size, rounds, elapsed, size / elapsed, 1000 * samples[(size-1)//2], 1000 * samples[(95*size-1)//100]),
+          flush=True)
+
+    status = json.loads(run("db", "status", "control", "--via", "b"))
+    leaders = [h["host"] for h in status["hosts"] if h["leader"] and h["vote"] == "voter"]
+    need("an elected RDB leader", len(leaders) == 1, status)
+    leader = leaders[0]
+    peers = [h for h in HOSTS if h != leader]
+    i = HOSTS.index(leader)
+    kill(i)
+    need("survivors elect a leader after stopping " + leader, ipct.wait_for(lambda: ready(peers[0], leader), 60, 1))
+    race(rounds, peers)
+    log = boot(i)
+    need("the stopped replica boots its old disk", pt.wait_log(log, "boot: complete", 300) and addressed(i))
+    need("the restarted replica rejoins control", ipct.wait_for(lambda: ready(leader), 90, 1))
+    for name in HOSTS:
+        count = json.loads(run("db", "get", "control", "user/wins", "--via", name))
+        need(name + " confirms the same counter after leader loss", int(count["as_u64"]) == rounds + 1, count)
+        scan = json.loads(run("db", "scan", "control", "--prefix", "user/round/", "--via", name))
+        actual = {r["key"]: (r["value"], r["modified"]) for r in scan["entries"]}
+        need(name + " kept every winner and revision", actual == winners, actual)
+    recovered = json.loads(run("operation", "list"))["operations"]
+    need("the join journal survived leader loss", recovered == rows, recovered)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], default="aarch64")
+    ap.add_argument("--nosctl", help="x86-64: run the HTTPS admission and RDB scenario with this binary")
+    ap.add_argument("--rounds", type=int, default=3, help="three-client CAS rounds with --nosctl")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--iso", default=os.path.join(ROOT, "nos-test.iso"),
                     help="x86-64: an ISO whose command line has udpshell=%d" % SHELL_PORT)
     args = ap.parse_args()
+    if not 1 <= args.rounds <= 256:
+        ap.error("expected 1 to 256 rounds")
+    if args.nosctl and args.arch != "x86_64":
+        ap.error("--nosctl uses two PCI NICs, pass --arch x86_64")
     accel = ipct.accel_of(args.arch)
     if args.arch == "x86_64" and not os.path.exists(args.iso):
         sys.exit("no %s -- make nos-test.iso TEST_ISO_ARGS=udpshell=%d" % (args.iso, SHELL_PORT))
     tmp = tempfile.mkdtemp(prefix="nos-cluster-")
     print("cluster-test: %s, %s, scratch in %s" % (args.arch, accel, tmp), flush=True)
     ip = hubmod.Hub.ip
-    images = [rootfs(tmp, args.arch, h, os.urandom(16).hex(), port=C_PORT if h == "c" else None) for h in HOSTS]
+    admin = None
+    if args.nosctl:
+        admin = subprocess.check_output([args.nosctl, "keygen", "operator", tmp], text=True).split()[0]
+    images = [rootfs(tmp, args.arch, h, os.urandom(16).hex(), port=C_PORT if h == "c" else None,
+                     admin=admin) for h in HOSTS]
     n = len(HOSTS)
     hub = hubmod.Hub(n, HUB_BASE, shell_port=SHELL_PORT).start()
     procs, logs = [None] * n, []
@@ -205,8 +343,11 @@ def main():
     def boot(i):
         log = os.path.join(tmp, "serial-%s-%d.log" % (HOSTS[i], len(logs)))
         logs.append(log)
-        procs[i] = subprocess.Popen(ipct.qemu(args.arch, accel, images[i], log, hub, i, args.iso), cwd=ROOT,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cmd = ipct.qemu(args.arch, accel, images[i], log, hub, i, args.iso)
+        if args.nosctl:
+            cmd += ["-device", "virtio-net-pci,netdev=api,disable-legacy=on,disable-modern=off",
+                    "-netdev", "user,id=api,restrict=on,hostfwd=tcp:127.0.0.1:%d-:39234" % (API_BASE + i)]
+        procs[i] = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return log
 
     def kill(i):
@@ -223,7 +364,7 @@ def main():
         time.sleep(1)
         return ok
 
-    try:
+    def scenario():
         boot_logs = [boot(i) for i in range(n)]
         for i in range(n):
             if not check("%s boots" % HOSTS[i], pt.wait_log(boot_logs[i], "boot: complete", 300)):
@@ -236,6 +377,9 @@ def main():
             out = sh.run("ipcnet")
             check("%s serves, started by /etc/rc, with no peers yet" % HOSTS[i],
                   "-- serving" in out and not re.search(r"^  \S", out, re.M), out)
+
+        if args.nosctl:
+            return nosctl_cluster(args.nosctl, tmp, boot_logs, args.rounds, kill, boot, addressed)
 
         # -- a cluster of a alone, made through the bus as the panel makes it --
         out = a.run('mgmt call cluster init {"name":"test"}')
@@ -473,6 +617,10 @@ def main():
               ipct.wait_for(lambda: not re.search(r"^\s+%s\s" % name, other.run("ipcnet"), re.M), 20, 1))
         out = other.run("cluster invite %s %s %s" % (name, ip(HOSTS.index(name)), key_of(lead)))
         check("%s's key refused for good, even invited again" % name, "removed" in out and "nos1-" not in out, out)
+    try:
+        scenario()
+    except subprocess.SubprocessError as e:
+        check("nosctl cluster command completed", False, e)
     except Stop as e:
         print("cluster-test: stopped at \"%s\": the rest stands on it" % e, flush=True)
     finally:

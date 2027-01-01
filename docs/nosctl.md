@@ -132,11 +132,36 @@ nosctl nodes -o wide
 ```
 
 The client reads the serving candidate's IPC details, obtains an
-invitation from the named member and delivers its token in memory.
-After a lost reply check `cluster hosts`, `cluster status --node b`
-and `jobs --node b`. A repeat recognizes an existing verified member.
-An outstanding invitation blocks another. To retire an unused invitation
-use `nosctl cluster revoke b ID --via a` with its exact ID. Join touches
+invitation from the named member and delivers its token once, in memory.
+It prints an operation ID and stores the join in the context's local
+journal, or in RDB when bound to `control`. The journal includes the
+invitation ID, candidate API identity, IPC public key and boot-scoped
+job ID when known. It excludes the token.
+
+A completed job can precede a change in Raft membership. The client
+waits for the candidate to catch up with a confirmed registry read.
+Both endpoints must agree on the key, node number and voting role.
+A learner is a valid member. A repeat verifies an existing member.
+
+After a lost reply, use the operation ID printed by `node join`.
+Use another confirmed member as `--via` if the original inviter is down.
+
+```sh
+nosctl operation get ID
+nosctl operation resume ID --via a --wait --timeout 120
+nosctl cluster hosts
+nosctl cluster status --node b
+nosctl jobs --node b
+```
+
+Resume only observes admission. The controller can finish a shared
+operation after submission, including a lost job reply. Neither path
+issues another invitation or replays the token. If the registry admitted
+the node but its local log cannot confirm membership, inspect the node
+before attempting repair. If the invite reply itself was lost, verify
+the outstanding invitation separately. An outstanding invitation blocks
+another. To retire a verified unused invitation use
+`nosctl cluster revoke b ID --via a` with its exact ID. Join touches
 only the registry. Storage and network membership are separate.
 
 The default file is `$XDG_CONFIG_HOME/nos/config.toml`, falling back to

@@ -475,6 +475,7 @@ pub fn observe(
         }
         "image" if r.data.get("job-import").is_some() => image::resume(ctx, o, &mut r, &p),
         "migrate" if r.data.get("sent-move").is_some() => migration::run(ctx, o, &mut r, &p),
+        "join" if r.data.get("job-join").is_some() => join::resume(ctx, o, &mut r, &p),
         "apply" if r.data.get("accepted").is_some() => reconcile::run(ctx, o, &mut r, &p),
         "tcp_forward" if r.data.get("accepted").is_some() => {
             reconcile::forward::run(ctx, o, &mut r, &p)
@@ -545,6 +546,9 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     }
     let plan = r.data.at("plan").clone();
     if r.data.get("complete").is_some() {
+        if o.wait == Some(true) && plan.text("kind") == "join" {
+            return commands::show(join::resume(ctx, o, &mut r, &plan)?);
+        }
         if o.wait == Some(true) && plan.text("kind") == "tcp_forward" {
             return commands::show(reconcile::forward::run(ctx, o, &mut r, &plan)?);
         }
@@ -566,6 +570,7 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         "job" => resume_job(ctx, o, &mut r, &plan)?,
         "migrate" => migration::run(ctx, o, &mut r, &plan)?,
         "drain" | "remove" => drain::run(ctx, o, &mut r, &plan)?,
+        "join" => join::resume(ctx, o, &mut r, &plan)?,
         "apply" => reconcile::run(ctx, o, &mut r, &plan)?,
         "tcp_forward" => reconcile::forward::run(ctx, o, &mut r, &plan)?,
         "host_firewall" => reconcile::local::run(ctx, o, &mut r, &plan)?,
