@@ -246,6 +246,9 @@ fn run() -> Result<()> {
     }
     let timeout = Duration::from_secs(seconds);
     let config = config::Location::parse(&mut args)?;
+    if cmd == "cluster" && args.0.first().is_some_and(|a| a == "bootstrap") {
+        return config.bootstrap(args, timeout);
+    }
     if cmd == "config" {
         return config.edit(args, timeout);
     }

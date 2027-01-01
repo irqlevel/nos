@@ -234,6 +234,9 @@ fn node_read(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
 }
 pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()> {
     match cmd {
+        "nbs" if matches!(a.0.as_slice(), [kind, verb, ..] if kind == "device" && verb == "add") => {
+            return groups::add_device(ctx, o, a);
+        }
         "controller" => return controller::command(ctx, o, a),
         "db" => return database::command(ctx, o, a),
         "image" => return image::command(ctx, o, a),

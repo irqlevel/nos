@@ -212,6 +212,31 @@ fn discover(ctx: &Context, view: &V, name: &str, pin: &Alias, end: Instant) -> R
     Err("no confirmed replica for the catalog UUID".into())
 }
 
+pub fn check_slot(api: &mut Api, name: &str, first: bool) -> Result<V> {
+    let slots = api.call("rdb", "list", &obj!(), "read")?;
+    let host = &api.name;
+    let slot = slots
+        .list("databases")?
+        .iter()
+        .find(|d| d.text("name") == name)
+        .ok_or_else(|| format!("{host} has no RDB slot {name}"))?;
+    if slot
+        .at("snapshot_limit")
+        .as_u64()
+        .zip(slot.at("snapshot_required").as_u64())
+        .is_some_and(|(limit, need)| limit < need)
+    {
+        return Err(format!("insufficient RDB snapshot capacity on {host}").into());
+    }
+    if first && slot.at("joining") == &V::Bool(true) {
+        return Err("choose an initialized member first".into());
+    }
+    if slot.at("stopped") != &V::Bool(false) {
+        return Err(format!("stopped RDB slot on {host}").into());
+    }
+    Ok(slot.clone())
+}
+
 fn provision(ctx: &Context, o: &Options, name: &str, nodes: &str, end: Instant) -> Result<()> {
     let hosts = nodes.split(',').collect::<Vec<_>>();
     if hosts.len() > 16
@@ -239,26 +264,7 @@ fn provision(ctx: &Context, o: &Options, name: &str, nodes: &str, end: Instant) 
         }
         let mut api = target(ctx, host, &view, end)?;
         commands::ready(&mut api, "rdb", "member_add", "job")?;
-        let slots = api.call("rdb", "list", &obj!(), "read")?;
-        let slot = slots
-            .list("databases")?
-            .iter()
-            .find(|d| d.text("name") == name)
-            .ok_or_else(|| format!("{host} has no RDB slot {name}"))?;
-        if slot
-            .at("snapshot_limit")
-            .as_u64()
-            .zip(slot.at("snapshot_required").as_u64())
-            .is_some_and(|(limit, need)| limit < need)
-        {
-            return Err(format!("insufficient RDB snapshot capacity on {host}").into());
-        }
-        if host == first && slot.at("joining") == &V::Bool(true) {
-            return Err("choose an initialized member first".into());
-        }
-        if slot.at("stopped") != &V::Bool(false) {
-            return Err(format!("stopped RDB slot on {host}").into());
-        }
+        let slot = check_slot(&mut api, name, host == first)?;
         match slot.at("member").as_bool() {
             Some(true) => {
                 let id = slot.field("group_id")?;

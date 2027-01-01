@@ -2,7 +2,7 @@
 use super::*;
 use api::Api;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
@@ -319,6 +319,31 @@ impl Location {
             })
             .ok_or_else(|| "select a context or provide --cert --key --pin".into())
     }
+    pub fn bootstrap(&self, mut args: Args, timeout: Duration) -> Result<()> {
+        args.pop()?;
+        let host = args.need("--node")?;
+        let dry = args.flag("--dry-run");
+        let name = args.pop()?;
+        if !nbsmeta::valid_name(&name) {
+            return Err("invalid cluster name".into());
+        }
+        if args.opt("-o")?.is_some_and(|f| f != "json") {
+            return Err("expected -o json".into());
+        }
+        args.done()?;
+        let _lock = if dry { None } else { Some(self.lock()?) };
+        let mut cfg = self.read()?;
+        let selected = self.selected.as_ref().unwrap_or(&cfg.current);
+        let ctx = cfg.contexts.get_mut(selected).ok_or("select a context")?;
+        let mut api = ctx.one(Some(&host), Instant::now() + timeout)?;
+        let result = bootstrap(ctx, &mut api, &name, dry)?;
+        if !dry {
+            ctx.hosts.get_mut(&host).ok_or("missing endpoint")?.seed = true;
+            self.save(&cfg)?;
+        }
+        commands::show(result)
+    }
+
     pub fn edit(&self, mut args: Args, timeout: Duration) -> Result<()> {
         let cmd = args.pop()?;
         if cmd == "view" {
@@ -326,18 +351,7 @@ impl Location {
             print!("{}", self.read()?.encode());
             return Ok(());
         }
-        let dir = self.path.parent().ok_or("missing config directory")?;
-        api::private_dir(dir)?;
-        let open = || {
-            let mut o = OpenOptions::new();
-            o.write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            o
-        };
-        let lock = open()
-            .create(true)
-            .truncate(false)
-            .open(self.path.with_extension("toml.lock"))?;
-        lock.lock()?;
+        let _lock = self.lock()?;
         let mut cfg = self.read()?;
         let selected = self.selected.as_ref().unwrap_or(&cfg.current).clone();
 
@@ -443,6 +457,27 @@ impl Location {
             _ => return Err("unknown config command".into()),
         }
         args.done()?;
+        self.save(&cfg)
+    }
+
+    fn private_file() -> OpenOptions {
+        let mut o = OpenOptions::new();
+        o.write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        o
+    }
+
+    fn lock(&self) -> Result<File> {
+        api::private_dir(self.path.parent().ok_or("missing config directory")?)?;
+        let lock = Self::private_file()
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("toml.lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn save(&self, cfg: &Config) -> Result<()> {
+        let dir = self.path.parent().ok_or("missing config directory")?;
         let text = cfg.encode();
         Config::decode(&text)?;
         if text.len() > 1024 * 1024 {
@@ -452,10 +487,85 @@ impl Location {
             ".nosctl-{:016x}.tmp",
             u64::from_ne_bytes(api::random()?)
         ));
-        let mut file = open().create_new(true).open(&tmp)?;
+        let mut file = Self::private_file().create_new(true).open(&tmp)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         fs::rename(tmp, &self.path)?;
         Ok(())
     }
+}
+
+// Only the enrolled first member may initialize control. A retry reads
+// both services again, including after a lost response at either init.
+fn bootstrap(ctx: &mut Context, api: &mut Api, name: &str, dry: bool) -> Result<V> {
+    let host = api.name.clone();
+    let mut status = api.call("cluster", "status", &obj!(), "read")?;
+    let create_registry = status.at("member") == &V::Bool(false);
+    let slot = database::check_slot(api, "control", true)?;
+    let create_db = !slot
+        .at("member")
+        .as_bool()
+        .ok_or("unknown control membership")?;
+    if create_db {
+        if !ctx.control.is_empty() {
+            return Err("bound control database is missing from this node".into());
+        }
+        commands::ready(api, "rdb", "init", "action")?;
+    } else if !ctx.control.is_empty() && slot.field("group_id")? != ctx.control {
+        return Err("different control database".into());
+    }
+    if create_registry {
+        if !ctx.cluster.is_empty() || !create_db {
+            return Err("cannot initialize a registry over an existing binding or database".into());
+        }
+        commands::candidate(api)?;
+        commands::ready(api, "cluster", "init", "action")?;
+        if !dry {
+            api.call("cluster", "init", &obj!("name"=>string(name)), "action")?;
+            status = api.call("cluster", "status", &obj!(), "read")?;
+        }
+    }
+    if !create_registry || !dry {
+        let view = api.call("cluster", "inventory", &obj!(), "read")?;
+        inventory::verify(api, &view)?;
+        let owner = inventory::member(&view, &host)?;
+        if status.text("cluster") != name
+            || status.at("cluster_id") != view.at("cluster_id")
+            || view.at("stable") != &V::Bool(true)
+            || view.at("confirmed") != &V::Bool(true)
+            || view.list("hosts")?.len() != 1
+            || groups::uint(owner, "node")? != 1
+            || owner.text("vote") != "voter"
+            || owner.at("maintenance") != &V::Bool(false)
+            || !view.list("retired")?.is_empty()
+            || !view.list("invitations")?.is_empty()
+        {
+            return Err("bootstrap requires the original sole voter of the named registry".into());
+        }
+        ctx.bind(view.field("cluster_id")?)?;
+    }
+    if !create_db || !dry {
+        let id = if create_db {
+            api.call("rdb", "init", &obj!("name"=>string("control")), "action")?
+                .field("group_id")?
+                .to_owned()
+        } else {
+            slot.field("group_id")?.to_owned()
+        };
+        let group = database::status(api, "control", Some(&id))?;
+        let voters = group.list("hosts")?;
+        if group.at("stable") != &V::Bool(true)
+            || voters.len() != 1
+            || voters[0].text("vote") != "voter"
+        {
+            return Err("bootstrap requires a stable single-member control database".into());
+        }
+        ctx.control = id;
+        ctx.control_seed = host.clone();
+    }
+    Ok(
+        obj!("node"=>string(host),"cluster"=>string(name),"dry_run"=>V::Bool(dry),
+        "create_registry"=>V::Bool(create_registry),"create_control"=>V::Bool(create_db),
+        "cluster_id"=>string(&ctx.cluster),"control_id"=>string(&ctx.control)),
+    )
 }

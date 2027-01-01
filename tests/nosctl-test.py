@@ -130,8 +130,15 @@ class Handler(BaseHTTPRequestHandler):
         if route == "jobs":
             n.job = (p, m)
         if (p, m) == ("cluster", "status"):
-            self.send(dict(cluster_id=n.cluster, member=n.member, node=n.index, stopped=None,
+            self.send(dict(cluster_id=n.cluster, cluster="lab", member=n.member, node=n.index, stopped=None,
                            this_host=dict(name=n.name, serving=True, key=n.ipc, ip="192.0.2.1", port=None)))
+        elif (p, m) == ("cluster", "init"):
+            assert body == {"name": "lab"} and not n.member
+            n.member = True
+            WRITES.append((n.name, p, m, body))
+            # Commit but lose the only reply.
+            self.close_connection = True
+            return
         elif (p, m) == ("cluster", "inventory"):
             if not n.quorum:
                 self.send(dict(error="no quorum"), 503)
@@ -165,6 +172,9 @@ class Handler(BaseHTTPRequestHandler):
             assert n.name not in DB_MEMBERS
             DB_MEMBERS.add(n.name)
             WRITES.append((n.name, p, m, body))
+            if getattr(n, "lose_control", False):
+                self.close_connection = True
+                return
             self.send(dict(group_id=CONTROL))
         elif p == "rdb" and m in ("member_add", "member_remove"):
             assert body["group_id"] == CONTROL
@@ -401,6 +411,16 @@ class Handler(BaseHTTPRequestHandler):
                 assert not g["holds"]
                 g["holds"].append(dict(**body, evacuated=True))
             self.send(body)
+        elif p == "nbs" and m in ("device_check", "device_register"):
+            assert body == dict(device="part:work", group_id=STORAGE, member=n.index + 10)
+            if m == "device_register":
+                assert not getattr(n, "registered", False)
+                n.registered = True
+                WRITES.append((n.name, p, m, body))
+                self.close_connection = True
+                return
+            self.send(dict(id=body["device"], group_id=STORAGE, member=body["member"],
+                           size=16 << 20, device=1 if getattr(n, "registered", False) else None))
         elif (p, m) == ("nbs", "volume_state"):
             assert body == {"name": "work"}
             self.send(dict(DISK, name="work", confirmed=True, group_id=STORAGE, leader=n.name == "a"))
@@ -1284,6 +1304,7 @@ def operations(d, a, b, c):
     policy_checks(d, a, b)
     port_checks(d, a, b)
     volume_checks(d, b)
+    device_checks(b)
     admission_checks()
     settings_checks(d, b)
     forward_checks(d, b)
@@ -1426,6 +1447,58 @@ def operations(d, a, b, c):
     WRITES.clear()
 
 
+def bootstrap_checks(d, a, b):
+    # Both servers commit before the response is lost. No controller or
+    # local binding exists yet, so the second run must use the pinned host.
+    env = dict(ENV, NOSCTL_CONFIG=str(d / "seed.toml"))
+    a.member = b.member = False
+    cli("config", "create-context", "fresh", "--cert", d / "operator.crt", "--key", d / "operator.key", env=env)
+    cli("config", "add-host", "a", "--endpoint", "https://127.0.0.1:%s" % a.server_port, "--pin", a.pin, env=env)
+    boot = ["cluster", "bootstrap", "lab", "--node", "a"]
+    before = cli("config", "view", env=env)
+    a.limit = 10
+    cli(*boot, code=2, env=env)
+    a.limit = 30
+    assert json.loads(cli(*boot, "--dry-run", env=env))["create_control"] and not WRITES
+    cli(*boot, code=4, env=env)
+    assert a.member and not DB_MEMBERS
+    cli("cluster", "bootstrap", "foreign", "--node", "a", env=env, code=2)
+    a.lose_control = True
+    cli(*boot, code=4, env=env)
+    a.lose_control = False
+    assert DB_MEMBERS == {"a"} and before == cli("config", "view", env=env)
+    result = json.loads(cli(*boot, env=env))
+    assert not result["create_registry"] and not result["create_control"]
+    bound = cli("config", "view", env=env)
+    assert CLUSTER in bound and CONTROL in bound and "seed = true" in bound
+    assert [w[1:3] for w in WRITES] == [("cluster", "init"), ("rdb", "init")]
+    WRITES.clear()
+    DB_MEMBERS.clear()
+    b.member = True
+
+
+def device_checks(b):
+    cmd = ["nbs", "device", "add", "part:work", "--node", "b"]
+    cli(*cmd, code=2)
+    cli(*cmd, "--confirm", "part:other", code=2)
+    cli("nbs", "device", "add", "vdb", "--node", "b", "--dry-run", code=2)
+    cli("nbs", "device", "add", "part:work", "--via", "a", "--dry-run", code=2)
+    assert json.loads(cli(*cmd, "--dry-run"))["change"] and not WRITES
+    cmd.extend(["--confirm", "part:work"])
+    cli(*cmd, "--wipe", code=2)
+    cli(*cmd, "--group-id", "ff" * 16, "--member", "12", code=2)
+    cli(*cmd, "--group-id", STORAGE, "--member", "13", code=2)
+    b.maintenance = True
+    cli(*cmd, code=2)
+    b.maintenance = False
+    assert not WRITES
+    cli(*cmd, code=4)
+    receipt = json.loads(cli(*cmd))
+    assert not receipt["change"] and receipt["device"] == 1
+    assert [w[:3] for w in WRITES] == [("b", "nbs", "device_register")]
+    WRITES.clear()
+
+
 def test(d):
     ENV["NOSCTL_CONFIG"] = str(d / "config.toml")
     pin = cli("keygen", "operator", d).split()[0]
@@ -1455,6 +1528,7 @@ def test(d):
     assert json.loads(cli("stream", "metrics", "0.2", env=direct))["data"]["text"] == "guest-ready"
     console(a, direct, False)
     console(a, direct, True)
+    bootstrap_checks(d, a, b)
     for n in (a, b, c):
         cli("config", "add-host", n.name, "--endpoint", "https://127.0.0.1:%s" % n.server_port,
             "--pin", n.pin, *(["--seed"] if n != c else []))

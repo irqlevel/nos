@@ -216,7 +216,20 @@ def volume_checks(run, tmp, guids, shell):
     for host in HOSTS[1:]:
         run("nbs", "host", "add", host, "--via", "a", "--wait")
     for name, guid in zip(HOSTS, guids):
-        run("call", "nbs", "device_add", json.dumps(dict(device="part:" + str(guid))), "--node", name)
+        ident = "part:" + str(guid)
+        cmd = ["nbs", "device", "add", ident, "--node", name]
+        plan = json.loads(run(*cmd, "--dry-run"))
+        need(name + " sees a free partition on the intended member",
+             plan["change"] and plan["device"] is None and plan["host"] == name and plan["id"] == ident, plan)
+        stale = dict(device=ident, group_id=plan["group_id"], member=int(plan["member"]) ^ 1)
+        run("call", "nbs", "device_register", json.dumps(stale), "--node", name, code=1)
+        need("stale registration and preview left the disk unregistered",
+             json.loads(run(*cmd, "--dry-run"))["change"])
+        cmd.extend(["--confirm", ident, "--group-id", plan["group_id"], "--member", str(plan["member"])])
+        registered = json.loads(run(*cmd))
+        again = json.loads(run(*cmd))
+        need(name + " confirmed one registration even after a retry",
+             registered["change"] and not again["change"] and registered["device"] == again["device"], again)
     path = os.path.join(tmp, "volume.toml")
     status = ["status", "nbsvolume", "work", "--via", "b"]
     empty = json.loads(run(*status))
@@ -305,7 +318,8 @@ def volume_checks(run, tmp, guids, shell):
          json.loads(run("operation", "get", child))["plan"]["bundle_id"] == partial["operation"])
     for name, guid in zip(HOSTS, guids):
         spare = uuid.uuid5(guid, "spare")
-        run("call", "nbs", "device_add", json.dumps(dict(device="part:" + str(spare))), "--node", name)
+        ident = "part:" + str(spare)
+        run("nbs", "device", "add", ident, "--node", name, "--confirm", ident)
     resumed = json.loads(run("operation", "resume", parent, "-f", retry))
     record = json.loads(run("operation", "get", parent))
     need("resume completes the original child and preserves evidence of the refusal",
@@ -346,10 +360,23 @@ def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed, guids, shel
         need("API identity on " + name, pin)
         run("config", "add-host", name, "--endpoint", "https://127.0.0.1:%d" % (API_BASE + i),
             "--pin", pin.group(1), "--seed")
-    run("cluster", "init", "lab", "--node", "a")
-    run("config", "bind", "a")
-    run("db", "init", "control", "--via", "a")
-    run("config", "bind-db", "a")
+    if guids:
+        seed = ["cluster", "bootstrap", "lab", "--node", "a"]
+        plan = json.loads(run(*seed, "--dry-run"))
+        original = json.loads(run(*seed))
+        again = json.loads(run(*seed))
+        need("bootstrap initialized the reviewed registry and control database once",
+             plan["create_registry"] and plan["create_control"] and
+             original["create_registry"] and original["create_control"] and
+             not again["create_registry"] and not again["create_control"] and
+             all(original[k] and original[k] == again[k] for k in ("cluster_id", "control_id")), again)
+        run("cluster", "bootstrap", "other", "--node", "a", code=2)
+        run("cluster", "bootstrap", "lab", "--node", "b", code=2)
+    else:
+        run("cluster", "init", "lab", "--node", "a")
+        run("config", "bind", "a")
+        run("db", "init", "control", "--via", "a")
+        run("config", "bind-db", "a")
     for number, name, via in ((2, "b", "a"), (3, "c", "b")):
         row = json.loads(run("node", "join", name, "--via", via))
         need(name + " confirmed locally and through " + via, row["name"] == name and row["node"] == number, row)
@@ -371,6 +398,7 @@ def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed, guids, shel
         need("a completed admission verifies against its original node", host["node"] == json.loads(record)["admitted"])
 
     if guids:
+        run("cluster", "bootstrap", "lab", "--node", "a", code=2)
         receipt = volume_checks(run, tmp, guids, shell)
         rows = json.loads(run("operation", "list"))["operations"]
         need("four disks, one growth and two directories with no duplicate operations", len(rows) == 9 and

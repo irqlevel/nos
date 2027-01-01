@@ -156,7 +156,7 @@ fn group(a: &mut Args, nbs: bool) -> Result<(String, &'static str)> {
         "device" if nbs => match a.pop()?.as_str() {
             "list" => ("devices".into(), ""),
             "drain" => ("device_drain".into(), "device"),
-            _ => return Err("expected nbs device list or drain".into()),
+            _ => return Err("expected nbs device list, add or drain".into()),
         },
         "volume" if nbs => match a.pop()?.as_str() {
             "list" => ("volumes".into(), ""),

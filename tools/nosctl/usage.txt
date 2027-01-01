@@ -13,6 +13,7 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl node api status|clients --node NAME
   nosctl node module list|load|unload [MODULE] --node NAME
   nosctl node reboot|poweroff NAME --confirm NAME
+  nosctl cluster bootstrap CLUSTER --node NAME [--dry-run]
   nosctl cluster init CLUSTER --node NAME | cluster status | cluster hosts
   nosctl node join NAME --via MEMBER | node maintenance NAME on|off
   nosctl node config get NAME | node config diff|apply NAME -f settings.toml
@@ -80,6 +81,7 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl vnet status|list|hosts|alerts|create|delete|encrypt ... --via MEMBER
   nosctl vnet port|public|firewall|host ... --via MEMBER
   nosctl nbs status|hosts|cs|alerts|encrypt ... --via MEMBER
+  nosctl nbs device add ID --node NAME (--dry-run | --confirm ID) [--group-id HEX --member N]
   nosctl nbs device list|drain ... --via MEMBER
   nosctl nbs volume list|get|create|resize|delete|snapshot|freeze|clone ... --via MEMBER
 
