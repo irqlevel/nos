@@ -10,6 +10,7 @@ pub(crate) mod forward;
 pub(crate) mod local;
 pub(crate) mod policy;
 pub(crate) mod port;
+pub(crate) mod settings;
 pub(crate) mod volume;
 
 #[derive(Default)]
@@ -45,6 +46,10 @@ struct Manifest {
     size_mib: Option<u64>,
     create_id: Option<String>,
     preferred_host: Option<String>,
+    config_sha256: Option<String>,
+    cpus: Option<u64>,
+    memory_mib: Option<u64>,
+    fields: Vec<String>,
 }
 impl conf::Keys for Manifest {
     fn table(&mut self, line: usize, name: &str, _: usize) -> std::result::Result<(), String> {
@@ -60,13 +65,13 @@ impl conf::Keys for Manifest {
             | (
                 "metadata",
                 "name" | "manager" | "uuid" | "group_id" | "id" | "revision" | "host" | "host_id"
-                | "file_sha256" | "generation" | "expected_mib" | "create_id",
+                | "file_sha256" | "generation" | "expected_mib" | "create_id" | "config_sha256",
             )
             | (
                 "spec",
                 "subnet" | "mtu" | "out" | "encrypt" | "power" | "log_level" | "inbound"
                 | "outbound" | "rules" | "port" | "guest_port" | "firewall_id" | "public_ip"
-                | "gateway" | "preferred_host" | "size_mib",
+                | "gateway" | "preferred_host" | "size_mib" | "cpus" | "memory_mib",
             ) => Ok(()),
             _ => Err(conf::error(line, "unknown manifest field")),
         }
@@ -78,10 +83,14 @@ impl conf::Keys for Manifest {
         value: conf::Value,
     ) -> std::result::Result<(), String> {
         use conf::Value::*;
+        self.fields.push(key.into());
         match (key, value) {
             ("apiVersion", Str(v)) => self.api = v,
             ("kind", Str(v)) => self.kind = v,
             ("name", Str(v)) => self.name = v,
+            ("config_sha256", Str(v)) => self.config_sha256 = Some(v),
+            ("cpus", Int(v)) if v > 0 => self.cpus = Some(v),
+            ("memory_mib", Int(v)) if v >= 64 => self.memory_mib = Some(v),
             ("manager", Str(v)) => self.manager = Some(v),
             ("host", Str(v)) => self.host = Some(v),
             ("host_id", Str(v)) => self.host_id = Some(v),
@@ -138,6 +147,41 @@ fn manifest(text: &str) -> Result<Manifest> {
     label(&m.name)?;
     if m.api != "nos/v1alpha1" {
         return Err("expected nos/v1alpha1".into());
+    }
+    if m.kind == "VMSettings"
+        || m.cpus.is_some()
+        || m.memory_mib.is_some()
+        || m.config_sha256.is_some()
+    {
+        if m.kind != "VMSettings"
+            || m.fields.iter().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "name"
+                        | "kind"
+                        | "apiVersion"
+                        | "uuid"
+                        | "host"
+                        | "host_id"
+                        | "config_sha256"
+                        | "cpus"
+                        | "memory_mib"
+                )
+            })
+            || m.uuid.is_none()
+            || m.host.is_none()
+            || m.host_id.is_none()
+            || (m.cpus.is_none() && m.memory_mib.is_none())
+        {
+            return Err(
+                "VMSettings needs a pinned host, VM UUID and CPU or memory settings".into(),
+            );
+        }
+        config::check_hex(
+            m.config_sha256.as_deref().ok_or("missing config_sha256")?,
+            64,
+        )?;
+        return Ok(m);
     }
     let network = m.manager.is_some()
         || m.subnet.is_some()
@@ -479,28 +523,32 @@ pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
     }
     Ok(result)
 }
+pub fn resource(kind: &str) -> bool {
+    matches!(
+        kind,
+        "vnet"
+            | "vm"
+            | "vmsettings"
+            | "nbsvolume"
+            | "vnetport"
+            | "vnetfirewall"
+            | "hostfirewall"
+            | "tcpforward"
+    )
+}
+
 pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()> {
     let local_read = matches!(cmd, "status" | "wait")
         && a.0
             .first()
-            .is_some_and(|s| matches!(s.as_str(), "hostfirewall" | "tcpforward"));
+            .is_some_and(|s| matches!(s.as_str(), "hostfirewall" | "tcpforward" | "vmsettings"));
     if ctx.direct || (o.node.is_some() && !local_read) {
         return Err("choose a bound context and optionally --via MEMBER".into());
     }
     let end = o.deadline();
     if matches!(cmd, "status" | "wait") {
         let kind = a.pop()?;
-        if !matches!(
-            kind.as_str(),
-            "vnet"
-                | "vm"
-                | "nbsvolume"
-                | "vnetport"
-                | "vnetfirewall"
-                | "hostfirewall"
-                | "tcpforward"
-        ) || o.dry
-        {
+        if !resource(&kind) || o.dry {
             return Err("expected a resource kind followed by NAME".into());
         }
         let name = a.pop()?;
@@ -513,6 +561,9 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
             return forward::status(ctx, o, &name, port, cmd == "wait");
         }
         a.done()?;
+        if kind == "vmsettings" {
+            return commands::show(settings::status(ctx, o, &name, cmd == "wait")?);
+        }
         if local_read {
             return local::status(ctx, o, &name, cmd == "wait");
         }
@@ -563,6 +614,9 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
     let m = manifest(&std::fs::read_to_string(file)?)?;
     if adopt && m.kind != "VNet" {
         return Err("--adopt is only for VNet".into());
+    }
+    if m.kind == "VMSettings" {
+        return settings::command(ctx, o, cmd, m, exit);
     }
     if m.kind == "NBSVolume" {
         return volume::command(ctx, o, cmd, m, exit);

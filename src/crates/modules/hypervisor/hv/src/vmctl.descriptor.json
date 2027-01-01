@@ -6,6 +6,17 @@
     "ru": "Управляемые ВМ"
   },
   "methods": {
+    "settings_check": {"kind":"read","title":{"en":"Preview VM settings","ru":"Проверить настройки ВМ"},"params":{
+      "name":{"type":"string","required":true,"title":{"en":"VM","ru":"ВМ"}},
+      "uuid":{"type":"string","title":{"en":"VM UUID","ru":"UUID ВМ"}},
+      "cpus":{"type":"int","title":{"en":"CPUs","ru":"Процессоры"}},
+      "memory_mib":{"type":"int","title":{"en":"Memory in MiB","ru":"Память в МиБ"}}}},
+    "settings_apply": {"kind":"action","title":{"en":"Configure stopped VM","ru":"Настроить выключенную ВМ"},"params":{
+      "name":{"type":"string","required":true,"title":{"en":"VM","ru":"ВМ"}},
+      "uuid":{"type":"string","required":true,"title":{"en":"VM UUID","ru":"UUID ВМ"}},
+      "config_sha256":{"type":"string","required":true,"title":{"en":"File SHA-256","ru":"SHA-256 файла"}},
+      "cpus":{"type":"int","title":{"en":"CPUs","ru":"Процессоры"}},
+      "memory_mib":{"type":"int","title":{"en":"Memory in MiB","ru":"Память в МиБ"}}}},
     "forward_check": {"kind":"read","title":{"en":"Inspect TCP forward","ru":"Проверить проброс TCP"},"params":{
       "name": {"type":"string","required":true,"title":{"en":"VM","ru":"ВМ"}},
       "uuid": {"type":"string","required":true,"title":{"en":"VM UUID","ru":"UUID ВМ"}},

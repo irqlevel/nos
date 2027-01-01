@@ -154,7 +154,7 @@ export function VmView({ host, name, d, nbs = null, fw = null, hosts = [], local
 
       {moved === null && tab === 'console' && <Terminal host={host} vm={name} w={w} />}
 
-      {moved === null && tab === 'config' && <ConfigEditor locked={managed || !got} host={host} name={name} d={d} locale={locale} w={w} />}
+      {moved === null && tab === 'config' && <ConfigEditor key={JSON.stringify([host, name])} locked={managed || !got} host={host} name={name} d={d} locale={locale} w={w} />}
 
       {moved === null && tab === 'disks' && (
         <div className="space-y-4">
@@ -257,27 +257,50 @@ function ConfigEditor({ host, name, d, locale, w, locked }: { locked: boolean; h
   const [was, setWas] = useState('');
   const [now, setNow] = useState('');
   const [said, setSaid] = useState('');
-  const load = useCallback(async () => {
+  const [version, setVersion] = useState('');
+  const [saving, setSaving] = useState(false);
+  const load = useCallback(async (active: () => boolean) => {
     const r = await call(host, 'vm', 'config_get', { name });
-    if (r.ok) {
-      const t = (r.data as { text: string }).text;
-      setWas(t);
-      setNow(t);
+    if (!active()) return;
+    if (!r.ok) {
+      setSaid(r.error.message);
+      return;
     }
-  }, [host, name]);
-  useEffect(() => void load(), [load]);
+    const file = r.data as { text: string; config_sha256?: string };
+    setWas(file.text);
+    setNow(file.text);
+    if (file.config_sha256 && /^[a-f0-9]{64}$/.test(file.config_sha256)) setVersion(file.config_sha256);
+    else setSaid(w.configVersionMissing);
+  }, [host, name, w.configVersionMissing]);
+  useEffect(() => {
+    let active = true;
+    void load(() => active).catch(() => { if (active) setSaid(w.failed); });
+    return () => { active = false; };
+  }, [load, w.failed]);
+  const blocked = locked || saving || !version;
   async function save() {
-    const r = await call(host, 'vm', 'config_set', { name, text: now });
-    setSaid(r.ok ? w.done : r.error.message);
-    if (r.ok) void load();
+    if (blocked || now === was) return;
+    setSaving(true);
+    try {
+      const r = await call(host, 'vm', 'config_set', { name, text: now, config_sha256: version });
+      setSaid(r.ok ? w.done : r.error.message);
+      if (r.ok) {
+        setVersion('');
+        await load(() => true);
+      }
+    } catch {
+      setSaid(w.failed);
+    } finally {
+      setSaving(false);
+    }
   }
   const changed = was.split('\n').filter((l, i) => now.split('\n')[i] !== l).length;
   return (
     <div className="space-y-2">
-      <textarea readOnly={locked} value={now} onChange={(e) => setNow(e.target.value)} rows={18} spellCheck={false} data-testid="config"
+      <textarea readOnly={blocked} value={now} onChange={(e) => setNow(e.target.value)} rows={18} spellCheck={false} data-testid="config"
         className="w-full rounded-xl border border-line bg-card p-3 font-mono text-xs text-fg" />
       <div className="flex items-center gap-3">
-        <button type="button" onClick={() => void save()} disabled={locked || now === was}
+        <button type="button" onClick={() => void save()} disabled={blocked || now === was}
           className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-bg hover:bg-accent-strong disabled:opacity-50">
           {text(d.methods.config_set?.title, locale) || w.save}
         </button>

@@ -260,6 +260,32 @@ test('VMs: listed, created as a job, cloned, deleted with a confirm', async ({ p
   await expect(page.getByTestId('resource-vms')).not.toContainText('pw2');
 });
 
+test('a second editor cannot replace a newer vm.toml and keeps its draft', async ({ page, context }) => {
+  const host = await login(page);
+  const second = await context.newPage();
+  for (const tab of [page, second]) {
+    await tab.goto('/en/h/' + host + '/vms/web');
+    await tab.getByRole('tab', { name: 'Configuration' }).click();
+    await expect(tab.getByTestId('config')).toBeEditable();
+  }
+  const original = await page.getByTestId('config').inputValue();
+  const first = original + '# saved in first tab\n';
+  const draft = original + '# second tab draft\n';
+  const save = (tab: Page) => tab.getByRole('button', { name: 'Edit vm.toml' });
+  await page.getByTestId('config').fill(first);
+  await second.getByTestId('config').fill(draft);
+  await save(page).click();
+  await expect(page.getByText('Done', { exact: true })).toBeVisible();
+  await save(second).click();
+  await expect(second.getByText('vm.toml changed, reload before saving')).toBeVisible();
+  await expect(second.getByTestId('config')).toHaveValue(draft);
+  await expect(page.getByTestId('config')).toHaveValue(first);
+  await second.close();
+  await page.getByTestId('config').fill(original);
+  await save(page).click();
+  await expect(page.getByTestId('config')).toBeEditable();
+});
+
 test('a Windows VM: the same image URL job, CloudHv with Hyper-V and no cloud-init seed', async ({ page }) => {
   const host = await login(page);
   await page.goto(`/en/h/${host}/vms/new`);

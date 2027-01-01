@@ -891,6 +891,47 @@ name = "b"
 log_level = 2
 ```
 
+## Declarative VM settings
+
+Read an unmanaged VM's saved UUID, host identity and file version with
+`nosctl status vmsettings web --node b`. A manifest can change CPUs,
+memory in MiB or both. Omitted values keep their previous spelling and
+value. Copy the three identity fields and the file digest from status.
+
+```toml
+apiVersion = "nos/v1alpha1"
+kind = "VMSettings"
+[metadata]
+name = "web"
+host = "b"
+host_id = "201a42c8-e568-4af4-8e5c-17b51bd6c894"
+uuid = "15000000-0000-4000-8000-0123456789ab"
+config_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+[spec]
+cpus = 4
+memory_mib = 4096
+```
+
+```sh
+nosctl diff -f web.toml --exit-code
+nosctl apply -f web.toml --wait
+nosctl wait vmsettings web --node b --for ready
+```
+
+The host previews the exact file it would write, retaining comments
+and unrelated options. A write requires a stopped VM, a matching UUID
+and the reviewed SHA-256. A start, save, migration, clone or removal
+can block the update. A changed file requires a new review. Refresh
+`config_sha256` before editing the manifest again.
+
+`RestartRequired` means a running VM has different settings.
+Stop it explicitly before applying a change. The client never restarts
+it. A stopped VM is ready once the file matches. For a running VM,
+`--wait` also checks the live CPU count and RAM. A lost response can
+be checked with `nosctl operation resume ID`. The journal stores the
+requested numbers and both file digests. The complete `vm.toml` stays
+on the host, with its previous contents in `vm.toml.prev`.
+
 ## Declarative NBS volumes
 
 Upgrade the metadata service on all NBS members, including learners.

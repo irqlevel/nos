@@ -222,6 +222,20 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     return self.send(dict(state="missing", id=0))
             return self.send(dict(id=n.accepted, state="ok" if n.accepted else "absent"))
+        elif p == "vmctl" and m in ("settings_check", "settings_apply"):
+            assert n.name == "b" and body["name"] == "shared"
+            if body.get("uuid", "uuid-b") != "uuid-b":
+                return self.send(dict(error="wrong VM"), 409)
+            if m == "settings_apply":
+                assert body["config_sha256"] == n.file_version and n.phase == "off"
+                n.file_version, n.vcpus = "22"*32, body["cpus"]
+                WRITES.append((n.name, p, m, body))
+                self.close_connection = True
+                return
+            same = n.vcpus == body.get("cpus", n.vcpus)
+            self.send(dict(name="shared", uuid="uuid-b", cpus=n.vcpus, memory_mib=512, state=n.phase,
+                           live_cpus=n.active_cpus, live_memory_mib=512, config_sha256=n.file_version,
+                           proposed_sha256=n.file_version if same else "22"*32))
         elif p == "vmctl" and m in ("forward_check", "forward_apply"):
             pin = dict(name="shared", uuid="uuid-b", port=8080)
             if n.name != "b" or any(body.get(k) != v for k, v in pin.items()):
@@ -1034,6 +1048,40 @@ def policy_checks(d, a, b):
     WRITES.clear()
 
 
+def settings_checks(d, b):
+    file = d / "settings.toml"
+    content = ('apiVersion = "nos/v1alpha1"\nkind = "VMSettings"\n[metadata]\nname = "shared"\n'
+               'uuid = "uuid-b"\nhost = "b"\nhost_id = "' + b.identity + '"\nconfig_sha256 = "' +
+               "11"*32 + '"\n[spec]\ncpus = 2\n')
+    b.file_version, b.vcpus, b.phase, b.active_cpus = "11"*32, 1, "running", 1
+    cmd = ["apply", "-f", file]
+    for bad in [content.replace("cpus = 2", "cpus = 0"), content.replace(b.identity, "replacement"),
+                content.replace("11"*32, "33"*32), content + "port = 80\n", content.replace("VMSettings", "TCPForward")]:
+        file.write_text(bad)
+        cli(*cmd, code=2)
+    file.write_text(content)
+    assert json.loads(cli("diff", "-f", file, "--exit-code", code=5))["action"] == "RestartRequired"
+    cli(*cmd, code=1)
+    b.phase = "moving"
+    assert json.loads(cli(*cmd, "--dry-run"))["blocked"]
+    cli(*cmd, code=1)
+    b.phase = "off"
+    assert not WRITES
+    cli(*cmd, code=4)
+    op = str(json.loads(CHECKPOINTS[-1])["id"])
+    b.file_version = "33"*32
+    cli("operation", "resume", op, code=2)
+    b.file_version = "22"*32
+    assert json.loads(cli("operation", "resume", op))["ready"]
+    assert not json.loads(cli("diff", "-f", file, "--exit-code"))["change"]
+    b.phase = "running"
+    row = json.loads(cli("status", "vmsettings", "shared", "--node", "b"))
+    assert not row["ready"] and row["restart_required"]
+    b.active_cpus = 2
+    assert json.loads(cli("wait", "vmsettings", "shared", "--node", "b", "--for", "ready"))["ready"]
+    assert len(WRITES) == 1 and WRITES.pop()[2] == "settings_apply"
+
+
 def forward_checks(d, b):
     file = d / "forward.toml"
     content = ('apiVersion = "nos/v1alpha1"\nkind = "TCPForward"\n[metadata]\nname = "shared"\n'
@@ -1114,6 +1162,7 @@ def operations(d, a, b, c):
     port_checks(d, a, b)
     volume_checks(d, b)
     admission_checks()
+    settings_checks(d, b)
     forward_checks(d, b)
     a.control = b.control = "00" * 16
     cli("operation", "list", code=2)  # cannot revert to the pre-binding journal

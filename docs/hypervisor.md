@@ -4268,6 +4268,20 @@ commands are:
 | actions | `config_set` (a vm.toml checked as a start checks it, the old one kept as `vm.toml.prev` as its bytes -- so one that no longer parses, a key misspelt by hand, can be mended), `forward_add` and `forward_del` (kept in its vm.toml, and made or taken away now when it runs), `console_write` (keys, control keys among them), `disk_add` (a new empty disk in its folder), `disk_grow`, `disk_attach` and `disk_detach` (a device given to a stopped VM by its id, `force` as `hv disk attach` takes it, and taken off again), `snapshot` (a snapshot of a disk of the VM's that is a volume of NBS's -- its first, or `disk` -- as `nbs volume snapshot` takes one: of a VM running here, its guest's session paused for it, the disk as a power cut would leave it; of one running on another host, refused, naming the host; of a VM of a file or a device, refused: a clone copies it whole) |
 | jobs | `start`, `stop`, `restart`, `create` (a cloud's image by its URL or a file directly under `/images`, as `hv create <name> <url|/images/file>`; the local source left untouched, or an image of NBS's by its name, `image`, as `hv create <name> image=nbs:<image>`: `os` is `linux` by default or `windows`, which selects CloudHv with Hyper-V and no seed; with `onto` and `force`, a URL's or local file's image poured onto a device of nos's or a volume of NBS's, and an image's clone named; with `port`, a port of the switch of its own, checked as a clone's is -- no other VM's by its vm.toml or as it runs; `forwards`, nos's ports relayed to its own; `protected`; and `start`, started by the same job once made, which ends failed, saying it was made, if the start fails), `clone`, `delete`, `image` (an image of NBS's made of a cloud's image by its URL, or of a file of nos's, as `hv image` makes one; a name NBS would refuse refused before anything is fetched) |
 
+`config_get` returns `config_sha256` over the exact bytes of `vm.toml`.
+A `config_set` request carrying that digest compares it under the
+configuration lock before writing either file. The panel sends the
+version it loaded and retains a conflicting draft. Hosts without file
+versions allow viewing only in this editor. Legacy API callers can
+still send an unconditional replacement.
+
+The [VMSettings manifest](nosctl.md#declarative-vm-settings) uses the
+`vmctl` provider. `settings_check` previews the typed edit and returns
+the current and proposed digests, saved values and running values.
+`settings_apply` holds the VM name against startup, checks the UUID
+and version under the file lock and uses the ordinary configuration
+rewriter. Managed definitions remain sealed.
+
 A job says as it goes what the command would, as its log, and how far it
 has got; its cancel -- or the module's going -- stops a download, a
 conversion and a copy where they are, what they made taken away. A stop's

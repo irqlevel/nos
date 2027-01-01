@@ -684,10 +684,11 @@ const reads = {
   'vm.config_get': (p) => {
     const v = vmNamed(p);
     const disks = v.disks.map((d) => `"${d.file}${d.read_only ? ':ro' : ''}"`).join(', ');
-    return { text: `# A VM of nos's hypervisor\nkernel = "${v.kernel}"\n`
+    const text = v.configText ?? `# A VM of nos's hypervisor\nkernel = "${v.kernel}"\n`
       + (v.kernel === '/lib/CLOUDHV.fd' ? 'firmware = true\nhyperv = true\n' : '')
       + `memory = ${v.memory_mib}\ncpus = ${v.cpus}\ndisks = [${disks}]\nnet = true\n`
-      + (v.protected ? 'protected = true\n' : ''), prev: false };
+      + (v.protected ? 'protected = true\n' : '');
+    return { text, config_sha256: crypto.createHash('sha256').update(text).digest('hex'), prev: !!v.configText };
   },
   'vm.console_read': (p) => {
     const v = vmNamed(p);
@@ -1340,9 +1341,12 @@ const actions = {
   'system.power_off': () => ({}),
   'system.reboot': () => ({}),
   'vm.config_set': (p) => {
-    vmNamed(p);
-    need(p, 'text');
-    return { changed: true };
+    const v = vmNamed(p);
+    const original = reads['vm.config_get'](p);
+    if (p.config_sha256 !== original.config_sha256)
+      throw new Refused('conflict', 'vm.toml changed, reload before saving', 'config_sha256');
+    v.configText = need(p, 'text');
+    return { changed: original.text !== v.configText };
   },
   'vm.forward_add': (p) => {
     const v = vmNamed(p);

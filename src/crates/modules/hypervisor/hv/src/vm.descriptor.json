@@ -52,6 +52,7 @@
     "config_set": {"kind": "action", "title": {"en": "Edit vm.toml", "ru": "Изменить vm.toml"},
       "confirm": {"en": "Replace this VM's vm.toml? Its next start boots as it says.", "ru": "Заменить vm.toml? Следующий запуск будет по нему."},
       "params": {"name": {"type": "string", "required": true, "title": {"en": "Name", "ru": "Имя"}},
+        "config_sha256": {"type":"string","title":{"en":"File SHA-256","ru":"SHA-256 файла"}},
         "text": {"type": "text", "required": true, "title": {"en": "The file", "ru": "Файл"}}}},
     "forward_add": {"kind": "action", "title": {"en": "Forward a port", "ru": "Пробросить порт"},
       "params": {"name": {"type": "string", "required": true, "title": {"en": "Name", "ru": "Имя"}},

@@ -1087,6 +1087,7 @@ fn config_get(state: &State, mut p: Params, call: &mut Call) -> Status {
             w.begin_object();
             w.field_str_lossy("text", &bytes);
             w.field_bool("prev", prev);
+            w.field_str("config_sha256", &store::file_version(&bytes));
             w.end_object();
         }),
         Err(e) => refuse(call, Status::Failed, &alloc::format!("{}: {}", file, e), None),
@@ -1226,6 +1227,10 @@ fn config_set(state: &State, mut p: Params, call: &mut Call) -> Status {
         Ok(t) => t,
         Err(e) => return invalid(call, e),
     };
+    let expected = match p.opt_str("config_sha256", 64) {
+        Ok(v) => v,
+        Err(e) => return invalid(call, e),
+    };
     if let Err(s) = finish(p, call) {
         return s;
     }
@@ -1239,8 +1244,9 @@ fn config_set(state: &State, mut p: Params, call: &mut Call) -> Status {
     if let Err(e) = checked {
         return refuse(call, Status::Invalid, &e, Some("text"));
     }
-    let changed = match store::replace(&state.vms, &folder, text) {
-        Ok(c) => c,
+    let changed = match store::replace(&state.vms, &folder, text, expected) {
+        Ok(Some(c)) => c,
+        Ok(None) => return refuse(call, Status::Conflict, "vm.toml changed, reload before saving", Some("config_sha256")),
         Err(e) => return refuse(call, Status::Failed, &e, None),
     };
     answer(call, |w| {
@@ -1253,6 +1259,61 @@ fn config_set(state: &State, mut p: Params, call: &mut Call) -> Status {
 /// A port parameter: 1 to 65535.
 fn port_param<'a>(p: &mut Params<'a>, key: &'a str, call: &mut Call) -> Result<u16, Status> {
     p.uint(key, 1, u64::from(u16::MAX)).map(|n| n as u16).map_err(|e| invalid(call, e))
+}
+
+/// Inspect the saved and live CPU and memory settings or edit a stopped
+/// guest. The full configuration never has to enter the operation journal.
+pub(crate) fn settings(state: &State, data: &[u8], apply: bool, call: &mut Call) -> Status {
+    let mut do_it = || -> Result<Status, Status> {
+        let value = value_of(data, call)?;
+        let mut p = Params::new(&value).map_err(|e| invalid(call, e))?;
+        let name = name_param(&mut p, "name", call)?;
+        let uuid = p.opt_str("uuid", 36).map_err(|e| invalid(call, e))?
+            .map(|s| config::uuid(s).ok_or_else(|| refuse(call, Status::Invalid, "invalid UUID", Some("uuid"))))
+            .transpose()?;
+        let cpus = p.opt_uint("cpus", 1, hv::MAX_VCPUS as u64).map_err(|e| invalid(call, e))?.map(|n| n as u32);
+        let memory = p.opt_uint("memory_mib", 64, hv::run::MAX_MEM_BYTES >> 20).map_err(|e| invalid(call, e))?;
+        let expected = if apply {
+            if uuid.is_none() || (cpus.is_none() && memory.is_none()) {
+                return Err(refuse(call, Status::Invalid, "provide UUID and CPU or memory settings", None));
+            }
+            Some(p.str("config_sha256", 64).map_err(|e| invalid(call, e))?)
+        } else { None };
+        finish(p, call)?;
+        let folder = folder(state, name, call)?;
+        let old = store::settings(&state.vms, &folder, uuid, expected, cpus, memory)
+            .map_err(|why| refuse(call, Status::Conflict, &why, None))?;
+        if apply {
+            return Ok(answer(call, |w| {
+                w.begin_object();
+                w.field_str("config_sha256", &old.proposed);
+                w.field_bool("changed", old.current != old.proposed);
+                w.end_object();
+            }));
+        }
+        let listed = state.vms.listed().ok_or_else(|| refuse(call, Status::Busy, "cannot inspect instances", None))?;
+        let live = on_list(&listed, name);
+        if live.is_some_and(|l| l.uuid != Some(old.uuid)) {
+            return Err(refuse(call, Status::Conflict, "running UUID differs", None));
+        }
+        let phase = live.map_or_else(|| if state.vms.doing(name).is_some() { "busy" } else { "off" }, |l| l.state);
+        Ok(answer(call, |w| {
+            w.begin_object();
+            w.field_str("name", name);
+            w.field_str("uuid", &config::uuid_text(&old.uuid));
+            w.field_str("config_sha256", &old.current);
+            w.field_str("proposed_sha256", &old.proposed);
+            w.field_uint("cpus", u64::from(old.cpus));
+            w.field_uint("memory_mib", old.memory_mib);
+            w.field_str("state", phase);
+            if let Some(l) = live {
+                w.field_uint("live_cpus", l.cpus.len() as u64);
+                w.field_uint("live_memory_mib", l.mem_mib);
+            }
+            w.end_object();
+        }))
+    };
+    do_it().unwrap_or_else(|s| s)
 }
 
 /// One saved and live forward. Refuse replacement of either an existing

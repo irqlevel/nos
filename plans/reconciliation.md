@@ -12,7 +12,7 @@ covers the executable subset. An optional controller follows RDB changes
 and records verified outcomes under a lease. Explicitly adopted VMs have
 [managed power and optional external fencing](vmctl.md#implemented-ownership-protocol).
 The planner accepts one NBSVolume, VNet, VNetPort, VNetFirewall, HostFirewall, TCPForward,
-ManagedVM or NodeSettings per document.
+VMSettings, ManagedVM or NodeSettings per document.
 [VNetPort](../docs/nosctl.md#declarative-vnet-port) can change a port's
 firewall and attach a free address in one VNet table revision. It checks
 the VM UUID, port generation, current gateway and drain holds. Moving
@@ -401,7 +401,7 @@ after the VNet slice.
   guest rescan is needed separately. Leave replica placement to NBS.
   A smaller requested size is blocked. Never reformat a device,
   force-attach, freeze or delete via periodic reconciliation.
-- [ ] **VM settings.** Add a version of the saved configuration to
+- [x] **[VM settings](../docs/nosctl.md#declarative-vm-settings).** Add a version of the saved configuration to
   [vm.config_get and config_set](../src/crates/modules/hypervisor/hv/src/provider.rs).
   Check UUID and the current file version inside the same hold used by
   [store::replace](../src/crates/modules/hypervisor/hv/src/store.rs).

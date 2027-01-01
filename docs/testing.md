@@ -949,6 +949,10 @@ checks real CPU, memory, image and disk refusals, admission during a slow
 download and release after cancellation. With `NOSCTL_BIN` it also boots
 ipcnet and the registry, enrolls the guest, and runs an automatic dry run,
 create, inventory and cleanup against the real guest API.
+The same gate edits an inactive VM, checks comment preservation and
+rejects stale versions, different UUIDs and a live edit. The panel
+suite races two editors of one file and checks that the conflicting
+tab retains its draft. The TLS fixtures recover a lost settings reply.
 The same gate checks a guarded VNet port update and its RDB checkpoint.
 A lost join reply, a pending invitation, a key mismatch and a reboot
 during admission are also exercised by the TLS fixtures.

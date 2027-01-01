@@ -489,6 +489,9 @@ pub fn observe(
         "port_apply" if r.data.get("accepted").is_some() => {
             reconcile::port::run(ctx, o, &mut r, &p)
         }
+        "vm_settings" if r.data.get("accepted").is_some() => {
+            reconcile::settings::run(ctx, o, &mut r, &p)
+        }
         "volume_apply" if r.data.get("accepted").is_some() => {
             reconcile::volume::run(ctx, o, &mut r, &p)
         }
@@ -564,6 +567,9 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         if o.wait == Some(true) && plan.text("kind") == "port_apply" {
             return commands::show(reconcile::port::run(ctx, o, &mut r, &plan)?);
         }
+        if o.wait == Some(true) && plan.text("kind") == "vm_settings" {
+            return commands::show(reconcile::settings::run(ctx, o, &mut r, &plan)?);
+        }
         if o.wait == Some(true) && plan.text("kind") == "volume_apply" {
             return commands::show(reconcile::volume::run(ctx, o, &mut r, &plan)?);
         }
@@ -582,6 +588,7 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         "host_firewall" => reconcile::local::run(ctx, o, &mut r, &plan)?,
         "firewall_apply" => reconcile::policy::run(ctx, o, &mut r, &plan)?,
         "port_apply" => reconcile::port::run(ctx, o, &mut r, &plan)?,
+        "vm_settings" => reconcile::settings::run(ctx, o, &mut r, &plan)?,
         "volume_apply" => reconcile::volume::run(ctx, o, &mut r, &plan)?,
         "image" | "image_delete" => image::resume(ctx, o, &mut r, &plan)?,
         _ => return Err("unknown operation".into()),

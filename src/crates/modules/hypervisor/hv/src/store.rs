@@ -303,9 +303,15 @@ pub const MANAGED: &str = "# nos-managed ";
 
 /// The management marker is the only edit allowed after admission.
 pub fn fingerprint(raw: &str) -> String {
-    use sha2::{Digest, Sha256};
     let text = raw.strip_prefix(MANAGED).and_then(|s| s.split_once('\n')).map_or(raw, |(_, body)| body);
-    codec::hex(&Sha256::digest(text.as_bytes()))
+    file_version(text.as_bytes())
+}
+
+/// The editor compares the complete file, including the management
+/// marker. Even an invalid file can be read and conditionally repaired.
+pub fn file_version(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    codec::hex(&Sha256::digest(bytes))
 }
 
 pub fn unmanaged(text: &str) -> Result<(), String> {
@@ -359,14 +365,51 @@ fn write_config(folder: &Folder, was: &[u8], text: &str) -> Result<(), String> {
 /// is needed for most is one that does not parse -- a key misspelt by hand,
 /// or one this build does not have -- which was refused with its own parse
 /// error whatever was sent.
-pub fn replace(vms: &Vms, folder: &Folder, text: &str) -> Result<bool, String> {
+/// A stale expected version returns None before either file changes.
+pub fn replace(vms: &Vms, folder: &Folder, text: &str, expected: Option<&str>) -> Result<Option<bool>, String> {
     let _one = changing(vms, folder)?;
     let (_, was) = read_config(folder)?;
-    if was == text.as_bytes() {
-        return Ok(false);
-    }
+    if expected.is_some_and(|version| file_version(&was) != version) { return Ok(None); }
+    if was == text.as_bytes() { return Ok(Some(false)); }
     write_config(folder, &was, text)?;
-    Ok(true)
+    Ok(Some(true))
+}
+
+pub struct Settings {
+    pub uuid: [u8; 16],
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub current: String,
+    pub proposed: String,
+}
+
+/// A typed edit can only publish a version that the same preview would
+/// produce. Keep the start reservation from the read to the atomic write.
+pub fn settings(vms: &Vms, folder: &Folder, uuid: Option<[u8; 16]>, expected: Option<&str>,
+                cpus: Option<u32>, memory: Option<u64>) -> Result<Settings, String> {
+    let _stopped = match expected {
+        Some(_) => Some(vms.reserve(&folder.name, crate::vms::CHANGED)?),
+        None => None,
+    };
+    let _one = changing(vms, folder)?;
+    let (text, mut c) = load_text(folder)?;
+    unmanaged(&text)?;
+    let actual = c.options.uuid.ok_or("VM has no saved UUID")?;
+    let current = file_version(text.as_bytes());
+    if uuid.is_some_and(|u| u != actual) || expected.is_some_and(|sha| current != sha || uuid.is_none()) {
+        return Err(String::from("VM identity or configuration changed"));
+    }
+    let old_cpus = c.options.cpus.unwrap_or(1);
+    let old_mem = c.options.mem_mib.unwrap_or(guest::DEFAULT_MEM_MIB);
+    let mut proposed = current.clone();
+    if cpus.is_some_and(|n| n != old_cpus) || memory.is_some_and(|n| n != old_mem) {
+        if let Some(n) = cpus.filter(|n| *n != old_cpus) { c.options.cpus = Some(n); }
+        if let Some(n) = memory.filter(|n| *n != old_mem) { c.options.mem_mib = Some(n); }
+        let new = revised(folder, &text, &c)?;
+        proposed = file_version(new.as_bytes());
+        if expected.is_some() { write_config(folder, text.as_bytes(), &new)?; }
+    }
+    Ok(Settings { uuid: actual, cpus: old_cpus, memory_mib: old_mem, current, proposed })
 }
 
 /// The folder's vm.toml changed by `change` -- checked as a start checks
@@ -393,11 +436,15 @@ pub(crate) fn checked_update(vms: &Vms, folder: &Folder, change: impl FnOnce(&st
     if c == was {
         return Ok(false);
     }
-    let file = join(&folder.path, CONFIG).ok_or_else(|| String::from("out of memory"))?;
-    options_checked(folder, &c).map_err(|e| alloc::format!("{}: {}", file, e))?;
-    let new = config::rewrite(&text, &c).map_err(|e| alloc::format!("{}: {}", file, e))?;
+    let new = revised(folder, &text, &c)?;
     write_config(folder, text.as_bytes(), &new)?;
     Ok(true)
+}
+
+fn revised(folder: &Folder, text: &str, c: &Config) -> Result<String, String> {
+    let file = join(&folder.path, CONFIG).ok_or_else(|| String::from("out of memory"))?;
+    options_checked(folder, c).map_err(|e| alloc::format!("{}: {}", file, e))?;
+    config::rewrite(text, c).map_err(|e| alloc::format!("{}: {}", file, e))
 }
 
 /// The folder of the VM `name` under `root`, when it has a vm.toml: what

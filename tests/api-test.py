@@ -1577,7 +1577,7 @@ def placement_checks(tmp, k, pin):
              applied["effect"]["written"] and same["file_sha256"] == applied["file_sha256"] and
              same["rules"] == ["allow in tcp 443"] and "effect" not in same, (applied, same))
     uid = "15000000-0000-4000-8000-0123456789ab"
-    text = 'kernel = "/lib/pulse"\nmemory = 128\nnet = true\nuuid = "' + uid + '"\n'
+    text = '# preserve this comment\nkernel = "/lib/pulse"\nmemory = 96\nnet = true\nuuid = "' + uid + '"\n'
     run("call", "vm", "config_set", json.dumps(dict(name="t1", text=text)), "--node", "compute")
     def forward(port, dest=443):
         with open(manifest, "w") as f:
@@ -1588,9 +1588,42 @@ def placement_checks(tmp, k, pin):
         failed = subprocess.run([binary, "--config", config, "apply", "-f", manifest],
                                 env=env, timeout=60, capture_output=True, text=True)
         if failed.returncode == 0 or reason not in failed.stderr:
-            print("unexpected forward outcome", failed.returncode, failed.stdout, failed.stderr)
+            print("unexpected apply outcome", failed.returncode, failed.stdout, failed.stderr)
             return False
         return True
+    def settings(size):
+        old = json.loads(run("status", "vmsettings", "t1", "--node", "compute"))
+        with open(manifest, "w") as f:
+            f.write('apiVersion = "nos/v1alpha1"\nkind = "VMSettings"\n[metadata]\nname = "t1"\n'
+                    'host = "compute"\nhost_id = "{host_id}"\nuuid = "{uuid}"\n'
+                    'config_sha256 = "{config_sha256}"\n'.format(**old) +
+                    '[spec]\ncpus = 1\nmemory_mib = %d\n' % size)
+        return old
+
+    saved = settings(128)
+    preview = json.loads(run("apply", "-f", manifest, "--dry-run"))
+    updated = json.loads(run("apply", "-f", manifest, "--wait"))
+    again = json.loads(run("diff", "-f", manifest, "--exit-code"))
+    pt.check("only saved RAM changes, at the exact reviewed version",
+             saved["memory_mib"] == 96 and preview["action"] == "update" and updated["ready"] and
+             updated["memory_mib"] == 128 and updated["config_sha256"] == preview["current"]["proposed_sha256"] and
+             not again["change"], updated)
+    editor = client(k, "admin", pin)
+    s, _, file = editor.request("POST", "/v1/call/vm/config_get", {"name": "t1"})
+    pt.check("config_get returns the saved file version and preserves comments and previous file",
+             s == 200 and file["prev"] and file["config_sha256"] == updated["config_sha256"] and
+             file["text"] == text.replace("memory = 96", "memory = 128"), file)
+    s, _, error = editor.request("POST", "/v1/call/vm/config_set",
+                                 dict(name="t1", text=text, config_sha256=saved["config_sha256"]))
+    pt.check("a stale editor cannot replace vm.toml", s == 409, error)
+    for reason, body in [("stale config", dict(name="t1", uuid=uid, cpus=2, config_sha256=saved["config_sha256"])),
+                         ("wrong UUID", dict(name="t1", uuid=uid.replace("15", "16", 1), cpus=2,
+                                             config_sha256=updated["config_sha256"]))]:
+        s, _, error = editor.request("POST", "/v1/call/vmctl/settings_apply", body)
+        pt.check("typed edit refuses " + reason, s == 409, error)
+    editor.close()
+    still = json.loads(run("wait", "vmsettings", "t1", "--node", "compute", "--for", "ready"))
+    pt.check("refusals leave the saved configuration intact", still["config_sha256"] == updated["config_sha256"], still)
     forward(39233)
     pt.check("a saved panel port cannot be claimed even while stopped", refused("already saved by panel"))
     forward(39229)
@@ -1603,6 +1636,15 @@ def placement_checks(tmp, k, pin):
     # First start can persist the switch port assigned to t1.
     started = listener(39229)
     pt.check("first start publishes the saved listener", started["listener"] == 443)
+    live_settings = settings(192)
+    preview = json.loads(run("diff", "-f", manifest))
+    pt.check("a running VM needs an explicit stop before editing",
+             preview["action"] == "RestartRequired" and preview["blocked"] and refused("stopped VM"), preview)
+    editor = client(k, "admin", pin)
+    s, _, error = editor.request("POST", "/v1/call/vmctl/settings_apply",
+                                 dict(name="t1", uuid=uid, memory_mib=192, config_sha256=live_settings["config_sha256"]))
+    pt.check("the owner also refuses a live edit", s == 409, error)
+    editor.close()
     forward(PORT)
     refused_busy = refused("would not listen")
     unchanged = listener(39229)
@@ -1632,6 +1674,8 @@ def placement_checks(tmp, k, pin):
              desired["entries"][0]["key"].endswith("/app"), desired)
 
     pt.check("VNet apply checkpointed to RDB", any(r["kind"] == "apply" and r["complete"] for r in records), records)
+    pt.check("settings apply checkpointed exactly once",
+             sum(r["kind"] == "vm_settings" and r["complete"] for r in records) == 1, records)
     pt.check("port apply checkpointed to RDB", any(r["kind"] == "port_apply" and r["complete"] for r in records), records)
     pt.check("firewall apply checkpointed to RDB", any(r["kind"] == "firewall_apply" and r["complete"] for r in records), records)
     other = os.path.join(tmp, "other.toml")

@@ -9,8 +9,10 @@ use rdbclient::Database;
 use mgmtwire::{Limits, Params, Value};
 use crate::{config, guest::Spec, provider, store::{self, Folder}, State};
 
-const METHODS: [Method; 9] = [
+const METHODS: [Method; 11] = [
     Method { name: "control", kind: Kind::Read },
+    Method { name: "settings_check", kind: Kind::Read },
+    Method { name: "settings_apply", kind: Kind::Action },
     Method { name: "forward_check", kind: Kind::Read },
     Method { name: "forward_apply", kind: Kind::Action },
     Method { name: "submit", kind: Kind::Action },
@@ -276,6 +278,9 @@ pub fn register(state: Arc<State>) -> Result<Provider, Status> {
                 }),
                 Err(why) => provider::refuse(call, Status::Conflict, &why, None),
             };
+        }
+        if matches!(m, "settings_check" | "settings_apply") {
+            return provider::settings(&state, data, m == "settings_apply", call);
         }
         if matches!(m, "forward_check" | "forward_apply") {
             return provider::guarded_forward(&state, data, m == "forward_apply", call);

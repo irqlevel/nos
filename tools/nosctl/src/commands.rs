@@ -239,20 +239,7 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         "image" => return image::command(ctx, o, a),
         "operation" | "op" => return operations::command(ctx, o, a),
         "diff" | "apply" | "status" => return reconcile::command(ctx, o, cmd, a),
-        "wait"
-            if a.0.first().is_some_and(|s| {
-                matches!(
-                    s.as_str(),
-                    "vnet"
-                        | "vm"
-                        | "nbsvolume"
-                        | "vnetport"
-                        | "vnetfirewall"
-                        | "hostfirewall"
-                        | "tcpforward"
-                )
-            }) =>
-        {
+        "wait" if a.0.first().is_some_and(|s| reconcile::resource(s)) => {
             return reconcile::command(ctx, o, cmd, a)
         }
         _ => {}
