@@ -85,6 +85,8 @@
 //! flushed as a crash would leave it: there or not -- a replica that lost it
 //! may be what its reconcile copied.
 
+mod closing;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -4192,6 +4194,9 @@ fn setup(r: &mut Rng, mib: u64) -> Result<World, String> {
 }
 
 pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
+    if seed == 1 {
+        closing::check()?;
+    }
     run_sized(seed, steps, trace, VOLUME_MIB)
 }
 

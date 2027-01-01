@@ -667,7 +667,46 @@ fn store(r: &mut Rng, cs: u32, device: u32) -> Result<(Store<Handle>, Rc<RefCell
     Ok((s, disk, identity))
 }
 
+/// The source frees a chunk with more than one pull in flight. A late
+/// reply must no longer belong to the copy, even before its next step.
+fn freed_under_copy() -> Result<(), String> {
+    let (joiner, _, _) = store(&mut Rng::new(1), JOINER, 2)?;
+    joiner.join(SET, SINCE);
+    let view = JoinView { set: SET, place: 0, since: SINCE, version: SINCE, own: false, until: 0,
+                          sources: vec![(SOURCE, String::from("source"))], index: 1, fences: vec![(VOLUME, GEN)] };
+    let mut copy = Copy::new(view, JOINER, 0);
+    let mut id = 1;
+    let mut out = Vec::new();
+    nbscs::now(copy.step(&joiner, 0, &mut id, &mut out));
+    let list = out.iter().find_map(|o| {
+        let copy::Out::Send { bytes, .. } = o else { return None };
+        let request = Request::decode(bytes)?;
+        matches!(request.op, Op::Holdings { .. }).then_some(request.id)
+    }).ok_or_else(|| String::from("no list request"))?;
+    out.clear();
+    let chunks = Reply::Chunks(vec![(9, 1, VOLUME, SINCE)]);
+    nbscs::now(copy.answer(&joiner, list, &chunks, 1, &mut out));
+    nbscs::now(copy.step(&joiner, 2, &mut id, &mut out));
+    nbscs::now(copy.step(&joiner, 3, &mut id, &mut out));
+    let pulls: Vec<_> = out.iter().filter_map(|o| {
+        let copy::Out::Send { bytes, .. } = o else { return None };
+        let request = Request::decode(bytes)?;
+        matches!(request.op, Op::Pull { chunk, .. } if chunk.chunk == 9).then_some(request.id)
+    }).collect();
+    if pulls.len() < 2 || !pulls.iter().all(|&id| copy.sent(id)) {
+        return Err(format!("expected concurrent pulls, got {:?}", pulls));
+    }
+    nbscs::now(copy.answer(&joiner, pulls[0], &Reply::Refused(Refusal::NotHeld), 4, &mut out));
+    if pulls.iter().any(|&id| copy.sent(id)) {
+        return Err("pull still pending after the source freed its chunk".into());
+    }
+    Ok(())
+}
+
 pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
+    if seed == 1 {
+        freed_under_copy()?;
+    }
     let mut r = Rng::new(mix(seed, 0x6a6f_696e));
     let (source, _sdisk, _) = store(&mut r, SOURCE, 1)?;
     let (mut joiner, jdisk, jid) = store(&mut r, JOINER, 2)?;
