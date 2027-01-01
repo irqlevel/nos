@@ -67,6 +67,7 @@ mod eth {
 #[allow(dead_code)]
 #[path = "../../../src/crates/base/kcore/src"]
 mod wrappers {
+    pub mod simd;
     pub mod task;
 }
 
@@ -84,6 +85,11 @@ mod time {
 #[allow(dead_code)]
 #[path = "../../../src/crates/base/ffi/src/cmd.rs"]
 mod cmd;
+// This crate stands in for both kcore and ffi, so task needs both SIMD APIs here.
+mod simd {
+    pub use crate::wrappers::simd::Profile;
+    include!("../../../src/crates/base/ffi/src/simd.rs");
+}
 mod task {
     pub use crate::wrappers::task::spawn_with;
     include!("../../../src/crates/base/ffi/src/task.rs");
