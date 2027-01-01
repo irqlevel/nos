@@ -6,6 +6,19 @@ mod regs;
 mod rss;
 
 #[test]
+fn budget_posted_buffers_before_first_packet() {
+    let ample = 1 << 24;
+    assert_eq!(rss::pool(4096, 0, 0, 1024, ample), 4096);
+    assert_eq!(rss::pool(4096, 0, 1, 1024, ample), 10240);
+    assert_eq!(rss::pool(4096, 0, 2, 1024, ample), 16384);
+    assert_eq!(rss::pool(4096, 0, 2, 1024, 8192 * 16), 8192);
+    assert_eq!(rss::pool(4096, 0, 2, 1024, 8192), 4096);
+    assert_eq!(rss::pool(32768, 24576, 4, 1024, ample), 40960);
+    assert_eq!(rss::pool(32768, 32768, 4, 1024, ample), 32768);
+    assert_eq!(rss::pool(4096, 0, usize::MAX, usize::MAX, ample), 65536);
+}
+
+#[test]
 fn four_lanes_share_the_indirection_table_evenly() {
     assert_eq!(rss::QUEUES, 4);
     assert_eq!(rss::OTHER_VECTOR, 4);

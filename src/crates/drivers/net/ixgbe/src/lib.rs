@@ -643,6 +643,22 @@ fn init_device(pci_dev: &pci::PciDevice, chip: Mac) {
     klog!(0, "ixgbe: device {} ready, {}", idx, dev.name());
 }
 
+fn functions() -> impl Iterator<Item = (pci::PciDevice, Mac)> {
+    (0..pci::device_count()).filter_map(|index| {
+        let dev = pci::get_device(index)?;
+        let chip = Mac::identify(dev.vendor, dev.device)?;
+        Some((dev, chip))
+    })
+}
+
+/// Invoked on the BSP after PCI enumeration and before RX ring allocation.
+pub fn pool_size(main: usize, other: usize) -> usize {
+    let ports = functions().take(MAX_DEVICES).count();
+    if ports == 0 { return main; }
+    let base = if main == 0 { net::frame::DEFAULT_FRAME_COUNT } else { main };
+    rss::pool(base, other, ports, RING_SIZE, kcore::system::memory().free_pages as usize)
+}
+
 pub fn init() {
     match Command::register(
         "ixgbedump",
@@ -653,9 +669,7 @@ pub fn init() {
         Err(_) => klog!(0, "ixgbe: cannot register ixgbedump"),
     }
     // One scan keeps both families in PCI order, as in nos-install.
-    for index in 0..pci::device_count() {
-        let Some(dev) = pci::get_device(index) else { continue };
-        let Some(chip) = Mac::identify(dev.vendor, dev.device) else { continue };
+    for (dev, chip) in functions() {
         klog!(0, "ixgbe: found 8086:{:04x} at {:02x}:{:02x}.{}",
             dev.device, dev.bus, dev.slot, dev.func);
         init_device(&dev, chip);

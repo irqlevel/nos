@@ -3,6 +3,16 @@
 use crate::regs::*;
 
 pub const QUEUES: usize = 4;
+
+/// Each function posts all four rings permanently. Leave the existing
+/// working budget intact and half as many more slots for bursts in flight.
+/// Other NUMA rings have already been assigned and cannot be resized here.
+pub fn pool(main: usize, other: usize, ports: usize, depth: usize, free_pages: usize) -> usize {
+    let slots = ports.saturating_mul(QUEUES).saturating_mul(depth);
+    let limit = (free_pages / 16).min(65536usize.saturating_sub(other));
+    main.saturating_add(slots).saturating_add(slots / 2).min(limit).max(main)
+}
+
 pub const fn reta_registers(mac: Mac) -> usize {
     match mac {
         Mac::X552 => 128,

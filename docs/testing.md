@@ -1783,7 +1783,11 @@ which makes the host's key, and everything else is the registry's
 Compiles the driver's register declarations and RSS configuration as they are
 and checks the X552 queue, interrupt, filter, link and reset addresses and
 bits, the four-lane indirection table, hash fields and MSI-X mapping against
-Intel's published layout. On the 82599ES it checks that writes stop
+Intel's published layout. RSS tests also cover the RX buffer budget on
+single and dual ports, small hosts and shared NUMA pools. On a dual-port
+x86-64 machine with ample RAM and no other autotuned NIC, expect 16384
+frames by default and the requested count with `netframes=`. Check the
+delta of `netpool` misses during traffic. On the 82599ES it checks that writes stop
 at RETA31, SFI restarts with a bounded wait, and a live or firmware-owned
 link is left alone. Check both ports, static IPv4, ARP, SSH, `net lanes`,
 TCP/UDP throughput, reboot and link-loss recovery on real hardware for

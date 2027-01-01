@@ -143,6 +143,11 @@ pub extern "C" fn rust_mlx5_prepare(rss: usize, tx: usize, rx: usize, auto_cpus:
 #[no_mangle]
 pub extern "C" fn rust_mlx5_count() -> usize { mlx5::count() }
 
+#[no_mangle]
+pub extern "C" fn rust_ixgbe_pool_size(main: usize, other: usize) -> usize {
+    ixgbe::pool_size(main, other)
+}
+
 /// # Safety
 /// The BSP holds a private copy of the validated table extent for this call.
 #[no_mangle]

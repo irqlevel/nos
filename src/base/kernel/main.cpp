@@ -464,6 +464,7 @@ extern "C" void rust_init();
 extern "C" unsigned long rust_mlx5_prepare(unsigned long rss, unsigned long tx, unsigned long rx,
                                            unsigned long auto_cpus, unsigned long frames);
 extern "C" unsigned long rust_mlx5_count();
+extern "C" unsigned long rust_ixgbe_pool_size(unsigned long main_frames, unsigned long other);
 extern "C" void rust_mlx5_discover(const unsigned char* table, unsigned long bytes);
 extern "C" unsigned long rust_mlx5_node(unsigned long slot);
 extern "C" void rust_pci_nics_init();
@@ -664,6 +665,10 @@ void bp_startup(void* ctx)
                     main_frames -= share;
             }
         }
+        /* ixgbe posts from the common pool. Keep its extra RX budget on
+           that ring and leave any explicit netframes= budget unchanged. */
+        if (!net_params.get_net_frame_count())
+            main_frames = rust_ixgbe_pool_size(main_frames, net_frames - main_frames);
         {
             mm::PageTable::BootNode placement(primary);
             if (rust_netframe_pool_setup(main_frames) != 0)
