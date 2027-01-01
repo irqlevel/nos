@@ -1135,8 +1135,8 @@ MUTANTS = [
      'let kept = open.filter(|_| false).filter(|&g| !clients'),
     ('sums_say_open', "a source's pull or hashes say the generation it holds the chunk open at",
      'nbscs/src/store.rs',
-     '    pub async fn hashes(&self, c: ChunkRef, offset: u32, len: u32) -> Result<(Vec<[u8; 32]>, Option<u64>), Error> {\n        let _chunk = self.chunk_turns.take(c.chunk, true).await;\n        self.not_found_open(&c)?;\n        let (dv, slot) = self.advance(&c).await?;\n        let r = self.record(dv, slot);\n        let open = (r.state == SlotState::Open).then_some(r.generation);',
-     '    pub async fn hashes(&self, c: ChunkRef, offset: u32, len: u32) -> Result<(Vec<[u8; 32]>, Option<u64>), Error> {\n        let _chunk = self.chunk_turns.take(c.chunk, true).await;\n        self.not_found_open(&c)?;\n        let (dv, slot) = self.advance(&c).await?;\n        let r = self.record(dv, slot);\n        let open: Option<u64> = None;'),
+     'let open = (r.state == SlotState::Open).then_some(r.generation);\n            Ok((self.hashes_at(',
+     'let open: Option<u64> = None;\n            Ok((self.hashes_at('),
     ('joiner_remembers_closes', "a copy keeps no mark its writer has closed on the joiner since the join began",
      'nbscs/src/store.rs',
      'self.closed_since_join(r.volume, &c).is_none_or(|closed| closed < g)',
@@ -1220,7 +1220,9 @@ def build():
 
 def run(*args):
     """A run's exit code and its first failing line."""
-    p = subprocess.run([BINARY] + list(args), cwd=ROOT, capture_output=True, text=True, timeout=900)
+    # The full cluster and tail campaigns can exceed 15 minutes on a
+    # busy host. A timeout is inconclusive, never evidence of a catch.
+    p = subprocess.run([BINARY] + list(args), cwd=ROOT, capture_output=True, text=True, timeout=3600)
     first = next((l for l in p.stdout.splitlines() if l.startswith('FAIL')), '')
     return p.returncode, first
 
@@ -1260,7 +1262,16 @@ def main():
                 print('BROKEN: %s -- the mutant does not build' % name)
                 missed.append(name)
                 continue
-            code, first = run('gate', '--first')
+            try:
+                code, first = run('gate', '--first')
+            except subprocess.TimeoutExpired:
+                print('TIMEOUT: %s -- gate did not finish' % name)
+                missed.append(name)
+                continue
+            if code and not first.startswith('FAIL:'):
+                print('ERROR: %s -- gate exited %s without a finding' % (name, code))
+                missed.append(name)
+                continue
             if code == 0 and name in KNOWN_GAPS:
                 print('KNOWN GAP: %s (%s)' % (name, what))
             elif code == 0:

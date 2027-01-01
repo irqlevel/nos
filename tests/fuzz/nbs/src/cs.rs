@@ -1785,6 +1785,55 @@ fn relayed(seed: u64, sector: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// A source can disappear immediately after a join. Its open mark and
+/// every copied sector must survive on the joiner, including when a
+/// concurrent write leaves the record open and no metadata write follows.
+fn copy_open(sector: u64) -> Result<(), String> {
+    let source = Store::new();
+    let dest = Store::new();
+    let disk = Rc::new(RefCell::new(Disk::new(sector, 12 * SLOT)));
+    let id = Identity { cluster: [7; 16], cs: 2, device: 12 };
+    let other = Handle(Rc::new(RefCell::new(Disk::new(sector, 12 * SLOT))));
+    nbscs::now(source.format_device(other, Identity { cs: 1, ..id }, 1))
+        .map_err(|(_, e)| format!("format source: {:?}", e))?;
+    nbscs::now(dest.format_device(Handle(disk.clone()), id, 1))
+        .map_err(|(_, e)| format!("format joiner: {:?}", e))?;
+    let c = ChunkRef { chunk: 9, incarnation: 2, epoch: Epoch { set: 3, version: 5 } };
+    let data = vec![0x5a; PAGE as usize];
+    let check = |e| format!("copy of open chunk: {:?}", e);
+    for store in [&source, &dest] {
+        nbscs::now(store.fence(1, 7)).map_err(check)?;
+    }
+    nbscs::now(source.write(1, 7, c, 0, &data, true)).map_err(check)?;
+    let (_, open) = nbscs::now(source.hashes(c, 0, PAGE as u32)).map_err(check)?;
+    if open != Some(7) {
+        return Err(format!("source reports {:?} for a chunk open at 7", open));
+    }
+    dest.join(c.epoch.set, c.epoch.version);
+    nbscs::now(dest.copy_in(1, c, 0, &data)).map_err(check)?;
+    nbscs::now(dest.close_copy(c, open)).map_err(check)?;
+    if dest.open_of(1, 0, 2) != [(c.chunk, c.incarnation, 7)] {
+        return Err(String::from("joiner lost the source's open generation"));
+    }
+    let busy = ChunkRef { chunk: 10, ..c };
+    nbscs::now(dest.write(1, 7, busy, PAGE as u32, &data, true)).map_err(check)?;
+    nbscs::now(dest.copy_in(1, busy, 0, &data)).map_err(check)?;
+    nbscs::now(dest.close_copy(busy, None)).map_err(check)?;
+    drop(dest);
+    disk.borrow_mut().lose_next();
+    disk.borrow_mut().cut(&mut Rng::new(1));
+    let back = Store::new();
+    nbscs::now(back.open_device(Handle(disk), id, 1)).map_err(|(_, e)| format!("reopen joiner: {:?}", e))?;
+    for chunk in [c, busy] {
+        let mut got = vec![0; data.len()];
+        nbscs::now(back.own_read(chunk, 0, &mut got)).map_err(check)?;
+        if got != data {
+            return Err(format!("lost copied data on chunk {} after power loss", chunk.chunk));
+        }
+    }
+    Ok(())
+}
+
 pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
     let mut r = Rng::new(mix(seed, 0x6373));
     let sector = if r.chance(30) { PAGE } else { 512 };
@@ -1793,6 +1842,7 @@ pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
     fence_vouched(&mut r, sector)?;
     listed_epoch_kept(&mut r, sector)?;
     relayed(seed, sector)?;
+    copy_open(sector)?;
     let disks = 1 + r.below(3) as usize;
     let mut identities = Vec::new();
     let mut formats = Vec::new();
