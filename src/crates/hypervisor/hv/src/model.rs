@@ -13,10 +13,13 @@ pub enum Model {
     Sapphire,
     Milan,
     Genoa,
+    IvyBridge,
 }
 
 impl Model {
-    pub const ALL: [Self; 6] = [Self::Host, Self::Skylake, Self::IceLake, Self::Sapphire, Self::Milan, Self::Genoa];
+    pub const ALL: [Self; 7] = [
+        Self::Host, Self::IvyBridge, Self::Skylake, Self::IceLake, Self::Sapphire, Self::Milan, Self::Genoa,
+    ];
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(name))
@@ -25,6 +28,7 @@ impl Model {
     pub fn name(self) -> &'static str {
         match self {
             Self::Host => "host",
+            Self::IvyBridge => "IvyBridge",
             Self::Skylake => "Skylake-Server",
             Self::IceLake => "IceLake-Server",
             Self::Sapphire => "SapphireRapids",
@@ -35,7 +39,7 @@ impl Model {
 
     pub fn default_simd(self) -> Simd {
         match self {
-            Self::Host | Self::Milan => Simd::Legacy,
+            Self::Host | Self::IvyBridge | Self::Milan => Simd::Legacy,
             Self::Skylake | Self::IceLake | Self::Genoa => Simd::Avx512,
             Self::Sapphire => Simd::Amx,
         }
@@ -46,6 +50,7 @@ impl Model {
     pub fn identity(self) -> Option<(&'static [u8; 12], u32, &'static str)> {
         Some(match self {
             Self::Host => return None,
+            Self::IvyBridge => (b"GenuineIntel", 0x306a9, "NOS Intel Xeon (IvyBridge)"),
             Self::Skylake => (b"GenuineIntel", 0x50654, "NOS Intel Xeon (Skylake-Server)"),
             Self::IceLake => (b"GenuineIntel", 0x606a6, "NOS Intel Xeon (IceLake-Server)"),
             Self::Sapphire => (b"GenuineIntel", 0x806f4, "NOS Intel Xeon (SapphireRapids)"),
@@ -127,14 +132,18 @@ impl Request {
         if model != Model::Host {
             if simd == Simd::Amx && default != Simd::Amx { return Err("model has no AMX"); }
             if simd != Simd::Legacy && default == Simd::Legacy { return Err("model has no AVX-512"); }
+            if model == Model::IvyBridge {
+                if self.avx2 == Some(true) { return Err("IvyBridge has no AVX2"); }
+                if self.sha == Some(true) { return Err("IvyBridge has no SHA"); }
+            }
             if model == Model::Skylake && self.sha == Some(true) { return Err("Skylake-Server has no SHA"); }
         }
         let named = model != Model::Host;
         Ok(Cpu {
             model, simd,
-            avx2: self.avx2.or(named.then_some(true)),
+            avx2: self.avx2.or(named.then_some(model != Model::IvyBridge)),
             aes: self.aes.or(named.then_some(true)),
-            sha: self.sha.or(named.then_some(model != Model::Skylake)),
+            sha: self.sha.or(named.then_some(!matches!(model, Model::IvyBridge | Model::Skylake))),
         })
     }
 }

@@ -51,7 +51,7 @@ fn made_up(r: &mut Input) -> Config {
     let mut o = Options {
         processor: crate::model::Request {
             model: Some(r.pick(&crate::model::Model::ALL)),
-            avx2: r.pick(&[None, Some(false), Some(true)]),
+            avx2: r.pick(&[None, Some(false)]),
             aes: r.pick(&[None, Some(false), Some(true)]),
             ..Default::default()
         },
@@ -59,6 +59,7 @@ fn made_up(r: &mut Input) -> Config {
         ..Options::default()
     };
     let candidate = crate::model::Request {
+        avx2: r.pick(&[None, Some(false), Some(true)]),
         avx512: r.pick(&[None, Some(false), Some(true)]),
         amx: r.pick(&[None, Some(false), Some(true)]),
         sha: r.pick(&[None, Some(false), Some(true)]),
@@ -249,6 +250,8 @@ fn cpu_words() {
         invariant!(Request::default().word(bad).is_err(), "bad option accepted {}", bad);
     }
     for bad in ["model = \"bogus\"", "amx = \"on\"", "amx = true\navx512 = false", "avx2 = false\navx512 = true",
+                "model = \"IvyBridge\"\navx2 = true", "model = \"IvyBridge\"\nsha = true",
+                "model = \"IvyBridge\"\navx512 = true", "model = \"IvyBridge\"\namx = true",
                 "model = \"IceLake-Server\"\namx = true", "model = \"EPYC-Milan\"\navx512 = true", "simd = \"legacy\""] {
         invariant!(parse(&format!("kernel = \"k\"\n{}\n", bad)).is_err(), "bad configuration accepted {}", bad);
     }

@@ -315,10 +315,14 @@ pub mod x86 {
 
         /// The tops of this input's host's two ranges.
         pub fn host_tops() -> (u32, u32) {
+            if host() == IVY_HOST { return (0xd, 0x8000_0008); }
             if host() | 1 == TILE_HOST { return (0x20, 0x8000_0008); }
             let h = host();
             (BASIC_TOPS[(h >> 4) as usize % BASIC_TOPS.len()], EXT_TOPS[(h >> 8) as usize % EXT_TOPS.len()])
         }
+
+        // Intel with AVX state and the Ivy Bridge instruction set.
+        pub const IVY_HOST: u64 = 1 | (2 << 40);
 
         // An explicit model for wide-profile tests, with gaps for MPX
         // and PKRU in the standard XSAVE layout.
@@ -380,6 +384,16 @@ pub mod x86 {
                         r.ecx &= 0b10;
                         r.edx = 0;
                     }
+                    _ => {}
+                }
+            }
+            if host() == IVY_HOST {
+                match (leaf, sub) {
+                    (1, _) => { r.eax = 0x306e4; r.ecx = 0x7698_2203; }
+                    (7, _) => r = CpuidResult { eax: 0, ebx: if sub == 0 { 0x281 } else { 0 }, ecx: 0, edx: 0 },
+                    (0xd, 0) => { r.eax = 7; r.edx = 0; }
+                    (0xd, 1) => r.eax = 1,
+                    (0x8000_0001, _) => r.ecx = 1,
                     _ => {}
                 }
             }

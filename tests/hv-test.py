@@ -279,6 +279,7 @@ CPU_MODELS = [
     "hv delete masked",
     "hv models model=host avx512=on",
     "hv models model=host amx=on",
+    "hv models model=IvyBridge avx2=on",
 ]
 
 # One line a command, in the order /etc/rc runs them. The test indexes the
@@ -1501,7 +1502,7 @@ def x86_checks(ran, script, digest, grown, raw, local, expect=frozenset()):
 
     models = out[36 + len(UEFI):36 + len(UEFI) + len(CPU_MODELS)]
     pt.check("the server CPU models are listed",
-             all(name in models[0] for name in ("Skylake-Server", "IceLake-Server", "SapphireRapids",
+             all(name in models[0] for name in ("IvyBridge", "Skylake-Server", "IceLake-Server", "SapphireRapids",
                                                 "EPYC-Milan", "EPYC-Genoa")), models[0])
     pt.check("a masked host CPU is available", "model=host available" in models[1]
              and all(key + "=off" in models[1] for key in ("avx2", "avx512", "amx", "aes", "sha")), models[1])
@@ -1522,6 +1523,7 @@ def x86_checks(ran, script, digest, grown, raw, local, expect=frozenset()):
             ok = reported is not None and "requires %s support" % name in result
         pt.check("host %s admission agrees with hv info" % name, ok, result or info)
 
+    pt.check("Ivy Bridge cannot request AVX2", "IvyBridge has no AVX2" in models[10], models[10])
     after_uefi = 36 + len(UEFI) + len(CPU_MODELS)
     pt.check("and hv unloads after it", "hv unloaded" in out[after_uefi], out[after_uefi])
 

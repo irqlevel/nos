@@ -336,6 +336,11 @@ fn admit(shape: Shape) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn check_model(model: hv::model::Model) -> Result<(), String> {
+    let request = hv::model::Request { model: Some(model), ..Default::default() };
+    admit(Shape::cores(1).with_cpu(request.resolve().map_err(String::from)?))
+}
+
 pub fn models(args: &str, out: &mut dyn Write) -> Result<(), String> {
     use hv::model::{Model, Request, Simd};
     let on = |enabled| if enabled { "on" } else { "off" };

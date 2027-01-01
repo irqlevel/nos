@@ -2077,7 +2077,7 @@ def main():
     ap.add_argument("--pvpanic", action="store_true",
                     help="the guest kernel has ACPI and PVPANIC_MMIO: check that a panic stops it, saying so, "
                          "and that a guest with restart is booted again after one")
-    ap.add_argument("--model", choices=("host", "Skylake-Server", "IceLake-Server", "SapphireRapids", "EPYC-Milan", "EPYC-Genoa"),
+    ap.add_argument("--model", choices=("host", "IvyBridge", "Skylake-Server", "IceLake-Server", "SapphireRapids", "EPYC-Milan", "EPYC-Genoa"),
                     help="guest CPU model to exercise")
     ap.add_argument("--simd", choices=("legacy", "avx512", "amx"),
                     help="with --save, run /simd-guest from the initramfs on each of the first two vCPUs")

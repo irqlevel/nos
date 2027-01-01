@@ -992,6 +992,7 @@ fn server_models() {
     let shape = |req: Request| Shape::cores(2).with_cpu(req.resolve().unwrap());
     let ask = |shape, leaf, sub| policy::cpuid(leaf, sub, &Asker { shape, ..Asker::RESET });
     for (model, signature, simd) in [
+        (Model::IvyBridge, 0x306a9, Simd::Legacy),
         (Model::Skylake, 0x50654, Simd::Avx512), (Model::IceLake, 0x606a6, Simd::Avx512),
         (Model::Sapphire, 0x806f4, Simd::Amx), (Model::Milan, 0xa00f11, Simd::Legacy),
         (Model::Genoa, 0xa10f10, Simd::Avx512),
@@ -1016,8 +1017,18 @@ fn server_models() {
                    "AMX or FP16 leak {:?}", model);
         invariant!((extra.eax & 32 != 0) == (spr || model == Model::Genoa) && (extra.eax & 16 != 0) == spr,
                    "BF16 or AVX-VNNI leak {:?}", model);
-        invariant!((leaf.ecx & (1 << 11) != 0) == !matches!(model, Model::Milan | Model::Skylake),
+        invariant!((leaf.ecx & (1 << 11) != 0) == !matches!(model, Model::IvyBridge | Model::Milan | Model::Skylake),
                    "wrong VNNI {:?}", model);
+        if model == Model::IvyBridge {
+            let one = ask(full, 1, 0);
+            let d1 = ask(full, 13, 1);
+            invariant!(one.ecx & (1 << 12 | 1 << 22) == 0 && one.ecx & (3 << 28) == 3 << 28,
+                       "Ivy Bridge exposed FMA or MOVBE, or lost AVX/F16C");
+            invariant!(leaf.ebx & !0x22c1 == 0 && leaf.ecx & !0x18 == 0 && extra.eax == 0
+                && leaf.edx & (1 << 4 | 1 << 14) == 0 && ask(full, 0x8000_0001, 0).ecx == 1,
+                "post-Ivy Bridge instructions leaked");
+            invariant!(d1.eax == 1 && d1.ebx == 0, "Ivy Bridge exposed compacted XSAVE");
+        }
         let narrow = shape(Request { avx512: Some(false), ..req });
         invariant!(policy::check_model(narrow).is_ok() && narrow.cpu.simd == Simd::Legacy, "narrow {:?}", model);
         invariant!(ask(narrow, 0xd, 0).eax as u64 & (TILES | ZMM) == 0 && ask(narrow, 0x1d, 1).eax == 0
@@ -1040,6 +1051,14 @@ fn server_models() {
     let no_tiles = shape(Request { model: Some(Model::Sapphire), amx: Some(false), ..Default::default() });
     invariant!(no_tiles.cpu.simd == Simd::Avx512 && ask(no_tiles, 7, 0).edx & (7 << 22 | 1 << 25) == 1 << 23
         && ask(no_tiles, 0xd, 0).eax as u64 & TILES == 0, "tile bits after amx=off");
+    let on_newer = model_digest(narrow(Model::IvyBridge));
+    cpu::set_host(cpu::IVY_HOST);
+    let ivy = narrow(Model::IvyBridge);
+    invariant!(policy::check_model(ivy).is_ok(), "Ivy Bridge refused without later instructions");
+    // Both hosts admit this model, but the basic CPUID ranges still differ.
+    invariant!(model_digest(ivy) != on_newer, "admission alone allowed a change in guest-visible CPUID");
+    invariant!(policy::check_model(narrow(Model::Skylake)).is_err(), "Skylake admitted on Ivy Bridge");
+    invariant!(model_digest(ivy) != model_digest(Shape::cores(2)), "Ivy Bridge confused with host");
     cpu::set_host(1);
     invariant!(policy::check_model(narrow(Model::IceLake)).is_err(), "missing ISA admitted");
 }

@@ -62,12 +62,13 @@ use crate::State;
 
 const DESCRIPTOR: &str = include_str!("vm.descriptor.json");
 
-const METHODS: [Method; 34] = [
+const METHODS: [Method; 35] = [
     Method { name: "drain", kind: Kind::Action },
     Method { name: "migrate_check", kind: Kind::Read },
     Method { name: "list", kind: Kind::Read },
     Method { name: "get", kind: Kind::Read },
     Method { name: "host", kind: Kind::Read },
+    Method { name: "cpu_models", kind: Kind::Read },
     Method { name: "capacity", kind: Kind::Read },
     Method { name: "networks", kind: Kind::Read },
     Method { name: "local_images", kind: Kind::Read },
@@ -253,6 +254,7 @@ fn provide(state: &State, method: &str, params: &[u8], call: &mut Call) -> Statu
         "list" => list(state, p, call),
         "get" => get(state, p, call),
         "host" => host(state, p, call),
+        "cpu_models" => cpu_models(p, call),
         "networks" => networks(state, p, call),
         "local_images" => local_images(p, call),
         "config_get" => config_get(state, p, call),
@@ -348,6 +350,12 @@ fn vm_json(w: &mut Writer, name: Option<&str>, c: Option<&Result<config::Config,
         w.field_str("error", e);
     }
     let o = options.map(|c| &c.options);
+    // No runtime relay exists for a stopped guest. Expose saved rules
+    // without making the client fetch every vm.toml to list a host.
+    if let Some(o) = o.filter(|o| l.is_none() && !o.forwards.is_empty()) {
+        w.key("configured_forwards");
+        write_forwards(w, &o.forwards);
+    }
     w.key("uuid");
     match l.and_then(|l| l.uuid.as_ref()).or_else(|| o.and_then(|o| o.uuid.as_ref())) {
         Some(u) => w.str(&config::uuid_text(u)),
@@ -539,10 +547,26 @@ fn get(state: &State, mut p: Params, call: &mut Call) -> Status {
     })
 }
 
+fn write_forwards(w: &mut Writer, forwards: &[(u16, u16)]) {
+    w.begin_list();
+    for (host, guest) in forwards {
+        w.begin_object();
+        w.field_uint("port", u64::from(*host));
+        w.field_uint("guest_port", u64::from(*guest));
+        w.end_object();
+    }
+    w.end_list();
+}
+
 /// What a vm.toml says, as the host API shows it.
 fn config_json(w: &mut Writer, c: &config::Config) {
     let o = &c.options;
     w.begin_object();
+    w.field_str("cpu_model", o.processor.model.unwrap_or_default().name());
+    for (name, value) in [("avx2", o.processor.avx2), ("avx512", o.processor.avx512),
+                          ("amx", o.processor.amx), ("aes", o.processor.aes), ("sha", o.processor.sha)] {
+        if let Some(value) = value { w.field_bool(name, value); }
+    }
     w.field_str("kernel", &o.kernel);
     w.key("initrd");
     match &o.initrd {
@@ -555,14 +579,7 @@ fn config_json(w: &mut Writer, c: &config::Config) {
         None => w.null(),
     }
     w.key("forward");
-    w.begin_list();
-    for (host, guest) in &o.forwards {
-        w.begin_object();
-        w.field_uint("port", u64::from(*host));
-        w.field_uint("guest_port", u64::from(*guest));
-        w.end_object();
-    }
-    w.end_list();
+    write_forwards(w, &o.forwards);
     w.field_bool("restart", o.restart);
     w.field_bool("console_log", c.console_log);
     w.field_bool("has_pci", !o.pci.is_empty());
@@ -1842,6 +1859,26 @@ fn restart(state: &State, mut p: Params, call: &mut Call) -> Status {
     }
 }
 
+/// Check the defaults without allocating a VM or requiring free guest memory.
+fn cpu_models(p: Params, call: &mut Call) -> Status {
+    if let Err(s) = finish(p, call) { return s; }
+    answer(call, |w| {
+        w.begin_object();
+        w.key("models");
+        w.begin_list();
+        for model in hv::model::Model::ALL {
+            let check = crate::guest::check_model(model);
+            w.begin_object();
+            w.field_str("name", model.name());
+            w.field_bool("available", check.is_ok());
+            if let Err(why) = check { w.field_str("reason", &why); }
+            w.end_object();
+        }
+        w.end_list();
+        w.end_object();
+    })
+}
+
 fn dimensions(p: &mut Params, call: &mut Call) -> Result<(bool, Options), Status> {
     let windows = match p.opt_str("os", 7) {
         Ok(None | Some("linux")) => false,
@@ -1853,7 +1890,14 @@ fn dimensions(p: &mut Params, call: &mut Call) -> Result<(bool, Options), Status
         let mem_mib = p.opt_uint("memory_mib", 64, u64::MAX)?;
         let cpus = p.opt_uint("cpus", 1, u64::from(u32::MAX))?.map(|n| n as u32);
         let node = p.opt_uint("node", 0, u64::from(u32::MAX))?.map(|n| n as u32);
-        Ok(Options { mem_mib, cpus, node, ..Options::default() })
+        let model = p.opt_str("cpu_model", 32)?.map(|s| hv::model::Model::parse(s)
+            .ok_or(Invalid { field: "cpu_model", why: "unknown CPU model" })).transpose()?;
+        let processor = hv::model::Request {
+            model, avx2: p.opt_bool("avx2")?, avx512: p.opt_bool("avx512")?,
+            amx: p.opt_bool("amx")?, aes: p.opt_bool("aes")?, sha: p.opt_bool("sha")?,
+        };
+        processor.resolve().map_err(|why| Invalid { field: "cpu_model", why })?;
+        Ok(Options { mem_mib, cpus, node, processor, ..Options::default() })
     })();
     Ok((windows, fields.map_err(|e| invalid(call, e))?))
 }

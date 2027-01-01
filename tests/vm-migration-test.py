@@ -158,7 +158,7 @@ def listed(sh, name):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--model", choices=("host", "Skylake-Server", "IceLake-Server", "SapphireRapids", "EPYC-Milan", "EPYC-Genoa"),
+    ap.add_argument("--model", choices=("host", "IvyBridge", "Skylake-Server", "IceLake-Server", "SapphireRapids", "EPYC-Milan", "EPYC-Genoa"),
                     help="guest CPU model to exercise")
     ap.add_argument("--simd", choices=("legacy", "avx512", "amx"),
                     help="run /simd-guest from the initramfs across each move")

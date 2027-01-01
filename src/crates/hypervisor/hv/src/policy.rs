@@ -736,6 +736,9 @@ const GFNI: u32 = 1 << 8;
 const FSRM: u32 = 1 << 4;
 const SERIALIZE: u32 = 1 << 14;
 const IFMA: u32 = 1 << 21;
+const MOVBE: u32 = 1 << 22;
+const IVY_EBX: u32 = 1 | (1 << 7) | (1 << 9); // FSGSBASE, SMEP, ERMS
+const XSAVEOPT: u32 = 1;
 
 /// Masks for instructions which differ across the named generations.
 /// Used both to cap a newer host and to refuse an older one. The OS
@@ -754,6 +757,7 @@ fn isa(c: Cpu) -> Isa {
     let spr = c.model == Model::Sapphire;
     let modern = !matches!(c.model, Model::Skylake | Model::Milan);
     let mut bits = Isa { ebx: 0, ecx: 0, edx: 0, eax1: 0 };
+    if c.model == Model::IvyBridge { return bits; }
     if !skylake { bits.edx |= FSRM; }
     if spr { bits.edx |= SERIALIZE; }
     if modern {
@@ -776,7 +780,15 @@ fn isa(c: Cpu) -> Isa {
 fn apply_model(c: Cpu, leaf: u32, sub: u32, a: &mut Cpuid) {
     if let Some((vendor, signature, brand)) = c.model.identity() {
         match leaf {
-            LEAF_FEATURES => a.eax = signature,
+            LEAF_FEATURES => {
+                a.eax = signature;
+                if c.model == Model::IvyBridge { a.ecx &= !(LEAF1_ECX_FMA | MOVBE); }
+            }
+            LEAF_EXT_FEATURES if c.model == Model::IvyBridge => a.ecx &= 1, // LAHF/SAHF
+            LEAF_XSAVE if c.model == Model::IvyBridge && sub == 1 => {
+                a.eax &= XSAVEOPT;
+                a.ebx = 0; // No compacted format without XSAVEC or XSAVES.
+            }
             LEAF_EXT_FEATURES if vendor == b"AuthenticAMD" => a.eax = signature,
             LEAF_BRAND_FIRST..=LEAF_BRAND_LAST => {
                 let start = (leaf - LEAF_BRAND_FIRST) as usize * 16;
@@ -790,6 +802,11 @@ fn apply_model(c: Cpu, leaf: u32, sub: u32, a: &mut Cpuid) {
                 a.ecx &= !(AVX512_ECX | GFNI | LEAF7_ECX_AVX) | bits.ecx;
                 a.edx &= !(FP16 | FSRM | SERIALIZE | AMX_EDX) | bits.edx;
                 if c.model == Model::Skylake { a.ecx &= !LEAF7_ECX_RDPID; }
+                if c.model == Model::IvyBridge {
+                    // Keep the host's x87 pointer semantics and PKRU state policy.
+                    a.ebx &= IVY_EBX | (1 << 6) | (1 << 13);
+                    a.ecx &= LEAF7_ECX_PKU | LEAF7_ECX_OSPKE;
+                }
             }
             LEAF_STRUCTURED if sub == 1 => {
                 a.eax &= isa(c).eax1;
@@ -844,14 +861,19 @@ pub fn check_model(shape: Shape) -> Result<(), &'static str> {
     if let Some((vendor, _, _)) = c.model.identity() {
         if &cpu::vendor_id() != vendor { return Err("wrong CPU vendor"); }
         if ask(LEAF_EXT, 0).eax < LEAF_EXT_ADDRESS { return Err("missing extended CPUID leaves"); }
-        // SSE3, PCLMUL, SSSE3, FMA, CX16, SSE4.1/2, MOVBE, POPCNT,
-        // XSAVE, AVX, F16C and RDRAND. All named generations also
-        // require BMI1/2, RDSEED, ADX, CLFLUSHOPT, CLWB, LAHF and LZCNT.
-        const BASE: u32 = 3 | (1 << 9) | LEAF1_ECX_FMA | (1 << 13) | (3 << 19) | (3 << 22)
+        // SSE3, PCLMUL, SSSE3, CX16, SSE4.1/2, POPCNT, XSAVE, AVX, F16C, RDRAND.
+        const BASE: u32 = 3 | (1 << 9) | (1 << 13) | (3 << 19) | (1 << 23)
             | LEAF1_ECX_XSAVE | LEAF1_ECX_AVX | LEAF1_ECX_F16C | (1 << 30);
-        const COMMON: u32 = (1 << 3) | (1 << 8) | (3 << 18) | (3 << 23);
-        if base.ecx & BASE != BASE || seven.ebx & COMMON != COMMON
-            || ask(LEAF_EXT_FEATURES, 0).ecx & 0x21 != 0x21 {
+        let (one_ecx, seven_ebx, ext_ecx) = if c.model == Model::IvyBridge {
+            if ask(LEAF_XSAVE, 1).eax & XSAVEOPT == 0 { return Err("missing XSAVEOPT"); }
+            (BASE, IVY_EBX, 1) // LAHF
+        } else {
+            // Later profiles also need FMA, MOVBE, BMI1/2, RDSEED, ADX,
+            // CLFLUSHOPT, CLWB and LZCNT.
+            (BASE | LEAF1_ECX_FMA | MOVBE, (1 << 3) | (1 << 8) | (3 << 18) | (3 << 23), 0x21)
+        };
+        if base.ecx & one_ecx != one_ecx || seven.ebx & seven_ebx != seven_ebx
+            || ask(LEAF_EXT_FEATURES, 0).ecx & ext_ecx != ext_ecx {
             return Err("missing base instructions for this CPU model");
         }
         let bits = isa(c);

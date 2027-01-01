@@ -1554,6 +1554,7 @@ the first vCPU on host CPU N.
 
 ```sh
 hv models
+hv models model=IvyBridge
 hv models model=IceLake-Server avx512=off
 hv models model=SapphireRapids amx=off
 hv start /bzImage cpus=4 model=SapphireRapids avx512=on amx=off
@@ -1562,11 +1563,23 @@ hv start /bzImage cpus=4 model=SapphireRapids avx512=on amx=off
 | Model | CPUID.1 EAX | Default vector instructions | Selected model features |
 |---|---|---|---|
 | `host` (default) | host | up to AVX2 | NOS filters the host CPU as before |
+| `IvyBridge` | `0x306a9` | AVX | F16C, AES, RDRAND, FSGSBASE, SMEP, ERMS and XSAVEOPT |
 | `Skylake-Server` | `0x50654` | AVX-512 | F, DQ, CD, BW and VL |
 | `IceLake-Server` | `0x606a6` | AVX-512 | also IFMA, VBMI, VBMI2, VNNI, BITALG and VPOPCNTDQ |
 | `SapphireRapids` | `0x806f4` | AVX-512 and AMX | AVX-VNNI, AVX-512 BF16 and FP16, AMX TILE, INT8 and BF16 |
 | `EPYC-Milan` | `0xa00f11` | AVX2 | SHA, BMI1/2, ADX |
 | `EPYC-Genoa` | `0xa10f10` | AVX-512 | VNNI and BF16 |
+
+The API lists default admission results and refusal reasons in
+`vm.cpu_models`. Both `vm.capacity` and `vm.create` accept `cpu_model`
+and the optional booleans `avx2`, `avx512`, `amx`, `aes` and `sha`.
+The [nosctl placement guide](nosctl.md#automatic-vm-placement) shows
+how to check a request before creating a VM.
+
+`IvyBridge` uses Intel family 6, model 58, stepping 9. On a newer host
+it hides later instructions including FMA, MOVBE, BMI1/2, LZCNT, AVX2
+and SHA. AVX2, AVX-512, AMX and SHA cannot be enabled for this model.
+It can run on Ivy Bridge EP when all required features are present.
 
 These are NOS CPU definitions. The signatures use the server generations
 identified in [Intel's processor table](https://www.intel.com/content/dam/develop/public/us/en/include/software-security/affected-processors-2018tab-august2024.html)
@@ -1580,6 +1593,10 @@ mitigations, caches, timing, address widths and VM topology still follow
 the hypervisor's policy. The same model name alone cannot guarantee
 migration between different hosts. Restore and migration check the
 effective CPUID and MSR digest, including the model and enabled features.
+For example, two Intel hosts can admit `IvyBridge` but report different
+maximum basic CPUID leaves or architectural capabilities. A move also
+requires TSC rates within 250 ppm. Check a running VM against its
+destination with `nosctl vm migrate NAME --to HOST --dry-run`.
 A switch hides the instruction from CPUID. Ordinary instructions such
 as AES-NI can still execute if software ignores CPUID.
 
