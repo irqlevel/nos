@@ -934,6 +934,58 @@ per-SQ frame and doorbell counts at the receiver, both sides' TCP
 retransmissions, and RQ shortages. Check for idle queues and restore
 `net gro eth1 off` on both hosts before changing any other settings.
 
+### First hardware run with nosctl
+
+Start with three isolated x86-64 hosts, independent scratch disks and
+console access. Keep the kernel and modules from the same build on all
+members. Use the normal installation image for the lab. Keep a working
+boot entry and a copy of the previous configuration. Use a fresh cluster
+for this exercise. New NBS log entries and snapshots require the updated
+metadata service on every voter and learner.
+
+1. [Provision the management API](nosctl.md#set-up-the-management-interface),
+   check each host key at its console and [enroll all three
+   endpoints](nosctl.md#register-endpoints-and-join). Use at least two
+   seeds. Initialize the registry once and join the other two hosts.
+2. [Create and bind the control database](nosctl.md#rdb-deployment).
+   Check each slot's snapshot budget and confirm three stable voters.
+   Test a create-only write through one member and read it through
+   another. Use a fresh key for each run.
+
+   ```sh
+   nosctl nodes -o wide
+   nosctl vm list -o json
+   nosctl db status control --via a
+   nosctl db put control user/lab-01 ok --expected 0 --via b
+   nosctl db get control user/lab-01 --via c
+   ```
+
+3. [Prepare NBS](nbs.md#using-it) on disposable partitions. Check device
+   identities before adding them. Create a small [test volume](nosctl.md#declarative-nbs-volumes),
+   write a pattern, grow it and verify both the original data and the
+   added range after reopening. Verify readiness and check that a second
+   apply leaves the volume number and writer generation unchanged.
+4. Test [VM settings](nosctl.md#declarative-vm-settings) on an unmanaged
+   stopped guest. Keep an older version of the manifest. After changing
+   the VM from the panel, confirm that a conflicting old version is
+   rejected. Try a [directory](nosctl.md#manifest-directories) with a
+   dependency and require an empty second diff.
+5. With all guests stopped and all replicas healthy, reboot one voter
+   and check that the other two agree on the key and journal. Wait for
+   the original membership to recover before disturbing any other host.
+   Stop the rehearsal if replica health, ownership or contents differ.
+
+For an initial retirement review use a dry run.
+
+```sh
+nosctl node drain c --auto --via a --dry-run
+```
+
+An actual drain is permanent. Rehearse loaded
+retirement with a fourth storage host and enough free space for three
+healthy copies after evacuation. Keep automatic failover disabled until
+[external fencing](nosctl.md#fenced-cold-restart) has been verified.
+
 ### Native nosctl
 
 Build using `scripts/nosctl version --client` and run
