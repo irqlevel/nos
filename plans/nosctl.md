@@ -20,8 +20,10 @@ the current client with updated kernel, cluster and hv modules. Fresh
 hosts can use [installer enrollment](../docs/install.md#a-host-for-nosctl)
 and [cluster bootstrap](../docs/nosctl.md#first-host-and-additional-nodes)
 to initialize and bind the registry and control database together. Group
-commands select an endpoint with `--via`. Join, conditional invitation revocation and runtime log
-level diff/apply work. [RDB](rdb.md) provides the shared operation journal,
+commands discover a member automatically and support `--via` to pin it.
+VM creation accepts a CPU profile, wide inventory includes IPs and port
+forwards, and migration can infer the source by name and UUID. Join,
+conditional invitation revocation and runtime log level diff/apply work. [RDB](rdb.md) provides the shared operation journal,
 temporary VM admission claims, durable reservations for managed VMs and
 [sharded transactions](../docs/nosctl.md#sharded-databases). NBS images,
 preflight on both hosts and guarded retirement are available.
@@ -61,7 +63,7 @@ nosctl vm create web01 --node a --image nbs:debian12 --onto nbs:web01-root \
   --cpus 4 --memory 8GiB --network vnet:app --firewall web --start
 nosctl vm describe web01
 nosctl vm console web01
-nosctl vm migrate web01 --from a --to b --dry-run
+nosctl vm migrate web01 --to b --dry-run
 nosctl vm migrate web01 --from a --to b --wait
 nosctl vm list
 ```

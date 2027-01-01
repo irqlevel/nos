@@ -161,8 +161,7 @@ pub(super) fn status(ctx: &Context, o: &Options, name: &str, wait: bool) -> Resu
         return Err("invalid NBS volume name".into());
     }
     let end = o.deadline();
-    let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
-    let g = groups::read(&mut api, "nbs", None)?;
+    let (mut api, view, g) = groups::route::locate(ctx, o.via.as_deref(), "nbs", None, end)?;
     let state = read(ctx, &view, &mut api, &g, name, end)?;
     if !wait {
         return Ok(state);
@@ -181,8 +180,8 @@ pub(super) fn status(ctx: &Context, o: &Options, name: &str, wait: bool) -> Resu
 
 pub(super) fn command(ctx: &Context, o: &Options, cmd: &str, m: Manifest) -> Result<V> {
     let end = o.deadline();
-    let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
-    let g = groups::read(&mut api, "nbs", m.group_id.as_deref())?;
+    let (mut api, view, g) =
+        groups::route::locate(ctx, o.via.as_deref(), "nbs", m.group_id.as_deref(), end)?;
     let current = read(ctx, &view, &mut api, &g, &m.name, end)?;
     let mut b = obj!("group_id"=>g.at("group_id").clone(),"name"=>string(&m.name),
         "volume"=>V::Int(m.id.ok_or("missing id")?.into()),

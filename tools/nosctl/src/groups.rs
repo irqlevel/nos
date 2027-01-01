@@ -4,6 +4,8 @@ use api::Api;
 use config::Context;
 use inventory::{member, method, parallel, target};
 
+pub mod route;
+
 pub fn uint(v: &V, k: &str) -> Result<u64> {
     v.at(k)
         .as_u64()

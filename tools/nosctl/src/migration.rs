@@ -185,10 +185,22 @@ pub fn run(ctx: &Context, o: &Options, r: &mut Record, p: &V) -> Result<V> {
     }
     Ok(response)
 }
-pub fn command(ctx: &Context, o: &Options, from: &str, params: V) -> Result<()> {
+pub fn command(ctx: &Context, o: &Options, from: Option<String>, mut params: V) -> Result<()> {
     let end = o.deadline();
-    let view = registry(ctx, o.via.as_deref(), end)?.1;
-    let p = plan(ctx, &view, from, params, end)?;
+    let (from, view) = match from {
+        Some(name) => (name, registry(ctx, o.via.as_deref(), end)?.1),
+        None => {
+            let scan = inventory::scan(ctx, o, inventory::Inventory::Vms, end)?;
+            let vm = scan.unique_for(params.field("name")?, "--from")?;
+            let uuid = vm.field("uuid")?;
+            if uuid.is_empty() {
+                return Err("missing VM UUID".into());
+            }
+            params.put("expected_uuid", string(uuid))?;
+            (vm.field("owner")?.to_owned(), scan.view)
+        }
+    };
+    let p = plan(ctx, &view, &from, params, end)?;
     if o.dry {
         return commands::show(p);
     }

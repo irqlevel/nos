@@ -259,12 +259,21 @@ fn run() -> Result<()> {
         );
     let mut context = config.select(&mut args, resource_port)?;
     context.timeout = timeout;
+    let output = args.opt("-o")?;
+    let format = if args.flag("--wide") {
+        if output.is_some() {
+            return Err("choose --wide or -o FORMAT".into());
+        }
+        "wide".into()
+    } else {
+        output.unwrap_or_else(|| "table".into())
+    };
     let opts = Options {
         resource: operations::Resource::Standalone,
         node: args.opt("--node")?,
         via: args.opt("--via")?,
         timeout,
-        format: args.opt("-o")?.unwrap_or_else(|| "table".into()),
+        format,
         dry: args.flag("--dry-run"),
         wait: if args.flag("--wait") {
             Some(true)
@@ -289,7 +298,7 @@ impl Args {
             match arg.as_str() {
                 "--config" | "--context" | "--host" | "--port" | "--cert" | "--key" | "--pin"
                 | "--timeout" | "--via" | "--node" | "-o" | "--selector" | "--placement" => i += 2,
-                "--wait" | "--no-wait" | "--dry-run" | "--watch" => i += 1,
+                "--wait" | "--no-wait" | "--dry-run" | "--watch" | "--wide" => i += 1,
                 _ => {
                     // A leading --port is always the API port. After the
                     // command it may describe a forward, NIC or IPC endpoint.

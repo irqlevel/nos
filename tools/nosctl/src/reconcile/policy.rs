@@ -130,8 +130,7 @@ pub(super) fn command(ctx: &Context, o: &Options, cmd: &str, m: Manifest) -> Res
     config::check_hex(&gid, 32)?;
     let rules = validated(m.rules, 256)?;
     let end = o.deadline();
-    let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
-    let g = groups::read(&mut api, "vnet", Some(&gid))?;
+    let (mut api, view, g) = groups::route::locate(ctx, o.via.as_deref(), "vnet", Some(&gid), end)?;
     let old = read(&mut api, &g, &m.name)?;
     if Some(uint(&old, "id")?) != m.id {
         return Err("firewall replaced".into());

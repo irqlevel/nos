@@ -9,19 +9,19 @@ use operations::Record;
 pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     let name = a.pop()?;
     a.done()?;
-    if ctx.direct || o.node.is_some() || o.via.is_none() || o.wait == Some(false) {
-        return Err("use node join NAME --via MEMBER in a context".into());
+    if ctx.direct || o.node.is_some() || o.wait == Some(false) {
+        return Err("use node join NAME [--via MEMBER] in a context".into());
     }
     if o.via.as_deref() == Some(&name) {
         return Err("select an inviter other than the candidate".into());
     }
     let end = o.deadline();
-    let (mut source, view) = registry(ctx, o.via.as_deref(), end)?;
+    let (mut source, view) = inventory::registry_except(ctx, o.via.as_deref(), end, Some(&name))?;
     let mut dest = ctx.one(Some(&name), end)?;
     if member(&view, &name).is_ok() {
         let host = groups::identity(&view, &name)?;
         return show(until(end, !o.dry, || {
-            let (_, current) = registry(ctx, o.via.as_deref(), end)?;
+            let (_, current) = inventory::registry_except(ctx, o.via.as_deref(), end, Some(&name))?;
             groups::verify(&current, &host)?;
             confirmed(
                 ctx,

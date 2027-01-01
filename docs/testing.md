@@ -995,7 +995,12 @@ Build using `scripts/nosctl version --client` and run
 binary. Three TLS endpoints exercise the client across pin refusal,
 terminal recovery, duplicate names, seed failover, membership mismatch,
 missing VM coverage, routing, guarded jobs, boot changes, join, settings
-and lost writes. The placement case expands to ten endpoints and checks
+and lost writes. The group cases exercise leader discovery, a forced
+endpoint, split groups and read failover without resubmitting writes.
+VM cases check wide output across duplicate runtime IDs, saved forwards,
+VNet addresses, CPU filtering and a migration with inferred owner.
+The client must refuse a changed UUID and incomplete source inventory.
+The placement case expands to ten endpoints and checks
 ten compute probes, two detailed checks and one submission. It covers
 the fallback pair, maintenance changes, automatic and explicit targets,
 secret isolation and loss of the create reply. On x86-64 `api-test.py`
@@ -1003,6 +1008,8 @@ checks real CPU, memory, image and disk refusals, admission during a slow
 download and release after cancellation. With `NOSCTL_BIN` it also boots
 ipcnet and the registry, enrolls the guest, and runs an automatic dry run,
 create, inventory and cleanup against the real guest API.
+It compares the CPU model list with the descriptor, rejects incompatible
+feature switches and reads back CPU options from Linux and Windows VMs.
 The same gate edits an inactive VM, checks comment preservation and
 rejects stale versions, different UUIDs and a live edit. The panel
 suite races two editors of one file and checks that the conflicting

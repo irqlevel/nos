@@ -579,8 +579,7 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         if kind == "vm" {
             return commands::show(managed::power_manifest(ctx, o, cmd, &name, None, None)?);
         }
-        let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
-        let g = groups::read(&mut api, "vnet", None)?;
+        let (mut api, view, g) = groups::route::locate(ctx, o.via.as_deref(), "vnet", None, end)?;
         if kind == "vnetport" {
             return commands::show(port::status(
                 ctx,
@@ -680,8 +679,7 @@ fn execute(
     if m.kind == "NodeSettings" {
         return node::runtime(ctx, o, cmd, &m.name, m.log_level, reviewed);
     }
-    let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
-    let g = groups::read(&mut api, "vnet", None)?;
+    let (api, view, g) = groups::route::locate(ctx, o.via.as_deref(), "vnet", None, end)?;
     let mut p = plan(&g, m, adopt)?;
     if let Some(old) = reviewed {
         let prior = old.at("params");

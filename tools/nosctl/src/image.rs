@@ -56,8 +56,11 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
         return Err("invalid wait or dry run option".into());
     }
     let end = o.deadline();
-    let (mut api, view) = if ctx.direct {
-        (ctx.one(None, end)?, V::Null)
+    let (mut api, view, confirmed) = if !ctx.direct && o.node.is_none() && verb != "local" {
+        let (api, view, group) = groups::route::locate(ctx, o.via.as_deref(), "nbs", None, end)?;
+        (api, view, Some(group))
+    } else if ctx.direct {
+        (ctx.one(None, end)?, V::Null, None)
     } else {
         let (seed, view) = registry(ctx, o.via.as_deref(), end)?;
         (
@@ -67,13 +70,17 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
                 seed
             },
             view,
+            None,
         )
     };
     if verb == "local" {
         a.done()?;
         return commands::show(api.call("vm", "local_images", &obj!(), "read")?);
     }
-    let group = groups::read(&mut api, "nbs", None)?;
+    let group = match confirmed {
+        Some(g) => g,
+        None => groups::read(&mut api, "nbs", None)?,
+    };
     if verb == "list" {
         a.done()?;
         let rows = images(&mut api)?;

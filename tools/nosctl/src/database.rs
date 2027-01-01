@@ -388,17 +388,24 @@ pub fn watch(api: &mut Api, base: &V, prefix: &str, after: u64) -> Result<(V, u6
 
 pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     if ctx.direct || o.node.is_some() {
-        return Err("use a cluster context and --via MEMBER".into());
+        return Err("use a cluster context and optionally --via MEMBER".into());
     }
     let end = o.deadline();
     let verb = a.pop()?;
     if verb == "catalog" {
         a.done()?;
-        if o.via.is_some() || ctx.control.is_empty() {
+        if ctx.control.is_empty() {
             return Err("choose a bound control database".into());
         }
         let mut rows = vec![];
-        for row in scan(&mut control(ctx)?, &params(ctx), "catalog/")? {
+        let mut api = if let Some(via) = o.via.as_deref() {
+            let (mut api, _) = registry(ctx, Some(via), end)?;
+            status(&mut api, "control", Some(&ctx.control))?;
+            api
+        } else {
+            control(ctx)?
+        };
+        for row in scan(&mut api, &params(ctx), "catalog/")? {
             let name = row
                 .field("key")?
                 .strip_prefix("catalog/")

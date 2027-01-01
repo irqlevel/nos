@@ -2,7 +2,7 @@
 use super::*;
 use api::Api;
 use config::Context;
-use inventory::{member, method, registry, scan, target};
+use inventory::{member, method, registry, scan, target, Inventory};
 use request::Request;
 
 pub fn show(v: V) -> Result<()> {
@@ -155,6 +155,14 @@ fn list(ctx: &Context, o: &Options, vms: bool, mut args: Args) -> Result<()> {
                 let body = api.call("vm", "list", &obj!(), "read")?;
                 if o.format == "json" {
                     show(body)?
+                } else if o.format == "wide" {
+                    let mut rows = body.list("vms")?.to_vec();
+                    for vm in &mut rows {
+                        vm.put("owner", string(&api.name))?;
+                    }
+                    let result = inventory::network_details(&mut api, &mut rows);
+                    inventory::wide_vms(&rows);
+                    result.map_err(|e| Error(3, e.1))?;
                 } else {
                     for v in body.list("vms")? {
                         let name = v
@@ -178,7 +186,12 @@ fn list(ctx: &Context, o: &Options, vms: bool, mut args: Args) -> Result<()> {
                 show(api.call("cluster", "inventory", &obj!(), "read")?)?
             }
         } else {
-            let mut result = scan(ctx, o, vms, o.deadline())?;
+            let kind = match (vms, o.format.as_str()) {
+                (false, _) => Inventory::Nodes,
+                (true, "wide") => Inventory::WideVms,
+                (true, _) => Inventory::Vms,
+            };
+            let mut result = scan(ctx, o, kind, o.deadline())?;
             if let Some(s) = &selector {
                 result.select(s, vms)?;
             }
@@ -309,7 +322,7 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         return Ok(());
     }
     if p == "vm" && m == "migrate" {
-        return migration::command(ctx, o, r.node.as_deref().ok_or("choose --from")?, r.body);
+        return migration::command(ctx, o, r.node, r.body);
     }
     let end = o.deadline();
     if automatic {
@@ -366,29 +379,15 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
             api
         }
     } else if matches!(p, "nbs" | "vnet") {
-        if r.node.is_some() && o.via.is_some() {
-            return Err("choose a single group endpoint".into());
-        }
-        let name = o
-            .via
-            .as_deref()
-            .or(r.node.as_deref())
-            .ok_or("choose --via GROUP_MEMBER")?;
-        let (_, v) = registry(ctx, None, end)?;
-        let mut api = target(ctx, name, &v, end)?;
-        if m != "status" {
-            let status = api.call(p, "status", &obj!(), "read")?;
-            if status.get("stopped") != Some(&V::Null)
-                || status.at("member").as_bool() != Some(m != "init")
-            {
-                return Err("wrong group membership or stopped member".into());
-            }
+        let (api, reply) = groups::route::request(ctx, o, &mut r, end)?;
+        if let Some(result) = reply {
+            return show(result);
         }
         api
     } else {
         let owner = p == "vm" && r.body.get("name").is_some() && !matches!(m, "create" | "image");
         let name = if owner && r.node.is_none() {
-            let inventory = scan(ctx, o, true, end)?;
+            let inventory = scan(ctx, o, Inventory::Vms, end)?;
             let found = inventory.unique(r.body.field("name")?)?;
             let name = found.field("owner")?.to_owned();
             expected = Some(found.at("uuid").clone());
@@ -407,7 +406,17 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         }
         target(ctx, &name, &view, end)?
     };
-    ready(&mut api, p, m, &r.kind)?;
+    let m = r.method.as_str();
+    if ctx.direct || !matches!(p, "nbs" | "vnet") {
+        ready(&mut api, p, m, &r.kind)?;
+    }
+    // Check an explicit CPU request with the same guest admission rules
+    // used for automatic placement, before any create intent or download.
+    let check_cpu = p == "vm" && m == "create" && placement::custom_cpu(&r.body);
+    if check_cpu {
+        let dims = placement::dimensions(&r.body)?;
+        api.call("vm", "capacity", &dims, "read")?;
+    }
     if r.console {
         return stream::run(
             &mut api,
@@ -451,8 +460,13 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
                 }
             }
         }
+        let checks = if check_cpu {
+            "CPU admission checked, runtime checks pending"
+        } else {
+            "client only, runtime checks pending"
+        };
         return show(
-            obj!("node"=>string(&api.name),"provider"=>string(p),"method"=>string(m),"params"=>r.body,"checks"=>string("client only, runtime checks pending")),
+            obj!("node"=>string(&api.name),"provider"=>string(p),"method"=>string(m),"params"=>r.body,"checks"=>string(checks)),
         );
     }
     let wait = o.wait.unwrap_or(true);

@@ -27,6 +27,15 @@ pub fn verify(api: &mut Api, view: &V) -> Result<()> {
     Ok(())
 }
 pub fn registry(ctx: &Context, via: Option<&str>, end: Instant) -> Result<(Api, V)> {
+    registry_except(ctx, via, end, None)
+}
+
+pub fn registry_except(
+    ctx: &Context,
+    via: Option<&str>,
+    end: Instant,
+    exclude: Option<&str>,
+) -> Result<(Api, V)> {
     if ctx.cluster.is_empty() {
         return Err("no cluster ID, run config bind NODE on a trusted member".into());
     }
@@ -37,7 +46,7 @@ pub fn registry(ctx: &Context, via: Option<&str>, end: Instant) -> Result<(Api, 
     let mut seeds: Vec<_> = ctx
         .hosts
         .values()
-        .filter(|h| via.map_or(h.seed, |s| s == h.name))
+        .filter(|h| exclude != Some(h.name.as_str()) && via.map_or(h.seed, |s| s == h.name))
         .collect();
     if seeds.is_empty() {
         return Err("no seed, enroll with --seed or choose --via".into());
@@ -103,13 +112,180 @@ pub fn method<'a>(providers: &'a V, provider: &str, name: &str) -> Result<&'a st
 struct Observation {
     rows: Vec<V>,
     metadata: V,
+    network_error: Option<Error>,
 }
-fn observe(api: &mut Api, h: &V, vms: bool) -> Result<Observation> {
+
+// At most two extra reads per host in wide mode. A stopped VNet
+// guest still owns its port even though there is no runtime IP.
+pub fn network_details(api: &mut Api, rows: &mut [V]) -> Result<()> {
+    let needs_port = |v: &V| {
+        v.text("network").starts_with("vnet:")
+            && !v.text("uuid").is_empty()
+            && (v.text("ip").is_empty() || v.text("public").is_empty())
+    };
+    let mut failures = vec![];
+    if rows.iter().any(needs_port) {
+        match api.call("vnet", "ports", &obj!(), "read") {
+            Ok(reply) => {
+                for row in rows.iter_mut().filter(|v| needs_port(v)) {
+                    let Some(port) = reply.list("ports")?.iter().find(|port| {
+                        port.text("vm") == row.text("uuid")
+                            && port.at("nic").as_u64() == Some(0)
+                            && (api.name == "local" || port.text("host") == api.name)
+                            && Some(port.text("network"))
+                                == row.text("network").strip_prefix("vnet:")
+                    }) else {
+                        continue;
+                    };
+                    for (field, key) in [("ip", "address"), ("public", "public")] {
+                        if row.text(field).is_empty() && !port.text(key).is_empty() {
+                            row.put(&format!("vnet_{field}"), string(port.text(key)))?;
+                        }
+                    }
+                }
+            }
+            Err(e) => failures.push(format!("VNet ports: {}", e.1)),
+        }
+    }
+    // Runtime IDs can be reused between the two reads. Check the VM
+    // name and guest address as well when the host supplies them.
+    let live = if rows.iter().any(|v| v.at("id").as_u64().is_some()) {
+        match api.call("vm", "forwards", &obj!(), "read") {
+            Ok(reply) => reply,
+            Err(e) => {
+                failures.push(format!("forwards: {}", e.1));
+                V::Null
+            }
+        }
+    } else {
+        V::Null
+    };
+    for v in rows {
+        let id = v.at("id").as_u64();
+        let rules = match id {
+            Some(_) if live == V::Null => continue,
+            Some(_) => live.list("forwards")?,
+            None => v.at("configured_forwards").as_list().unwrap_or_default(),
+        };
+        let mut ports = Vec::new();
+        for f in rules {
+            if id.is_some()
+                && (f.at("id").as_u64() != id
+                    || f.at("vm").as_str().is_some_and(|s| s != v.text("name"))
+                    || f.at("guest_ip")
+                        .as_str()
+                        .zip(v.at("ip").as_str())
+                        .is_some_and(|(a, b)| a != b))
+            {
+                continue;
+            }
+            ports.push((groups::uint(f, "port")?, groups::uint(f, "guest_port")?));
+        }
+        ports.sort_unstable();
+        let mut text = ports
+            .into_iter()
+            .map(|(port, guest)| format!("{port}->{guest}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        if !text.is_empty() && id.is_none() {
+            text.push_str(" (off)");
+        }
+        v.put("port_mappings", string(text))?;
+    }
+    if !failures.is_empty() {
+        return Err(failures.join(", ").into());
+    }
+    Ok(())
+}
+
+pub fn wide_vms(rows: &[V]) {
+    let mut table = vec![[
+        "NODE",
+        "NAME",
+        "STATE",
+        "CPUS",
+        "MEM(MiB)",
+        "NETWORK",
+        "IP",
+        "PUBLIC-IP",
+        "FORWARDS",
+        "UUID",
+    ]
+    .map(str::to_string)];
+    for vm in rows {
+        let text = |key| {
+            vm.at(key)
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-")
+                .to_owned()
+        };
+        let number = |key| {
+            vm.at(key)
+                .as_u64()
+                .map_or_else(|| "-".into(), |n| n.to_string())
+        };
+        let id = vm.at("id").as_u64();
+        let name = vm.at("name").as_str().map_or_else(
+            || id.map_or_else(|| "-".into(), |i| format!("vm{i}")),
+            str::to_owned,
+        );
+        let ports = if id.is_some() && vm.get("port_mappings").is_none() {
+            "?".into()
+        } else {
+            text("port_mappings")
+        };
+        table.push([
+            text("owner"),
+            name,
+            text("state"),
+            number("cpus"),
+            number("memory_mib"),
+            text("network"),
+            if vm.text("ip").is_empty() {
+                text("vnet_ip")
+            } else {
+                text("ip")
+            },
+            if vm.text("public").is_empty() {
+                text("vnet_public")
+            } else {
+                text("public")
+            },
+            ports,
+            text("uuid"),
+        ]);
+    }
+    let mut widths = [0usize; 10];
+    for row in &table {
+        for (size, cell) in widths.iter_mut().zip(row) {
+            *size = (*size).max(cell.chars().count());
+        }
+    }
+    for row in table {
+        for (i, (cell, width)) in row.iter().zip(widths).enumerate() {
+            match i {
+                3 | 4 => print!("{cell:>width$}  "),
+                9 => println!("{cell}"),
+                _ => print!("{cell:width$}  "),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Inventory {
+    Nodes,
+    Vms,
+    WideVms,
+}
+
+fn observe(api: &mut Api, h: &V, kind: Inventory) -> Result<Observation> {
     let providers = api.get("/v1/providers")?;
     let info = api.call("system", "info", &obj!(), "read")?;
     let meta = obj!("node"=>string(&api.name),"hostId"=>api.host.at("id").clone(),"bootId"=>info.at("boot_id").clone(),"time"=>api.host.at("time_s").clone());
     let mut rows = Vec::new();
-    if vms {
+    if kind != Inventory::Nodes {
         if method(&providers, "vm", "list")? != "read" {
             return Err("vm.list unavailable".into());
         }
@@ -140,9 +316,15 @@ fn observe(api: &mut Api, h: &V, vms: bool) -> Result<Observation> {
         )?;
         rows.push(row);
     }
+    let network_error = if kind == Inventory::WideVms {
+        network_details(api, &mut rows).err()
+    } else {
+        None
+    };
     Ok(Observation {
         rows,
         metadata: meta,
+        network_error,
     })
 }
 pub struct Scan {
@@ -153,11 +335,15 @@ pub struct Scan {
 }
 impl Scan {
     pub fn unique(&self, name: &str) -> Result<&V> {
+        self.unique_for(name, "--node")
+    }
+
+    pub fn unique_for(&self, name: &str, flag: &str) -> Result<&V> {
         if !self.errors.is_empty() {
             return Err(Error(
                 3,
                 format!(
-                    "incomplete VM inventory, specify --node ({})",
+                    "incomplete VM inventory, specify {flag} ({})",
                     V::List(self.errors.clone()).json()
                 ),
             ));
@@ -171,7 +357,7 @@ impl Scan {
             [one] => Ok(one),
             [] => Err(Error(1, format!("no VM named {name}"))),
             _ => Err(format!(
-                "ambiguous VM {name} on {}, choose --node",
+                "ambiguous VM {name} on {}, choose {flag}",
                 matches
                     .iter()
                     .map(|v| v.text("owner"))
@@ -222,80 +408,10 @@ impl Scan {
                 "revision"=>self.view.at("applied").clone(),"clusterId"=>self.view.at("cluster_id").clone(),"observations"=>V::List(self.observations));
             println!("{}", output.json());
         } else {
-            let wide = opts.format == "wide";
-            if vms {
-                println!(
-                    "{:16} {:24} {:12} {:>5} {:>10}  {:16} {}",
-                    "NODE",
-                    "NAME",
-                    "STATE",
-                    "CPUS",
-                    "MEM(MiB)",
-                    "NETWORK",
-                    if wide { "UUID" } else { "" }
-                )
+            if vms && opts.format == "wide" {
+                wide_vms(&self.rows);
             } else {
-                println!(
-                    "{:16} {:20} {:10} {:12} {:10} {:5} {:10} {:10} {}",
-                    "NAME",
-                    "NODE",
-                    "VOTE",
-                    "STATUS",
-                    "ARCH",
-                    "CPUS",
-                    "MEM(MiB)",
-                    "VERSION",
-                    if wide { "SERVICES" } else { "" }
-                )
-            }
-            for h in &self.rows {
-                let n = |key| {
-                    h.at(key)
-                        .as_u64()
-                        .map_or_else(|| "-".into(), |x| x.to_string())
-                };
-                if vms {
-                    println!(
-                        "{:16} {:24} {:12} {:>5} {:>10}  {:16} {}",
-                        h.text("owner"),
-                        h.at("name").as_str().unwrap_or("-"),
-                        h.text("state"),
-                        n("cpus"),
-                        n("memory_mib"),
-                        h.text("network"),
-                        if wide { h.text("uuid") } else { "" }
-                    )
-                } else {
-                    let flags = if h.at("maintenance") == &V::Bool(true) {
-                        " maintenance"
-                    } else {
-                        ""
-                    };
-                    let leader = if h.at("leader") == &V::Bool(true) {
-                        "*"
-                    } else {
-                        ""
-                    };
-                    println!(
-                        "{:16} {:20} {:10} {:12} {:10} {:5} {:10} {:10} {}{}",
-                        h.text("name"),
-                        n("node"),
-                        format!("{}{leader}", h.text("vote")),
-                        h.text("status"),
-                        h.text("arch"),
-                        n("cpus"),
-                        h.at("memory")
-                            .as_u64()
-                            .map_or_else(|| "-".into(), |b| (b >> 20).to_string()),
-                        h.text("version"),
-                        if wide {
-                            h.at("services").json()
-                        } else {
-                            String::new()
-                        },
-                        flags
-                    )
-                }
+                self.print_table(vms, opts.format == "wide");
             }
             for e in self.errors {
                 eprintln!("{}: {}", e.text("node"), e.text("reason"))
@@ -306,7 +422,78 @@ impl Scan {
         }
         Ok(())
     }
+
+    fn print_table(&self, vms: bool, wide: bool) {
+        if vms {
+            println!(
+                "{:16} {:24} {:12} {:>5} {:>10}  {:16}",
+                "NODE", "NAME", "STATE", "CPUS", "MEM(MiB)", "NETWORK"
+            )
+        } else {
+            println!(
+                "{:16} {:20} {:10} {:12} {:10} {:5} {:10} {:10} {}",
+                "NAME",
+                "NODE",
+                "VOTE",
+                "STATUS",
+                "ARCH",
+                "CPUS",
+                "MEM(MiB)",
+                "VERSION",
+                if wide { "SERVICES" } else { "" }
+            )
+        }
+        for h in &self.rows {
+            let n = |key| {
+                h.at(key)
+                    .as_u64()
+                    .map_or_else(|| "-".into(), |x| x.to_string())
+            };
+            if vms {
+                println!(
+                    "{:16} {:24} {:12} {:>5} {:>10}  {:16}",
+                    h.text("owner"),
+                    h.at("name").as_str().unwrap_or("-"),
+                    h.text("state"),
+                    n("cpus"),
+                    n("memory_mib"),
+                    h.text("network")
+                )
+            } else {
+                let flags = if h.at("maintenance") == &V::Bool(true) {
+                    " maintenance"
+                } else {
+                    ""
+                };
+                let leader = if h.at("leader") == &V::Bool(true) {
+                    "*"
+                } else {
+                    ""
+                };
+                println!(
+                    "{:16} {:20} {:10} {:12} {:10} {:5} {:10} {:10} {}{}",
+                    h.text("name"),
+                    n("node"),
+                    format!("{}{leader}", h.text("vote")),
+                    h.text("status"),
+                    h.text("arch"),
+                    n("cpus"),
+                    h.at("memory")
+                        .as_u64()
+                        .map_or_else(|| "-".into(), |b| (b >> 20).to_string()),
+                    h.text("version"),
+                    if wide {
+                        h.at("services").json()
+                    } else {
+                        String::new()
+                    },
+                    flags
+                )
+            }
+        }
+    }
 }
+
 pub const WORKERS: usize = 4;
 
 /// Keep the fan-out bounded and preserve input order even when a slow
@@ -340,7 +527,7 @@ pub fn parallel<T: Sync, R: Send>(
     result
 }
 
-pub fn scan(ctx: &Context, opts: &Options, vms: bool, end: Instant) -> Result<Scan> {
+pub fn scan(ctx: &Context, opts: &Options, kind: Inventory, end: Instant) -> Result<Scan> {
     for attempt in 0..2 {
         let (seed, view) = registry(ctx, opts.via.as_deref(), end)?;
         let mut hosts = view.list("hosts")?.to_vec();
@@ -353,11 +540,14 @@ pub fn scan(ctx: &Context, opts: &Options, vms: bool, end: Instant) -> Result<Sc
         let mut observations = vec![];
         drop(seed);
         let results = parallel(&hosts, |h| {
-            observe(&mut target(ctx, h.text("name"), &view, end)?, h, vms)
+            observe(&mut target(ctx, h.text("name"), &view, end)?, h, kind)
         });
         for (h, result) in hosts.iter().zip(results) {
             match result {
                 Ok(o) => {
+                    if let Some(e) = o.network_error {
+                        errors.push(obj!("node"=>h.at("name").clone(),"code"=>string("unknown"),"field"=>string("network"),"reason"=>string(e.1)));
+                    }
                     rows.extend(o.rows);
                     observations.push(o.metadata)
                 }
@@ -369,7 +559,7 @@ pub fn scan(ctx: &Context, opts: &Options, vms: bool, end: Instant) -> Result<Sc
                         "unconfigured"
                     };
                     errors.push(obj!("node"=>string(name),"code"=>string(code),"field"=>V::Null,"reason"=>string(e.1)));
-                    if !vms {
+                    if kind == Inventory::Nodes {
                         let mut row = h.clone();
                         row.put("status", string(code))?;
                         rows.push(row)

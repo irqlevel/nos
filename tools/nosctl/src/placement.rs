@@ -8,7 +8,24 @@ use inventory::{member, parallel, registry, target, WORKERS};
 use std::cmp::{Ordering, Reverse};
 
 const SHORTLIST: usize = 2;
-const COMPUTE: &[&str] = &["cpus", "memory_mib", "node", "os"];
+const COMPUTE: &[&str] = &["cpus", "memory_mib", "node", "os", "cpu_model"];
+
+pub fn custom_cpu(body: &V) -> bool {
+    body.get("cpu_model").is_some()
+        || request::CPU_FEATURES
+            .iter()
+            .any(|key| body.get(key).is_some())
+}
+
+pub fn dimensions(body: &V) -> Result<V> {
+    let mut quick = obj!();
+    for &key in COMPUTE.iter().chain(request::CPU_FEATURES) {
+        if let Some(v) = body.get(key) {
+            quick.put(key, v.clone())?;
+        }
+    }
+    Ok(quick)
+}
 const DETAIL: &[&str] = &[
     "name",
     "file",
@@ -46,12 +63,7 @@ fn probes(body: &V) -> Result<(V, V)> {
             return Err("expected an HTTP or HTTPS image URL".into());
         }
     }
-    let mut quick = obj!();
-    for &key in COMPUTE {
-        if let Some(v) = body.get(key) {
-            quick.put(key, v.clone())?;
-        }
-    }
+    let quick = dimensions(body)?;
     let mut full = quick.clone();
     for &key in DETAIL {
         if let Some(v) = body.get(key) {
@@ -328,7 +340,7 @@ fn native(
     let cpus = count(quick, "cpus")?;
     let mib = count(quick, "memory_mib")?;
     let ram = mib.checked_mul(1 << 20).ok_or("memory out of range")?;
-    if quick.get("node").is_some() || quick.text("os") == "windows" {
+    if custom_cpu(quick) || quick.get("node").is_some() || quick.text("os") == "windows" {
         return Err("host-specific sizing".into());
     }
     let report = db.call(

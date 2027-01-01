@@ -2,6 +2,8 @@
 use super::*;
 use std::io::Read;
 
+pub const CPU_FEATURES: &[&str] = &["avx2", "avx512", "amx", "aes", "sha"];
+
 pub struct Request {
     pub provider: &'static str,
     pub method: String,
@@ -62,6 +64,14 @@ fn file(path: &str) -> Result<V> {
 }
 fn typed(s: &str, key: &str, spec: &V) -> Result<V> {
     match key {
+        "cpu_model" => {
+            let names = spec.at("values").as_object().ok_or("missing CPU models")?;
+            let (name, _) = names
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(s))
+                .ok_or("unknown CPU model, see nosctl vm cpu-models --node HOST")?;
+            return Ok(string(name));
+        }
         "size_bytes" => return Ok(V::Int(size(s, false)?.into())),
         "size_mib" | "memory_mib" => return Ok(V::Int(size(s, true)?.into())),
         _ => {}
@@ -101,6 +111,7 @@ fn vm(a: &mut Args) -> Result<(String, &'static str)> {
     let verb = a.pop()?;
     Ok(match verb.as_str() {
         "describe" => ("get".into(), "name"),
+        "cpu-models" => ("cpu_models".into(), ""),
         "config" => ("config_get".into(), "name"),
         "console" => ("console_read".into(), "name"),
         "image" if a.pop()? == "import" => ("image".into(), "name"),
@@ -255,9 +266,12 @@ impl Request {
         }
         if method == "migrate" {
             if node.is_some() || direct {
-                return Err("migration needs --from and --to in a cluster context".into());
+                return Err(
+                    "use vm migrate VM [--from SOURCE] --to DESTINATION in a cluster context"
+                        .into(),
+                );
             }
-            node = Some(a.need("--from")?);
+            node = a.opt("--from")?;
             let dest = a.need("--to")?;
             if node.as_ref() == Some(&dest) {
                 return Err("source and destination must differ".into());
@@ -282,7 +296,21 @@ impl Request {
                 {
                     return Err(format!("unknown or reserved {k}").into());
                 }
-                body.put(k, v.clone())?;
+                let value = if k == "cpu_model" {
+                    typed(
+                        v.as_str().ok_or("expected CPU model name")?,
+                        k,
+                        params.at(k),
+                    )?
+                } else {
+                    v.clone()
+                };
+                body.put(k, value)?;
+            }
+        }
+        if provider == "vm" && method == "create" {
+            if let Some(alias) = a.opt("--model")? {
+                a.0.extend(["--cpu-model".into(), alias]);
             }
         }
         for (k, p) in params.as_object().unwrap_or_default() {
@@ -298,7 +326,17 @@ impl Request {
                 "user_data" => "--user-data-file".into(),
                 _ => format!("--{}", k.replace('_', "-")),
             };
-            let value = if p.text("type") == "bool" {
+            let value = if provider == "vm"
+                && method == "create"
+                && CPU_FEATURES.contains(&k.as_str())
+                && a.0
+                    .iter()
+                    .position(|v| v == &flag)
+                    .and_then(|i| a.0.get(i + 1))
+                    .is_some_and(|s| !s.starts_with("--"))
+            {
+                Some(typed(&a.need(&flag)?, k, p)?)
+            } else if p.text("type") == "bool" {
                 if a.flag(&flag) {
                     Some(V::Bool(true))
                 } else if a.flag(&format!("--no-{}", &flag[2..])) {

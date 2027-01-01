@@ -750,6 +750,20 @@ def vm_checks(k, pin, port):
              and local.get("/images/raw.img", {}).get("size_bytes") == RAW_SIZE, (s, library))
 
     dims = {"memory_mib": 64, "cpus": 1}
+    s, _, models = r.request("POST", "/v1/call/vm/cpu_models")
+    names = {row["name"]: row for row in models.get("models", [])}
+    pt.check("the VM descriptor and host list the same models, with host available", s == 200 and
+             "IvyBridge" in names and set(names) == set(d["methods"]["create"]["params"]["cpu_model"]["values"])
+             and names["host"]["available"] and all(row["available"] or row["reason"] for row in names.values()), models)
+    for fields in (dict(cpu_model="unknown"), dict(cpu_model="IceLake-Server", amx=True),
+                   dict(cpu_model="IvyBridge", avx2=True), dict(cpu_model="IvyBridge", sha=True),
+                   dict(cpu_model="host", avx2=False, avx512=True)):
+        s, _, reply = r.request("POST", "/v1/call/vm/capacity", dict(dims, **fields))
+        pt.check("CPU filter refuses invalid profile " + str(fields), s == 400, (s,reply))
+    started, rejected = vm_job(a, "create", dict(dims, name="badcpu", url=url+"raw.img", cpu_model="unknown"))
+    pt.check("create rejects an unknown CPU before downloading", (rejected or {}).get("status") == "invalid" and
+             not any(n.get("text", "").startswith("download:") for n in rejected.get("notes", []))
+             and vm_get(a, "badcpu")[0] == 404, (started,rejected))
     probe = dict(dims, name="fit", file="/images/raw.img")
     s, _, fast = r.request("POST", "/v1/call/vm/capacity", dims)
     pt.check("compute filter only checks CPU, RAM and slots", s == 200 and fast.get("available_cpus", 0) >= 1 and
@@ -874,8 +888,12 @@ def vm_checks(k, pin, port):
     if binary := os.environ.get("NOSCTL_BIN"):
         cli = [binary, "--cert", k["admin"][0], "--key", k["admin"][1], "--pin", pin,
                "--timeout", "90", "vm"]
-        create = cli + ["create", "cli1", "--file", "/images/raw.img", "--memory", "64MiB"]
+        create = cli + ["create", "cli1", "--file", "/images/raw.img", "--memory", "64MiB",
+                        "--cpu-model", "host", "--avx2", "off", "--no-aes"]
         created = json.loads(subprocess.check_output(create, timeout=100))
+        _, _, configured = r.request("POST", "/v1/call/vm/config_get", {"name":"cli1"})
+        pt.check("native create saves the CPU model and masks", all(k in configured.get("text", "") for k in
+                 ('model = "host"', "avx2 = false", "aes = false")), configured)
         before = vm_get(a, "cli1")[1].get("vm", {}).get("uuid")
         duplicate = subprocess.run(create, timeout=100, capture_output=True)
         rows = json.loads(subprocess.check_output(cli + ["list", "-o", "json"], timeout=100))
@@ -916,7 +934,7 @@ def vm_checks(k, pin, port):
              and rec.get("result", {}).get("error", {}).get("field") == "password"
              and not any(n.get("text", "").startswith("download:") for n in rec.get("notes", [])), (started, rec))
     started, rec = vm_job(a, "create", {"name": "win1", "os": "windows", "url": url + "raw.img",
-                                       "memory_mib": 64, "cpus": 1, "start": True})
+                                       "cpu_model": "host", "sha": False, "memory_mib": 64, "cpus": 1, "start": True})
     pt.check("a Windows image downloaded and started by the same API job", rec is not None
              and rec.get("status") == "ok" and isinstance(rec.get("result", {}).get("id"), int)
              and rec.get("result", {}).get("keys") == 0, (started, rec))
@@ -924,7 +942,8 @@ def vm_checks(k, pin, port):
     text = configured.get("text", "")
     pt.check("its vm.toml: CloudHv with Hyper-V, its disk alone, no seed",
              s == 200 and all(w in text for w in ('kernel = "/lib/CLOUDHV.fd"', "firmware = true", "hyperv = true",
-                                                  'disks = ["disk.raw"]')) and "seed.iso" not in text, (s, configured))
+                                                  'model = "host"', 'sha = false', 'disks = ["disk.raw"]'))
+             and "seed.iso" not in text, (s, configured))
     s, got = vm_get(a, "win1")
     pt.check("and the API lists no cloud-init disk for it", s == 200
              and [d.get("file") for d in got.get("disks", [])] == ["disk.raw"], (s, got))
@@ -1379,6 +1398,13 @@ def placement_checks(tmp, k, pin):
     pt.check("IPC placement dry-run chose the verified member", preview.get("node") == "compute"
              and preview.get("computeTransport") == "ipc"
              and preview["computeProbes"] == preview["detailedChecks"] == 1, preview)
+    models = json.loads(run("vm", "cpu-models", "--node", "compute"))
+    pt.check("nosctl lists the node's available host profile",
+             any(row["name"] == "host" and row["available"] for row in models["models"]), models)
+    command += ["--cpu-model", "host", "--no-sha"]
+    preview = json.loads(run(*command, "--dry-run"))
+    pt.check("CPU filters use direct compute admission", preview.get("node") == "compute"
+             and preview.get("computeTransport") != "ipc", preview)
     created = json.loads(run(*command))
     rows = json.loads(run("vm", "list", "-o", "json"))
     pt.check("automatic create on the real registry reports the same owner and UUID as inventory",

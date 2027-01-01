@@ -392,11 +392,17 @@ class Handler(BaseHTTPRequestHandler):
             self.send(dict(id=43), 202)
         elif p in GROUPS and m == "inventory":
             g = GROUPS[p]
-            self.send(dict(confirmed=True, applied=32, stable=True, group_id=FABRIC if p == "vnet" else STORAGE, member=n.index + 10, holds=g["holds"],
+            if n.name in g.get("no_inventory", []):
+                return self.send(dict(error="no inventory"), 503)
+            split = g.get("split")
+            gid = FABRIC if p == "vnet" else STORAGE
+            self.send(dict(confirmed=True, applied=32, stable=True, group_id="ee" * 16 if n.name == split else gid,
+                           member=n.index+10, holds=g["holds"],
                            networks=NETWORKS, revision=table_revision(), instance=n.index, hosts_digest=5,
                            storage=[], gateways=[], ports=[dict(PORT, firewall_id=BINDING["firewall_id"])], hosts=[
-                               dict(host=x.name, member=x.index + 10, vote="voter", leader=x.name == "a")
-                               for x in NODES.values() if x.member and x.name not in g["removed"]]))
+                               dict(host=x.name, member=x.index + 10, vote="voter", leader=x.name == g.get("leader", "a"))
+                               for x in NODES.values() if x.member and x.name not in g["removed"]
+                               and (x.name == split) == (n.name == split)]))
         elif p in GROUPS and m == "drain":
             WRITES.append((n.name, p, m, body))
             g = GROUPS[p]
@@ -521,7 +527,13 @@ class Handler(BaseHTTPRequestHandler):
             WRITES.append((n.name, p, m, body))
             self.send(dict(log_level=n.level))
         elif (p, m) == ("vm", "forwards"):
-            self.send(dict(forwards=[]))
+            if getattr(n, "lost_forwards", False):
+                return self.send(dict(error="forward table unavailable"), 503)
+            self.send(dict(forwards=getattr(n, "relays", [])))
+        elif (p, m) == ("vnet", "ports"):
+            self.send(dict(ports=getattr(n, "bindings", [])))
+        elif (p, m) == ("vm", "cpu_models"):
+            self.send(dict(models=[dict(name="host", available=True)]))
         elif (p, m) == ("system", "memory"):
             self.send(dict(total_bytes=1 << 30))
         elif (p, m) == ("control", "schedule"):
@@ -539,6 +551,8 @@ class Handler(BaseHTTPRequestHandler):
                            unanswered=int(getattr(n, "incomplete", False)), candidates=rows))
         elif (p, m) == ("vm", "capacity"):
             PROBES.append((n.name, body))
+            if body.get("cpu_model") == "IceLake-Server" and n.name != "c":
+                return self.send(dict(error="unsupported CPU"), 409)
             if not n.compute:
                 self.send(dict(error="not a compute node"), 404)
                 return
@@ -564,7 +578,8 @@ class Handler(BaseHTTPRequestHandler):
             if body["name"] == "ha":
                 return self.send(dict(vm=next(v for v in n.vms if v["name"] == "ha"), config_sha256="ab" * 32,
                                       control_group=CONTROL, config=dict(has_pci=False), disks=[dict(path="nbs:root", read_only=False)]))
-            self.send(dict(vm=next(v for v in n.vms if v["name"] == body["name"])))
+            row = next(v for v in n.vms if v["name"] == body["name"])
+            self.send(dict(vm=dict(row, uuid="replaced") if getattr(n, "replace_uuid", False) else row))
         elif (p, m) == ("cluster", "invite"):
             WRITES.append((n.name, p, m, body))
             if getattr(n, "lose_invitation", False):
@@ -581,7 +596,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send(dict(id=23), 202)
         elif p in ("nbs", "vnet") and m == "status":
-            self.send(dict(member=True, stopped=None))
+            g = GROUPS[p]
+            self.send(dict(member=n.name not in g["removed"], node=n.index+10, source=n.name,
+                           stopped="stopped" if n.name in g.get("stopped", []) else None))
+        elif p in GROUPS and m in ("cs", "networks", "hosts", "devices"):
+            if n.name in GROUPS[p].get("unavailable", []):
+                return self.send(dict(error="offline"), 503)
+            self.send(dict(source=n.name, devices=[dict(id="part:example", host="b")]))
         else:
             WRITES.append((n.name, p, m, body))
             if n.drop:
@@ -1447,6 +1468,100 @@ def operations(d, a, b, c):
     WRITES.clear()
 
 
+def routing_checks(a, b, c):
+    def source(*args):
+        return json.loads(cli(*args))["source"]
+
+    g = GROUPS["nbs"]
+    g["leader"] = "b"
+    assert source("nbs", "status") == source("nbs", "cs") == "b"
+    assert source("vnet", "list") == "a"
+    assert source("nbs", "status", "--via", "a") == "a"
+    cli("nbs", "status", "--via", "z", code=2)
+    cli("nbs", "status", "--node", "a", "--via", "b", code=2)
+    g["unavailable"] = ["b"]
+    assert source("nbs", "cs") == "a"
+    cli("nbs", "cs", "--via", "b", code=1)
+    g["unavailable"] = ["a", "b", "c"]
+    cli("nbs", "cs", code=1)
+    g["unavailable"] = []
+    g["no_inventory"] = ["b"]
+    assert source("nbs", "status") == "a"
+    g["no_inventory"] = []
+    g["stopped"] = ["a", "b"]
+    assert source("nbs", "status") == "c"
+    assert json.loads(cli("nbs", "status", "--via", "b"))["stopped"]
+    g["stopped"] = []
+    g["removed"] = {"a", "b"}
+    assert source("nbs", "cs") == "c"
+    assert json.loads(cli("image", "list", "-o", "json")) == {"images": []}
+    cli("nbs", "cs", "--via", "a", code=2)
+    cli("nbs", "init", "new", "--dry-run", code=2)
+    g["removed"].add("c")
+    cli("nbs", "status", code=2)
+    assert json.loads(cli("nbs", "init", "new", "--dry-run"))["node"] == "a"
+    g["removed"].clear()
+    g["split"] = "c"
+    cli("nbs", "status", code=2)
+    assert source("nbs", "cs", "--via", "c") == "c"
+    del g["split"]
+    snap = json.loads(cli("nbs", "volume", "snapshot", "root", "--name", "copy", "--dry-run"))
+    assert snap["node"] == "c"
+    drain = json.loads(cli("nbs", "device", "drain", "part:example", "--dry-run"))
+    assert drain["params"]["host"] == "b"
+    assert not WRITES
+    b.drop = True
+    cli("nbs", "volume", "create", "retry", "--size", "1GiB", code=4)
+    b.drop = False
+    assert len(WRITES) == 1 and WRITES.pop()[:3] == ("b", "nbs", "volume_create")
+    del g["leader"]
+
+
+def wide_checks(a, b, c):
+    saved = [dict(n.vms[0]) for n in (a, b, c)]
+    a.vms[0].update(id=0, state="running", ip="10.1.1.7", public="192.0.2.11")
+    a.relays = [dict(id=0, vm="shared", port=8022, guest_port=22),
+                dict(id=0, vm="shared", port=4443, guest_port=443),
+                dict(id=0, vm="gone", port=9999, guest_port=42)]
+    b.vms[0].update(id=0, state="running", ip="10.1.1.8")
+    c.vms[0].update(network="vnet:app", configured_forwards=[dict(port=3022, guest_port=22)])
+    c.bindings = [dict(vm="uuid-c", nic=0, network="app", host="c", address="10.8.8.10", public="192.0.2.42")]
+    wide = cli("vm", "list", "--wide")
+    assert wide == cli("vm", "list", "-o", "wide")
+    assert all(x in wide for x in ["FORWARDS", "10.1.1.7", "192.0.2.11", "10.8.8.10", "192.0.2.42", "3022->22 (off)"])
+    assert "9999" not in wide and wide.count("4443->443,8022->22") == 1
+    assert "8022->22" not in cli("vm", "list", "--node", "b", "--wide")
+    a.lost_forwards = True
+    assert "?" in cli("vm", "list", "--wide", code=3)
+    cli("vm", "list", "--wide", "-o", "json", code=2)
+    cli("vm", "list")
+    a.lost_forwards = False
+    a.relays = c.bindings = []
+    for n, vm in zip((a, b, c), saved):
+        n.vms[0] = vm
+
+
+def model_checks(a, b, c):
+    assert json.loads(cli("vm", "cpu-models", "--node", "a"))["models"][0]["available"]
+    cmd = ["vm", "create", "model-test", "--file", "/images/raw.img", "--cpus", "2", "--memory", "1GiB"]
+    cli(*cmd, "--model", "unknown", code=2)
+    cli(*cmd, "--cpu-model", "host", "--model", "host", code=2)
+    cli(*cmd, "--cpu-model", "IceLake-Server", "--node", "a", "--dry-run", code=1)
+    ivy = json.loads(cli(*cmd, "--cpu-model", "ivybridge", "--node", "b", "--dry-run"))
+    assert ivy["params"]["cpu_model"] == "IvyBridge" and "CPU admission" in ivy["checks"]
+    PROBES.clear()
+    plan = json.loads(cli(*cmd, "--cpu-model", "icelake-server", "--avx512", "off", "--no-amx", "--dry-run"))
+    assert plan["node"] == "c" and PROBES
+    assert all(body["cpu_model"] == "IceLake-Server" and body["avx512"] is False
+               and body["amx"] is False for _, body in PROBES), plan
+    assert not WRITES
+    cli(*cmd, "--model", "IceLake-Server", "--no-avx512", "--sha", "on")
+    name, provider, method, body = WRITES.pop()
+    assert (name, provider, method) == ("c", "vm", "create")
+    assert body["cpu_model"] == "IceLake-Server" and body["sha"] and not body["avx512"]
+    PROBES.clear()
+
+
 def bootstrap_checks(d, a, b):
     # Both servers commit before the response is lost. No controller or
     # local binding exists yet, so the second run must use the pinned host.
@@ -1534,6 +1649,7 @@ def test(d):
             "--pin", n.pin, *(["--seed"] if n != c else []))
     assert "opaque" not in cli("config", "view")
     assert (d / "config.toml").stat().st_mode & 0o077 == 0
+    cli("node", "join", "c", "--dry-run")
     cli("node", "join", "c", "--via", "a", "--dry-run")
     assert not WRITES
     a.lose_invitation = True
@@ -1553,6 +1669,9 @@ def test(d):
     assert record["job-join"] == 23 and record["admitted"] == 3 and "opaque" not in str(record)
     cli("operation", "resume", str(op["id"]), code=4)  # Cannot attribute a later join to the lost invite.
     WRITES.clear()
+    routing_checks(a, b, c)
+    wide_checks(a, b, c)
+    model_checks(a, b, c)
     placement(d, a, b, c)
     a.quorum = False
     nodes = json.loads(cli("nodes", "-o", "json"))
@@ -1568,9 +1687,24 @@ def test(d):
     c.vms[0]["state"] = "running"
     migration = json.loads(cli("vm", "migrate", "unique", "--from", "c", "--to", "a", "--cold", "--dry-run"))
     assert migration["params"] == dict(name="unique", host="a", cold=True, expected_uuid="uuid-c")
+    assert json.loads(cli("vm", "migrate", "unique", "--to", "a", "--cold", "--dry-run")) == migration
+    cli("vm", "migrate", "shared", "--to", "c", "--dry-run", code=2)
+    cli("vm", "migrate", "unique", "--to", "c", code=2)
+    c.replace_uuid = True
+    cli("vm", "migrate", "unique", "--to", "a", code=2)
+    c.replace_uuid = False
+    assert not WRITES
+    old_volume, old_port = dict(VOLUMES[0]), dict(PORT)
+    cli("vm", "migrate", "unique", "--to", "a", "--cold", "--wait")
+    assert WRITES.pop() == ("c", "vm", "migrate", migration["params"])
+    assert not c.vms and a.vms[-1]["uuid"] == "uuid-c"
+    c.vms.append(a.vms.pop())
+    VOLUMES[0].update(old_volume)
+    PORT.update(old_port)
     b.cluster = "00" * 16
     cli("nodes", "--via", "b", code=2)
     cli("vm", "stop", "unique", code=3)
+    cli("vm", "migrate", "unique", "--to", "a", code=3)
     b.cluster = CLUSTER
     b.compute = False
     cli("nodes")

@@ -212,9 +212,12 @@ def all_up(pairs):
 
 def volume_checks(run, tmp, guids, shell):
     """Use a fresh scratch partition on each of the three NOS hosts."""
-    run("nbs", "init", "storage", "--via", "a")
+    run("nbs", "init", "storage")
     for host in HOSTS[1:]:
-        run("nbs", "host", "add", host, "--via", "a", "--wait")
+        run("nbs", "host", "add", host, "--wait")
+    state = json.loads(run("nbs", "status"))
+    need("automatic NBS status finds a confirmed member", state["member"] and state["members"] == 3, state)
+    need("forced NBS member reports its own role", json.loads(run("nbs", "status", "--via", "b"))["member"])
     for name, guid in zip(HOSTS, guids):
         ident = "part:" + str(guid)
         cmd = ["nbs", "device", "add", ident, "--node", name]
@@ -380,7 +383,7 @@ def nosctl_cluster(binary, tmp, logs, rounds, kill, boot, addressed, guids, shel
     for number, name, via in ((2, "b", "a"), (3, "c", "b")):
         row = json.loads(run("node", "join", name, "--via", via))
         need(name + " confirmed locally and through " + via, row["name"] == name and row["node"] == number, row)
-        again = json.loads(run("node", "join", name, "--via", "a"))
+        again = json.loads(run("node", "join", name))
         need(name + " retained its node number on repeat", again["node"] == number, again)
     rows = json.loads(run("operation", "list"))["operations"]
     need("two completed join records", len(rows) == 2 and all(r["kind"] == "join" and r["complete"] for r in rows), rows)

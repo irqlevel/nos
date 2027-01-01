@@ -146,8 +146,7 @@ pub(super) fn command(ctx: &Context, o: &Options, cmd: &str, m: Manifest) -> Res
         )?;
     }
     let end = o.deadline();
-    let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
-    let g = groups::read(&mut api, "vnet", Some(&gid))?;
+    let (mut api, view, g) = groups::route::locate(ctx, o.via.as_deref(), "vnet", Some(&gid), end)?;
     let current = read(&mut api, &g, &params)?;
     let change = !matches(&current, &params);
     let actual = uint(&current, "revision")?;

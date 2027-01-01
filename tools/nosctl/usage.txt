@@ -15,16 +15,16 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl node reboot|poweroff NAME --confirm NAME
   nosctl cluster bootstrap CLUSTER --node NAME [--dry-run]
   nosctl cluster init CLUSTER --node NAME | cluster status | cluster hosts
-  nosctl node join NAME --via MEMBER | node maintenance NAME on|off
+  nosctl node join NAME [--via MEMBER] | node maintenance NAME on|off
   nosctl node config get NAME | node config diff|apply NAME -f settings.toml
   nosctl node drain NAME [--auto | --to DESTINATION] [--dry-run] [--wait]
   nosctl node remove NAME (--dry-run | --confirm NAME)
   nosctl config bind-db MEMBER
-  nosctl db list | db status NAME | db init NAME --via MEMBER
+  nosctl db list | db status NAME | db init NAME [--via MEMBER]
   nosctl db create NAME --nodes a,b,c
   nosctl db catalog | db snapshot NAME --out FILE
   nosctl db restore NEW_NAME -f FILE --confirm NEW_NAME
-  nosctl db member add|remove NAME HOST [--confirm HOST] --via MEMBER
+  nosctl db member add|remove NAME HOST [--confirm HOST] [--via MEMBER]
   nosctl db get NAME KEY | db scan NAME [--prefix user/]
   nosctl db put NAME user/KEY VALUE [--expected REVISION]
   nosctl db delete NAME user/KEY --confirm user/KEY
@@ -63,33 +63,37 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl image get|describe NAME | image delete NAME (--dry-run | --confirm NAME)
   nosctl cluster revoke NAME INVITATION_ID
 
-  nosctl vm list [--node NAME] [--selector state=running] [--watch] [-o table|wide|json]
+  nosctl vm list [--node NAME] [--selector state=running] [--watch] [--wide | -o table|wide|json]
   nosctl vm describe|config|console VM [--node NAME]
+  nosctl vm cpu-models --node NAME
   nosctl vm create VM [--node NAME | --placement spread|pack]
+            [--os linux|windows] [--cpu-model NAME] [--avx2 on|off] [--avx512 on|off]
+            [--amx on|off] [--aes on|off] [--sha on|off]
             (--file /images/FILE | --url URL | --image nbs:IMAGE) [--dry-run]
             [--onto nbs:VOLUME] [--cpus N] [--memory 4GiB] [--size 16GiB]
             [--numa-node N] [--network NAME] [--firewall NAME] [--start]
   nosctl vm start|stop|restart VM [--node NAME] [--wait|--no-wait]
   nosctl vm clone VM COPY | vm delete VM --node NAME --confirm VM
-  nosctl vm migrate VM --from SOURCE --to DESTINATION [--cold] [--dry-run]
+  nosctl vm migrate VM [--from SOURCE] --to DESTINATION [--cold] [--dry-run]
   nosctl vm disk list|io|add|grow|attach|detach VM | vm snapshot VM --snapshot NAME
   nosctl vm pci list --node NAME | vm image import NAME --from SOURCE --node NAME
 
   nosctl firewall list|get|rules|create|delete|policy|assign ... --node NAME
   nosctl firewall rule add|remove|move NAME ... --node NAME
   nosctl forward list|add|remove [VM] [--port N] [--guest-port N] --node NAME
-  nosctl vnet status|list|hosts|alerts|create|delete|encrypt ... --via MEMBER
-  nosctl vnet port|public|firewall|host ... --via MEMBER
-  nosctl nbs status|hosts|cs|alerts|encrypt ... --via MEMBER
+  nosctl vnet status|list|hosts|alerts|create|delete|encrypt ... [--via MEMBER]
+  nosctl vnet port|public|firewall|host ... [--via MEMBER]
+  nosctl nbs status|hosts|cs|alerts|encrypt ... [--via MEMBER]
   nosctl nbs device add ID --node NAME (--dry-run | --confirm ID) [--group-id HEX --member N]
-  nosctl nbs device list|drain ... --via MEMBER
-  nosctl nbs volume list|get|create|resize|delete|snapshot|freeze|clone ... --via MEMBER
+  nosctl nbs device list|drain ... [--via MEMBER]
+  nosctl nbs volume list|get|create|resize|delete|snapshot|freeze|clone ... [--via MEMBER]
 
   nosctl host | providers | describe PROVIDER | call|start PROVIDER METHOD [JSON]
   nosctl jobs | job HANDLE [SINCE] | wait HANDLE | cancel HANDLE
   nosctl stream [CHANNELS [SECONDS]]
 
-Use --node for a host, --via for a registry or group member, --timeout SECONDS
+Use --node for a host. Registry, NBS, VNet and RDB select a member automatically.
+Use --via MEMBER to force a specific endpoint. Use --timeout SECONDS
 for requests and waits (default 30), --context NAME and --config PATH for trust.
 Direct mode uses --host HOST --port PORT --cert FILE --key FILE --pin HEX
 or NOSCTL_HOST, NOSCTL_PORT, NOSCTL_CERT, NOSCTL_KEY, NOSCTL_PIN. Ctrl-] detaches.

@@ -51,7 +51,7 @@ nosctl config add-host node1 --endpoint https://10.0.0.11:39234 --pin "$PIN_1" -
 nosctl cluster bootstrap lab --node node1 --dry-run
 nosctl cluster bootstrap lab --node node1
 nosctl nodes
-nosctl db status control --via node1
+nosctl db status control
 ```
 
 `bootstrap` checks the control slot and the host's identity, initializes
@@ -68,7 +68,7 @@ then use the existing context.
 
 ```sh
 nosctl config add-host node2 --endpoint https://10.0.0.12:39234 --pin "$PIN_2" --seed
-nosctl node join node2 --via node1 --timeout 120
+nosctl node join node2 --timeout 120
 nosctl nodes
 ```
 
@@ -172,8 +172,10 @@ nosctl cluster hosts
 nosctl nodes -o wide
 ```
 
-The client reads the serving candidate's IPC details, obtains an
-invitation from the named member and delivers its token once, in memory.
+The client chooses a confirmed registry seed other than the candidate.
+Use `--via MEMBER` to choose the inviter explicitly. The client reads
+the candidate's IPC details, obtains an invitation from the inviter
+and delivers its token once, in memory.
 It prints an operation ID and stores the join in the context's local
 journal, or in RDB when bound to `control`. The journal includes the
 invitation ID, candidate API identity, IPC public key and boot-scoped
@@ -224,7 +226,22 @@ on some of the machines, run
 nosctl vm create worker1 --file /images/debian.raw --cpus 4 --memory 8GiB --size 40GiB --dry-run
 nosctl vm create worker1 --file /images/debian.raw --cpus 4 --memory 8GiB --size 40GiB --start
 nosctl vm create worker2 --image nbs:debian --network vnet:app --placement pack --no-wait
+nosctl vm cpu-models --node a
+nosctl vm create worker3 --file /images/debian.raw --cpu-model IvyBridge --dry-run
 ```
+
+The default CPU model is `host`. Use `--cpu-model NAME` (alias `--model`)
+with a name from `vm cpu-models --node HOST`. That command reports each
+model with its default features and gives a reason for each refusal.
+The switches `--avx2`, `--avx512`, `--amx`, `--aes` and `--sha` take
+`on` or `off`. For example, `--cpu-model SapphireRapids --amx off`
+disables tiles while retaining the other requirements of that model.
+See [Guest CPU models](hypervisor.md#guest-cpu-models).
+
+Model selection and feature switches need an updated `hv.ko`. The client
+sends the CPU requirements directly to each candidate's `vm.capacity`
+during the first pass. With an explicit target, `--dry-run` also checks
+CPU admission. No image download or VM creation occurs in a dry run.
 
 The client gets a quorum-confirmed registry view. Only enrolled voters
 and learners outside maintenance are eligible. Each host has to pass
@@ -234,12 +251,12 @@ the host's virtualization extension enabled. Older or unreachable
 hosts are skipped. Explicit `--node` and direct mode keep their
 single-host semantics.
 
-1. With a bound control database, explicit CPU and memory and no NUMA
-   pin, Linux placement first asks the native scheduler to probe hosts
-   over IPC. If that pass is incomplete, unavailable or stale, or the
-   request needs host defaults, up to four workers probe compute capacity
-   directly. Only sizing fields go to
-   the VM provider in this pass. It applies the Linux or Windows
+1. With a bound control database, explicit CPU count and memory, the
+   default CPU profile and no NUMA pin, Linux placement first asks the
+   native scheduler to probe hosts over IPC. If that pass is incomplete,
+   unavailable or stale, or the request needs host defaults, up to four
+   workers probe compute capacity directly. Only sizing fields and CPU requirements go to the VM
+   provider in this pass. It applies the Linux or Windows
    defaults, checks VM slots, CPU availability under the host's core
    policy and the optional NUMA constraint, and free guest memory.
    A host configured with huge pages must supply the entire guest from
@@ -289,6 +306,7 @@ use [managed VMs](#managed-vms).
 nosctl nodes --selector service=vm
 nosctl node describe a
 nosctl vm list -o json
+nosctl vm list --wide
 nosctl vm list --selector state=running --watch
 nosctl vm create web01 --node a --file /images/debian.raw --cpus 4 --memory 8GiB --numa-node 0
 nosctl vm start web01 --node a --no-wait
@@ -304,6 +322,14 @@ or `--password-file` for sensitive input. A path of `-` reads stdin.
 RAM and NBS sizes default to MiB, VM disk sizes to bytes. Binary suffixes
 KiB through TiB are accepted without rounding. `--node` selects a host.
 `--numa-node` chooses placement within it. Ctrl-] detaches the console.
+
+`vm list --wide` (also `-o wide`) adds the guest IP, public IP, TCP
+forwards and UUID. Each mapping reads `host-port->guest-port`. A stopped
+VM can still have a VNet port and saved rules. The client marks those
+rules `(off)`. A dash means no value was reported. If a host cannot
+return its live forwards, the column shows `?` and the list returns
+exit code 3 with a diagnostic. The client reads the forward and VNet
+port tables at most once per host per pass.
 
 Cluster lists read a quorum-confirmed registry, query up to four nodes
 at once and check membership again. Each node's API ID, registry ID,
@@ -341,12 +367,12 @@ nosctl node config diff a -f a.toml
 nosctl node config apply a -f a.toml
 nosctl firewall rule add local-web 'allow in tcp 443' --node a
 nosctl forward add local01 --node a --port 8443 --guest-port 443
-nosctl vnet create app --subnet 10.20.0.0/24 --mtu 1400 --via b
+nosctl vnet create app --subnet 10.20.0.0/24 --mtu 1400
 nosctl vnet firewall create web --via b
-nosctl nbs volume create data01 --size 40GiB --via c
-nosctl nbs volume snapshot data01 --name before-upgrade --via c
-nosctl vm migrate web01 --from a --to b --dry-run
-nosctl vm migrate web01 --from a --to b --wait --timeout 600
+nosctl nbs volume create data01 --size 40GiB
+nosctl nbs volume snapshot data01 --name before-upgrade
+nosctl vm migrate web01 --to b --dry-run
+nosctl vm migrate web01 --to b --wait --timeout 600
 nosctl node maintenance a on --via b
 nosctl node remove a --dry-run
 ```
@@ -355,11 +381,23 @@ Node settings cover live `log_level` only. Diff compares the value and
 apply skips a match and reads back a change. Concurrent edits can race.
 Ordinary VM folders keep their existing host-local power policy.
 
-For replicated groups choose a known group member with `--via`. Select
-the writer for an attached volume's snapshot. The registry check does
-not establish group identity, writer generation or revision. Group
-operations currently have the existing providers' concurrency semantics.
-Storage registration uses the separate host-specific checks below.
+NBS and VNet commands discover an active member using the registry and
+confirmed group membership. The client prefers the leader, checks the
+group UUID and member number on failover, and asks for `--via MEMBER`
+if it finds multiple groups. Use `nosctl nbs status --via b` to query
+that host specifically, including when its NBS service is stopped.
+Reads and checks can try another member. A submitted write or job is
+never replayed on another host after a lost reply.
+
+Automatic initialization checks all registered hosts for existing or
+stopped membership. An attached volume's snapshot goes to its writer.
+Device registration still requires `--node` to identify the physical
+host. Use `--via` to force a particular group endpoint.
+
+Omit `--from` to let `vm migrate` find a unique owner in a complete
+inventory. The client checks the discovered UUID again on the source
+before submitting the job. For duplicate names or incomplete inventory,
+select a known source with `--from HOST`.
 
 A migration needs an eligible running VM, including with `--cold`, which
 pauses it for the whole copy. Dry runs use the migration protocol to check
@@ -393,8 +431,8 @@ Repeat for each storage host, using its own device ID.
 id=part:01234567-89ab-cdef-0123-456789abcdef
 nosctl nbs device add "$id" --node node1 --dry-run
 nosctl nbs device add "$id" --node node1 --confirm "$id"
-nosctl nbs device list --via node1
-nosctl nbs cs --via node1
+nosctl nbs device list
+nosctl nbs cs
 ```
 
 `--node` selects the physical owner. The client confirms that host's
