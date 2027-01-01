@@ -4,11 +4,11 @@
 //! it is.
 //!
 //! - reads: `status` (this host's member, and why it did not start where it
-//!   did not), `hosts` (the members), `networks`, `ports`, `public`,
+//!   did not), `hosts` (the members), `networks`, `ports`, `port_state`, `public`,
 //!   `firewalls`, `firewall` (one, its rules among it), `rules` (every
 //!   firewall's, a row each: the panel's table of them), `alerts`;
 //! - actions: `init`, `host_remove`, `network_create`, `network_delete`,
-//!   `network_encrypt`, `port_move`, `port_delete`, `port_firewall`, `public_add`, `public_set`,
+//!   `network_encrypt`, `port_move`, `port_delete`, `port_firewall`, `port_apply`, `public_add`, `public_set`,
 //!   `public_move`, `public_remove`, `firewall_create`, `firewall_delete`,
 //!   `firewall_policy`, `firewall_add`, `firewall_remove`, `firewall_move`;
 //! - jobs: `host_add` and `host_replace` -- the host's own member offered
@@ -42,7 +42,7 @@ use crate::{ModState, NO_MEMBER};
 
 const DESCRIPTOR: &str = include_str!("vnet.descriptor.json");
 
-const METHODS: [Method; 37] = [
+const METHODS: [Method; 39] = [
     Method { name: "inventory", kind: Kind::Read },
     Method { name: "drain", kind: Kind::Action },
     Method { name: "reconcile", kind: Kind::Action },
@@ -50,6 +50,8 @@ const METHODS: [Method; 37] = [
     Method { name: "hosts", kind: Kind::Read },
     Method { name: "networks", kind: Kind::Read },
     Method { name: "ports", kind: Kind::Read },
+    Method { name: "port_state", kind: Kind::Read },
+    Method { name: "port_apply", kind: Kind::Action },
     Method { name: "public", kind: Kind::Read },
     Method { name: "firewalls", kind: Kind::Read },
     Method { name: "firewall", kind: Kind::Read },
@@ -152,6 +154,8 @@ fn provide(state: &Arc<ModState>, method: &str, params: &[u8], call: &mut Call) 
         "hosts" => hosts(state, p, call),
         "networks" => networks(state, p, call),
         "ports" => ports(state, p, call),
+        "port_state" => port_state(state, p, call),
+        "port_apply" => port_apply(state, p, call),
         "public" => public(state, p, call),
         "firewalls" => firewalls(state, p, call),
         "firewall" => firewall(state, p, call),
@@ -726,6 +730,73 @@ fn port_delete(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Result<S
         } else {
             w.str(&alloc::format!("{}", Ip(public)));
         }
+        w.end_object();
+    }))
+}
+
+/// Read one binding and any proposed address at one quorum barrier.
+/// Do not inflate every inventory page by the entire address pool.
+fn port_state(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Result<Status, Refused> {
+    let port = number(&mut p, "port", 1, u64::MAX)?;
+    let policy = p.opt_uint("firewall_id", 1, u64::from(u32::MAX)).map_err(|e| Refused::invalid(String::from(e.why),e.field))?;
+    let ip = opt_text(&mut p, "public_ip", IP_MAX)?.map(|s| ops::parse_ip(s, "public_ip")).transpose()?;
+    finish(p)?;
+    let v = state.group.confirmed(NO_MEMBER)?;
+    let group = v.state.group().ok_or_else(|| Refused::Conflict(String::from(NO_MEMBER)))?;
+    let row = v.state.port(port).ok_or_else(|| Refused::NotFound(String::from("unknown port")))?;
+    let current = v.state.public_on(port);
+    if policy.is_some_and(|id| v.state.firewall_of(id as u32).is_none()) {
+        return Err(Refused::NotFound(String::from("unknown firewall ID")));
+    }
+    let proposed = if let Some(ip) = ip {
+        let a = v.state.public_of(ip).ok_or_else(|| Refused::NotFound(String::from("unallocated address")))?;
+        if (a.port != 0 && a.port != port) || current.is_some_and(|old| old.address != ip) {
+            return Err(Refused::Conflict(String::from("address or port already assigned")));
+        }
+        Some(a)
+    } else { None };
+    Ok(answer(call, |w| {
+        w.begin_object();
+        w.field_bool("confirmed", true);
+        w.field_str("group_id", &codec::hex(&group.id));
+        w.field_uint("revision", v.state.revision());
+        w.field_uint("port", row.id);
+        w.field_uint("generation", row.generation);
+        w.field_uint("node", row.node);
+        w.field_str("uuid", &ops::uuid_text(&row.uuid));
+        w.field_uint("nic", u64::from(row.nic));
+        w.field_uint("vni", u64::from(row.vni));
+        w.field_uint("firewall_id", u64::from(row.firewall));
+        if let Some(a) = current {
+            w.field_str("public_ip", &alloc::format!("{}", Ip(a.address)));
+            w.field_uint("gateway", a.gateway);
+        }
+        if let Some(a) = proposed { w.field_uint("candidate_gateway", a.gateway); }
+        w.end_object();
+    }))
+}
+
+fn port_apply(state: &ModState, mut p: Params<'_>, call: &mut Call) -> Result<Status, Refused> {
+    let group = codec::unhex(text(&mut p, "group_id", 32)?)
+        .ok_or_else(|| Refused::invalid(String::from("invalid group id"), "group_id"))?;
+    let table = number(&mut p, "revision", 1, u64::MAX - 1)?;
+    let port = number(&mut p, "port", 1, u64::MAX)?;
+    let uuid = ops::parse_uuid(text(&mut p, "uuid", UUID_MAX)?)?;
+    let generation = number(&mut p, "generation", 1, u64::MAX)?;
+    let invalid = |e: Invalid| Refused::invalid(String::from(e.why),e.field);
+    let firewall = p.opt_uint("firewall_id", 1, u64::from(u32::MAX)).map_err(invalid)?.unwrap_or(0) as u32;
+    let address = opt_text(&mut p, "public_ip", IP_MAX)?.map(|s| ops::parse_ip(s, "public_ip")).transpose()?.unwrap_or(0);
+    let gateway = p.opt_uint("gateway", 1, u64::MAX).map_err(invalid)?.unwrap_or(0);
+    finish(p)?;
+    if (address == 0) != (gateway == 0) || (firewall == 0 && address == 0) {
+        return Err(Refused::invalid(String::from("provide a firewall or an address and gateway"), "port"));
+    }
+    let cmd = vnetmeta::Command::PortApply { group, table, port, uuid, generation, firewall, address, gateway };
+    let revision = ops::done(ops::ask(state, &cmd)?, "port")?;
+    Ok(answer(call, |w| {
+        w.begin_object();
+        w.field_uint("port", port);
+        w.field_uint("revision", revision);
         w.end_object();
     }))
 }

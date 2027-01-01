@@ -1533,6 +1533,37 @@ def placement_checks(tmp, k, pin):
         pt.check("reject " + reason, failed.returncode != 0, failed.stderr)
     stable = json.loads(run("wait", "vnetfirewall", "default", "--for", "ready"))
     pt.check("refused changes leave the installed firewall intact", stable["firewall"] == changed["firewall"], stable)
+    def vnet(action, **params):
+        return json.loads(run("call", "vnet", action, json.dumps(params), "--node", "compute"))
+
+    address = "198.51.100.55"
+    vnet("firewall_create", name="tenant")
+    tenant = json.loads(run("status", "vnetfirewall", "tenant"))["firewall"]
+    vnet("public_add", address=address, host="compute")
+    port = vnet("attach", network="app", uuid="f7000000-0000-4000-8000-0123456789ab")["port"]
+    binding = json.loads(run("status", "vnetport", str(port)))["binding"]
+    header = ('apiVersion = "nos/v1alpha1"\nkind = "VNetPort"\n[metadata]\nname = "{port}"\n'
+              'group_id = "{group_id}"\nuuid = "{uuid}"\ngeneration = {generation}\n'
+              'revision = {revision}\n[spec]\n').format(**binding)
+    with open(manifest, "w") as f:
+        f.write(header + 'firewall_id = %s\npublic_ip = "%s"\ngateway = %s\n' %
+                (tenant["id"], address, binding["node"]))
+    preview = json.loads(run("apply", "-f", manifest, "--dry-run"))
+    accepted = json.loads(run("apply", "-f", manifest))["binding"]
+    again = json.loads(run("diff", "-f", manifest, "--exit-code"))
+    pt.check("one VNet revision sets the port policy and free address",
+             preview["change"] and not again["change"] and accepted["revision"] == binding["revision"] + 1 and
+             accepted["public_ip"] == address and accepted["gateway"] == binding["node"] and
+             accepted["firewall_id"] == tenant["id"], accepted)
+    with open(manifest, "w") as f:
+        f.write(header + "firewall_id = %s\n" % binding["firewall_id"])
+    stale = subprocess.run([binary, "--config", config, "apply", "-f", manifest],
+                           env=env, timeout=60, capture_output=True, text=True)
+    still = json.loads(run("status", "vnetport", str(port)))["binding"]
+    pt.check("a stale table revision cannot reassign the port", stale.returncode != 0 and
+             "port table changed" in stale.stderr and still == accepted, (stale.stderr, still))
+    vnet("port_delete", port=port)
+    vnet("public_remove", address=address)
     run("call", "fw", "create", '{"name":"host-edge"}', "--node", "compute")
     local = json.loads(run("status", "hostfirewall", "host-edge", "--node", "compute"))
     with open(manifest, "w") as f:
@@ -1601,6 +1632,7 @@ def placement_checks(tmp, k, pin):
              desired["entries"][0]["key"].endswith("/app"), desired)
 
     pt.check("VNet apply checkpointed to RDB", any(r["kind"] == "apply" and r["complete"] for r in records), records)
+    pt.check("port apply checkpointed to RDB", any(r["kind"] == "port_apply" and r["complete"] for r in records), records)
     pt.check("firewall apply checkpointed to RDB", any(r["kind"] == "firewall_apply" and r["complete"] for r in records), records)
     other = os.path.join(tmp, "other.toml")
     shutil.copyfile(config, other)

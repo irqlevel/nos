@@ -48,10 +48,11 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl vm unmanage NAME --confirm NAME
   nosctl diff -f app.toml [--exit-code] | apply -f app.toml [--adopt] [--dry-run] [--wait]
   nosctl status vnet|vnetfirewall|vm NAME | wait vnet|vnetfirewall|vm NAME --for ready
+  nosctl status vnetport ID | wait vnetport ID --for ready
   nosctl status hostfirewall NAME --node HOST | wait hostfirewall NAME --node HOST --for ready
   nosctl status tcpforward VM --node HOST --port PORT
   nosctl wait tcpforward VM --node HOST --port PORT --for ready
-  Manifests: nos/v1alpha1 VNet, VNetFirewall, HostFirewall, TCPForward, ManagedVM (power) and NodeSettings (runtime log level).
+  Manifests: nos/v1alpha1 VNet, VNetPort, VNetFirewall, HostFirewall, TCPForward, ManagedVM (power) and NodeSettings (runtime log level).
   nosctl image local --node HOST | image list [--via MEMBER]
   nosctl image create|import NAME --from URL_OR_HOST_PATH --node HOST
   nosctl image get|describe NAME | image delete NAME (--dry-run | --confirm NAME)

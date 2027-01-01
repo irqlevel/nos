@@ -292,7 +292,7 @@ pub fn execute(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
             if a.0.first().is_some_and(|s| {
                 matches!(
                     s.as_str(),
-                    "vnet" | "vm" | "vnetfirewall" | "hostfirewall" | "tcpforward"
+                    "vnet" | "vm" | "vnetport" | "vnetfirewall" | "hostfirewall" | "tcpforward"
                 )
             }) =>
         {

@@ -1,10 +1,7 @@
 {
  "schema": 1,
  "provider": "vnet",
- "title": {
-  "en": "VM networks",
-  "ru": "Сети машин"
- },
+ "title": {"en":"VM networks","ru":"Сети машин"},
  "help": {
   "en": "The cluster's networks for VMs, as this host's member of vnet has them: each network's subnet and its gateway on every host, the VMs' ports on them, the public addresses routed to the hosts, and the cluster's firewalls.",
   "ru": "Сети кластера для машин, какими их видит участник vnet на этом хосте: подсеть каждой сети и её шлюз на каждом хосте, порты машин в них, публичные адреса, направленные на хосты, и фаерволы кластера."
@@ -20,10 +17,7 @@
     "reconcile": {"kind":"action","title":{"en":"Apply network","ru":"Применить сеть"},"params":{"group_id":{"type":"string","required":true,"title":{"en":"Group ID","ru":"ID группы"}},"revision":{"type":"int","required":true,"title":{"en":"Revision","ru":"Ревизия"}},"vni":{"type":"int","required":true,"title":{"en":"VNI","ru":"vni"}},"name":{"type":"string","required":true,"title":{"en":"Name","ru":"Имя"}},"subnet":{"type":"string","required":true,"title":{"en":"Subnet","ru":"Подсеть"}},"mtu":{"type":"int","required":true,"title":{"en":"MTU","ru":"mtu"}},"out":{"type":"bool","required":true,"title":{"en":"Out","ru":"Выход"}},"manager":{"type":"string","required":true,"title":{"en":"Manager","ru":"Владелец"}},"adopt":{"type":"bool","required":true,"title":{"en":"Adopt","ru":"Принять"}}}},
   "status": {
    "kind": "read",
-   "title": {
-    "en": "Member",
-    "ru": "Участник"
-   },
+   "title": {"en":"Member","ru":"Участник"},
    "help": {
     "en": "This host's member of vnet: its role, the leader, how far it has applied; why it did not start where it did not.",
     "ru": "Участник vnet на этом хосте: его роль, лидер, докуда применён журнал; почему он не запустился, если не запустился."
@@ -31,65 +25,50 @@
   },
   "hosts": {
    "kind": "read",
-   "title": {
-    "en": "Members",
-    "ru": "Участники"
-   }
+   "title": {"en":"Members","ru":"Участники"}
   },
   "networks": {
    "kind": "read",
-   "title": {
-    "en": "Networks",
-    "ru": "Сети"
-   }
+   "title": {"en":"Networks","ru":"Сети"}
   },
+  "port_state": {"kind":"read","title":{"en":"Confirmed port","ru":"Подтверждённый порт"},"params":{
+    "port": {"type":"int","required":true,"title":{"en":"Port ID","ru":"ID порта"}},
+    "firewall_id": {"type":"int","required":false,"title":{"en":"Firewall ID","ru":"ID фаервола"}},
+    "public_ip": {"type":"ipv4","required":false,"title":{"en":"Public address","ru":"Публичный адрес"}}}},
+  "port_apply": {"kind":"action","title":{"en":"Apply port bindings","ru":"Применить привязки порта"},"params":{
+    "port": {"type":"int","required":true,"title":{"en":"Port ID","ru":"ID порта"}},
+    "group_id": {"type":"string","required":true,"title":{"en":"Group UUID","ru":"UUID группы"}},
+    "revision": {"type":"int","required":true,"title":{"en":"Table revision","ru":"Ревизия таблицы"}},
+    "uuid": {"type":"string","required":true,"title":{"en":"VM UUID","ru":"UUID ВМ"}},
+    "generation": {"type":"int","required":true,"title":{"en":"Port generation","ru":"Поколение порта"}},
+    "firewall_id": {"type":"int","required":false,"title":{"en":"Firewall ID","ru":"ID фаервола"}},
+    "public_ip": {"type":"ipv4","required":false,"title":{"en":"Public address","ru":"Публичный адрес"}},
+    "gateway": {"type":"int","required":false,"title":{"en":"Gateway node","ru":"Узел шлюза"}}}},
   "ports": {
    "kind": "read",
-   "title": {
-    "en": "Ports",
-    "ru": "Порты"
-   }
+   "title": {"en":"Ports","ru":"Порты"}
   },
   "public": {
    "kind": "read",
-   "title": {
-    "en": "Public addresses",
-    "ru": "Публичные адреса"
-   }
+   "title": {"en":"Public addresses","ru":"Публичные адреса"}
   },
   "firewalls": {
    "kind": "read",
-   "title": {
-    "en": "Firewalls",
-    "ru": "Фаерволы"
-   }
+   "title": {"en":"Firewalls","ru":"Фаерволы"}
   },
   "firewall": {
    "kind": "read",
-   "title": {
-    "en": "Firewall",
-    "ru": "Фаервол"
-   },
+   "title": {"en":"Firewall","ru":"Фаервол"},
    "result": "firewall",
    "params": {
     "confirmed": {"type":"bool","title":{"en":"Confirm with quorum","ru":"Подтвердить кворумом"}},
-    "name": {
-     "type": "string",
-     "title": {
-      "en": "Name",
-      "ru": "Имя"
-     },
-     "required": true
-    }
+    "name": {"type":"string","title":{"en":"Name","ru":"Имя"},"required":true}
    }
   },
   "rules": {"kind": "read", "title": {"en": "Rules", "ru": "Правила"}},
   "alerts": {
    "kind": "read",
-   "title": {
-    "en": "What to look at",
-    "ru": "На что обратить внимание"
-   },
+   "title": {"en":"What to look at","ru":"На что обратить внимание"},
    "help": {
     "en": "What a person should look at in vnet as this host's member has it, the worst first.",
     "ru": "На что стоит обратить внимание в vnet по данным участника этого хоста, худшее первым."
@@ -97,96 +76,46 @@
   },
   "init": {
    "kind": "action",
-   "title": {
-    "en": "Make a vnet",
-    "ru": "Создать vnet"
-   },
+   "title": {"en":"Make a vnet","ru":"Создать vnet"},
    "help": {
     "en": "A vnet of this host alone, its first member; the other hosts of the cluster registry are added to it after.",
     "ru": "vnet из одного этого хоста, его первый участник; остальные хосты реестра кластера добавляются после."
    },
    "params": {
-    "name": {
-     "type": "string",
-     "title": {
-      "en": "Name",
-      "ru": "Имя"
-     },
-     "required": true,
-     "help": {
-      "en": "Lowercase letters, digits and -.",
-      "ru": "Строчные буквы, цифры и -."
-     }
-    }
+    "name": {"type":"string","title":{"en":"Name","ru":"Имя"},"required":true,"help":{"en":"Lowercase letters, digits and -.","ru":"Строчные буквы, цифры и -."}}
    }
   },
   "host_add": {
    "kind": "job",
-   "title": {
-    "en": "Add a host",
-    "ru": "Добавить хост"
-   },
+   "title": {"en":"Add a host","ru":"Добавить хост"},
    "help": {
     "en": "A host of the cluster registry made a member: it learns the log, then votes while fewer than five do.",
     "ru": "Хост реестра кластера становится участником: сначала догоняет журнал, потом голосует, пока голосующих меньше пяти."
    },
    "params": {
-    "host": {
-     "type": "string",
-     "title": {
-      "en": "Host",
-      "ru": "Хост"
-     },
-     "required": true,
-     "choices": {
-      "provider": "cluster",
-      "method": "hosts",
-      "items": "hosts",
-      "key": "name"
-     }
-    }
+    "host": {"type":"string","title":{"en":"Host","ru":"Хост"},"required":true,"choices":{"provider":"cluster","method":"hosts","items":"hosts","key":"name"}}
    }
   },
   "host_remove": {
    "kind": "action",
-   "title": {
-    "en": "Remove a host",
-    "ru": "Убрать хост"
-   },
+   "title": {"en":"Remove a host","ru":"Убрать хост"},
    "confirm": {
     "en": "Remove this host's member for good? It comes back only as a new member.",
     "ru": "Убрать участника этого хоста навсегда? Вернуть его можно только новым участником."
    },
    "params": {
-    "host": {
-     "type": "string",
-     "title": {
-      "en": "Host",
-      "ru": "Хост"
-     },
-     "required": true
-    }
+    "host": {"type":"string","title":{"en":"Host","ru":"Хост"},"required":true}
    }
   },
   "host_replace": {
    "kind": "job",
-   "title": {
-    "en": "Take a host back",
-    "ru": "Вернуть хост"
-   },
+   "title": {"en":"Take a host back","ru":"Вернуть хост"},
    "help": {
     "en": "A host that lost its state: its old member removed, and the host offered the vnet as a new one.",
     "ru": "Хост, потерявший состояние: старый участник убирается, хосту предлагается vnet как новому."
    },
    "params": {
-    "host": {
-     "type": "string",
-     "title": {
-      "en": "Host",
-      "ru": "Хост"
-     },
-     "required": true
-    }
+    "host": {"type":"string","title":{"en":"Host","ru":"Хост"},"required":true}
    }
   },
   "network_create": {"kind":"action","title":{"en":"New network","ru":"Новая сеть"},"help":{"en":"A network of the cluster's: its subnet -- a private range's, /16 to /28, apart from every other network's -- its first address the VMs' gateway on every host.","ru":"Сеть кластера: её подсеть -- из частного диапазона, от /16 до /28, не пересекающаяся с другими сетями -- первый адрес служит машинам шлюзом на каждом хосте."},"params":{"name":{"type":"string","title":{"en":"Name","ru":"Имя"},"required":true,"help":{"en":"Lowercase letters, digits and -, at most 26.","ru":"Строчные буквы, цифры и -, не длиннее 26."}},"subnet":{"type":"string","title":{"en":"Subnet","ru":"Подсеть"},"required":true,"help":{"en":"a.b.c.d/prefix: 10.10.0.0/24.","ru":"a.b.c.d/префикс: 10.10.0.0/24."}},"mtu":{"type":"int","title":{"en":"MTU","ru":"MTU"},"min":576,"max":1440,"default":1420},"out":{"type":"bool","title":{"en":"Out to the world","ru":"Выход в мир"},"default":true,"help":{"en":"Its VMs masqueraded by their own host.","ru":"Машины выходят через NAT своего хоста."}},"encrypt":{"type":"bool","title":{"en":"Encrypt","ru":"Шифровать"},"default":true,"help":{"en":"Seal packets between hosts (ChaCha20-Poly1305). Off only on a private underlay.","ru":"Шифровать пакеты между хостами (ChaCha20-Poly1305). Выкл. только в приватной сети."}}}},
@@ -204,23 +133,13 @@
   },
   "network_delete": {
    "kind": "action",
-   "title": {
-    "en": "Delete",
-    "ru": "Удалить"
-   },
+   "title": {"en":"Delete","ru":"Удалить"},
    "confirm": {
     "en": "Delete this network? Only one no port is on can be.",
     "ru": "Удалить сеть? Удаляется только сеть без портов."
    },
    "params": {
-    "name": {
-     "type": "string",
-     "title": {
-      "en": "Network",
-      "ru": "Сеть"
-     },
-     "required": true
-    }
+    "name": {"type":"string","title":{"en":"Network","ru":"Сеть"},"required":true}
    }
   },
   "port_take": {"kind":"action","title":{"en":"Take fenced port","ru":"Принять порт"},"params":{"group_id":{"type":"string","required":true,"title":{"en":"Group UUID","ru":"UUID группы"}},"port":{"type":"int","required":true,"title":{"en":"Port","ru":"Порт"}},"generation":{"type":"int","required":true,"title":{"en":"Generation","ru":"Поколение"}},"node":{"type":"int","required":true,"title":{"en":"Node","ru":"Узел"}}}},
@@ -229,128 +148,49 @@
   "port_firewall": {"kind":"action","title":{"en":"Change its firewall","ru":"Сменить фаервол"},"params":{"port":{"type":"int","title":{"en":"Port","ru":"Порт"},"min":1,"required":true},"firewall":{"type":"string","title":{"en":"Firewall","ru":"Фаервол"},"required":true,"choices":{"provider":"vnet","method":"firewalls","items":"firewalls","key":"name"}}}},
   "public_add": {
    "kind": "action",
-   "title": {
-    "en": "New public address",
-    "ru": "Новый публичный адрес"
-   },
+   "title": {"en":"New public address","ru":"Новый публичный адрес"},
    "help": {
     "en": "An address its provider routes to a host of the cluster: one to one to the port it is put on.",
     "ru": "Адрес, который провайдер направляет на хост кластера: один к одному на порт, на который его поставят."
    },
    "params": {
-    "address": {
-     "type": "string",
-     "title": {
-      "en": "Address",
-      "ru": "Адрес"
-     },
-     "required": true
-    },
-    "host": {
-     "type": "string",
-     "title": {
-      "en": "Routed to",
-      "ru": "Направлен на"
-     },
-     "required": true,
-     "choices": {
-      "provider": "cluster",
-      "method": "hosts",
-      "items": "hosts",
-      "key": "name"
-     }
-    }
+    "address": {"type":"string","title":{"en":"Address","ru":"Адрес"},"required":true},
+    "host": {"type":"string","title":{"en":"Routed to","ru":"Направлен на"},"required":true,"choices":{"provider":"cluster","method":"hosts","items":"hosts","key":"name"}}
    }
   },
   "public_set": {
    "kind": "action",
-   "title": {
-    "en": "Put on a port",
-    "ru": "Поставить на порт"
-   },
+   "title": {"en":"Put on a port","ru":"Поставить на порт"},
    "help": {
     "en": "On the port given, or on none where none is.",
     "ru": "На указанный порт, или ни на какой, если порт не указан."
    },
    "params": {
-    "address": {
-     "type": "string",
-     "title": {
-      "en": "Address",
-      "ru": "Адрес"
-     },
-     "required": true
-    },
-    "port": {
-     "type": "int",
-     "title": {
-      "en": "Port",
-      "ru": "Порт"
-     },
-     "min": 1,
-     "choices": {
-      "provider": "vnet",
-      "method": "ports",
-      "items": "ports",
-      "key": "id"
-     }
-    }
+    "address": {"type":"string","title":{"en":"Address","ru":"Адрес"},"required":true},
+    "port": {"type":"int","title":{"en":"Port","ru":"Порт"},"min":1,"choices":{"provider":"vnet","method":"ports","items":"ports","key":"id"}}
    }
   },
   "public_move": {
    "kind": "action",
-   "title": {
-    "en": "Routed elsewhere",
-    "ru": "Направить на другой хост"
-   },
+   "title": {"en":"Routed elsewhere","ru":"Направить на другой хост"},
    "help": {
     "en": "Its provider routes it to another host now.",
     "ru": "Провайдер теперь направляет его на другой хост."
    },
    "params": {
-    "address": {
-     "type": "string",
-     "title": {
-      "en": "Address",
-      "ru": "Адрес"
-     },
-     "required": true
-    },
-    "host": {
-     "type": "string",
-     "title": {
-      "en": "Routed to",
-      "ru": "Направлен на"
-     },
-     "required": true,
-     "choices": {
-      "provider": "cluster",
-      "method": "hosts",
-      "items": "hosts",
-      "key": "name"
-     }
-    }
+    "address": {"type":"string","title":{"en":"Address","ru":"Адрес"},"required":true},
+    "host": {"type":"string","title":{"en":"Routed to","ru":"Направлен на"},"required":true,"choices":{"provider":"cluster","method":"hosts","items":"hosts","key":"name"}}
    }
   },
   "public_remove": {
    "kind": "action",
-   "title": {
-    "en": "Remove",
-    "ru": "Убрать"
-   },
+   "title": {"en":"Remove","ru":"Убрать"},
    "confirm": {
     "en": "Remove this public address? Only one on no port can be.",
     "ru": "Убрать публичный адрес? Убирается только адрес не на порту."
    },
    "params": {
-    "address": {
-     "type": "string",
-     "title": {
-      "en": "Address",
-      "ru": "Адрес"
-     },
-     "required": true
-    }
+    "address": {"type":"string","title":{"en":"Address","ru":"Адрес"},"required":true}
    }
   },
   "firewall_create": {
@@ -471,28 +311,13 @@
  },
  "resources": {
   "alerts": {
-   "title": {
-    "en": "What to look at",
-    "ru": "На что обратить внимание"
-   },
+   "title": {"en":"What to look at","ru":"На что обратить внимание"},
    "list": "alerts",
    "items": "alerts",
    "key": "says",
    "fields": {
-    "kind": {
-     "type": "string",
-     "title": {
-      "en": "What",
-      "ru": "Что"
-     }
-    },
-    "says": {
-     "type": "string",
-     "title": {
-      "en": "Said",
-      "ru": "Сказано"
-     }
-    }
+    "kind": {"type":"string","title":{"en":"What","ru":"Что"}},
+    "says": {"type":"string","title":{"en":"Said","ru":"Сказано"}}
    },
    "columns": [
     "kind",
@@ -500,71 +325,20 @@
    ]
   },
   "networks": {
-   "title": {
-    "en": "Networks",
-    "ru": "Сети"
-   },
+   "title": {"en":"Networks","ru":"Сети"},
    "list": "networks",
    "items": "networks",
    "key": "name",
    "fields": {
-    "name": {
-     "type": "string",
-     "title": {
-      "en": "Name",
-      "ru": "Имя"
-     }
-    },
-    "vni": {
-     "type": "int",
-     "title": {
-      "en": "Number",
-      "ru": "Номер"
-     }
-    },
-    "subnet": {
-     "type": "string",
-     "title": {
-      "en": "Subnet",
-      "ru": "Подсеть"
-     }
-    },
-    "gateway": {
-     "type": "ipv4",
-     "title": {
-      "en": "Gateway",
-      "ru": "Шлюз"
-     }
-    },
-    "mtu": {
-     "type": "int",
-     "title": {
-      "en": "MTU",
-      "ru": "MTU"
-     }
-    },
-    "out": {
-     "type": "bool",
-     "title": {
-      "en": "Out to the world",
-      "ru": "Выход в мир"
-     }
-    },
+    "name": {"type":"string","title":{"en":"Name","ru":"Имя"}},
+    "vni": {"type":"int","title":{"en":"Number","ru":"Номер"}},
+    "subnet": {"type":"string","title":{"en":"Subnet","ru":"Подсеть"}},
+    "gateway": {"type":"ipv4","title":{"en":"Gateway","ru":"Шлюз"}},
+    "mtu": {"type":"int","title":{"en":"MTU","ru":"MTU"}},
+    "out": {"type":"bool","title":{"en":"Out to the world","ru":"Выход в мир"}},
     "encrypt": {"type": "bool", "title": {"en": "Encrypt", "ru": "Шифрование"}},
-    "ports": {
-     "type": "int",
-     "title": {
-      "en": "Ports",
-      "ru": "Порты"
-     }
-    },
-    "free": {
-     "type": "int",
-     "title": {
-      "en": "Addresses free",
-      "ru": "Свободных адресов"
-     }
-    }
+    "ports": {"type":"int","title":{"en":"Ports","ru":"Порты"}},
+    "free": {"type":"int","title":{"en":"Addresses free","ru":"Свободных адресов"}}
    },
    "columns": [
     "name",
@@ -590,77 +364,20 @@
    ]
   },
   "ports": {
-   "title": {
-    "en": "Ports",
-    "ru": "Порты"
-   },
+   "title": {"en":"Ports","ru":"Порты"},
    "list": "ports",
    "items": "ports",
    "key": "id",
    "fields": {
-    "id": {
-     "type": "int",
-     "title": {
-      "en": "Port",
-      "ru": "Порт"
-     }
-    },
-    "network": {
-     "type": "string",
-     "title": {
-      "en": "Network",
-      "ru": "Сеть"
-     }
-    },
-    "address": {
-     "type": "ipv4",
-     "title": {
-      "en": "Address",
-      "ru": "Адрес"
-     }
-    },
-    "host": {
-     "type": "string",
-     "title": {
-      "en": "Host",
-      "ru": "Хост"
-     }
-    },
-    "generation": {
-     "type": "int",
-     "title": {
-      "en": "Generation",
-      "ru": "Поколение"
-     }
-    },
-    "firewall": {
-     "type": "string",
-     "title": {
-      "en": "Firewall",
-      "ru": "Фаервол"
-     }
-    },
-    "vm": {
-     "type": "string",
-     "title": {
-      "en": "VM",
-      "ru": "Машина"
-     }
-    },
-    "nic": {
-     "type": "int",
-     "title": {
-      "en": "NIC",
-      "ru": "Сетевая карта"
-     }
-    },
-    "public": {
-     "type": "ipv4",
-     "title": {
-      "en": "Public address",
-      "ru": "Публичный адрес"
-     }
-    }
+    "id": {"type":"int","title":{"en":"Port","ru":"Порт"}},
+    "network": {"type":"string","title":{"en":"Network","ru":"Сеть"}},
+    "address": {"type":"ipv4","title":{"en":"Address","ru":"Адрес"}},
+    "host": {"type":"string","title":{"en":"Host","ru":"Хост"}},
+    "generation": {"type":"int","title":{"en":"Generation","ru":"Поколение"}},
+    "firewall": {"type":"string","title":{"en":"Firewall","ru":"Фаервол"}},
+    "vm": {"type":"string","title":{"en":"VM","ru":"Машина"}},
+    "nic": {"type":"int","title":{"en":"NIC","ru":"Сетевая карта"}},
+    "public": {"type":"ipv4","title":{"en":"Public address","ru":"Публичный адрес"}}
    },
    "columns": [
     "id",
@@ -693,35 +410,14 @@
    ]
   },
   "public": {
-   "title": {
-    "en": "Public addresses",
-    "ru": "Публичные адреса"
-   },
+   "title": {"en":"Public addresses","ru":"Публичные адреса"},
    "list": "public",
    "items": "public",
    "key": "address",
    "fields": {
-    "address": {
-     "type": "ipv4",
-     "title": {
-      "en": "Address",
-      "ru": "Адрес"
-     }
-    },
-    "host": {
-     "type": "string",
-     "title": {
-      "en": "Routed to",
-      "ru": "Направлен на"
-     }
-    },
-    "port": {
-     "type": "int",
-     "title": {
-      "en": "Port",
-      "ru": "Порт"
-     }
-    }
+    "address": {"type":"ipv4","title":{"en":"Address","ru":"Адрес"}},
+    "host": {"type":"string","title":{"en":"Routed to","ru":"Направлен на"}},
+    "port": {"type":"int","title":{"en":"Port","ru":"Порт"}}
    },
    "columns": [
     "address",
@@ -750,81 +446,18 @@
    ]
   },
   "firewalls": {
-   "title": {
-    "en": "Firewalls",
-    "ru": "Фаерволы"
-   },
+   "title": {"en":"Firewalls","ru":"Фаерволы"},
    "list": "firewalls",
    "get": "firewall",
    "items": "firewalls",
    "key": "name",
    "fields": {
-    "name": {
-     "type": "string",
-     "title": {
-      "en": "Name",
-      "ru": "Имя"
-     }
-    },
-    "in": {
-     "type": "enum",
-     "title": {
-      "en": "In",
-      "ru": "Входящее"
-     },
-     "values": {
-      "allow": {
-       "en": "allowed",
-       "ru": "разрешено"
-      },
-      "deny": {
-       "en": "denied",
-       "ru": "запрещено"
-      }
-     },
-     "tones": {
-      "allow": "warn",
-      "deny": "good"
-     }
-    },
-    "out": {
-     "type": "enum",
-     "title": {
-      "en": "Out",
-      "ru": "Исходящее"
-     },
-     "values": {
-      "allow": {
-       "en": "allowed",
-       "ru": "разрешено"
-      },
-      "deny": {
-       "en": "denied",
-       "ru": "запрещено"
-      }
-     }
-    },
-    "rules": {
-     "type": "int",
-     "title": {
-      "en": "Rules",
-      "ru": "Правила"
-     }
-    },
-    "revision": {
-     "type": "int",
-     "title": {
-      "en": "Revision",
-      "ru": "Ревизия"
-     }
-    },
-    "ports": {
-     "type": "int",
-     "title": {
-      "en": "Ports on it",
-      "ru": "Портов на нём"
-     }
-    }
+    "name": {"type":"string","title":{"en":"Name","ru":"Имя"}},
+    "in": {"type":"enum","title":{"en":"In","ru":"Входящее"},"values":{"allow":{"en":"allowed","ru":"разрешено"},"deny":{"en":"denied","ru":"запрещено"}},"tones":{"allow":"warn","deny":"good"}},
+    "out": {"type":"enum","title":{"en":"Out","ru":"Исходящее"},"values":{"allow":{"en":"allowed","ru":"разрешено"},"deny":{"en":"denied","ru":"запрещено"}}},
+    "rules": {"type":"int","title":{"en":"Rules","ru":"Правила"}},
+    "revision": {"type":"int","title":{"en":"Revision","ru":"Ревизия"}},
+    "ports": {"type":"int","title":{"en":"Ports on it","ru":"Портов на нём"}}
    },
    "columns": [
     "name",
@@ -869,63 +502,16 @@
     {"method": "firewall_move", "params": {"name": "$firewall", "n": "$n"}}]
   },
   "hosts": {
-   "title": {
-    "en": "Members",
-    "ru": "Участники"
-   },
+   "title": {"en":"Members","ru":"Участники"},
    "list": "hosts",
    "items": "hosts",
    "key": "host",
    "fields": {
-    "host": {
-     "type": "string",
-     "title": {
-      "en": "Host",
-      "ru": "Хост"
-     }
-    },
-    "member": {
-     "type": "int",
-     "title": {
-      "en": "Incarnation",
-      "ru": "Воплощение"
-     }
-    },
-    "vote": {
-     "type": "enum",
-     "title": {
-      "en": "Vote",
-      "ru": "Голос"
-     },
-     "values": {
-      "voter": {
-       "en": "voter",
-       "ru": "голосует"
-      },
-      "learner": {
-       "en": "learner",
-       "ru": "учится"
-      },
-      "joining": {
-       "en": "joining",
-       "ru": "входит"
-      }
-     }
-    },
-    "leader": {
-     "type": "bool",
-     "title": {
-      "en": "Leads",
-      "ru": "Лидер"
-     }
-    },
-    "lost": {
-     "type": "bool",
-     "title": {
-      "en": "Lost its state",
-      "ru": "Потерял состояние"
-     }
-    }
+    "host": {"type":"string","title":{"en":"Host","ru":"Хост"}},
+    "member": {"type":"int","title":{"en":"Incarnation","ru":"Воплощение"}},
+    "vote": {"type":"enum","title":{"en":"Vote","ru":"Голос"},"values":{"voter":{"en":"voter","ru":"голосует"},"learner":{"en":"learner","ru":"учится"},"joining":{"en":"joining","ru":"входит"}}},
+    "leader": {"type":"bool","title":{"en":"Leads","ru":"Лидер"}},
+    "lost": {"type":"bool","title":{"en":"Lost its state","ru":"Потерял состояние"}}
    },
    "columns": [
     "host",

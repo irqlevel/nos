@@ -4025,8 +4025,10 @@ its address; `rmmod hv` on all three; nothing panicked.
 
 Its phase for V4, public addresses across hosts: the three again, hv as
 it ships, probes pa, pb and pc on lan, one on each host, pb's and pc's ports
-judged by a firewall of the cluster's that lets everything in. A public
-address routed to a and put on pb's port, on b: a serves it (`hv tunnel`),
+judged by a firewall of the cluster's that lets everything in. The test
+reserves a public address on a, reads the confirmed binding and applies
+it with the firewall to pb's port on b in one `vnet.port_apply` revision.
+Host a serves it (`hv tunnel`),
 the hub's world reaches it by echo and by a datagram to port 7 -- a's NAT
 one to one, `hv0`, the tunnel to b -- and pb's pings to the world are seen
 from the address, out through a, while pc's, with none, are seen from c's

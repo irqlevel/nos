@@ -9,6 +9,7 @@ use std::net::Ipv4Addr;
 pub(crate) mod forward;
 pub(crate) mod local;
 pub(crate) mod policy;
+pub(crate) mod port;
 
 #[derive(Default)]
 struct Manifest {
@@ -35,6 +36,10 @@ struct Manifest {
     file_sha256: Option<String>,
     port: Option<u64>,
     guest_port: Option<u64>,
+    generation: Option<u64>,
+    firewall_id: Option<u64>,
+    public_ip: Option<String>,
+    gateway: Option<u64>,
 }
 impl conf::Keys for Manifest {
     fn table(&mut self, line: usize, name: &str, _: usize) -> std::result::Result<(), String> {
@@ -50,12 +55,13 @@ impl conf::Keys for Manifest {
             | (
                 "metadata",
                 "name" | "manager" | "uuid" | "group_id" | "id" | "revision" | "host" | "host_id"
-                | "file_sha256",
+                | "file_sha256" | "generation",
             )
             | (
                 "spec",
                 "subnet" | "mtu" | "out" | "encrypt" | "power" | "log_level" | "inbound"
-                | "outbound" | "rules" | "port" | "guest_port",
+                | "outbound" | "rules" | "port" | "guest_port" | "firewall_id" | "public_ip"
+                | "gateway",
             ) => Ok(()),
             _ => Err(conf::error(line, "unknown manifest field")),
         }
@@ -76,6 +82,12 @@ impl conf::Keys for Manifest {
             ("host_id", Str(v)) => self.host_id = Some(v),
             ("port", Int(v @ 1..=65535)) => self.port = Some(v),
             ("guest_port", Int(v @ 1..=65535)) => self.guest_port = Some(v),
+            ("generation", Int(v)) if v > 0 => self.generation = Some(v),
+            ("firewall_id", Int(v @ 1..=4294967295)) => self.firewall_id = Some(v),
+            ("gateway", Int(v)) if v > 0 => self.gateway = Some(v),
+            ("public_ip", Str(v)) if v.parse::<Ipv4Addr>().is_ok_and(|a| !a.is_unspecified()) => {
+                self.public_ip = Some(v)
+            }
             ("file_sha256", Str(v)) => self.file_sha256 = Some(v),
             ("group_id", Str(v)) => self.group_id = Some(v),
             ("id", Int(v @ 1..=4294967295)) => self.id = Some(v),
@@ -125,6 +137,38 @@ fn manifest(text: &str) -> Result<Manifest> {
         || m.encrypt.is_some();
     let cluster_fields = m.group_id.is_some() || m.id.is_some() || m.revision.is_some();
     let local_fields = m.host.is_some() || m.host_id.is_some() || m.file_sha256.is_some();
+    if m.kind == "VNetPort"
+        || m.generation.is_some()
+        || m.firewall_id.is_some()
+        || m.public_ip.is_some()
+        || m.gateway.is_some()
+    {
+        if m.kind != "VNetPort"
+            || network
+            || local_fields
+            || m.log_level.is_some()
+            || m.id.is_some()
+            || m.power.is_some()
+            || m.port.is_some()
+            || m.guest_port.is_some()
+            || m.inbound.is_some()
+            || m.outbound.is_some()
+            || m.rules.is_some()
+            || m.group_id.is_none()
+            || m.revision.is_none()
+            || m.uuid.is_none()
+            || m.generation.is_none()
+            || (m.firewall_id.is_none() && m.public_ip.is_none())
+            || m.public_ip.is_some() != m.gateway.is_some()
+        {
+            return Err(
+                "VNetPort needs the binding identity and a firewall or an address with its gateway"
+                    .into(),
+            );
+        }
+        port::id(&m.name)?;
+        return Ok(m);
+    }
     if m.kind == "TCPForward" || m.port.is_some() || m.guest_port.is_some() {
         if m.kind != "TCPForward"
             || network
@@ -412,7 +456,7 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         let kind = a.pop()?;
         if !matches!(
             kind.as_str(),
-            "vnet" | "vm" | "vnetfirewall" | "hostfirewall" | "tcpforward"
+            "vnet" | "vm" | "vnetport" | "vnetfirewall" | "hostfirewall" | "tcpforward"
         ) || o.dry
         {
             return Err("expected a resource kind followed by NAME".into());
@@ -435,6 +479,17 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
         }
         let (mut api, view) = registry(ctx, o.via.as_deref(), end)?;
         let g = groups::read(&mut api, "vnet", None)?;
+        if kind == "vnetport" {
+            return commands::show(port::status(
+                ctx,
+                &view,
+                &mut api,
+                &g,
+                &name,
+                cmd == "wait",
+                end,
+            )?);
+        }
         if kind == "vnetfirewall" {
             return commands::show(policy::status(
                 ctx,
@@ -463,6 +518,9 @@ pub fn command(ctx: &Context, o: &Options, cmd: &str, mut a: Args) -> Result<()>
     let m = manifest(&std::fs::read_to_string(file)?)?;
     if adopt && m.kind != "VNet" {
         return Err("--adopt is only for VNet".into());
+    }
+    if m.kind == "VNetPort" {
+        return port::command(ctx, o, cmd, m, exit);
     }
     if m.kind == "TCPForward" {
         return forward::command(ctx, o, cmd, m, exit);

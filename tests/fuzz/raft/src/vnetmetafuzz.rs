@@ -247,7 +247,7 @@ impl Model {
             return Err(Refusal::NotInitialized);
         }
         match cmd {
-            Command::FirewallReplace { .. } | Command::PortTake { .. } | Command::Drain { .. }
+            Command::FirewallReplace { .. } | Command::PortApply { .. } | Command::PortTake { .. } | Command::Drain { .. }
             | Command::Reconcile { .. } => unreachable!("covered by lifecycle test"),
             Command::NetworkCreate { name, net, prefix, mtu, out } => {
                 if !m_net_name(name) {
@@ -1099,6 +1099,56 @@ fn vnetmeta_firewalls() -> Result<(), String> {
     Ok(())
 }
 
+fn vnetmeta_port_apply() -> Result<(), String> {
+    let mut s = made();
+    net(&mut s, 2, "lan", LAN, 24);
+    let p = port_of(port(&mut s, 3, 1, "lan", 1, 0))?;
+    let q = port_of(port(&mut s, 4, 2, "lan", 1, 0))?;
+    s.apply_command(5, &Command::FirewallCreate { name: "test".into() });
+    let fw = s.firewall("test").unwrap().id;
+    let address = 0xc633_6430;
+    s.apply_command(6, &Command::PublicAdd { address, gateway: 2 });
+    let rev = s.revision();
+    let bind = |table, port, uuid, generation, gateway| Command::PortApply {
+        group: [9;16], table, port, uuid, generation, gateway, firewall: fw, address };
+    let cmd = bind(rev, p.id, p.uuid, p.generation, 2);
+    assert_eq!(Command::decode(&cmd.encode()), Some(cmd.clone()));
+    for (i,bad) in [
+        bind(rev-1, p.id, p.uuid, p.generation, 2),
+        bind(rev, p.id, q.uuid, p.generation, 2),
+        bind(rev, p.id, p.uuid, q.generation, 2),
+        bind(rev, p.id, p.uuid, p.generation, 1),
+    ].iter().enumerate() {
+        expect("reject stale port plan", s.apply_command(7+i as u64, bad), Answer::Refused(Refusal::Stale))?;
+        assert_eq!(s.revision(), rev);
+        assert_eq!(s.port(p.id).unwrap().firewall, p.firewall);
+        assert_eq!(s.public_of(address).unwrap().port, 0);
+    }
+    expect("single port update", s.apply_command(11,&cmd), Answer::Done(rev+1))?;
+    assert_eq!(s.port(p.id).unwrap().firewall, fw);
+    assert_eq!(s.public_of(address).unwrap().port, p.id);
+    let steal = bind(s.revision(), q.id, q.uuid, q.generation, 2);
+    expect("never evict an owner", s.apply_command(12,&steal), Answer::Refused(Refusal::Stale))?;
+    assert_eq!(s.port(q.id).unwrap().firewall, q.firewall);
+    let again = bind(s.revision(), p.id, p.uuid, p.generation, 2);
+    expect("no change on replay", s.apply_command(13,&again), Answer::Done(rev+1))?;
+    s.apply_command(14,&Command::PortMove { port: p.id, expect: 1, to: 2 });
+    s.apply_command(15,&Command::PortMove { port: p.id, expect: 2, to: 1 });
+    let late = bind(s.revision(), p.id, p.uuid, p.generation, 2);
+    expect("port moved away and back", s.apply_command(16,&late), Answer::Refused(Refusal::Stale))?;
+    s.apply_command(17, &Command::Add { host: "b".into(), member: 8 });
+    let generation = s.port(p.id).unwrap().generation;
+    let policy = Command::PortApply { group: [9; 16], table: s.revision(), port: p.id, uuid: p.uuid,
+        generation, firewall: p.firewall, address: 0, gateway: 0 };
+    let hold = members::Drain { host: "b".into(), node: 2, member: 8, ticket: 22 };
+    let drain = Command::Drain { group: [9; 16], hold, retire: false };
+    expect("drain the current gateway", s.apply_command(18, &drain), Answer::Done(8))?;
+    expect("gateway drain blocks a policy edit", s.apply_command(19, &policy), Answer::Refused(Refusal::MemberInUse))?;
+    assert_eq!(s.port(p.id).unwrap().firewall, fw);
+    assert_eq!(s.public_of(address).unwrap().port, p.id);
+    Ok(())
+}
+
 fn vnetmeta_firewall_replace() -> Result<(), String> {
     let mut s = made();
     let create = Command::FirewallCreate { name: "edge".into() };
@@ -1337,6 +1387,7 @@ pub const SCENARIOS: &[(&str, fn() -> Result<(), String>)] = &[
     ("vnetmeta_addresses", vnetmeta_addresses),
     ("vnetmeta_public", vnetmeta_public),
     ("vnetmeta_firewalls", vnetmeta_firewalls),
+    ("vnetmeta_port_apply", vnetmeta_port_apply),
     ("vnetmeta_firewall_replace", vnetmeta_firewall_replace),
     ("vnetmeta_attach", vnetmeta_attach),
     ("vnetmeta_managed", vnetmeta_managed),

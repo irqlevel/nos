@@ -1290,15 +1290,25 @@ def phase_v4(args, tmp):
         need("a firewall that lets everything in", "made" in a.run("vnet fw create pub"))
         need("its rule", "allow in" in a.run("vnet fw pub add allow in"))
         ports = {addr: pid for pid, _, addr in ports_of(a)}
-        for at in (PB_AT, PC_AT):
-            out = a.run("vnet port firewall %s pub" % ports.get(at))
-            need("%s's port judged by pub" % at, "judged by pub" in out, out)
+        out = a.run("vnet port firewall %s pub" % ports.get(PC_AT))
+        need("pc's port judged by pub", "judged by pub" in out, out)
 
         # -- a public address routed to a, on b's port --
         out = a.run("vnet ip add %s a" % PUBLIC)
         need("%s routed to a" % PUBLIC, "routed to a" in out, out)
-        out = a.run("vnet ip set %s %s" % (PUBLIC, ports.get(PB_AT)))
-        need("put on pb's port, on b", "on port %s" % ports.get(PB_AT) in out, out)
+        # No intermediate table may expose the public address under pb's old policy.
+        fw = json_of(a.run('mgmt call vnet firewall {"name":"pub","confirmed":true}'))
+        need("confirmed firewall identity", fw and fw.get("confirmed"), fw)
+        query = dict(port=int(ports[PB_AT]), public_ip=PUBLIC, firewall_id=fw["id"])
+        state = json_of(a.run("mgmt call vnet port_state " + json.dumps(query, separators=(",", ":"))))
+        need("the address is free and the gateway differs from the port owner",
+             state and state.get("confirmed") and "public_ip" not in state and
+             state["candidate_gateway"] != state["node"] and state["firewall_id"] != fw["id"], state)
+        change = dict(query, gateway=state["candidate_gateway"])
+        change.update({k: state[k] for k in ("group_id", "revision", "uuid", "generation")})
+        out = a.run("mgmt call vnet port_apply " + json.dumps(change, separators=(",", ":")))
+        need("one revision gives pb both the public policy and address",
+             json_of(out) == dict(port=query["port"], revision=state["revision"] + 1), out)
         pt.check("a serves it for pb, on b",
                  ipct.wait_for(lambda: "serves %s for %s" % (PUBLIC, PB_AT) in a.run("hv tunnel"), 30, 1),
                  a.run("hv tunnel"))

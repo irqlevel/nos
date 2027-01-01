@@ -59,6 +59,45 @@ impl State {
             Command::PortCreate { uuid, nic, network, node, address, firewall } => {
                 self.port_create(uuid, *nic, network, *node, *address, firewall)
             }
+            Command::PortApply { group, table, port, uuid, generation, firewall, address, gateway } => {
+                let p = self.port(*port).ok_or(Refusal::NoSuchPort)?;
+                if self.group().is_none_or(|g| g.id != *group) || self.revision != *table || *table == u64::MAX
+                    || p.uuid != *uuid || p.generation != *generation {
+                    return Err(Refusal::Stale);
+                }
+                if (*address == 0) != (*gateway == 0) || (*firewall == 0 && *address == 0) {
+                    return Err(Refusal::Malformed);
+                }
+                // A drain can begin without changing the table revision.
+                // A policy-only edit still affects the current gateway.
+                let current = self.public_on(*port);
+                if self.drains.iter().any(|d| d.node == p.node || d.node == *gateway
+                    || current.is_some_and(|a| a.gateway == d.node)) {
+                    return Err(Refusal::MemberInUse);
+                }
+                if *firewall != 0 && self.firewall_of(*firewall).is_none() {
+                    return Err(Refusal::NoSuchFirewall);
+                }
+                let policy = *firewall != 0 && p.firewall != *firewall;
+                let attach = if *address == 0 { false } else {
+                    let a = self.public_of(*address).ok_or(Refusal::NoSuchPublic)?;
+                    if a.gateway != *gateway || (a.port != 0 && a.port != *port) { return Err(Refusal::Stale); }
+                    if current.is_some_and(|x| x.address != *address) {
+                        return Err(Refusal::PortHasPublic);
+                    }
+                    a.port == 0
+                };
+                // Complete all checks before changing either map. One
+                // revision covers both effects in the installed table.
+                if policy {
+                    if let Some(p) = Arc::make_mut(&mut self.ports).get_mut(port) { p.firewall = *firewall; }
+                }
+                if attach {
+                    if let Some(p) = Arc::make_mut(&mut self.public).get_mut(address) { p.port = *port; }
+                }
+                if policy || attach { self.moved(); }
+                Ok(Answer::Done(self.revision))
+            }
             Command::PortTake { group, port, generation, to } => {
                 let p = self.ports.get(port).ok_or(Refusal::NoSuchPort)?;
                 if self.group().is_none_or(|g| g.id != *group) || p.generation != *generation {

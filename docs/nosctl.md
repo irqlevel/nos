@@ -984,6 +984,57 @@ response. Bound contexts require the plan to fit the 8 KiB journal entry.
 member leaves readiness unconfirmed. Create and delete remain explicit
 `nosctl vnet firewall` commands.
 
+## Declarative VNet port
+
+Use `nosctl vnet port list --via a` to find an existing port and
+`nosctl status vnetport 29 --via a` to inspect it. Copy the port number
+as a decimal string and the `group_id`, VM `uuid`, `generation` and
+`revision` from `binding`. The revision covers the entire VNet table.
+All VNet members, including learners, need support for `port_apply`.
+
+Choose an existing firewall with `nosctl status vnetfirewall edge --via a`
+and use its `firewall.id`. For a public address, first arrange upstream
+routing and reserve it with `nosctl vnet public add 198.51.100.55 b --via a`.
+Check `nosctl vnet public list --via a` and look up the gateway host's
+numeric registry node ID with `nosctl nodes`. Refresh the port status
+after reserving the address.
+
+```toml
+apiVersion = "nos/v1alpha1"
+kind = "VNetPort"
+[metadata]
+name = "29"
+group_id = "0123456789abcdef0123456789abcdef"
+uuid = "15000000-0000-4000-8000-0123456789ab"
+generation = 4
+revision = 21
+[spec]
+firewall_id = 7
+public_ip = "198.51.100.55"
+gateway = 2
+```
+
+```sh
+nosctl diff -f port.toml --exit-code --via a
+nosctl apply -f port.toml --wait --via a
+nosctl wait vnetport 29 --for ready --via a
+```
+
+Set either the firewall or the address and gateway pair, or both.
+Omitted settings stay in place. VNet commits both changes in one Raft
+entry. A changed binding requires a fresh table revision. Even an
+identical request must match the port generation and VM UUID. An
+address in use by another port, a different gateway or an existing
+different address on this port blocks the edit. Moving, releasing or
+rerouting an address remains an explicit operation.
+
+`--wait` checks the table installed on the port owner and gateway.
+An idle host elsewhere can stay idle. A stopped guest or an inactive
+keeper can leave the binding committed with readiness still pending.
+After a lost response, `nosctl operation resume ID` checks the reviewed
+change against the next revision. If another edit prevents confirmation,
+inspect the current binding and run a fresh diff.
+
 ## Declarative VNet
 
 Save one document in `app.toml`.

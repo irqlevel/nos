@@ -50,6 +50,12 @@ SHARD_RACE = {}
 
 RETIRED = []
 PORT = dict(id=29, vni=11, generation=4, node=3, vm="uuid-c")
+BINDING = dict(firewall_id=7)
+PORT_WRITES = []
+
+
+def table_revision():
+    return POLICY["revision"] + len(NETWORKS) + len(PORT_WRITES)
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("NOSCTL_")}
 
 
@@ -322,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(dict(node=victim.index))
         elif (p, m) == ("vm", "host"):
             self.send(dict(drain_ticket=n.seal, pending=0, vnet_active=True, instance=n.index, hosts_digest=5,
-                           revision=0 if n.stale else POLICY["revision"] + len(NETWORKS)))
+                           revision=0 if n.stale else table_revision()))
         elif (p, m) == ("vm", "drain"):
             WRITES.append((n.name, p, m, body))
             n.seal = body["ticket"]
@@ -336,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
             dest = NODES[body["host"]]
             dest.vms.append(n.vms.pop())
             VOLUMES[0].update(writer=dest.name, generation=4)
-            PORT.update(node=dest.index, generation=5)
+            PORT.update(node=dest.index, generation=PORT["generation"] + 1)
             self.send(dict(id=42), 202)
         elif (p, m) == ("vm", "image"):
             WRITES.append((n.name, p, m, body))
@@ -345,8 +351,8 @@ class Handler(BaseHTTPRequestHandler):
         elif p in GROUPS and m == "inventory":
             g = GROUPS[p]
             self.send(dict(confirmed=True, applied=32, stable=True, group_id=FABRIC if p == "vnet" else p, member=n.index + 10, holds=g["holds"],
-                           networks=NETWORKS, revision=POLICY["revision"] + len(NETWORKS), instance=n.index, hosts_digest=5,
-                           storage=[], gateways=[], ports=[dict(PORT, firewall_id=7)], hosts=[
+                           networks=NETWORKS, revision=table_revision(), instance=n.index, hosts_digest=5,
+                           storage=[], gateways=[], ports=[dict(PORT, firewall_id=BINDING["firewall_id"])], hosts=[
                                dict(host=x.name, member=x.index + 10, vote="voter", leader=x.name == "a")
                                for x in NODES.values() if x.member and x.name not in g["removed"]]))
         elif p in GROUPS and m == "drain":
@@ -392,15 +398,34 @@ class Handler(BaseHTTPRequestHandler):
                 return
             n.local_policy["installed"] = True
             self.send(dict(written=False, cut=2))
+        elif (p, m) == ("vnet", "port_state"):
+            assert body["port"] == PORT["id"]
+            answer = dict(BINDING, port=PORT["id"], node=PORT["node"], uuid=PORT["vm"],
+                          generation=PORT["generation"], group_id=FABRIC, confirmed=True,
+                          revision=table_revision(), nic=0, vni=PORT["vni"])
+            if "public_ip" in body:
+                assert body["public_ip"] == "198.51.100.55"
+                answer["candidate_gateway"] = 2
+            self.send(answer)
+        elif (p, m) == ("vnet", "port_apply"):
+            assert body["port"] == PORT["id"] and body["generation"] == PORT["generation"]
+            assert body["uuid"] == PORT["vm"] and body["group_id"] == FABRIC
+            assert body["revision"] == table_revision()
+            PORT_WRITES.append(body)
+            BINDING.update({k: body[k] for k in ("firewall_id", "public_ip", "gateway") if k in body})
+            if getattr(n, "lose_port", False):
+                self.close_connection = True
+                return
+            self.send(dict(port=body["port"], revision=table_revision()))
         elif (p, m) == ("vnet", "firewall"):
             assert body == dict(name="edge", confirmed=True)
             rules = [dict(n=i+1, rule=s) for i, s in enumerate(POLICY["rules"])]
             self.send(dict(POLICY, rules=rules, confirmed=True, group_id=FABRIC,
-                           table_revision=POLICY["revision"] + len(NETWORKS)))
+                           table_revision=table_revision()))
         elif (p, m) == ("vnet", "firewall_apply"):
             assert body["id"] == POLICY["id"] and body["revision"] == POLICY["revision"]
             assert body["rule_count"] == len(body["rules"]) and body["group_id"] == FABRIC
-            assert body["table_revision"] == POLICY["revision"] + len(NETWORKS)
+            assert body["table_revision"] == table_revision()
             POLICY_WRITES.append(body)
             POLICY.update({k: body[k] for k in ("in", "out", "rules")})
             POLICY["revision"] += 1
@@ -792,6 +817,51 @@ def shard_checks(d, second):
     print("wide deltas, replacement member and independent recovery", flush=True)
 
 
+def port_checks(d, a, b):
+    file = d / "port.toml"
+    header = ('apiVersion = "nos/v1alpha1"\nkind = "VNetPort"\n[metadata]\nname = "29"\n'
+              'uuid = "uuid-c"\ngeneration = 4\ngroup_id = "' + FABRIC + '"\nrevision = %d\n[spec]\n')
+    rev = table_revision()
+    address = 'public_ip = "198.51.100.55"\ngateway = 2\n'
+    cmd = ["apply", "-f", file, "--via", "a"]
+    valid = header % rev + address
+    for bad in [header % rev, valid.replace("29", "029"), valid.replace("uuid-c", "uuid-a"),
+                valid.replace("gateway = 2", "gateway = 1"), valid.replace("gateway = 2", ""),
+                valid.replace("100.55", "256.55"), valid + "guest_port = 80\n", header % (rev + 1) + address,
+                valid.replace("generation = 4", "generation = 2"), valid.replace("VNetPort", "TCPForward")]:
+        file.write_text(bad)
+        cli(*cmd, code=2)
+    file.write_text(valid)
+    b.maintenance = True
+    cli(*cmd, code=2)
+    b.maintenance = False
+    assert json.loads(cli(*cmd, "--dry-run"))["change"] and not PORT_WRITES
+    a.lose_port = True
+    cli(*cmd, code=4)
+    a.lose_port = False
+    operation = str(json.loads(CHECKPOINTS[-1])["id"])
+    assert len(PORT_WRITES) == 1
+    assert json.loads(cli("operation", "resume", operation, "--wait"))["ready"]
+    assert json.loads(cli(*cmd))["binding"]["firewall_id"] == 7
+    assert not json.loads(cli("diff", "-f", file, "--exit-code"))["change"]
+    file.write_text(header % rev + "firewall_id = 8\n")
+    cli(*cmd, code=2)
+    file.write_text(header % (rev + 1) + "firewall_id = 8\n")
+    b.stale = True
+    cli(*cmd, "--wait", "--timeout", "2", code=4)
+    assert not json.loads(cli("status", "vnetport", "29"))["ready"]
+    assert json.loads(cli("controller", "run", "--once"))["pending"] == 1
+    b.stale = False
+    assert json.loads(cli("controller", "run", "--once"))["completed"] == 1
+    result = json.loads(cli("wait", "vnetport", "29", "--for", "ready"))
+    assert result["binding"]["public_ip"] == "198.51.100.55" and result["binding"]["firewall_id"] == 8
+    # Moving away and back invalidates even a manifest with matching values.
+    PORT["generation"] += 2
+    cli(*cmd, code=2)
+    cli("operation", "resume", operation, "--wait", code=2)
+    assert len(PORT_WRITES) == 2
+
+
 def policy_checks(d, a, b):
     file = d / "edge.toml"
     header = ('apiVersion = "nos/v1alpha1"\nkind = "VNetFirewall"\n[metadata]\nname = "edge"\n'
@@ -924,6 +994,7 @@ def operations(d, a, b, c):
     b.stale = False
     assert json.loads(cli("operation", "resume", apply_id, "--wait"))["ready"]
     policy_checks(d, a, b)
+    port_checks(d, a, b)
     forward_checks(d, b)
     a.control = b.control = "00" * 16
     cli("operation", "list", code=2)  # cannot revert to the pre-binding journal

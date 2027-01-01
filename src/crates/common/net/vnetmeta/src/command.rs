@@ -45,6 +45,10 @@ pub enum Command {
     PortTake { group: [u8; 16], port: u64, generation: u64, to: u64 },
     PortDelete { port: u64 },
     PortFirewall { port: u64, firewall: String },
+    /// Change policy and optionally attach a free address without moving
+    /// either the VM or the gateway. Zero means preserve that field.
+    PortApply { group: [u8; 16], table: u64, port: u64, uuid: [u8; 16], generation: u64,
+                firewall: u32, address: u32, gateway: u64 },
     /// A public address, routed by its provider to node `gateway`.
     PublicAdd { address: u32, gateway: u64 },
     PublicRemove { address: u32 },
@@ -234,6 +238,7 @@ const PORT_MOVE: u8 = 21;
 const PORT_DELETE: u8 = 22;
 const PORT_FIREWALL: u8 = 23;
 const PORT_TAKE: u8 = 24;
+const PORT_APPLY: u8 = 25;
 const PUBLIC_ADD: u8 = 30;
 const PUBLIC_REMOVE: u8 = 31;
 const PUBLIC_SET: u8 = 32;
@@ -377,6 +382,17 @@ impl Command {
                 w.u32(*address);
                 w.str(firewall);
             }
+            Command::PortApply { group, table, port, uuid, generation, firewall, address, gateway } => {
+                w.u8(PORT_APPLY);
+                w.fixed(group);
+                w.u64(*table);
+                w.u64(*port);
+                w.fixed(uuid);
+                w.u64(*generation);
+                w.u32(*firewall);
+                w.u32(*address);
+                w.u64(*gateway);
+            }
             Command::PortTake { group, port, generation, to } => {
                 w.u8(PORT_TAKE);
                 w.fixed(group);
@@ -493,6 +509,8 @@ impl Command {
             PORT_CREATE => Command::PortCreate { uuid: r.fixed()?, nic: r.u8()?, network: name(&mut r, NETWORK_NAME_MAX)?,
                                                  node: r.u64()?, address: r.u32()?,
                                                  firewall: name(&mut r, firewall::NAME_MAX)? },
+            PORT_APPLY => Command::PortApply { group: r.fixed()?, table: r.u64()?, port: r.u64()?, uuid: r.fixed()?,
+                                               generation: r.u64()?, firewall: r.u32()?, address: r.u32()?, gateway: r.u64()? },
             PORT_TAKE => Command::PortTake { group: r.fixed()?, port: r.u64()?, generation: r.u64()?, to: r.u64()? },
             PORT_MOVE => Command::PortMove { port: r.u64()?, expect: r.u64()?, to: r.u64()? },
             PORT_DELETE => Command::PortDelete { port: r.u64()? },
