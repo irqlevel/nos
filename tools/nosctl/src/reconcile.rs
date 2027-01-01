@@ -9,6 +9,7 @@ use std::net::Ipv4Addr;
 pub(crate) mod bundle;
 pub(crate) mod forward;
 pub(crate) mod local;
+mod machine;
 pub(crate) mod policy;
 pub(crate) mod port;
 pub(crate) mod settings;
@@ -50,6 +51,7 @@ struct Manifest {
     config_sha256: Option<String>,
     cpus: Option<u64>,
     memory_mib: Option<u64>,
+    machine: machine::Fields,
     fields: Vec<String>,
     depends_on: Option<Vec<String>>,
     earlier_allocations: u64,
@@ -73,9 +75,10 @@ impl conf::Keys for Manifest {
             )
             | (
                 "spec",
-                "subnet" | "mtu" | "out" | "encrypt" | "power" | "log_level" | "inbound"
-                | "outbound" | "rules" | "port" | "guest_port" | "firewall_id" | "public_ip"
-                | "gateway" | "preferred_host" | "size_mib" | "cpus" | "memory_mib",
+                "image" | "cpu_model" | "tsc_mhz" | "network" | "firewall" | "placement" | "memory"
+                | "size" | "restart" | "subnet" | "mtu" | "out" | "encrypt" | "power" | "log_level"
+                | "inbound" | "outbound" | "rules" | "port" | "guest_port" | "firewall_id"
+                | "public_ip" | "gateway" | "preferred_host" | "size_mib" | "cpus" | "memory_mib",
             ) => Ok(()),
             _ => Err(conf::error(line, "unknown manifest field")),
         }
@@ -92,6 +95,16 @@ impl conf::Keys for Manifest {
             ("apiVersion", Str(v)) => self.api = v,
             ("kind", Str(v)) => self.kind = v,
             ("name", Str(v)) => self.name = v,
+            (
+                "image" | "cpu_model" | "network" | "firewall" | "placement" | "memory" | "size"
+                | "restart",
+                Str(v),
+            ) => {
+                self.machine.0.insert(key.to_owned(), v);
+            }
+            ("tsc_mhz", Int(v)) => {
+                self.machine.0.insert(key.to_owned(), v.to_string());
+            }
             ("config_sha256", Str(v)) => self.config_sha256 = Some(v),
             ("cpus", Int(v)) if v > 0 => self.cpus = Some(v),
             ("memory_mib", Int(v)) if v >= 64 => self.memory_mib = Some(v),
@@ -152,6 +165,10 @@ fn manifest(text: &str) -> Result<Manifest> {
     label(&m.name)?;
     if m.api != "nos/v1alpha1" {
         return Err("expected nos/v1alpha1".into());
+    }
+    if m.kind == "VirtualMachine" || !m.machine.0.is_empty() {
+        machine::recipe(&m)?;
+        return Ok(m);
     }
     if m.kind == "VMSettings"
         || m.cpus.is_some()
@@ -645,8 +662,11 @@ fn execute(
     reviewed: Option<&V>,
 ) -> Result<V> {
     let end = o.deadline();
-    if adopt && m.kind != "VNet" {
-        return Err("--adopt is only for VNet".into());
+    if adopt && !matches!(m.kind.as_str(), "VNet" | "VirtualMachine") {
+        return Err("--adopt is only for VNet or a pinned VirtualMachine".into());
+    }
+    if m.kind == "VirtualMachine" {
+        return machine::command(ctx, o, cmd, &m, reviewed, adopt);
     }
     if m.kind == "VMSettings" {
         return settings::command(ctx, o, cmd, m);

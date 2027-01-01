@@ -30,7 +30,7 @@ fn lane(m: &Manifest) -> String {
     match m.kind.as_str() {
         "VNet" | "VNetFirewall" | "VNetPort" => "vnet".into(),
         "NBSVolume" => "nbs".into(),
-        "ManagedVM" => "managed".into(),
+        "VirtualMachine" | "ManagedVM" => "managed".into(),
         _ => format!("host/{}", m.host.as_deref().unwrap_or(&m.name)),
     }
 }
@@ -39,6 +39,7 @@ fn identities(m: &Manifest) -> Result<Vec<String>> {
     let owner = m.host_id.as_deref().or(m.group_id.as_deref()).unwrap_or("");
     let mut keys = vec![format!("{}/{owner}/{}", m.kind, m.name)];
     match m.kind.as_str() {
+        "VirtualMachine" | "ManagedVM" => keys.push(format!("power/{}", m.name)),
         "TCPForward" => {
             keys[0] = format!("TCPForward/{owner}/{}", m.port.ok_or("missing TCP port")?)
         }
@@ -299,7 +300,7 @@ fn preflight(
 fn guard<'a>(e: &Entry, plan: &'a V) -> &'a V {
     match e.spec.kind.as_str() {
         "NodeSettings" => plan.at("current"),
-        "ManagedVM" => plan.at("revision"),
+        "ManagedVM" | "VirtualMachine" => plan.at("revision"),
         _ => &V::Null,
     }
 }

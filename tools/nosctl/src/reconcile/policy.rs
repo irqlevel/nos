@@ -5,7 +5,7 @@
 use super::*;
 use api::Api;
 
-fn read(api: &mut Api, g: &V, name: &str) -> Result<V> {
+pub(crate) fn read(api: &mut Api, g: &V, name: &str) -> Result<V> {
     let v = api.call(
         "vnet",
         "firewall",

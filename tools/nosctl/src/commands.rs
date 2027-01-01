@@ -22,7 +22,7 @@ pub fn boot(api: &mut Api) -> Result<String> {
 }
 // CloneFresh is a new Raft entry. Verify decoder support in the NBS
 // group of the chosen host before submitting the creation job.
-fn check_root_clone(ctx: &Context, api: &mut Api, body: &V, end: Instant) -> Result<()> {
+pub fn check_root_clone(ctx: &Context, api: &mut Api, body: &V, end: Instant) -> Result<()> {
     if body.get("image").is_none() || ctx.direct {
         return Ok(());
     }

@@ -58,7 +58,7 @@ nosctl — manage NOS hosts over pinned HTTPS
   nosctl status hostfirewall NAME --node HOST | wait hostfirewall NAME --node HOST --for ready
   nosctl status tcpforward VM --node HOST --port PORT
   nosctl wait tcpforward VM --node HOST --port PORT --for ready
-  Manifests: nos/v1alpha1 NBSVolume, VNet, VNetPort, VNetFirewall, HostFirewall, TCPForward, VMSettings, ManagedVM (power) and NodeSettings (runtime log level).
+  Manifests: nos/v1alpha1 VirtualMachine, NBSVolume, VNet, VNetPort, VNetFirewall, HostFirewall, TCPForward, VMSettings, ManagedVM (power) and NodeSettings (runtime log level).
   nosctl image local --node HOST | image list [--via MEMBER]
   nosctl image create|import NAME --from URL_OR_HOST_PATH --node HOST
   nosctl image get|describe NAME | image delete NAME (--dry-run | --confirm NAME)

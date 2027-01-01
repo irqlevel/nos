@@ -1074,6 +1074,54 @@ and `apply`. A failed dependency never causes a rollback. Deleting a
 file leaves the resource intact. Directory recovery requires the
 operator's files and an explicit `resume`.
 
+## Provisioning a VM from a manifest
+
+With a bound control database, an existing NBS image and a VNet network,
+save this as `web.toml`. Check the CPU model on your compute hosts.
+
+```toml
+apiVersion = "nos/v1alpha1"
+kind = "VirtualMachine"
+[metadata]
+name = "web01"
+[spec]
+image = "nbs:ubuntu2404"
+cpus = 2
+memory = "2GiB"
+size = "8GiB"
+cpu_model = "IvyBridge"
+network = "vnet:lan"
+firewall = "default"
+placement = "spread"
+restart = "here"
+power = "running"
+```
+
+```sh
+nosctl diff -f web.toml
+nosctl apply -f web.toml --wait --timeout 600
+nosctl status vm web01
+```
+
+The client needs a complete inventory to establish absence. It chooses
+a host, creates a stopped Linux VM and checks the returned UUID, CPU,
+memory, root clone, network port and firewall before adopting it. A power
+controller must be active to reach `running`. The placement stores the
+creation parameters alongside the config digest. Subsequent applies
+can change power. A different creation spec requires manual review.
+Use `pack` or `spread` and a restart policy of `never` or `here`.
+The image uses the host's default cloud-init settings. Credential files,
+public URLs and raw devices are outside this manifest.
+
+Creation and adoption are separate commits. If the CLI loses the first
+reply, inspect the create operation and the stopped VM before retrying.
+To adopt the verified clone, add `uuid` and `config_sha256` from
+`nosctl vm describe web01` to `[metadata]` in a single document and
+use `nosctl apply --adopt -f web.toml --dry-run` before applying it.
+If the placement already exists but its binding was interrupted, repeat
+`vm manage` with that placement's node and restart policy while stopped.
+No failed apply deletes a VM or reuses another machine's name.
+
 ## Declarative power and runtime settings
 
 `diff` and `apply` accept one TOML document per file. A `ManagedVM`

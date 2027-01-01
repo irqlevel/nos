@@ -40,7 +40,7 @@ fn desired(db: &mut Api, ctx: &Context, name: &str, row: &V) -> Result<V> {
     Ok(d)
 }
 
-fn document(ctx: &Context, row: &V) -> Result<V> {
+pub fn document(ctx: &Context, row: &V) -> Result<V> {
     let doc = parse(row.field("value")?.as_bytes(), &Limits::PARAMS)?;
     if doc.field("cluster")? != ctx.cluster
         || row.field("key")? != format!("{PREFIX}{}", label(doc.field("name")?)?)
@@ -181,7 +181,7 @@ fn binding(ctx: &Context, spec: &V) -> V {
     obj!("name"=>spec.at("name").clone(),"uuid"=>spec.at("uuid").clone(),"group_id"=>string(&ctx.control))
 }
 
-fn route(ctx: &Context, api: &mut Api, view: &V) -> Result<()> {
+pub fn route(ctx: &Context, api: &mut Api, view: &V) -> Result<()> {
     let row = api.call(
         "vmctl",
         "control",
@@ -199,14 +199,15 @@ fn route(ctx: &Context, api: &mut Api, view: &V) -> Result<()> {
     Ok(())
 }
 
-fn adopt(
+pub fn adopt(
     ctx: &Context,
     o: &Options,
     mut a: Args,
     name: &str,
     db: &mut Api,
     old: Option<&V>,
-) -> Result<()> {
+    created: Option<(&str, &V, Option<&str>)>,
+) -> Result<V> {
     let host = o.node.as_deref().ok_or("select the VM owner with --node")?;
     let policy = a.opt("--restart")?.unwrap_or_else(|| "never".into());
     let peer = a.opt("--standby")?;
@@ -242,6 +243,59 @@ fn adopt(
         "host"=>string(host),"node"=>member(&view,host)?.at("node").clone(),"restart"=>string(&policy),
         "config_sha256"=>string(digest(&row, ctx)?),
         "cpus"=>vm.at("cpus").clone(),"memory_mib"=>vm.at("memory_mib").clone(),"limit"=>if old.is_none() {limit(ctx,&mut src, vm)?}else{V::Null});
+    if let Some((expected, recipe, hash)) = created {
+        let body = recipe.at("create");
+        if expected != uuid
+            || expected.is_empty()
+            || hash.is_some_and(|h| h != doc.text("config_sha256"))
+            || vm.text("name") != name
+            || vm.at("cpus") != body.at("cpus")
+            || vm.at("memory_mib") != body.at("memory_mib")
+            || vm.at("network") != body.at("network")
+            || row.at("config").at("cpu_model") != body.at("cpu_model")
+            || !row.list("disks")?.iter().any(|d| {
+                d.text("path") == format!("nbs:{name}") && d.at("read_only") == &V::Bool(false)
+            })
+        {
+            return Err("created VM no longer matches the requested definition".into());
+        }
+        // A stopped guest has no live firewall field. Check the actual
+        // port and policy in the same confirmed VNet table revision.
+        let net = groups::read(&mut src, "vnet", None)?;
+        let policy = reconcile::policy::read(&mut src, &net, body.field("firewall")?)?;
+        let ports: Vec<_> = net
+            .list("ports")?
+            .iter()
+            .filter(|p| p.text("vm") == uuid)
+            .collect();
+        let [port] = ports.as_slice() else {
+            return Err("missing or ambiguous VNet port".into());
+        };
+        if uint(port, "firewall_id")? != uint(&policy, "id")?
+            || uint(port, "node")? != uint(&doc, "node")?
+            || !net.list("networks")?.iter().any(|n| {
+                n.at("vni") == port.at("vni")
+                    && Some(n.text("name")) == body.text("network").strip_prefix("vnet:")
+            })
+        {
+            return Err("VNet binding or firewall changed".into());
+        }
+        let disk = groups::volume(&mut src, name)?;
+        if disk.field("kind")? != "volume"
+            || disk.field("health")? != "ok"
+            || disk.get("writer") != Some(&V::Null)
+            || Some(disk.field("origin")?) != body.text("image").strip_prefix("nbs:")
+            || uint(&disk, "size")? != uint(body, "size_bytes")?
+        {
+            return Err("NBS root clone differs from the requested image or size".into());
+        }
+        doc.put("root_volume", disk.at("volume").clone())?;
+        doc.put(
+            "root_group",
+            groups::read(&mut src, "nbs", None)?.at("group_id").clone(),
+        )?;
+        doc.put("recipe", recipe.clone())?;
+    }
     if let Some(api) = dst.as_mut() {
         doc.put("standby", string(&api.name))?;
         doc.put("standby_id", member(&view, &api.name)?.at("node").clone())?;
@@ -272,7 +326,7 @@ fn adopt(
         uint(&desired(db, ctx, name, row)?, "modified")?
     } else {
         if o.dry {
-            return commands::show(doc);
+            return Ok(doc);
         }
         let mut p = request(ctx, name, "adopt", 0)?;
         p.put("value", string(doc.json()))?;
@@ -280,7 +334,7 @@ fn adopt(
         update(db, &p)?
     };
     if o.dry {
-        return commands::show(doc);
+        return Ok(doc);
     }
     // A client killed here leaves an inert decision. Repeating manage
     // binds any missing copy. Running requires all durable acknowledgements.
@@ -289,7 +343,7 @@ fn adopt(
     for api in dst.iter_mut().chain(std::iter::once(&mut src)) {
         api.call("vmctl", "bind", &p, "action")?;
     }
-    commands::show(obj!("placement"=>doc,"revision"=>V::Int(revision.into())))
+    Ok(obj!("placement"=>doc,"revision"=>V::Int(revision.into())))
 }
 
 // A planned, one-way move uses two stopped and durably bound
@@ -393,7 +447,7 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     let key = format!("{PREFIX}{}", label(&name)?);
     let row = read(&mut db, ctx, &key)?;
     if verb == "manage" {
-        return adopt(ctx, o, a, &name, &mut db, row.as_ref());
+        return commands::show(adopt(ctx, o, a, &name, &mut db, row.as_ref(), None)?);
     }
     if verb == "unmanage" && row.is_none() {
         if !o.dry && a.need("--confirm")? != name {

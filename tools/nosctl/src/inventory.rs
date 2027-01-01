@@ -334,6 +334,19 @@ pub struct Scan {
     pub view: V,
 }
 impl Scan {
+    pub fn require_absent(&self, name: &str) -> Result<()> {
+        if !self.errors.is_empty() {
+            return Err(Error(
+                3,
+                "incomplete VM inventory, cannot establish absence".into(),
+            ));
+        }
+        if self.rows.iter().any(|v| v.text("name") == name) {
+            return Err("existing VM requires explicit adoption, refusing to create".into());
+        }
+        Ok(())
+    }
+
     pub fn unique(&self, name: &str) -> Result<&V> {
         self.unique_for(name, "--node")
     }
