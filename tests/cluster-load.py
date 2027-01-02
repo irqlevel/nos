@@ -72,6 +72,13 @@ def health():
     return cli("node", "capacity")["items"]
 
 
+def clone_id(name):
+    row = cli("nbs", "volume", "get", name)
+    check(row["kind"] == "volume" and row["name"] == name and row["origin"] == cfg["image"]
+          and row["size"] == 8 << 30 and row["health"] == "ok", "unexpected clone", name)
+    return row["volume"]
+
+
 def init():
     check(not config.exists(), "choose a new run directory")
     name = args0.prefix
@@ -178,31 +185,54 @@ def grow():
                   "previous batch missing or stopped")
             continue
         room = {h["node"]: h for h in health()}
-        batch = []
+        batch, pending = [], []
         for name, node in zip(names, cfg["nodes"]):
             if name in current:
-                continue
-            check(not (root/(name+".guest")).exists(), "do not replace missing VM", name)
+                vm = current[name]
+                check(vm["owner"] == node and vm["network"] == "vnet:" + net and not vm["protected"],
+                      "previous guest changed", name)
+                if vm["state"] == "running":
+                    continue
+                check(vm["state"] == "off" and vm["memory_mib"] == ram and vm["cpus"] == CPU,
+                      "unexpected stopped guest", name)
+            else:
+                check(not (root/(name+".guest")).exists(), "do not replace missing VM", name)
+                batch.append((name, node))
             h = room[node]
             check(not h["held"] and h["memory_mib"] - h["used_mib"] >= ram+8192
                   and h["cpus"] - h["used_cpus"] >= CPU+2, "insufficient headroom", node)
-            batch.append((name, node))
+            pending.append((name, node))
 
         def create(item):
             name, node = item
             job = cli("vm", "create", name, "--node", node, "--cpus", str(CPU), "--memory", str(ram)+"MiB",
                       "--image", "nbs:"+cfg["image"], "--size", "8GiB", "--network", "vnet:"+net, "--firewall", net,
                       "--cpu-model", cfg["model"], "--user-data-file", str(root/"seed.yaml"),
-                      "--start", "--wait", timeout=600)
-            save(root/(name+".guest"), dict(uuid=job["result"]["uuid"], node=node, memory_mib=ram,
-                                            operation=job["operation"]))
+                      "--wait", timeout=600)
+            pin = root/(name+".guest")
+            receipt = dict(uuid=job["result"]["uuid"], node=node, memory_mib=ram, operation=job["operation"])
+            save(pin, receipt)
+            receipt["volume"] = clone_id(name)
+            save(pin, receipt)
             print("created", name, node, flush=True)
 
-        # A placement talks to the whole control group. Keep only one
-        # reservation in flight and allow the previous guest to boot.
+        # Pin the clone before trying to start it. A failed boot leaves a
+        # complete, identifiable disk for retry or guarded cleanup.
         for item in batch:
             create(item)
         current = inventory()
+
+        def start(item):
+            name, node = item
+            vm = current[name]
+            check(vm["owner"] == node and vm["state"] in ("off", "running"), "unexpected VM", name)
+            check(json.loads((root/(name+".guest")).read_text()).get("volume") is not None, "missing clone ID", name)
+            if vm["state"] == "off":
+                cli("vm", "start", name, "--node", node, "--via", node, "--wait", timeout=300)
+
+        parallel(pending, start)
+        current = inventory()
+        check(all(current[n]["state"] == "running" for n in names), "incomplete batch")
         waiting.append((marker, names))
         # Bound concurrent cloud-init, prefill and NBS flush activity.
         if len(waiting) == 2 or i == args0.per_host-1:
@@ -212,6 +242,7 @@ def grow():
                 save(path, {n: ready[n] for n in group})
             waiting.clear()
             print("prefilled and ready", len(ready), flush=True)
+    check(not waiting, "unexpected non-contiguous batch markers")
     print("capacity", health(), flush=True)
 
 
@@ -341,6 +372,8 @@ def cleanup():
         row = cli("vm", "describe", guest, "--node", owner)
         check(row["vm"]["state"] == "off" and row["vm"]["uuid"] == vm["uuid"] and not row.get("control_group")
               and [d["path"] for d in row["disks"] if not d["read_only"]] == ["nbs:" + guest], "changed VM")
+        pin = json.loads((root/(guest+".guest")).read_text())
+        check(pin.get("volume") == clone_id(guest), "NBS volume identity changed", guest)
         cli("vm", "delete", guest, "--node", owner, "--confirm", guest, "--wait", timeout=240)
         print("deleted", guest, flush=True)
 

@@ -1052,7 +1052,7 @@ of per-guest p99s, in milliseconds. Use the per-guest JSON for outliers,
 retransmissions, elapsed time and guest boot identities.
 
 Keep the run directory until cleanup. The harness pins the cluster,
-network and VM identities and rechecks the writable disk path before
+network and VM identities and rechecks the NBS volume ID and writable disk path before
 deletion. If provisioning lost a reply, inspect the operation journal
 and the VM UUID before resuming. Cleanup refuses unrelated guests.
 After a manual migration restore the even placement before the next

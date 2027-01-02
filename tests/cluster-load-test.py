@@ -19,7 +19,7 @@ class Lab(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         bench.root = Path(tmp.name)
         bench.config = bench.root/"run.json"
-        bench.cfg = dict(cluster="one", nodes=["a", "b"], prefix="lab1", control="primary",
+        bench.cfg = dict(cluster="one", nodes=["a", "b"], prefix="lab1", control="primary", image="base",
                          vni=4, fabric="fabric", firewall=12)
         bench.args0 = SimpleNamespace(confirm="lab1")
         self.name = "lab1-0-00"
@@ -31,7 +31,7 @@ class Lab(unittest.TestCase):
                        "in": "deny", "out": "allow"}
         self.disk = dict(path="nbs:"+self.name, read_only=False)
         self.writes = []
-        bench.save(bench.root/(self.name+".guest"), dict(uuid="original", node="a"))
+        bench.save(bench.root/(self.name+".guest"), dict(uuid="original", node="a", volume=10))
         mock = patch.object(bench, "cli", side_effect=self.cli)
         mock.start()
         self.addCleanup(mock.stop)
@@ -47,6 +47,8 @@ class Lab(unittest.TestCase):
             return self.policy
         if args[:2] == ("vm", "describe"):
             return dict(vm=self.vm, disks=[self.disk])
+        if args[:3] == ("nbs", "volume", "get"):
+            return dict(name=args[3], origin="base", size=8 << 30, kind="volume", health="ok", volume=11)
         self.writes.append(args)
         raise AssertionError(args)
 
@@ -71,6 +73,9 @@ class Lab(unittest.TestCase):
         self.disk["path"] = "nbs:existing"
         self.refuses()
 
+    def test_refuse_recreated_volume_with_same_name(self):
+        self.refuses()
+
     def test_refuse_replaced_network_or_policy(self):
         self.network["vni"] = 5
         self.refuses()
@@ -91,6 +96,42 @@ class Lab(unittest.TestCase):
         guests["b1"]["owner"] = "a"
         with self.assertRaises(RuntimeError):
             bench.streams(guests)
+
+    def test_retry_after_start_failed_keeps_the_existing_clone(self):
+        bench.cfg.update(ready=True, image="base", model="IvyBridge")
+        bench.args0 = SimpleNamespace(per_host=1, memory_mib=8192)
+        self.vm.update(cpus=2, memory_mib=8192)
+        other = "lab1-1-00"
+        capacity = [dict(node=n, held=False, memory_mib=32768, used_mib=0, cpus=8, used_cpus=0)
+                    for n in bench.cfg["nodes"]]
+        created = []
+
+        def fake(*args, **kwargs):
+            if args[:2] == ("vm", "create"):
+                self.assertNotIn("--start", args)
+                self.assertEqual(args[2], other)
+                created.append(other)
+                self.inventory["items"].append(dict(self.vm, name=other, owner="b", uuid="clone"))
+                return dict(result=dict(uuid="clone"), operation=20)
+            if args[:2] == ("vm", "start"):
+                name = args[2]
+                pin = json.loads((bench.root/(name+".guest")).read_text())
+                vm = next(v for v in self.inventory["items"] if v["name"] == name)
+                self.assertEqual(vm["uuid"], pin["uuid"])
+                if name == other and not retry:
+                    raise RuntimeError("no mailbox")
+                vm["state"] = "running"
+                return {}
+            return self.cli(*args, **kwargs)
+
+        with patch.object(bench, "cli", side_effect=fake), patch.object(bench, "health", return_value=capacity), \
+                patch.object(bench, "collect", return_value={self.name: {}, other: {}}), patch("builtins.print"):
+            retry = False
+            with self.assertRaisesRegex(RuntimeError, "no mailbox"):
+                bench.grow()
+            retry = True
+            bench.grow()
+        self.assertEqual(created, [other])
 
     def test_cpu_occupancy_uses_actual_sample_interval(self):
         def sample(t, a, b):
