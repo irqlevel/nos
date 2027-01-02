@@ -978,7 +978,7 @@ class Three:
         # One host with enough CPUs for the tunnel workers, two on the
         # inline path. Both directions use the same datagrams.
         if self.args.workers and self.phase == "v3" and i == 0:
-            cmd[cmd.index("-smp") + 1] = "8"
+            cmd[cmd.index("-smp") + 1] = str(self.args.workers)
         self.procs[i] = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return log
 
@@ -1097,6 +1097,8 @@ def phase_v3(args, tmp):
             batches = re.search(r"tx batches (\d+)/\d+, rx batches (\d+)/\d+, rx full (\d+)", text)
             pt.check("a completed queued sends and receives without overrun",
                      batches is not None and min(int(batches[i]) for i in (1, 2)) > 0 and batches[3] == "0", text)
+            pt.check("worker pool has the expected bounded RX depth",
+                     "rx depth %d" % (128 if args.workers == 16 else 80) in text, text)
         counts = tunnel_counts(a)
         pt.check("hv tunnel on a counts datagrams sent and taken, none forged",
                  counts is not None and counts[0] > 0 and counts[1] > 0 and counts[2] == 0, a.run("hv tunnel"))
@@ -1388,7 +1390,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--phase", choices=("v0a", "v0b", "v1b", "v2", "v3", "v4", "all"), default="all")
     ap.add_argument("--arch", choices=("aarch64", "x86_64"), default="aarch64", help="V1b's")
-    ap.add_argument("--workers", action="store_true", help="V3: eight CPUs on a to exercise tunnel workers")
+    ap.add_argument("--workers", nargs="?", const=8, type=int, choices=[8, 16],
+                    help="V3: CPUs on a to exercise normal or deeper tunnel queues")
     ap.add_argument("--tcg", action="store_true", help="TCG even where KVM is")
     ap.add_argument("--deadline", type=int, default=900, help="seconds for /etc/rc to run to its end")
     ap.add_argument("--iso", default=os.path.join(ROOT, "nos-test.iso"),

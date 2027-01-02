@@ -3502,7 +3502,10 @@ Ethernet | IPv4, DF | UDP 39241 -> 39241 | kind|0x80, network 3, key 4, counter 
 - **Tunnel workers** take a copy of the complete outgoing buffer while the
   guest still owns its descriptors. The VM's device lock can then be
   released while workers segment and seal independent sends. There are 24
-  reusable transmit jobs and 80 receive jobs. A send of more than 64
+  reusable transmit jobs and 80 receive jobs. With at least four workers
+  per direction the tunnel first tries 128 receive jobs to absorb bursts
+  behind a delayed batch, falling back to 80 if allocation fails.
+  `hv tunnel` reports the allocated count as `rx depth`. A send of more than 64
   segments uses the original per-CPU batch. When the queue is nearly full
   the guest retries later.
   The consumer keeps frames refused by the NIC and retries after 1 ms.

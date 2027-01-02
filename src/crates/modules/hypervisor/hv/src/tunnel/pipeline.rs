@@ -11,11 +11,15 @@ const GROUP: usize = 32;
 const MAX_SEGMENTS: usize = 64;
 const TX_DEPTH: usize = 24;
 const RX_DEPTH: usize = 80;
+// Four receive workers can have a run of completed jobs queued behind
+// one unscheduled worker. Keep the extra scratch space off small hosts.
+const RX_BURST_DEPTH: usize = 128;
 const _: () = assert!(TX_DEPTH * MAX_SEGMENTS < vnetwire::WINDOW as usize);
 const MAX_WORKERS: usize = 8;
 
 trait Job: Sized + Send + 'static {
     const DEPTH: usize;
+    const BURST_DEPTH: usize = Self::DEPTH;
     fn new() -> Option<Self>;
     fn prepare(&mut self, tunnel: &Tunnel);
     fn finish(&mut self, tunnel: &Tunnel, gro: &mut Option<crate::net::GroBatch>);
@@ -35,6 +39,7 @@ struct Pipe<J> {
     result: AtomicBool,
     inner: IrqSpinLock<Inner<J>>,
     ready: Vec<Event>,
+    depth: usize,
     finished: Event,
     submitted: AtomicU64,
     completed: AtomicU64,
@@ -47,10 +52,16 @@ impl<J: Job> Pipe<J> {
         for _ in 0..workers {
             ready.push(Event::new()?);
         }
-        let inner = Inner { queue: Ordered::new(J::DEPTH, J::new)?, waiting: 0, consumer: false };
+        let mut depth = if workers >= 4 { J::BURST_DEPTH } else { J::DEPTH };
+        let queue = Ordered::new(depth, J::new).or_else(|| {
+            if depth == J::DEPTH { return None; }
+            depth = J::DEPTH;
+            Ordered::new(depth, J::new)
+        })?;
+        let inner = Inner { queue, waiting: 0, consumer: false };
         Some(Arc::new(Self {
             work: AtomicBool::new(false), result: AtomicBool::new(false),
-            inner: IrqSpinLock::new(inner), ready, finished: Event::new()?,
+            inner: IrqSpinLock::new(inner), ready, depth, finished: Event::new()?,
             submitted: AtomicU64::new(0), completed: AtomicU64::new(0),
         }))
     }
@@ -299,6 +310,7 @@ impl Rx {
 
 impl Job for Rx {
     const DEPTH: usize = RX_DEPTH;
+    const BURST_DEPTH: usize = RX_BURST_DEPTH;
 
     fn new() -> Option<Self> {
         let mut frames = Vec::new();
@@ -450,9 +462,9 @@ impl Pair {
 
     pub fn report(&self, out: &mut dyn Write) {
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        let _ = writeln!(out, "  workers {} each way on node {}, tx batches {}/{}, rx batches {}/{}, rx full {}",
+        let _ = writeln!(out, "  workers {} each way on node {}, tx batches {}/{}, rx batches {}/{}, rx full {}, rx depth {}",
             self.tx.ready.len(), self.node, load(&self.tx.completed), load(&self.tx.submitted),
-            load(&self.rx.completed), load(&self.rx.submitted), load(&self.over));
+            load(&self.rx.completed), load(&self.rx.submitted), load(&self.over), self.rx.depth);
     }
 }
 
