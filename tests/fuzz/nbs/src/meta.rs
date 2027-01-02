@@ -2531,6 +2531,29 @@ fn written(s: &State, piece: usize) -> Vec<u8> {
 
 /// A late attach after a writer's detach: refused by the token the detach
 /// released, not left to chance in the random command streams.
+fn verify_down(mut s: State, index: u64) -> Result<(), String> {
+    let volume = s.volumes().get(0).unwrap();
+    let set = s.chunks().get(*volume.map.get(0).unwrap() as usize).unwrap().set;
+    let version = s.sets().get(set as usize).unwrap().version;
+    let question = |version| Question::VerifyDown {
+        volume: volume.id, generation: volume.generation, epochs: vec![Epoch { set, version }],
+    };
+    let q = question(version);
+    let future = question(version + 1);
+    let proof = |s: &State, host, q, confirmed| nbswire::mds::told(s, host, index, q, confirmed) == Told::Verified;
+    if proof(&s, "a", &q, true) {
+        return Err("verified a down replica while still active".into());
+    }
+    let cs = s.cs_of("a").unwrap().id;
+    s.apply_command(index, &Command::CsDown { cs });
+    if proof(&s, "a", &q, false) || proof(&s, "a", &future, true) || proof(&s, "b", &q, true)
+        || !proof(&s, "a", &q, true)
+    {
+        return Err("incorrect down-set proof after a CS restart".into());
+    }
+    Ok(())
+}
+
 fn detach_releases_token() -> Result<(), String> {
     let commands = [
         Command::Init { cluster: [7; 16], name: String::from("nbs"), host: String::from("a"), member: 1 },
@@ -2556,6 +2579,9 @@ fn detach_releases_token() -> Result<(), String> {
     for (i, cmd) in commands.iter().enumerate() {
         let got = s.apply_command(i as u64 + 1, cmd);
         let (want, _) = m.apply(Some(cmd));
+        if i == 7 {
+            verify_down(s.clone(), i as u64 + 2)?;
+        }
         if got != want {
             return Err(format!("detach token step {}: {:?} answered {:?}, the model {:?}", i + 1, cmd, got, want));
         }

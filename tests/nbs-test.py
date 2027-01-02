@@ -692,6 +692,16 @@ def managed_phase(a, b, c, call, inventory, route, fence, planned, d):
         lease = call(b, "rdb", "lease", dict(route, action="grant", lease="nosctl-controller", owner="live-test", ttl=600))
         permit = dict(ident, start=True, expected=placed["revision"], attempt=0, controller_epoch=lease["epoch"])
         need("live source runs", job_ok(job_done(a, a.run("mgmt start vmctl power " + enc(permit))), "vmctl.power"))
+        def check_disk_inbox(host):
+            boxes = host.run("ipc boxes")
+            # One NBS root here. Its reply queue must leave room for
+            # fifteen more plus the existing listener and control mailboxes.
+            limits = [int(size) for size in re.findall(
+                r"(?m)^\s*\d+\.\d+\s+hv\s+\S+\s+\d+/\d+\s+\d+/(\d+)", boxes)]
+            disk = 3584 * 1024
+            need("guest inbox leaves room for sixteen disks", limits.count(disk) == 1
+                 and sum(limits) + 15 * disk <= 64 << 20, boxes)
+        check_disk_inbox(a)
         start = call(a, "nbs", "volume", dict(name="disk1", confirmed=True))
         check = dict(name="ha", host="d", expected_uuid=HA_UUID)
         need("managed source and receiver agree", call(a, "vm", "migrate_check", check))
@@ -711,6 +721,7 @@ def managed_phase(a, b, c, call, inventory, route, fence, planned, d):
         need("an old transfer cannot consume the next ticket", not job_ok(late, "vm.migrate"), late)
         moved = job_done(a, a.run("mgmt start vm migrate " + enc(dict(check, move_id=702))))
         need("live transfer of managed guest", job_ok(moved, "vm.migrate"), moved)
+        check_disk_inbox(d)
         end = call(b, "nbs", "volume", dict(name="disk1", confirmed=True))
         need("disk writer moved to the compute-only host", end["writer"] == "d" and
              end["generation"] > start["generation"], end)

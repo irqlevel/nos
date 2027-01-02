@@ -236,6 +236,9 @@ pub enum Question {
     /// metadata's record of it proposed (`DeviceFormatted`), and told once
     /// applied.
     Formatted { device: u32, format: u64 },
+    /// Local only. Confirm that these pre-crash epochs belong to sets
+    /// where this CS has already been taken out of the active replicas.
+    VerifyDown { volume: u32, generation: u64, epochs: Vec<Epoch> },
 }
 
 /// A join this host's cs is the joiner of (N9), as its mds tells it.
@@ -1050,6 +1053,16 @@ impl Query {
                 w.u32(*device);
                 w.u64(*format);
             }
+            Question::VerifyDown { volume, generation, epochs } => {
+                w.u8(12);
+                w.u32(*volume);
+                w.u64(*generation);
+                w.u32(epochs.len() as u32);
+                for e in epochs {
+                    w.u32(e.set);
+                    w.u32(e.version);
+                }
+            }
         }
         w.buf
     }
@@ -1103,6 +1116,16 @@ impl Query {
             }
             10 => Question::VerifyFence { volume: r.u32()?, generation: r.u64()?, index: r.u64()? },
             11 => Question::Formatted { device: r.u32()?, format: r.u64()? },
+            12 => {
+                let (volume, generation, n) = (r.u32()?, r.u64()?, r.u32()? as usize);
+                if n == 0 || n > LIST_MAX || n * 8 > r.remaining() { return None; }
+                let mut epochs = Vec::new();
+                epochs.try_reserve_exact(n).ok()?;
+                for _ in 0..n {
+                    epochs.push(Epoch { set: r.u32()?, version: r.u32()? });
+                }
+                Question::VerifyDown { volume, generation, epochs }
+            }
             _ => return None,
         };
         r.done().then_some(Query { id, question })

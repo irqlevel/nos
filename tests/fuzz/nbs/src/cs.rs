@@ -1834,6 +1834,56 @@ fn copy_open(sector: u64) -> Result<(), String> {
     Ok(())
 }
 
+// A returning CS is joining two sets. The third is still down. A
+// volume-wide flush must neither abandon both joins nor certify an
+// uncertain active replica. Reproduce the three-set case after a cut.
+fn flush_during_repair(sector: u64) -> Result<(), String> {
+    let id = Identity { cluster: [7; 16], cs: 0, device: 10 };
+    let disk = Rc::new(RefCell::new(Disk::new(sector, 12 * SLOT)));
+    let store = Store::new();
+    nbscs::now(store.format_device(Handle(disk.clone()), id, 1))
+        .map_err(|(_, e)| format!("repair format: {:?}", e))?;
+    let check = |e| format!("flush during repair: {:?}", e);
+    nbscs::now(store.fence(1, 7)).map_err(check)?;
+    for set in 0..3 {
+        let c = ChunkRef { chunk: set, incarnation: 1, epoch: Epoch { set, version: 3 } };
+        nbscs::now(store.write(1, 7, c, 0, &vec![5; PAGE as usize], true)).map_err(check)?;
+    }
+    drop(store);
+    disk.borrow_mut().cut(&mut Rng::new(11));
+    let back = Store::new();
+    nbscs::now(back.open_device(Handle(disk), id, 1)).map_err(|(_, e)| format!("repair reopen: {:?}", e))?;
+    back.join(0, 5);
+    back.join(1, 5);
+    let req = Request { id: 2, volume: 1, generation: 7, op: WireOp::Flush };
+    let requests = Requests::new();
+    let proof = AskNow::new(|q| match q {
+        Question::VerifyDown { volume: 1, generation: 7, epochs }
+            if epochs == [Epoch { set: 2, version: 3 }] => Some(Told::Verified),
+        _ => Some(Told::Refused(Refusal::Failed)),
+    });
+    if !matches!(nbscs::now(serve(&back, &requests, &req, &proof)), Ok(Done::Done))
+        || !back.found_open_in(1, 7)
+    {
+        return Err("unrelated down set blocked repair or lost its open marker".into());
+    }
+    let unavailable = AskNow::new(|_| Some(Told::Refused(Refusal::NoMds)));
+    if !matches!(nbscs::now(serve(&back, &requests, &req, &unavailable)), Err(Refusal::NoMds)) {
+        return Err("a missing confirmation allowed the flush".into());
+    }
+    let changed = AskNow::new(|_| {
+        back.leave(1);
+        Some(Told::Verified)
+    });
+    if !matches!(nbscs::now(serve(&back, &requests, &req, &changed)), Err(Refusal::NotReady)) {
+        return Err("a set left during confirmation and escaped the second check".into());
+    }
+    if !matches!(nbscs::now(serve(&back, &requests, &req, &proof)), Err(Refusal::Failed)) {
+        return Err("a second uncertain set escaped validation".into());
+    }
+    Ok(())
+}
+
 pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
     let mut r = Rng::new(mix(seed, 0x6373));
     let sector = if r.chance(30) { PAGE } else { 512 };
@@ -1843,6 +1893,7 @@ pub fn run(seed: u64, steps: u64, trace: bool) -> Result<(), String> {
     listed_epoch_kept(&mut r, sector)?;
     relayed(seed, sector)?;
     copy_open(sector)?;
+    flush_during_repair(sector)?;
     let disks = 1 + r.below(3) as usize;
     let mut identities = Vec::new();
     let mut formats = Vec::new();

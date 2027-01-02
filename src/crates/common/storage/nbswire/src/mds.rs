@@ -185,6 +185,24 @@ pub fn told(s: &State, host: &str, applied: u64, q: &Question, confirmed: bool) 
             }
             Told::Verified
         }
+        Question::VerifyDown { volume, generation, epochs } => {
+            let Some(me) = mine else { return Told::Refused(Refusal::NotHere) };
+            let writer = s.volumes().iter().find(|v| v.id == *volume).and_then(|v| v.writer.as_ref());
+            if *generation == 0 || writer.is_none_or(|w| w.generation != *generation) {
+                return Told::Refused(Refusal::NotAttached);
+            }
+            if epochs.is_empty() || epochs.len() > LIST_MAX || !epochs.iter().all(|epoch| {
+                s.sets().get(epoch.set as usize).is_some_and(|set| {
+                    set.cs.iter().position(|&id| id == me.id).is_some_and(|at| {
+                        set.replicas[at] == Replica::Down && set.active() != 0
+                            && epoch.version <= set.active_until[at] && set.active_until[at] < set.version
+                    })
+                })
+            }) {
+                return Told::Refused(Refusal::Failed);
+            }
+            Told::Verified
+        }
         /* Proposals: nbs-mds's, through raft, not answered from the state */
         Question::JoinDone { .. } | Question::GiveUp { .. } | Question::Formatted { .. } => {
             Told::Refused(Refusal::NoMds)
@@ -212,7 +230,8 @@ pub fn told(s: &State, host: &str, applied: u64, q: &Question, confirmed: bool) 
 /// is as far as the leader (`told`'s `confirmed`): one that names no entry
 /// of its own to be applied as far as.
 pub fn needs_read(q: &Question) -> bool {
-    matches!(q, Question::Identity | Question::Live { .. } | Question::Volumes { .. } | Question::Joins)
+    matches!(q, Question::Identity | Question::Live { .. } | Question::Volumes { .. } | Question::Joins
+        | Question::VerifyDown { .. })
 }
 
 fn replica_state(r: Replica) -> ReplicaState {

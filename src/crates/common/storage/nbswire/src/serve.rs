@@ -404,7 +404,33 @@ async fn serve_noting<D: Device, A: Asker>(store: &Store<D>, vouched: &Requests,
     }
     if let Op::Flush = req.op {
         if g != 0 && store.found_open_in(v, g) {
-            return Err(Refusal::Failed);
+            // A flush spans the CS, whereas repair admits a bounded number
+            // of sets at once. An open record in a set still down must not
+            // evict the same CS from every other set it is joining.
+            if store.joined().is_empty() {
+                return Err(Refusal::Failed);
+            }
+            let mut versions = BTreeMap::<u32, u32>::new();
+            if store.any_unrepaired(v, g, |e| {
+                let newest = versions.entry(e.set).or_default();
+                *newest = (*newest).max(e.version);
+                versions.len() > crate::LIST_MAX
+            }) {
+                return Err(Refusal::Failed);
+            }
+            let epochs = versions.iter().map(|(&set, &version)| nbscs::Epoch { set, version }).collect();
+            match ask.ask(Question::VerifyDown { volume: v, generation: g, epochs }).await {
+                Some(Told::Verified) => {}
+                Some(Told::Refused(why @ (Refusal::NoMds | Refusal::NotReady | Refusal::NotAttached))) =>
+                    return Err(why),
+                _ => return Err(Refusal::Failed),
+            }
+            // No marker is cleared. A new blocker appearing while waiting
+            // must have its own proof. flush_for still fences and syncs
+            // every device, including all writes accepted during repair.
+            if store.any_unrepaired(v, g, |e| versions.get(&e.set).is_none_or(|&known| known < e.version)) {
+                return Err(Refusal::NotReady);
+            }
         }
     }
     match req.op {

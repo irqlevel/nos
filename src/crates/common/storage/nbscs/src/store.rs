@@ -2054,6 +2054,12 @@ impl<D: Device> Store<D> {
     /// `found_open`): that writer's flush cannot make durable what may be
     /// gone here.
     pub fn found_open_in(&self, volume: u32, generation: u64) -> bool {
+        self.any_unrepaired(volume, generation, |_| true)
+    }
+
+    /// Visit the epochs that still bar a writer's flush. The caller must
+    /// drop the borrow before asking the MDS and recheck after that await.
+    pub fn any_unrepaired(&self, volume: u32, generation: u64, mut blocks: impl FnMut(Epoch) -> bool) -> bool {
         let s = self.s.borrow();
         s.found.iter().any(|(&chunk, &(incarnation, g))| {
             g == generation && s.at.get(&chunk).is_some_and(|&(dv, slot)| {
@@ -2064,6 +2070,7 @@ impl<D: Device> Store<D> {
                    joiner was asked out at every flush and its join dropped
                    (found by the review of 2026-11) */
                 r.volume == volume && r.incarnation == incarnation && !s.joining.contains_key(&r.known.set)
+                    && blocks(r.known)
             })
         })
     }

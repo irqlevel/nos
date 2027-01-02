@@ -540,6 +540,18 @@ N9c's.
   active, and reads only from active members; the host's mds vouches it for
   writes alone. Silent to the writer, it is asked out as a member is
   (`ReplicaDown`), after the same look by the leader, and its join dropped.
+- **Flush during repair.** A writer flushes a volume across all its sets,
+  even though a returning chunk server joins only two sets at a time.
+  An open record from before the restart in another set can block
+  progress by evicting the joiner from both copies at every flush.
+  During a join the server asks its local metadata service for a
+  leader-confirmed read. Every such record must belong to a set where
+  this replica is already down and the record's epoch is at most the last
+  active version. A missing proof, changed writer or uncertain active
+  replica prevents success. The server checks for new blockers after
+  the read, retains the open markers and still fences the writer and
+  flushes every device. The new query stays local to the host. Upgrade
+  `nbs-mds.ko` before `nbs-cs.ko` on each node.
 - **The controller** (`nbsmeta::repair::plan`) is a pure function of the
   committed state and what the leader sees of each cs -- answering, for how
   long not, in maintenance -- the same in the member as in the fuzzer. Its
@@ -1372,15 +1384,15 @@ What it holds to (plans/nbs.md, "Replication: the rules"):
   the answers past them lost, and the replicas that sent them asked out as
   silent -- the head of every chain among them (N13b, the EX44; the mailbox
   has 4,096 places now, and a cs counts the answers the channel would not
-  take: `nbscs`'s "answers lost"). By bytes, nbsdrive keeps the reads it
-  has out to 3 MiB -- half the session's 8 MiB mailbox, less a MiB for the
-  rest -- so that their answers fit come each twice, a request unanswered
-  a second being sent again; a read past it waits in the driver, in the
-  order it came. hv's disk kept 64 reads of 256 KiB out, 16 MiB of answers
-  for that mailbox, and an answer with no room was lost, its request sent
-  again a second on (the review of 2026-11, m26). The mailbox is not made
-  bigger: a module's mailboxes hold 64 MiB together, and hv's are a volume's
-  each -- eight volumes at 8 MiB. A cs taken out of every set holds
+  take). A standalone drive reserves an 8 MiB mailbox and permits 3 MiB
+  of outstanding reads. A guest disk, including an incoming handover,
+  reserves 3.5 MiB and permits 768 KiB. Both leave 2 MiB for control and
+  enough space for two answers to every in-flight read after a retry.
+  Additional reads wait in FIFO order. Each NBS disk takes one mailbox.
+  The 64 MiB module limit also covers the migration listener, tunnel,
+  keeper and temporary requests. With sixteen guest disks those services
+  have 8 MiB left. Check actual reservations with `ipc boxes` on the host.
+  A cs taken out of every set holds
   nothing the volume counts on: a flush, a close or a fence asked of it is
   done, not waited on -- nbs-test's repair phase found a close waiting for
   good on a cs the controller had taken out (`CsDown`) while it still owed

@@ -1002,6 +1002,8 @@ primary QEMU process. The old VM must stay off on restart.
 
 ### VNet and NBS at high VM density
 
+Run `python3 tests/cluster-load-test.py` for the offline checks of
+identity, cleanup guards, stream assignment and CPU accounting.
 Use [cluster-load.py](../tests/cluster-load.py) only on an otherwise
 empty lab with a bound control database, healthy NBS and VNet groups,
 and two to eight hosts. List every host, in ring order. Choose a new
@@ -5285,6 +5287,12 @@ overflow. `--seed N --seconds S` for a campaign of the node target;
 and `wire --seed N` run those targets by hand.
 
 ### `nbs-fuzz.py` -- NBS's metadata, decided on the host
+
+The CS tests include a volume across three sets, a power cut and two
+simultaneous joins. A flush must keep its open records and durably sync
+the devices when the remaining set is confirmed down. The tests reject
+a missing confirmation or a set leaving during confirmation. The
+metadata tests check the replica identity, version and read barrier.
 
 A state machine that every member applies alike can be wrong in a way no
 member notices: a chunk's replicas twice on one host, room reserved twice, a

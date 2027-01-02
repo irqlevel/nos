@@ -63,24 +63,32 @@ const WAIT_NS: u64 = 2 * nbsclient::DEADLINE_NS;
 /// by count -- closes are let out 128 places at a time (nbsclient's
 /// `CLOSING_MAX`), writes and reads by the driver's depth (N13b: 1,024
 /// places, overflowed by a stop's closes) -- and by bytes, the reads out
-/// held to `READS_OUT`. Not bigger: a module's mailboxes hold 64 MiB
-/// together (ipc's `OWNER_MAX_BYTES`), and hv's are a volume's each -- at 8
-/// MiB, eight volumes. What it holds is taken at every turn.
-const LIMITS: Limits = Limits { messages: 4096, bytes: 8 << 20 };
-/// The bytes of reads the drive has out to its session at once, at most:
-/// half the mailbox, less a MiB for everything else that comes to it -- so
-/// that the answers of every read out fit come each twice (a request
-/// unanswered a second is sent again, and the first answer may come after
-/// all), with the writes', the closes', the reconcile's one read and the
-/// mds's beside them. A read past it waits in the drive, in the order it
-/// came, and is let out as reads before it end; one bigger than it goes
-/// alone. Before, nothing held them: hv's disk keeps 64 reads of 256 KiB
-/// out, 16 MiB of answers for a mailbox of 8, and an answer with no room
-/// was lost -- its request sent again a second on, its replica asked out
-/// where the leader's look found it silent too (the review of 2026-11,
-/// m26). A cs slower than that second still has some answers come three
-/// times, and one lost so is sent again as before.
-const READS_OUT: u64 = (LIMITS.bytes / 2 - (1 << 20)) as u64;
+/// held to the budget paired with the mailbox. Guest disks share hv's
+/// 64 MiB IPC quota with the migration listener, tunnel and keeper.
+/// Sixteen 3.5 MiB mailboxes leave 8 MiB for those services and control.
+struct Inbox {
+    mb: Mailbox,
+    reads: u64,
+}
+
+impl Inbox {
+    fn new(event: Option<&SharedEvent>) -> Result<Self, String> {
+        let bytes = if event.is_some() { 3584 << 10 } else { 8 << 20 };
+        let limits = Limits { messages: 4096, bytes };
+        let mb = match event {
+            Some(event) => Mailbox::new_on(limits, event),
+            None => Mailbox::new(limits),
+        }.map_err(|e| match e {
+            Error::Busy | Error::Refused =>
+                String::from("NBS disk mailbox refused, check IPC slots and the module's byte quota with ipc boxes"),
+            _ => alloc::format!("no mailbox: {}", e.name()),
+        })?;
+        // Two copies of each outstanding read can arrive after a retry.
+        // Keep 2 MiB for all other messages, including reconcile reads,
+        // map pages and close replies. HV requests are at most 256 KiB.
+        Ok(Self { mb, reads: (bytes / 2 - (1 << 20)) as u64 })
+    }
+}
 
 /// The driver's buffers, by an operation's tag: a write's bytes, the room
 /// a read's go to.
@@ -135,9 +143,10 @@ pub struct Drive {
     /// this host alone.
     answer_hosts: BTreeSet<u16>,
     /// The reads out to the session, by tag, each's bytes; their sum; and
-    /// those that wait for room (`READS_OUT`), in the order they came.
+    /// those that wait for room, in the order they came.
     reads: BTreeMap<u64, u32>,
     reads_out: u64,
+    read_limit: u64,
     held: VecDeque<(u64, u64, u32)>,
 }
 
@@ -188,8 +197,7 @@ impl Drive {
     /// mailbox named there; none, each sent to every replica directly.
     pub fn open(name: &str, me: &str, writable: bool, force: bool, chains: Option<&str>)
         -> Result<Drive, String> {
-        let mb = Mailbox::new(LIMITS).map_err(|e| alloc::format!("no mailbox: {}", e.name()))?;
-        Self::start_with(mb, name, me, writable, force, chains)
+        Self::start_with(Inbox::new(None)?, name, me, writable, force, chains)
     }
 
     /// As `open`, its mailbox made on `event`: what comes to the session
@@ -197,8 +205,7 @@ impl Drive {
     /// -- a disk's, for its guest's requests -- wakes for either.
     pub fn open_on(name: &str, me: &str, writable: bool, force: bool, event: &SharedEvent, chains: Option<&str>)
         -> Result<Drive, String> {
-        let mb = Mailbox::new_on(LIMITS, event).map_err(|e| alloc::format!("no mailbox: {}", e.name()))?;
-        Self::start_with(mb, name, me, writable, force, chains)
+        Self::start_with(Inbox::new(Some(event))?, name, me, writable, force, chains)
     }
 
     /// As `open_on`, for writing, a handover's (plans/vm-migration.md): the
@@ -212,20 +219,20 @@ impl Drive {
         if expect == 0 || token == 0 {
             return Err(NotTaken::Unknown(String::from("a handover names its writer's generation and its token")));
         }
-        let mb = Mailbox::new_on(LIMITS, event)
-            .map_err(|e| NotTaken::Unknown(alloc::format!("no mailbox: {}", e.name())))?;
-        Self::start_expecting(mb, name, me, true, false, expect, Some(token), chains)
+        let inbox = Inbox::new(Some(event)).map_err(NotTaken::Unknown)?;
+        Self::start_expecting(inbox, name, me, true, false, expect, Some(token), chains)
             .map_err(|f| if f.refused { NotTaken::Refused } else { NotTaken::Unknown(f.why) })
     }
 
-    fn start_with(mb: Mailbox, name: &str, me: &str, writable: bool, force: bool, chains: Option<&str>)
+    fn start_with(inbox: Inbox, name: &str, me: &str, writable: bool, force: bool, chains: Option<&str>)
         -> Result<Drive, String> {
-        Self::start_expecting(mb, name, me, writable, force, 0, None, chains).map_err(|f| f.why)
+        Self::start_expecting(inbox, name, me, writable, force, 0, None, chains).map_err(|f| f.why)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start_expecting(mb: Mailbox, name: &str, me: &str, writable: bool, force: bool, expect: u64,
+    fn start_expecting(inbox: Inbox, name: &str, me: &str, writable: bool, force: bool, expect: u64,
                        token: Option<u64>, chains: Option<&str>) -> Result<Drive, Failed> {
+        let Inbox { mb, reads: read_limit } = inbox;
         let failed = |why: String| Failed { why, refused: false };
         let token = match token {
             Some(t) => t,
@@ -255,7 +262,7 @@ impl Drive {
         }
         let mut d = Drive { s, mb, me: String::from(me), bufs: Bufs::default(), done: BTreeMap::new(), next_tag: 1,
                             last: String::new(), answer_hosts: BTreeSet::new(), reads: BTreeMap::new(), reads_out: 0,
-                            held: VecDeque::new() };
+                            read_limit, held: VecDeque::new() };
         let mut out = Vec::new();
         d.s.start(boot_time_ns(), &mut out);
         d.handle(out);
@@ -306,7 +313,7 @@ impl Drive {
                 data.resize(len as usize, 0);
                 /* Past the bytes of reads out, or behind one that waits: it
                    waits its turn */
-                if !self.held.is_empty() || (self.reads_out != 0 && self.reads_out + u64::from(len) > READS_OUT) {
+                if !self.held.is_empty() || (self.reads_out != 0 && self.reads_out + u64::from(len) > self.read_limit) {
                     self.held.try_reserve(1).map_err(|_| String::from("no memory for the read"))?;
                     self.bufs.0.insert(tag, data);
                     self.held.push_back((tag, offset, len));
@@ -444,7 +451,7 @@ impl Drive {
     }
 
     /// The reads that wait, let out to the session in the order they came
-    /// as far as `READS_OUT` has room -- the first of them alone whatever
+    /// as far as `read_limit` has room -- the first of them alone whatever
     /// its size -- or failed, where the session is over and serves none.
     fn let_out(&mut self, out: &mut Vec<Out>) {
         if matches!(self.s.phase(), Phase::Failed(_) | Phase::Detached) {
@@ -454,7 +461,7 @@ impl Drive {
             return;
         }
         while let Some(&(tag, offset, len)) = self.held.front() {
-            if self.reads_out != 0 && self.reads_out + u64::from(len) > READS_OUT {
+            if self.reads_out != 0 && self.reads_out + u64::from(len) > self.read_limit {
                 return;
             }
             self.held.pop_front();

@@ -219,7 +219,7 @@ fn message(r: &mut Rng, data: &[u8]) -> (u8, Vec<u8>, bool) {
             (1, Answer { id, reply }.encode(), true)
         }
         2 => {
-            let question = match r.below(10) {
+            let question = match r.below(11) {
                 0 => Question::Identity,
                 1 => Question::Verify { volume: r.below(1 << 32) as u32, generation: r.below(u64::MAX), chunk: chunk(r),
                                         position: r.below(1 << 32) as u32, index: r.below(u64::MAX),
@@ -241,6 +241,8 @@ fn message(r: &mut Rng, data: &[u8]) -> (u8, Vec<u8>, bool) {
                 /* A fence past the one a cs knows (the review of 2026-11) */
                 8 => Question::VerifyFence { volume: r.below(1 << 32) as u32, generation: r.below(u64::MAX),
                                              index: r.below(u64::MAX) },
+                10 => Question::VerifyDown { volume: r.below(1 << 32) as u32, generation: r.below(u64::MAX),
+                                               epochs: vec![chunk(r).epoch] },
                 /* A copy-up's copy (N10) */
                 _ => Question::VerifyCopy { volume: r.below(1 << 32) as u32, generation: r.below(u64::MAX),
                                             position: r.below(1 << 32) as u32, from: chunk(r), to: chunk(r),
