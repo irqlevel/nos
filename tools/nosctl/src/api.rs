@@ -251,6 +251,15 @@ fn header(reader: &mut impl BufRead) -> Result<Head> {
 }
 impl Api {
     pub fn connect(ctx: &Context, h: &Host, end: Instant) -> Result<Self> {
+        Self::connect_candidate(ctx, h, end, false)
+    }
+
+    pub fn connect_candidate(
+        ctx: &Context,
+        h: &Host,
+        end: Instant,
+        alternatives: bool,
+    ) -> Result<Self> {
         let (name, port) = h.address()?;
         let cfg = Arc::new(credentials(ctx, &h.pin)?);
         let server_name =
@@ -259,12 +268,23 @@ impl Api {
         // bounded retry here, before any HTTP request can have been sent.
         // Neither TLS verification errors nor failed writes are retried.
         let mut retries = 0;
+        // A long job timeout should not leave every client blocked on
+        // the first offline seed. Only bound connection establishment.
+        // Pinned destinations and the final candidate keep their budget.
+        let connect_end = if alternatives {
+            end.min(Instant::now() + Duration::from_secs(2))
+        } else {
+            end
+        };
         let io = 'dial: loop {
-            left(end)?;
+            left(connect_end)?;
             let mut conn = ClientConnection::new(cfg.clone(), server_name.clone())
                 .map_err(|e| e.to_string())?;
-            let tcp = dial(name, port, end)?;
-            let mut sock = Socket { tcp, until: end };
+            let tcp = dial(name, port, connect_end)?;
+            let mut sock = Socket {
+                tcp,
+                until: connect_end,
+            };
             while conn.is_handshaking() {
                 if let Err(e) = conn.complete_io(&mut sock) {
                     if retries == 3
@@ -277,7 +297,7 @@ impl Api {
                     }
                     let delay =
                         Duration::from_millis((80 << retries) + u64::from(random::<1>()?[0]) / 2);
-                    if left(end)? <= delay {
+                    if left(connect_end)? <= delay {
                         return Err(e.into());
                     }
                     retries += 1;
@@ -286,6 +306,7 @@ impl Api {
                     continue 'dial;
                 }
             }
+            sock.until = end;
             break BufReader::new(StreamOwned::new(conn, sock));
         };
         let mut api = Self {

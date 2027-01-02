@@ -149,6 +149,10 @@ bypass the typed command checks. In a context they require `--node`.
 Prepare [ipcnet and cluster.ko](cluster.md#using-it) on each host. The
 names below must match ipcnet names. A seed is an endpoint from which
 the client may read confirmed membership. It can be a follower.
+When there are alternative seeds, the client spends at most two
+seconds establishing TCP and TLS with each before the last. A single
+seed or an explicit `--via` keeps the supplied connection budget.
+After a connection is established, the operation deadline still applies.
 
 ```sh
 nosctl config create-context lab --cert ~/.config/nos/operator.crt --key ~/.config/nos/operator.key

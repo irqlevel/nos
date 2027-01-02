@@ -25,12 +25,13 @@ pub fn status(api: &mut Api, name: &str, expected: Option<&str>) -> Result<V> {
 
 pub fn control(ctx: &Context) -> Result<Api> {
     let end = Instant::now() + ctx.timeout;
-    let (_, view) = registry(ctx, None, end)?;
-    Ok(control_member(ctx, &view, end)?.0)
+    let (api, view) = registry(ctx, None, end)?;
+    Ok(control_member(ctx, &view, api, end)?.0)
 }
 
-fn control_member(ctx: &Context, view: &V, end: Instant) -> Result<(Api, V)> {
+fn control_member(ctx: &Context, view: &V, seed: Api, end: Instant) -> Result<(Api, V)> {
     let mut why = String::new();
+    let mut seed = Some(seed);
     static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let mut hosts: Vec<_> = ctx
         .hosts
@@ -39,13 +40,27 @@ fn control_member(ctx: &Context, view: &V, end: Instant) -> Result<(Api, V)> {
         .collect();
     let last = LAST.lock().ok().and_then(|v| v.clone());
     hosts.sort_by_key(|h| (last.as_ref() != Some(&h.name), h.name != ctx.control_seed));
-    for h in hosts {
-        let until = end.min(Instant::now() + Duration::from_secs(5));
-        match target(ctx, &h.name, view, until).and_then(|mut api| {
+    for (i, h) in hosts.iter().enumerate() {
+        let now = Instant::now();
+        let budget = end.saturating_duration_since(now) / (hosts.len() - i) as u32;
+        let until = now + budget.min(Duration::from_secs(5));
+        let mut attempt = || -> Result<_> {
+            inventory::member(view, &h.name)?;
+            // Registry discovery just verified this session against the
+            // very same view. Still require the bound RDB group and membership.
+            let mut api = if let Some(mut api) = seed.take_if(|api| api.name == h.name) {
+                api.io.get_mut().sock.until = until;
+                api
+            } else {
+                let mut api = Api::connect_candidate(ctx, h, until, i + 1 < hosts.len())?;
+                inventory::verify(&mut api, view)?;
+                api
+            };
             let state = status(&mut api, "control", Some(&ctx.control))?;
             api.io.get_mut().sock.until = end;
             Ok((api, state))
-        }) {
+        };
+        match attempt() {
             Ok(pair) => {
                 if let Ok(mut last) = LAST.lock() {
                     *last = Some(h.name.clone());
@@ -480,8 +495,7 @@ pub fn command(ctx: &Context, o: &Options, mut a: Args) -> Result<()> {
     } else if bound {
         // A registry seed need not serve control. Prefer the pinned seed
         // and fail over only to another member of the same database.
-        drop(api);
-        let (member, state) = control_member(ctx, &view, end)?;
+        let (member, state) = control_member(ctx, &view, api, end)?;
         api = member;
         state
     } else {

@@ -58,7 +58,7 @@ pub fn registry_except(
         let until = Instant::now()
             + end.saturating_duration_since(Instant::now()) / (seeds.len() - i) as u32;
         let attempt = || -> Result<_> {
-            let mut api = Api::connect(ctx, h, until)?;
+            let mut api = Api::connect_candidate(ctx, h, until, i + 1 < seeds.len())?;
             let view = api.call("cluster", "inventory", &obj!(), "read")?;
             if view.field("cluster_id")? != ctx.cluster
                 || view.at("confirmed") != &V::Bool(true)

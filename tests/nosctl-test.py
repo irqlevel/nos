@@ -647,9 +647,16 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     busy = 0
+    hold = None
 
     def get_request(self):
         conn, peer = super().get_request()
+        if self.hold is not None:
+            gate, self.hold = self.hold, None
+            if not gate.wait(8):
+                self.expired = True
+            conn.close()
+            raise ConnectionResetError()
         if self.busy:
             self.busy -= 1
             conn.settimeout(3)
@@ -1784,6 +1791,16 @@ def test(d):
     nodes = json.loads(cli("nodes", "-o", "json"))
     assert nodes["complete"] and [n["name"] for n in nodes["items"]] == list("abc")
     a.quorum = True
+    # A stalled seed must not consume half of a long job timeout.
+    # The second independently pinned seed can serve this request.
+    gate = threading.Event()
+    a.hold, a.expired = gate, False
+    try:
+        rows = json.loads(cli("vm", "list", "--node", "b", "--timeout", "24", "-o", "json"))
+        assert [v["owner"] for v in rows["items"]] == ["b"]
+        assert a.hold is None and not a.expired
+    finally:
+        gate.set()
     rows = json.loads(cli("vm", "list", "-o", "json"))
     assert [v["owner"] for v in rows["items"]] == list("abc")
     filtered = json.loads(cli("vm", "list", "--selector", "owner=c,state=off", "-o", "json"))
