@@ -44,7 +44,9 @@ membership from both endpoints and can use the shared operation journal.
 An ambiguous external action still needs operator review.
 
 **Lifecycle update, 2027-01-02.** The following stages are implemented
-in the native client and the corresponding NOS providers.
+in the native client and the corresponding NOS providers. The
+[four-host report](nosctl-hardware.md) covers physical reboots,
+replica recovery, throughput and live moves at 75% placement.
 
 | Stage | Available | Boundary |
 |---|---|---|
