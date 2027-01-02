@@ -46,7 +46,9 @@ jobs:
       - name: Exercise pinned TLS, inventory and commands
         env:
           NOSCTL_BIN: ${{ matrix.os == 'linux' && 'out/nosctl-linux/nosctl-linux-x86_64' || 'out/nosctl-macos/nosctl-macos-universal' }}
-        run: python3 tests/nosctl-test.py
+        run: |
+          python3 tests/nosctl-test.py
+          python3 tests/cluster-load-test.py
       - uses: actions/upload-artifact@v4
         with:
           name: nosctl-${{ matrix.os }}
